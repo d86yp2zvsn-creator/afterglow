@@ -65,7 +65,7 @@
       packages.${system}.default = afterglow;
 
       devShells.${system}.default = pkgs.mkShell {
-        packages = toolchain ++ gameLibs ++ [ pkgs.vulkan-tools ];
+        packages = toolchain ++ gameLibs ++ [ pkgs.vulkan-tools pkgs.llvm ];   # llvm: llvm-profdata for PGO merges (devShell only)
         env = buildEnv;
       };
     };
