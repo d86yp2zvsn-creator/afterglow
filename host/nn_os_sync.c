@@ -12,7 +12,11 @@
 #include <stddef.h>
 #include <string.h>
 #include <stdio.h>
+#if defined(_MSC_VER) && (defined(_M_X64) || defined(_M_IX86))
 #include <intrin.h>
+#elif defined(__x86_64__) || defined(__i386__)
+#include <x86intrin.h>   /* (Linux: __rdtsc and _mm_pause; MSVC's own <intrin.h> is not a system header here) */
+#endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #ifdef _WIN32
