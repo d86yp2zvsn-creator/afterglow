@@ -120,7 +120,10 @@ typedef struct {
     uint64_t game_size;                   /* command memory the game gave (accounting only) */
     uint64_t cmd_used, ctl_used, rec_start;
     uint64_t hw_used, last_rec, hw_start; /* what the real driver would have used (the game sizes heaps from it) */
+    uint32_t rec_mode;                    /* nvnCommandBufferSetRecordingMode's (0 from Initialize): each barrier records it */
 } nvn_cmd;
+/* (the game reserves 0xc0 bytes for a command buffer: dusk-recomp notes/graphics/NVN_R0_2.md "Sizes") */
+_Static_assert(sizeof(nvn_cmd) <= 0xc0, "nvn_cmd fits in the game's NVNcommandBuffer");
 _Static_assert(offsetof(nvn_cmd, guest_flags) == 0x10, "NVN inline dirty flag");
 _Static_assert(offsetof(nvn_cmd, inline_cur) == 0x20 && offsetof(nvn_cmd, inline_end) == 0x28, "NVN inline fast path");
 
@@ -164,6 +167,9 @@ typedef struct { int32_t first, n; float v[16][4]; } nvn_p_viewports;
 typedef struct { int32_t x, y, w, h; } nvn_p_scissor;
 typedef struct { int32_t value; int32_t index; } nvn_p_flag;
 typedef struct { int32_t patch_size; } nvn_p_patch_size;
+/* the game's nvnCommandBufferBarrier: its bits, and its command buffer's recording mode then (the driver writes a
+   graphics barrier in modes 0 / 3, a compute one in 1 / 4, nothing in 2: vk game_barrier_map.h) */
+typedef struct { int32_t bits; uint32_t rec_mode; } nvn_p_barrier;
 typedef struct { int32_t mode; int32_t snapped; uint64_t addr, x, y; } nvn_p_render_cond;   /* render when the counters at addr, addr + 16 are equal (0) / differ (1) */
 typedef struct { float n, f; } nvn_p_depth_range;
 typedef struct { const nvn_prog *prog; int32_t stages; } nvn_p_bind_program;
@@ -184,6 +190,9 @@ typedef struct { int32_t x, y, z, pad; } nvn_p_dispatch;
 typedef struct { const nvn_dpool *pool; } nvn_p_set_pool;
 typedef struct { uint64_t buf; const nvn_tex *tex; nvn_view view; uint8_t has_view; NVNcopyRegion r; int32_t flags; } nvn_p_copy_bt;   /* buffer <-> texture */
 typedef struct { const nvn_tex *src, *dst; nvn_view sv, dv; uint8_t has_sv, has_dv; NVNcopyRegion sr, dr; int32_t flags; } nvn_p_copy_tt;
+/* (afterglow) a copy flag NVN never sets (its copy flags end at 0x10): the copy is the DLSS stand-in's upscale
+   (HOS_DLSS_STANDIN=1, host/nvn_dlss_standin.h), a scaled linear blit; the Vulkan replay checks its formats and logs it */
+#define NVN_COPY_FLAGS_AG_DLSS_STANDIN 0x40000000
 typedef struct { const nvn_tex *tex; nvn_view view; uint8_t has_view, is_uint; NVNcopyRegion r; int32_t mask; union { float f[4]; uint32_t u[4]; } c; } nvn_p_clear_tex;
 typedef struct { int64_t stride; } nvn_p_copy_stride;
 typedef struct { float rgba[4]; } nvn_p_blend_color;
@@ -203,8 +212,11 @@ typedef struct { int32_t enable, index; } nvn_p_restart;
    value at count_addr says when there is one; read at replay, after the GPU's writes there reached guest memory */
 typedef struct { int32_t indexed, prim, itype, max, stride, pad; uint64_t ibuf, indirect, count_addr; } nvn_p_draw_indirect;
 typedef struct { uint64_t addr; } nvn_p_dispatch_indirect;   /* three 32-bit group counts */
-/* DrawMeshTasks (x, y, z: the call's arguments as they are), DrawMeshTasksIndirect (indirect, max 1),
-   MultiDrawMeshTasksIndirectCount (indirect, count_addr, max, stride) */
+/* kind 0 DrawMeshTasks (x, y, z: the call's arguments as they are: first, count), 1 DrawMeshTasksIndirect (indirect,
+   max 1), 2 MultiDrawMeshTasksIndirectCount (indirect, count_addr, max, stride); their records are {count, first}.
+   (afterglow) NVN2's 3D forms, the only mesh draws Duskbloods makes: 3 DrawMeshTasks3D (x, y, z task workgroups,
+   from 0), 4 MultiDrawMeshTasks3DIndirect (indirect, max, stride, count_addr 0): records {x, y, z}, drawn as they are */
+enum { NVN_MESH_DIRECT, NVN_MESH_INDIRECT, NVN_MESH_MULTI_COUNT, NVN_MESH_3D, NVN_MESH_3D_INDIRECT };
 typedef struct { int32_t x, y, z, max, stride, kind; uint64_t indirect, count_addr; } nvn_p_draw_mesh;
 
 /* ---- the API layer's services the replay uses (hos/nvn_native.c) ---- */

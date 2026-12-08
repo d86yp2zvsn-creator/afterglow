@@ -1,0 +1,4 @@
+# Game patch HOS_DLSS_OFF (host/hos_patches.c; a stand-in: retail starts with DLSS on). Lift with this file added to the
+# default set (AG_LIFT_HOOKS="default;scripts/hooks/dlss_off.txt") and run with HOS_DLSS_OFF=1. With the knob unset, the
+# store runs as lifted. The site is in f_81c11d30, the graphics setup, which runs once at boot.
+main 0x1c122ac AT hos_dlss_off_at   # strb w11, [sp, #0x248]: the "use DLSS" byte of GX init's parameter block

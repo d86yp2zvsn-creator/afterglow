@@ -174,6 +174,58 @@ static int site_profiling(void) {
     return site_prof_on;
 }
 
+/* AFTERGLOW_FPX_PROBE (build_speed.py: -DRECOMP_FPX_PROBE_STATS): what the FPX1 gates and the exact-body helpers
+   reject (lift/suyu/arm64_to_c.h: RECOMP_FPX_OPEN / RECOMP_FPX_PNOTE). One line to stderr every
+   AFTERGLOW_FPX_PROBE_SECS seconds (default 5) once something is counted, and the totals at exit. A normal build
+   compiles this out, and the header's macro with it. */
+#if defined(RECOMP_FPX_PROBE_STATS)
+static uint64_t fpx_probe_count[8];
+static uint64_t fpx_probe_calls;
+static uint64_t fpx_probe_last;
+static uint64_t fpx_probe_interval;
+static volatile int fpx_probe_registered;
+
+static uint64_t fpx_probe_period_ms(void) {
+    if (!fpx_probe_interval) {
+        const char *e = getenv("AFTERGLOW_FPX_PROBE_SECS");
+        const long s = e ? atoi(e) : 0;
+        fpx_probe_interval = (uint64_t)(s > 0 ? s : 5) * 1000;
+    }
+    return fpx_probe_interval;
+}
+
+static void fpx_probe_line(void) {
+    fprintf(stderr, "fpx probe: ixc=%llu fpcr=%llu nan=%llu subnormal=%llu tiny=%llu round=%llu zero=%llu other=%llu\n",
+            (unsigned long long)__atomic_load_n(&fpx_probe_count[0], __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&fpx_probe_count[1], __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&fpx_probe_count[2], __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&fpx_probe_count[3], __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&fpx_probe_count[4], __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&fpx_probe_count[5], __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&fpx_probe_count[6], __ATOMIC_RELAXED),
+            (unsigned long long)__atomic_load_n(&fpx_probe_count[7], __ATOMIC_RELAXED));
+    fflush(stderr);
+}
+
+void recomp_fpx_probe(int reason) {
+    reason &= 7;
+    __atomic_add_fetch(&fpx_probe_count[reason], 1, __ATOMIC_RELAXED);
+    const uint64_t n = __atomic_add_fetch(&fpx_probe_calls, 1, __ATOMIC_RELAXED);
+    if (!fpx_probe_registered) {
+        fpx_probe_registered = 1;
+        fpx_probe_last = prof_ms();
+        atexit(fpx_probe_line);
+    }
+    if ((n & 4095) == 0) {
+        const uint64_t now = prof_ms();
+        if (now - fpx_probe_last >= fpx_probe_period_ms()) {
+            fpx_probe_last = now;
+            fpx_probe_line();
+        }
+    }
+}
+#endif
+
 /* A64_ICALL / A64_IJUMP (a64.h) when the site's first slot does not hold the target: its second slot, else looked
    up and remembered in a free slot (only the first two targets: a site calling many would otherwise keep rewriting a
    line other threads read) */

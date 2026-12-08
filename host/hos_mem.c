@@ -111,7 +111,7 @@ uint64_t hos_region_alloc(uint64_t size, uint64_t align) {
         if (found < region_floor && found >= HOS_HEAP_BASE) region_floor = found;   /* (not the holes below) */
     }
     UNLOCK();
-    if (found) hos_commit(found, size);
+    if (found) hos_commit_mapped(found, size);
     if (!found) hos_fatal(NULL, "address space exhausted (%#llx bytes asked, heap %#llx)", (unsigned long long)size,
                           (unsigned long long)hos_heap_size);
     return found;
@@ -188,8 +188,12 @@ int hos_query_region(uint64_t addr, uint64_t *base, uint64_t *size) {
 void hos_mark_written(const void *p, size_t n) {
     const uintptr_t a = (uintptr_t)p - (uintptr_t)A64_MEM;
     if (!n || (uintptr_t)p < (uintptr_t)A64_MEM || a >= HOS_GUEST_SPACE) return;
-    for (uintptr_t q = a >> 12; q <= (a + n - 1) >> 12 && q < A64_DIRTY_PAGES; q++)
+    for (uintptr_t q = a >> 12; q <= (a + n - 1) >> 12 && q < A64_DIRTY_PAGES; q++) {
         __atomic_store_n(&a64_dirty[q], 1, __ATOMIC_RELEASE);
+#ifdef A64_DIRTY_SUM
+        __atomic_store_n(&a64_dirty_sum[q >> 6], 1, __ATOMIC_RELEASE);   /* (rx_backend.c collect_in) */
+#endif
+    }
 }
 #endif
 
@@ -214,7 +218,7 @@ HLE(_ZN2nn2os17SetMemoryHeapSizeEm) {
         for (uint64_t a = HOS_HEAP_BASE + hos_heap_size; a < HOS_HEAP_BASE + size; a += 4096) *(volatile uint8_t *)GP(a) = 0;
         hos_log("heap: %llu MB prefaulted in %.0f ms", (unsigned long long)((size - hos_heap_size) >> 20), (hos_now_ns() - t0) / 1e6);
     }
-    if (size > hos_heap_size) hos_commit(HOS_HEAP_BASE + hos_heap_size, size - hos_heap_size);
+    if (size > hos_heap_size) hos_commit_mapped(HOS_HEAP_BASE + hos_heap_size, size - hos_heap_size);
     hos_heap_size = size;
     hos_log("heap: %llu MB at %#llx", (unsigned long long)(size >> 20), (unsigned long long)HOS_HEAP_BASE);
     RET(0);
@@ -263,7 +267,7 @@ HLE(_ZN2nn2os19AllocateMemoryPagesEmm) {
            when the game mapped pages over memory it already used (a heap's list lost its links). Horizon's rule
            instead: only newly mapped pages read as zero. A commit leaves committed pages as they are and gives fresh
            ones zeroed; FreeMemoryPages decommits. */
-        hos_commit(a, n);
+        hos_commit_mapped(a, n);
     } else if (zero_all || end > (1ULL << 32) || end < a) {
         memset(GP(a), 0, n);
     } else {

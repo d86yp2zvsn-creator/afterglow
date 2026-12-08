@@ -2,6 +2,7 @@
 #pragma once
 
 #include <memory>
+#include <string>
 #include <vector>
 
 #include "vk_internal.h"
@@ -42,6 +43,9 @@ struct DrawArgs {
     bool mesh = false;
     int groups[3] = {0, 1, 1};
     int first_task = 0;   // (afterglow: a direct mesh draw's first task workgroup, NVN's DrawMeshTasks(first, count))
+    // (afterglow) indirect mesh records that are {x, y, z} workgroups already (NVN2's MultiDrawMeshTasks3DIndirect):
+    // drawn as they are, never converted from {count, first} (RX_VK_MESH_IND_RAW / RX_VK_MESH_ARGS do not apply)
+    bool mesh_xyz = false;
 };
 
 /// A recording starts (its slot's descriptor pool and upload stream are reset); value: the timeline value it signals
@@ -51,18 +55,32 @@ bool stream_holds(const uint8_t* base, uint64_t at, uint64_t n);
 /// The open render pass ends (before transfers, clears, barriers and the recording's end)
 void end_pass(VkCommandBuffer cmd);
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d);
+/// (RX_VK_LOOKAHEAD) the look-ahead: draw_prepare asks for a draw's program and pipeline without recording it (vk_replay.cpp's walk,
+/// Mode::Scan, between lookahead_begin and lookahead_end); lookahead_at_wait (vk_replay.cpp) walks at a draw's first wait in a command
+/// buffer; lookahead_drop at a submission's end
+bool lookahead_on();
+void draw_prepare(NvnState& s, const DrawArgs& d);
+void lookahead_begin();
+void lookahead_end(double ms, int buffers);
+void lookahead_drop();
+void lookahead_at_wait(const NvnState& s);
+std::string lookahead_frame_line();   // (the walks since the last call, for a slow frame's line)
 /// Clears of the bound targets, inside the open pass (NOP_CLEAR_COLOR, NOP_CLEAR_DS)
 void clear_color_target(VkCommandBuffer cmd, NvnState& s, int index, const float rgba[4], uint32_t mask);
 void clear_depth_stencil(VkCommandBuffer cmd, NvnState& s, float depth, bool depth_mask, uint32_t stencil,
                          uint32_t stencil_mask);
 void clear_stats(int64_t* clears, int64_t* masked);
+/// Passes cut for Vulkan's sake: a clear after draws (clear_after_draws), a draw sampling what its pass wrote (draw_hazards)
+void pass_break_stats(int64_t* clear_breaks, int64_t* hazards);
 /// indirect: the workgroup counts' GPU address (x, y, z unused)
 void dispatch(VkCommandBuffer cmd, NvnState& s, uint32_t x, uint32_t y, uint32_t z, uint64_t indirect);
 void dry_mark_written(NvnState& s, bool compute, bool first);   // (afterglow: the parallel replay's dry pass)
 void draw_stats(int64_t* draws, int64_t* skipped, int64_t* dispatches, int64_t* pipelines);
 void draw_stats2(int64_t* passes, int64_t* mesh, double* pipeline_ms);
 void draw_stats3(int64_t* pending_skips, int64_t* waits, double* wait_ms);
+int64_t draw_kept_waits();   // (RX_VK_PIPE_SKIP_RECENT: waits for draws it kept from being left out, so far)
 void draw_skip_report(double frames);   // (afterglow) skips by the line that made them
+void pipeline_ahead_report();   // (RX_VK_LOOKAHEAD, RX_VK_PIPE_FAST_FIRST: their counts, when on)
 int64_t draw_desc_reused();
 /// RX_VK_FLASH_RECORD=<key>,...: the last frames' draws of those programs, written to the log for frames around a flash
 void draw_records_log(uint64_t frame_lo, uint64_t frame_hi);
@@ -72,8 +90,15 @@ uint64_t ub_generation();
 /// A background thread (shader translation, pipeline builds) reads guest memory from the captures only, never the stream's
 /// uniform updates: that list is the replay's, which grows and is pruned while such a thread runs
 void ub_thread_off();
-/// The pipeline cache to disk (force: whatever was built since the last save; else only after a few new ones)
+/// The pipeline cache (vk_pcache.cpp): made, from the file beside the game, at the first pipeline; each pipeline
+/// built into it counts one in pcache_built_since_save
+extern VkPipelineCache pcache;
+extern std::atomic<int64_t> pcache_built_since_save;
+void pcache_init();
+/// The pipeline cache to disk (vk_pcache.cpp; force: now, on this thread; else its saver thread looks now)
 void pipeline_cache_save(bool force);
+/// The window closes: the saver thread's last save, waited for RX_VK_PIPECACHE_EXIT_MS at most
+void pipeline_cache_exit_save();
 
 /// The stream's uniform updates (UPDATE_UB, vk_replay.cpp) that overlap [addr, addr + n) and may not be in guest
 /// memory yet when the GPU reads it: a copy of the range with them applied, at the offset alloc returns in the

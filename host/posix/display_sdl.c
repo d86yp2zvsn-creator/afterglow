@@ -8,7 +8,9 @@
    HOS_HEADLESS=1: no window. HOS_WINDOW_SIZE=<w>x<h>: its size (default 1280x720). F11: fullscreen (HOS_FULLSCREEN=1 to
    start so). Mouse: a click in the window captures it (relative motion, for nn_hid.c), Esc or leaving releases it.
    While the Insert menu is open the mouse is free (the cursor shown, for the menu's clicks: hos_mouse_pointer) and
-   the game gets none of it; the capture it had comes back when the menu closes. */
+   the game gets none of it; the capture it had comes back when the menu closes.
+   (windows) The same window there: the renderer draws into its HWND, and the Insert menu's messages and key presses
+   come through SDL's message hook (win_message). */
 #include "../hos.h"
 #include "../hos_sdl.h"
 #include "../hos_paths.h"
@@ -20,9 +22,6 @@
 #include <string.h>
 #include <windows.h>
 #include "../../gpu/vk/vk_api.h"
-#ifdef _WIN32
-#include <SDL2/SDL_syswm.h>
-#endif
 
 int rx_start(void *hwnd);
 void rx_resize(int width, int height);
@@ -115,15 +114,12 @@ static HANDLE renderer_up;   /* (set once rx_start has returned, ready or not: h
 static int fullscreen;
 
 #ifdef _WIN32
-static HWND sdl_win32_hwnd(void *w) {
-    SDL_SysWMinfo wm;
-    SDL_VERSION(&wm.version);
-    return SDL_GetWindowWMInfo((SDL_Window *)w, &wm) ? wm.info.win.window : NULL;
-}
+#define RX_WINDOW hos_sdl_hwnd(window)   /* (the Windows renderer takes the HWND and makes its own surface) */
 #else
 static int create_surface(void *w, void *instance, void *surface) { return hos_sdl_vulkan_surface(w, instance, surface); }
 static void drawable_size(void *w, int *width, int *height) { hos_sdl_pixel_size(w, width, height); }
 static AgVkWindow vk_window = {AGVK_WINDOW_VERSION, create_surface, drawable_size, NULL};
+#define RX_WINDOW (&vk_window)
 #endif
 
 static void mouse_capture(int on) {
@@ -142,12 +138,9 @@ static void set_fullscreen(int on) {
 }
 
 static DWORD WINAPI renderer_main(void *p) {
+    SetThreadDescription(GetCurrentThread(), L"hos display");
     (void)p;
-#ifdef _WIN32
-    const int ok = rx_start(sdl_win32_hwnd(window));
-#else
-    const int ok = rx_start(&vk_window);
-#endif
+    const int ok = rx_start(RX_WINDOW);
     if (!ok) hos_log("display: the renderer did not start: the window stays black");
     renderer = ok;
     if (ok) {   /* (a size change while it started) */
@@ -191,6 +184,20 @@ static void menu_mouse(int open) {
         captured_before_menu = 0;
     }
 }
+#ifdef _WIN32
+void hos_vk_note_key_press(unsigned key);   /* host/rx_backend.c: the Insert menu's key presses */
+/* (windows) what host/display.c's window procedure did: the renderer's WM_APP + 7 / + 8, and each key press for the menu */
+static int win_message(void *user, void *m) {
+    const MSG *msg = (const MSG *)m;
+    (void)user;
+    if (msg->message == WM_APP + 7 || msg->message == WM_APP + 8) {
+        hos_posix_post_message(msg->message, msg->wParam, msg->lParam);
+        return 0;
+    }
+    if (msg->message == WM_KEYDOWN || msg->message == WM_SYSKEYDOWN) hos_vk_note_key_press((unsigned)msg->wParam);
+    return 1;
+}
+#endif
 static int sdl_ready;
 int hos_display_owns_sdl(void) { return sdl_ready; }   /* (controllers stay on this thread while it runs SDL) */
 
@@ -207,11 +214,16 @@ int hos_display_init(void) {
     /* (bundled SDL tries x11 before wayland. NVIDIA's X11 surface has no mailbox, and an immediate
        present then drops vblank for every output. Wayland has mailbox. SDL_VIDEODRIVER (SDL3: SDL_VIDEO_DRIVER) still wins.
        Under gamescope (XDG_CURRENT_DESKTOP names it: Steam Deck game mode) SDL keeps its own order.) */
+#ifndef _WIN32
     const char* desktop = getenv("XDG_CURRENT_DESKTOP");
     const int gamescope = desktop && strstr(desktop, "gamescope");
-#ifndef _WIN32   /* (the Windows SDL has no wayland,x11 drivers: asking for them left the renderer without a window) */
     if (!getenv("SDL_VIDEODRIVER") && !getenv("SDL_VIDEO_DRIVER") && !gamescope)
         hos_sdl_hint(hos_sdl_load() == 3 ? "SDL_VIDEO_DRIVER" : "SDL_VIDEODRIVER", "wayland,x11");
+#endif
+#ifdef _WIN32
+    /* (SDL3 declares the process's DPI awareness itself at SDL_Init, before hos_main.c's: named here, so HOS_DPI_UNAWARE
+       still works) */
+    hos_sdl_hint("SDL_WINDOWS_DPI_AWARENESS", getenv("HOS_DPI_UNAWARE") ? "unaware" : "permonitorv2");
 #endif
     if (!hos_sdl_init(HOS_SDL_VIDEO | HOS_SDL_EVENTS)) {
         hos_log("display: SDL_Init: %s: no window", hos_sdl_error());
@@ -219,6 +231,21 @@ int hos_display_init(void) {
     }
     int w, h;
     if (hos_sdl_desktop_size(&w, &h)) hos_posix_window[1] = w, hos_posix_window[2] = h;
+#ifdef _WIN32
+    hos_sdl_message_hook(win_message, NULL);
+    {   /* (which DPI awareness the process ended up with: per-monitor v2 is -4) */
+        typedef void *(WINAPI * GetCtx)(HANDLE);
+        typedef BOOL(WINAPI * Equal)(void *, void *);
+        HMODULE u = GetModuleHandleA("user32.dll");
+        GetCtx get = u ? (GetCtx)(void *)GetProcAddress(u, "GetDpiAwarenessContextForProcess") : NULL;
+        Equal eq = u ? (Equal)(void *)GetProcAddress(u, "AreDpiAwarenessContextsEqual") : NULL;
+        if (get && eq) {
+            void *ctx = get(NULL);
+            hos_log("display: DPI awareness %s", eq(ctx, (void *)(intptr_t)-4) ? "per-monitor v2" : eq(ctx, (void *)(intptr_t)-3) ? "per-monitor"
+                    : eq(ctx, (void *)(intptr_t)-2) ? "system" : "unaware (or GDI scaled)");
+        }
+    }
+#endif
     sdl_ready = 1;
     return 1;
 }
@@ -305,7 +332,7 @@ void hos_display_loop(void) {
            take one from the window; the others find it through the menu entry */
         char png[MAX_PATH];
         DWORD n = GetModuleFileNameA(NULL, png, MAX_PATH);
-        while (n && png[n - 1] != '/') n--;
+        while (n && png[n - 1] != '/' && png[n - 1] != 92) n--;   /* (92: windows' separator) */
         snprintf(png + n, sizeof png - n, "afterglow.png");
         hos_sdl_icon(window, png);
     }

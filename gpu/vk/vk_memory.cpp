@@ -30,6 +30,11 @@
 #include "vk_texture.h"   // (upload_command_buffer)
 #include "vk_gprof.h"      // (RX_VK_PASS_TIMING)
 #include "import_hold.h"
+#include "guest_page_windows.h"   // (the page table's windows, shared with the shaders' lookup)
+#include "nocpu_pools.h"          // (RX_VK_NOCPU_DEVICE: render-target pools in VRAM)
+#include "mirror2_policy.h"       // (RX_VK_MIRROR=2: read-only draw-input mirrors)
+#include "mirror_skip.h"          // (RX_VK_MIRROR_SKIP_MB: the small UI pools stay direct)
+#include "mirror_wb_skip.h"       // (RX_VK_MIRROR_WB_SKIP_CPU: the write-back leaves out pages the CPU wrote)
 #ifdef __linux__
 #include <cerrno>
 #include <dlfcn.h>
@@ -55,6 +60,7 @@ struct Pool {
     VkBuffer mirror = VK_NULL_HANDLE;
     VmaAllocation mirror_alloc = nullptr;
     uint32_t synced_gen = 0;     // every page stamped up to this generation is in the mirror
+    uint32_t sync_gen = 0;       // gen_now when the mirror was last synced: a capture taken later is not in it
     uint64_t synced_epoch = 0;   // the submission that last brought it up to date
     uint64_t sync_seg = 0;       // (and the parallel replay's segment whose uploads did)
     uint64_t last_value = 0;     // (the newest submission that bound it: its mirror is in use until that one is done)
@@ -66,7 +72,13 @@ struct Pool {
     bool inherit_pending = false;
     uint64_t retired_epoch = 0;
     bool prefetched = false;     // (amd-fix) imported ahead by the background thread, not bound yet
+    bool device_only = false;    // (RX_VK_NOCPU_DEVICE) a CPU_NO_ACCESS pool in VRAM, its guest range never imported
+    // (RX_VK_MIRROR=2) refused for good at a storage or written binding, a stamp or a copy destination
+    bool m2_refused = false;
+    bool m2_input = false;
 };
+
+
 uint64_t mem_rec_value = 0, mem_completed = 0;   // (the recording being made, and the GPU's progress)
 std::atomic<uint64_t> mem_rec_newest{0};   // (the highest value any thread has begun recording)
 static bool memo_stamp_on() {   // (RX_VK_MEMO_STAMP=0 turns off the memo-hit stamp and the retire bound below)
@@ -320,10 +332,12 @@ bool import_dma_buf(uint64_t lo, uint64_t hi, Pool& p) {
 }
 #endif
 
+bool nocpu_in_vram(uint64_t lo, uint64_t hi);   // (RX_VK_NOCPU_DEVICE, below)
 bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
     import_cooling = false;
     import_result = VK_SUCCESS;
     if (import_on_hold(lo, hi)) return false;   // (tried recently and failed: not again until the hold ends)
+    if (nocpu_in_vram(lo, hi)) return false;    // (a pool in VRAM is never imported: that would commit its guest range)
     if (hi <= lo || hi - lo > max_import_size) {
         logf("vk: import %#llx..%#llx exceeds the device's allocation/buffer limit", (unsigned long long)lo,
              (unsigned long long)hi);
@@ -449,15 +463,14 @@ void guest_pages_set(uint64_t lo, uint64_t hi, uint64_t address) {
     // 0-1 bright / 4 dark in two 40 s Kokiri runs, as many as without it, and the same fps. One earlier run with 21 dark ones was
     // the runs' spread, not this. RX_VK_TABLE_NOW=1: written at once, as before)
     static const bool now = getenv("RX_VK_TABLE_NOW") != nullptr;
-    // Three windows: 8 GB from 0x1000000000, 4 GB from 0x7f00000000, 4 GB from 0x10000000000.
-    const struct { uint64_t base, bytes, first; } windows[] = {
-        {0x1000000000ull, 8ull << 30, 0},
-        {0x7f00000000ull, 4ull << 30, (8ull << 30) >> 12},
-        {0x10000000000ull, 4ull << 30, ((8ull << 30) + (4ull << 30)) >> 12}
-    };
-    for (const auto& w : windows) {
+    // Three windows: the game's memory from 0x1000000000 (16 GB; RX_VK_GP_WINDOW_GB), 4 GB from 0x7f00000000, 4 GB from
+    // 0x10000000000. The shaders' lookup reads the same layout (guest_page_windows.h)
+    const agvk_gp::Layout& gl = agvk_gp::layout();
+    uint64_t covered = 0;
+    for (const auto& w : gl.w) {
         const uint64_t a0 = std::max(lo, w.base) & ~0xFFFull, a1 = std::min(hi, w.base + w.bytes);
         if (a0 >= a1) continue;
+        covered += a1 - std::max(lo, w.base);
         const uint64_t first = w.first + ((a0 - w.base) >> 12), count = (a1 - a0 + 0xFFF) >> 12;
         const uint64_t at = address ? address + (a0 - lo) : 0;
         if (table_defer && !now) {
@@ -465,6 +478,17 @@ void guest_pages_set(uint64_t lo, uint64_t hi, uint64_t address) {
             continue;
         }
         for (uint64_t i = 0; i < count; i++) guest_pages[first + i] = at ? at + (i << 12) : 0;
+    }
+    // (a pool, or part of one, no window holds: a pointer a shader follows into it reads 0. Said, as the first window's size
+    // is a guess per game: the Duskbloods port's pools reach 0x1273000000, past the old 8 GB first window's 0x1200000000)
+    if (address && hi > lo && covered < hi - lo) {
+        static uint64_t outside, outside_bytes;
+        outside++, outside_bytes += hi - lo - covered;
+        if (outside <= 4 || outside % 256 == 0)
+            logf("vk: page table: %#llx..%#llx is %llu KB outside its windows (first window %llu GB, RX_VK_GP_WINDOW_GB): "
+                 "pointers shaders follow there read 0 (%llu such ranges, %llu MB)",
+                 (unsigned long long)lo, (unsigned long long)hi, (unsigned long long)((hi - lo - covered) >> 10),
+                 (unsigned long long)(gl.w[0].bytes >> 30), (unsigned long long)outside, (unsigned long long)(outside_bytes >> 20));
     }
 }
 void sync_vmap_pages_locked() {
@@ -563,9 +587,9 @@ uint64_t memory_guest_pages() {
     VkBuffer b = VK_NULL_HANDLE;
     VmaAllocation a = nullptr;
     void* mapped = nullptr;
-    const uint64_t bytes = ((8ull << 30 >> 12) + (4ull << 30 >> 12) + (4ull << 30 >> 12)) * 8;
+    const uint64_t bytes = agvk_gp::layout().entries * 8;   // (48 MB with the 16 GB first window; guest_page_windows.h)
     if (!create_buffer(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                       true, b, a, &mapped, true) || !mapped) {
+                       true, b, a, &mapped, true, "vk-page-table") || !mapped) {
         logf("vk: no page table of guest memory: pointers in no bound buffer read as 0");
         return 0;
     }
@@ -578,8 +602,9 @@ uint64_t memory_guest_pages() {
     guest_pages = (uint64_t*)mapped;
     for (auto& kv : imported) guest_pages_set(kv.second.lo, kv.second.hi, kv.second.address);
     sync_vmap_pages_locked();
-    logf("vk: page table of guest memory at %#llx (%zu pools, table size %llu MB)",
-         (unsigned long long)guest_pages_address, imported.size(), (unsigned long long)(bytes >> 20));
+    logf("vk: page table of guest memory at %#llx (%zu pools, table size %llu MB, first window %llu GB from %#llx)",
+         (unsigned long long)guest_pages_address, imported.size(), (unsigned long long)(bytes >> 20),
+         (unsigned long long)(agvk_gp::layout().w[0].bytes >> 30), (unsigned long long)agvk_gp::layout().w[0].base);
     return guest_pages_address;
 }
 
@@ -603,6 +628,7 @@ bool memory_init() {
     return true;
 }
 
+namespace { void nocpu_drop_gone(); }   // (RX_VK_NOCPU_DEVICE, with pool_lookup)
 /// Refresh the guest's pool table (no Vulkan work: pools are imported as they are used)
 void memory_sync() {
     static std::mutex sync_mu;   // (called from every thread that touches memory)
@@ -627,6 +653,7 @@ void memory_sync() {
     guest_pools_gen.fetch_add(1, std::memory_order_relaxed);
     last_pool = nullptr;
     std::fill(std::begin(pool_cache), std::end(pool_cache), nullptr);
+    nocpu_drop_gone();
     static int logged;
     if (logged++ < 8) logf("vk: %zu pools mapped", guest_pools.size());
 }
@@ -737,8 +764,12 @@ bool gpu_pages_on() {
     static const bool v = getenv("RX_VK_GPU_PAGES") != nullptr;
     return v;
 }
+// (RX_VK_MIRROR=2: defined with the mirror, below)
+void m2_refuse_range(uint64_t guest, uint64_t size);
+
 void memory_stamp_gpu(uint64_t guest, uint64_t size) {
     if (!size) return;
+    m2_refuse_range(guest, size);
     memory_stamp(guest, size);
     if (!gpu_pages_on()) return;
     std::lock_guard lk(gpu_pages_mu);
@@ -772,6 +803,7 @@ bool prot_page_since(uint64_t page, uint32_t synced) {
     return it != prot_pages.end() && it->second >= synced;
 }
 void memory_protect_gpu(uint64_t guest, uint64_t size) {
+    m2_refuse_range(guest, size);
     if (!size || !protect_bare_on()) return;
     const uint64_t p0 = guest >> kPageShift, p1 = (guest + size - 1) >> kPageShift;
     if (p1 - p0 > 16384) return;   // (64 MB at most: a guess past that is not the GPU's records)
@@ -893,6 +925,7 @@ void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size
     if (cap_free.size() < 12 && size <= (64ull << 20) && cap_free_bytes + size <= cap_spare_max()) {
         cap_free.push_back({buffer, alloc, map, size});
         cap_free_bytes += size;
+        mem_tag(map, size, "vk-capture-spare");   // (HOS_MEM_REPORT: a kept spare, renamed back when taken)
     } else {
         destroy_buffer(buffer, alloc);
     }
@@ -920,12 +953,13 @@ bool cap_buf_get(uint64_t need, VkBuffer& buffer, VmaAllocation& alloc, void*& m
         buffer = cap_free[best].buffer, alloc = cap_free[best].alloc, map = cap_free[best].map, size = cap_free[best].size;
         cap_free_bytes -= size;
         cap_free.erase(cap_free.begin() + (ptrdiff_t)best);
+        mem_tag(map, size, "vk-capture");
         return map != nullptr;
     }
     size = cap_buf_size(need);
     map = nullptr;
     return create_buffer_cached(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, buffer, alloc, &map,
-                                size >= (16ull << 20) && !getenv("RX_VK_CAP_BLOCKS")) && map;
+                                size >= (16ull << 20) && !getenv("RX_VK_CAP_BLOCKS"), "vk-capture") && map;
 }
 std::vector<std::pair<uint64_t, uint64_t>> cap_ranges;   // (the mirrored pools the captures take, as of the last one)
 std::mutex cap_ranges_mu;
@@ -1662,6 +1696,66 @@ Pool* pool_of(uint64_t guest, uint64_t size) {
     return found;
 }
 
+// ---- (afterglow) RX_VK_NOCPU_DEVICE=1: a CPU_NO_ACCESS pool the guest never committed is a buffer in VRAM. Importing it
+// committed and pinned all of it (the vmap walk maps every page of the physical pools behind the game's virtual ones: ~1.4 GB
+// a Duskbloods game), though the CPU never touches it (nvnMemoryPoolMap refuses such pools): what the GPU writes there is all
+// it holds. Its whole range is one buffer, made zeroed at its first GPU use (reserved guest memory reads as zero), never
+// imported, mirrored, given back or remade larger; host imports are kept out of it. A pool the guest has committed any of
+// keeps the import (RX_VK_NOCPU_COMMITTED_MB: up to that much is copied in). The texture paths read and write it through its
+// buffer (memory_device_io). The pool flags come from the exe's export hos_nvn_pool_list (an older exe: off). (pools_mu) ----
+typedef int (*PoolListFn)(uint64_t* addr, uint64_t* size, uint32_t* flags, int max);
+agvk_nocpu::Ranges nocpu_known;    // (the CPU_NO_ACCESS pools of the last list read)
+std::vector<uint64_t> nocpu_listed;   // (every pool's start in that list: a pool not in it has the list read again)
+uint32_t nocpu_list_gen = ~0u;
+std::vector<uint64_t> nocpu_unlisted;   // (pools the list lacked when read for them at that generation: not read again for them)
+std::map<uint64_t, uint64_t> nocpu_refused;   // (pools found committed, or not made in VRAM: lo -> hi; not tried again)
+agvk_nocpu::Ranges nocpu_dev;      // (the pools in VRAM; read by other threads under nocpu_dev_mu)
+SRWLOCK nocpu_dev_mu = SRWLOCK_INIT;
+std::atomic<int> nocpu_dev_count{0};
+int64_t st_nocpu_made = 0, st_nocpu_bytes = 0, st_nocpu_copied = 0, st_nocpu_unbound = 0;
+
+PoolListFn nocpu_list_fn() {
+    static const PoolListFn fn = []() -> PoolListFn {
+        const char* e = getenv("RX_VK_NOCPU_DEVICE");
+        if (!e || atoi(e) == 0) return nullptr;
+#ifdef _WIN32
+        const PoolListFn f = (PoolListFn)(void*)GetProcAddress(GetModuleHandleW(nullptr), "hos_nvn_pool_list");
+#elif defined(__linux__)
+        const PoolListFn f = (PoolListFn)dlsym(RTLD_DEFAULT, "hos_nvn_pool_list");
+#else
+        const PoolListFn f = nullptr;
+#endif
+        logf("vk: RX_VK_NOCPU_DEVICE: %s", f ? "CPU_NO_ACCESS pools the guest never committed go in VRAM, never imported"
+                                             : "off (this executable does not export hos_nvn_pool_list)");
+        return f;
+    }();
+    return fn;
+}
+bool nocpu_on() { return nocpu_list_fn() != nullptr; }
+
+void nocpu_read_list() {
+    static std::vector<uint64_t> a(512), s(512);
+    static std::vector<uint32_t> f(512);
+    const int n = std::clamp(nocpu_list_fn()(a.data(), s.data(), f.data(), (int)a.size()), 0, (int)a.size());
+    nocpu_known.from_list(a.data(), s.data(), f.data(), n, align);
+    nocpu_listed.assign(a.begin(), a.begin() + n);
+    for (uint64_t& x : nocpu_listed) x &= ~(align - 1);
+    std::sort(nocpu_listed.begin(), nocpu_listed.end());
+    const uint32_t g = host->maps_generation();
+    if (g != nocpu_list_gen || nocpu_unlisted.size() >= 1024) nocpu_unlisted.clear();
+    nocpu_list_gen = g;
+}
+/// The list as of now for the game pool at lo: read again when the mappings changed, or once more for a pool it lacks (a
+/// mapping that is no NVN pool is not in it: not read again for that one until the mappings change)
+void nocpu_list_for(uint64_t lo) {
+    if (nocpu_list_gen == host->maps_generation() &&
+        (std::binary_search(nocpu_listed.begin(), nocpu_listed.end(), lo) ||
+         std::find(nocpu_unlisted.begin(), nocpu_unlisted.end(), lo) != nocpu_unlisted.end()))
+        return;
+    nocpu_read_list();
+    if (!std::binary_search(nocpu_listed.begin(), nocpu_listed.end(), lo)) nocpu_unlisted.push_back(lo);
+}
+
 // ---- pools imported in the background: an import took 5-45 ms (the driver locks the pages; the game's threads keep
 // the address space busy committing theirs), and the game makes ~13 pools a second. The host says when the game makes
 // one (memory_pool_created), a thread of ours imports it, and a lookup that finds one under way waits for it rather
@@ -1768,9 +1862,11 @@ void prefetch_chunks(uint64_t lo, uint64_t hi, uint64_t chunk) {
         const uint64_t down = (uint64_t)(k + 1) * chunk;
         if (lo >= down) want.push_back({lo - down, lo - down + chunk});
     }
+    if (nocpu_on() && nocpu_list_gen != host->maps_generation()) nocpu_read_list();
     std::lock_guard lk(bg_mu);
     for (const auto& [a, b] : want) {
         if (b > (1ull << 40) || !in_game_pool(a, b) || imported_over(a, b)) continue;
+        if (nocpu_on() && nocpu_known.overlaps(a, b)) continue;   // (RX_VK_NOCPU_DEVICE: theirs stay uncommitted)
         if (std::find(bg_inflight.begin(), bg_inflight.end(), a) != bg_inflight.end()) continue;
         if (bg_inflight.size() >= 16) break;
         bg_start();
@@ -1781,6 +1877,408 @@ void prefetch_chunks(uint64_t lo, uint64_t hi, uint64_t chunk) {
     bg_cv.notify_one();
 }
 
+void nocpu_barrier(VkCommandBuffer cmd, VkPipelineStageFlags2 src, VkAccessFlags2 src_access, VkPipelineStageFlags2 dst,
+                   VkAccessFlags2 dst_access) {
+    VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    b.srcStageMask = src, b.srcAccessMask = src_access, b.dstStageMask = dst, b.dstAccessMask = dst_access;
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.memoryBarrierCount = 1;
+    di.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &di);
+}
+VkCommandPool nocpu_cpool = VK_NULL_HANDLE;   // (nocpu_run's)
+VkCommandBuffer nocpu_cmd = VK_NULL_HANDLE;
+VkFence nocpu_fence = VK_NULL_HANDLE;
+/// The transfers rec records into a command buffer of their own, submitted after the held submits and waited for; after_all:
+/// after everything the queue was given before (the GPU's writes there seen). Its writes before whatever comes next, the
+/// host's reads too. (pools_mu held: one at a time)
+template <class Rec>
+bool nocpu_run(bool after_all, Rec rec) {
+    VkCommandPool& cpool = nocpu_cpool;
+    VkCommandBuffer& cmd = nocpu_cmd;
+    VkFence& fence = nocpu_fence;
+    if (!cpool) {
+        VkCommandPoolCreateInfo pi{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+        pi.queueFamilyIndex = dev.queue_family;
+        pi.flags = VK_COMMAND_POOL_CREATE_TRANSIENT_BIT;
+        VkCommandBufferAllocateInfo ci{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+        VkFenceCreateInfo fi{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        if (vkCreateCommandPool(dev.device, &pi, nullptr, &cpool) == VK_SUCCESS) {
+            ci.commandPool = cpool;
+            ci.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
+            ci.commandBufferCount = 1;
+            vkAllocateCommandBuffers(dev.device, &ci, &cmd);
+            vkCreateFence(dev.device, &fi, nullptr, &fence);
+        }
+    }
+    if (!cmd || !fence) return false;
+    VkCommandBufferBeginInfo cb{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    cb.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+    vkResetCommandPool(dev.device, cpool, 0);
+    if (vkBeginCommandBuffer(cmd, &cb) != VK_SUCCESS) return false;
+    if (after_all)
+        nocpu_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, VK_ACCESS_2_MEMORY_WRITE_BIT, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT,
+                      VK_ACCESS_2_TRANSFER_READ_BIT | VK_ACCESS_2_TRANSFER_WRITE_BIT);
+    rec(cmd);
+    nocpu_barrier(cmd, VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT, VK_ACCESS_2_TRANSFER_WRITE_BIT,
+                  VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT | VK_PIPELINE_STAGE_2_HOST_BIT,
+                  VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT | VK_ACCESS_2_HOST_READ_BIT);
+    if (vkEndCommandBuffer(cmd) != VK_SUCCESS) return false;
+    VkCommandBufferSubmitInfo cbi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_SUBMIT_INFO};
+    cbi.commandBuffer = cmd;
+    VkSubmitInfo2 si{VK_STRUCTURE_TYPE_SUBMIT_INFO_2};
+    si.commandBufferInfoCount = 1;
+    si.pCommandBufferInfos = &cbi;
+    VkResult r;
+    {
+        std::lock_guard qk(dev.present_mu);
+        queue_flush_locked();
+        r = vkQueueSubmit2(dev.queue, 1, &si, fence);
+    }
+    if (r != VK_SUCCESS) return false;
+    const bool done = vkWaitForFences(dev.device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
+    vkResetFences(dev.device, 1, &fence);
+    return done;
+}
+
+/// Its buffer: device-local memory, zeroed on the queue before anything can use it
+bool nocpu_make(uint64_t lo, uint64_t hi, Pool& p) {
+    const uint64_t bytes = hi - lo;
+    uint64_t used = 0, budget = 0;
+    if (vram_usage(&used, &budget) && used + bytes > budget / 10 * 9) {
+        logf("vk: pool %#llx..%#llx (%llu MB) not made in VRAM: %llu of %llu MB used; imported as before", (unsigned long long)lo,
+             (unsigned long long)hi, (unsigned long long)(bytes >> 20), (unsigned long long)(used >> 20),
+             (unsigned long long)(budget >> 20));
+        return false;
+    }
+    VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    bi.size = bytes;
+    bi.usage = kUsage;
+    if (vkCreateBuffer(dev.device, &bi, nullptr, &p.buffer) != VK_SUCCESS) return false;
+    VkMemoryRequirements mr{};
+    vkGetBufferMemoryRequirements(dev.device, p.buffer, &mr);
+    uint32_t type = UINT32_MAX;
+    for (int pass = 0; pass < 2 && type == UINT32_MAX; pass++)   // (device-local, not host-visible first: not the BAR's)
+        for (uint32_t i = 0; i < dev.memory.memoryTypeCount && type == UINT32_MAX; i++) {
+            const VkMemoryPropertyFlags f = dev.memory.memoryTypes[i].propertyFlags;
+            if ((mr.memoryTypeBits >> i & 1) && (f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) &&
+                (pass || !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT)))
+                type = i;
+        }
+    VkMemoryDedicatedAllocateInfo ded{VK_STRUCTURE_TYPE_MEMORY_DEDICATED_ALLOCATE_INFO};
+    ded.buffer = p.buffer;
+    VkMemoryAllocateFlagsInfo fl{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO};
+    fl.flags = VK_MEMORY_ALLOCATE_DEVICE_ADDRESS_BIT;
+    fl.pNext = &ded;
+    VkMemoryAllocateInfo ai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    ai.pNext = &fl;
+    ai.allocationSize = mr.size;
+    ai.memoryTypeIndex = type;
+    if (type == UINT32_MAX || vkAllocateMemory(dev.device, &ai, nullptr, &p.memory) != VK_SUCCESS) {
+        vkDestroyBuffer(dev.device, p.buffer, nullptr);
+        p.buffer = VK_NULL_HANDLE, p.memory = VK_NULL_HANDLE;
+        return false;
+    }
+    vkBindBufferMemory(dev.device, p.buffer, p.memory, 0);
+    const bool zeroed = nocpu_run(false, [&](VkCommandBuffer cmd) { vkCmdFillBuffer(cmd, p.buffer, 0, VK_WHOLE_SIZE, 0); });
+    if (!zeroed) {
+        vkDestroyBuffer(dev.device, p.buffer, nullptr);
+        vkFreeMemory(dev.device, p.memory, nullptr);
+        p.buffer = VK_NULL_HANDLE, p.memory = VK_NULL_HANDLE;
+        return false;
+    }
+    VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
+    da.buffer = p.buffer;
+    p.address = vkGetBufferDeviceAddress(dev.device, &da);
+    p.lo = p.range_lo = lo, p.hi = p.range_hi = hi;
+    p.device_only = true;
+    p.mstate = Pool::MIRROR_REFUSED;   // (it is in VRAM already, and nothing of it is in guest memory to sync)
+    return true;
+}
+
+/// The bytes of guest memory [lo, hi) committed (VirtualQuery)
+uint64_t nocpu_guest_committed(uint64_t lo, uint64_t hi) {
+    uint8_t* base = host->guest_base();
+    return agvk_nocpu::committed_bytes(lo, hi - lo, [&](uint64_t a, uint64_t* end, bool* c) {
+        MEMORY_BASIC_INFORMATION mi{};
+        if (VirtualQuery(base + a, &mi, sizeof mi) != sizeof mi) return false;
+        *end = (uint64_t)((uint8_t*)mi.BaseAddress + mi.RegionSize - base);
+        *c = mi.State == MEM_COMMIT;
+        return true;
+    });
+}
+/// (a pool found committed) its committed runs into runs, and a line: where, and how many of those bytes are not zero
+void nocpu_log_committed(uint64_t lo, uint64_t hi, std::vector<std::pair<uint64_t, uint64_t>>& runs) {
+    uint8_t* base = host->guest_base();
+    runs.clear();
+    if (!agvk_nocpu::committed_runs(lo, hi - lo, [&](uint64_t a, uint64_t* end, bool* c) {
+            MEMORY_BASIC_INFORMATION mi{};
+            if (VirtualQuery(base + a, &mi, sizeof mi) != sizeof mi) return false;
+            *end = (uint64_t)((uint8_t*)mi.BaseAddress + mi.RegionSize - base);
+            *c = mi.State == MEM_COMMIT;
+            return true;
+        }, runs))
+        runs.clear();
+    static int logged;
+    if (logged >= 16) return;
+    uint64_t bytes = 0, nonzero = 0, scanned = 0;
+    char where[400] = "";
+    for (size_t i = 0; i < runs.size(); i++) {
+        const auto [a, b] = runs[i];
+        bytes += b - a;
+        for (uint64_t q = a; q + 8 <= b && scanned < (64ull << 20); q += 8, scanned += 8) {   // (committed: read without a fault)
+            uint64_t v;
+            std::memcpy(&v, base + q, 8);
+            for (; v; v >>= 8) nonzero += (v & 0xff) != 0;
+        }
+        if (i < 8) {
+            const size_t at = strlen(where);
+            snprintf(where + at, sizeof where - at, " +%#llx..+%#llx", (unsigned long long)(a - lo), (unsigned long long)(b - lo));
+        }
+    }
+    logged++;
+    logf("vk: pool %#llx..%#llx CPU_NO_ACCESS: %llu KB of it committed in %zu run(s)%s%s, %llu bytes there not zero%s", (unsigned long long)lo,
+         (unsigned long long)hi, (unsigned long long)(bytes >> 10), runs.size(), where, runs.size() > 8 ? " ..." : "",
+         (unsigned long long)nonzero, bytes > scanned ? " (in the first 64 MB)" : "");
+}
+/// (RX_VK_NOCPU_COMMITTED_MB) the committed runs of a pool copied into its new buffer, after its zeroing
+bool nocpu_copy_in(Pool& p, const std::vector<std::pair<uint64_t, uint64_t>>& runs) {
+    uint64_t bytes = 0;
+    for (const auto& [a, b] : runs) bytes += b - a;
+    VkBuffer sb = VK_NULL_HANDLE;
+    VmaAllocation sa = nullptr;
+    void* map = nullptr;
+    if (!bytes || !create_buffer_cached(bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, sb, sa, &map, false, "vk-device-io") || !map)
+        return false;
+    std::vector<VkBufferCopy> c;
+    uint64_t at = 0;
+    for (const auto& [a, b] : runs) {
+        std::memcpy((uint8_t*)map + at, host->guest_base() + a, b - a);
+        c.push_back({at, a - p.lo, b - a});
+        at += b - a;
+    }
+    flush_mapped(sa, bytes);
+    const bool ok = nocpu_run(false, [&](VkCommandBuffer cmd) { vkCmdCopyBuffer(cmd, sb, p.buffer, (uint32_t)c.size(), c.data()); });
+    destroy_buffer(sb, sa);
+    return ok;
+}
+/// The pool in VRAM for a request inside the game's pool g, made at the first use; null: not one (imported as before)
+Pool* nocpu_pool_for(const GuestPool& g) {
+    auto imp = imported.find(g.lo);
+    if (imp != imported.end() && imp->second.device_only) return imp->second.hi == g.hi ? &imp->second : nullptr;
+    if (nocpu_refused.count(g.lo) && nocpu_refused[g.lo] == g.hi) return nullptr;
+    nocpu_list_for(g.lo);
+    const agvk_nocpu::Range* x = nocpu_known.find(g.lo);
+    if (!x || x->lo != g.lo || x->hi != g.hi) return nullptr;   // (not CPU_NO_ACCESS, or not the same range)
+    const auto refuse = [&](const char* why, uint64_t mb) {
+        nocpu_refused[g.lo] = g.hi;
+        static int logged;
+        if (logged++ < 16)
+            logf("vk: pool %#llx..%#llx (%llu MB, NVN flags %#x) CPU_NO_ACCESS, %s%s%llu MB: imported as before", (unsigned long long)g.lo,
+                 (unsigned long long)g.hi, (unsigned long long)((g.hi - g.lo) >> 20), x->flags, why, mb ? " " : "", (unsigned long long)mb);
+        return nullptr;
+    };
+    if (g.hi - g.lo > (1ull << 30)) return refuse("larger than an import may be (1 GB)", 0);   // (the table's scans assume it)
+    // (an import there already: its pages are committed, and the GPU may hold what it wrote in them)
+    for (auto o = imported.lower_bound(g.hi); o != imported.begin();) {
+        --o;
+        if (o->second.hi <= g.lo) {
+            if (o->second.hi + (1ull << 30) < g.lo) break;
+            continue;
+        }
+        return refuse("an import holds part of it already", 0);
+    }
+    const uint64_t committed = nocpu_guest_committed(g.lo, g.hi);
+    // (RX_VK_NOCPU_COMMITTED_MB=<n>: a pool with up to n MB of it committed moves too, those pages copied into its buffer: what
+    // the GPU would find there at its first use)
+    static const uint64_t copy_max =
+        (uint64_t)(getenv("RX_VK_NOCPU_COMMITTED_MB") ? std::max(0, atoi(getenv("RX_VK_NOCPU_COMMITTED_MB"))) : 0) << 20;
+    std::vector<std::pair<uint64_t, uint64_t>> runs;
+    if (committed) {
+        nocpu_log_committed(g.lo, g.hi, runs);
+        if (!copy_max || committed > copy_max || runs.empty())
+            return refuse("but the guest committed", committed >> 20 ? committed >> 20 : 1);
+    }
+    Pool p;
+    const auto t0 = std::chrono::steady_clock::now();
+    if (!nocpu_make(g.lo, g.hi, p)) return refuse("no VRAM buffer made for it", 0);
+    if (!runs.empty() && !nocpu_copy_in(p, runs)) {
+        vkDestroyBuffer(dev.device, p.buffer, nullptr);
+        vkFreeMemory(dev.device, p.memory, nullptr);
+        return refuse("its committed pages not copied into VRAM,", committed >> 20 ? committed >> 20 : 1);
+    }
+    st_nocpu_made++, st_nocpu_bytes += (int64_t)(g.hi - g.lo), st_nocpu_copied += (int64_t)committed;
+    {
+        AcquireSRWLockExclusive(&nocpu_dev_mu);
+        nocpu_dev.add(g.lo, g.hi, x->flags);
+        nocpu_dev_count.store((int)nocpu_dev.r.size(), std::memory_order_release);
+        ReleaseSRWLockExclusive(&nocpu_dev_mu);
+    }
+    logf("vk: pool %#llx..%#llx (%llu MB, NVN flags %#x) CPU_NO_ACCESS, %s: in VRAM, zeroed in %.1f ms (%lld pools, "
+         "%lld MB so)", (unsigned long long)g.lo, (unsigned long long)g.hi, (unsigned long long)((g.hi - g.lo) >> 20), x->flags,
+         committed ? "its committed pages copied in" : "never committed",
+         std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), (long long)st_nocpu_made,
+         (long long)(st_nocpu_bytes >> 20));
+    imp = imported.emplace(g.lo, p).first;
+    guest_pages_set(p.lo, p.hi, p.address);
+    pools_gen++;
+    return &imp->second;
+}
+/// Whether [lo, hi) reaches into a pool in VRAM (import_pool, any thread): such an import is refused, logged a few times
+bool nocpu_in_vram(uint64_t lo, uint64_t hi) {
+    if (!nocpu_dev_count.load(std::memory_order_acquire)) return false;
+    AcquireSRWLockShared(&nocpu_dev_mu);
+    const bool in = nocpu_dev.overlaps(lo, hi);
+    ReleaseSRWLockShared(&nocpu_dev_mu);
+    static std::atomic<int> logged{0};
+    if (in && logged++ < 8)
+        logf("vk: import %#llx..%#llx refused: it reaches into a pool held in VRAM", (unsigned long long)lo, (unsigned long long)hi);
+    return in;
+}
+/// (pools_mu held) a buffer binding no pool holds: when it reaches into a pool in VRAM (a range over the edge of one: no one buffer
+/// holds it), counted and the first ones logged
+void nocpu_note_unbound(uint64_t gpu, uint64_t guest, uint64_t size) {
+    if (!nocpu_dev_count.load(std::memory_order_relaxed) || !size || guest > UINT64_MAX - size) return;
+    if (!nocpu_dev.overlaps(guest, guest + size)) return;
+    st_nocpu_unbound++;
+    const agvk_nocpu::Range* x = nocpu_dev.find(guest);
+    if (!x) x = nocpu_dev.find(guest + size - 1);
+    static int logged;
+    if (logged++ < 24)
+        logf("vk: binding %#llx +%#llx (guest %#llx) reaches over the edge of a pool held in VRAM (%#llx..%#llx): not bound (%lld so)",
+             (unsigned long long)gpu, (unsigned long long)size, (unsigned long long)guest, (unsigned long long)(x ? x->lo : 0),
+             (unsigned long long)(x ? x->hi : 0), (long long)st_nocpu_unbound);
+}
+/// (memory_sync) a pool in VRAM whose game pool is gone or other now leaves the table; its memory goes once the GPU is done
+void nocpu_drop_gone() {
+    if (!nocpu_on()) return;
+    auto game_pool_is = [](uint64_t lo, uint64_t hi) {
+        auto g = std::lower_bound(guest_pools.begin(), guest_pools.end(), lo, [](const GuestPool& p, uint64_t v) { return p.lo < v; });
+        return g != guest_pools.end() && g->lo == lo && g->hi == hi;
+    };
+    std::erase_if(nocpu_refused, [&](const auto& kv) { return !game_pool_is(kv.first, kv.second); });
+    if (!nocpu_dev_count.load(std::memory_order_relaxed)) return;
+    if (nocpu_list_gen != host->maps_generation()) nocpu_read_list();
+    std::vector<agvk_nocpu::Range> gone;   // (and one made again over the same range, not CPU_NO_ACCESS now)
+    for (const agvk_nocpu::Range& x : nocpu_dev.r) {   // (written only here and in pool_lookup, both under pools_mu)
+        const agvk_nocpu::Range* k = nocpu_known.find(x.lo);
+        if (!game_pool_is(x.lo, x.hi) || !k || k->lo != x.lo || k->hi != x.hi) gone.push_back(x);
+    }
+    for (const agvk_nocpu::Range& x : gone) {
+        AcquireSRWLockExclusive(&nocpu_dev_mu);
+        nocpu_dev.remove(x.lo);
+        nocpu_dev_count.store((int)nocpu_dev.r.size(), std::memory_order_release);
+        ReleaseSRWLockExclusive(&nocpu_dev_mu);
+        logf("vk: pool %#llx..%#llx in VRAM: the game's pool is gone, its buffer goes once the GPU is done with it",
+             (unsigned long long)x.lo, (unsigned long long)x.hi);
+        auto it = imported.find(x.lo);
+        if (it != imported.end() && it->second.device_only) retire_pool(it);
+    }
+}
+} // namespace
+/// (RX_VK_NOCPU_DEVICE) whether the GPU range [gpu, gpu + size) lies in pools held in VRAM only: its guest memory holds
+/// nothing (reads of it would commit zeros), what the GPU wrote there is in the pool's buffer
+bool memory_device_only(uint64_t gpu, uint64_t size) {
+    if (!nocpu_dev_count.load(std::memory_order_acquire)) return false;
+    static thread_local agvk_nocpu::Ranges dev_now;   // (a copy: the host's translations are not made under the lock)
+    AcquireSRWLockShared(&nocpu_dev_mu);
+    dev_now.r = nocpu_dev.r;
+    ReleaseSRWLockShared(&nocpu_dev_mu);
+    return agvk_nocpu::in_device_pools(dev_now, gpu, size, [](uint64_t a) { return host->gpu_guest(a); });
+}
+bool memory_device_io(uint64_t gpu, void* data, uint64_t n, bool write) {
+    if (!n) return true;
+    if (!nocpu_dev_count.load(std::memory_order_acquire) || n > UINT64_MAX - gpu) return false;
+    ParLock plk;   // (before pools_mu, always)
+    std::lock_guard lk(pools_mu);   // (the pools stay while their buffers are read; nocpu_dev is written under it)
+    std::vector<Pool*> bufs;
+    const auto guest = [](uint64_t a) { return a < agvk_nocpu::kVirtualBase ? a : host->gpu_guest(a); };
+    const auto mapped = [&](uint64_t a) { return guest(a) != 0; };
+    const auto where = [&](uint64_t a, uint64_t k, uint64_t* b, uint64_t* off) {
+        const uint64_t g = guest(a);
+        const agvk_nocpu::Range* x = nocpu_dev.find(g);
+        if (!x || k > x->hi - g) return false;
+        auto it = imported.find(x->lo);
+        if (it == imported.end() || !it->second.device_only || !it->second.buffer) return false;
+        Pool* p = &it->second;
+        auto f = std::find(bufs.begin(), bufs.end(), p);
+        *b = (uint64_t)(f - bufs.begin());
+        if (f == bufs.end()) bufs.push_back(p);
+        *off = g - p->lo;
+        return true;
+    };
+    constexpr uint64_t kChunk = 64ull << 20;   // (the staging buffer's size at most)
+    VkBuffer sb = VK_NULL_HANDLE;
+    VmaAllocation sa = nullptr;
+    void* map = nullptr;
+    if (!create_buffer_cached(std::min(n, kChunk), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, sb, sa,
+                              &map, false, "vk-device-io") || !map)
+        return false;
+    uint8_t* d = (uint8_t*)data;
+    if (!write) std::memset(d, 0, n);
+    std::vector<agvk_nocpu::IoPart> parts;
+    bool ok = true;
+    for (uint64_t at = 0; at < n && ok; at += kChunk) {
+        const uint64_t len = std::min(kChunk, n - at);
+        if (!agvk_nocpu::io_parts(gpu + at, len, mapped, where, parts)) {
+            ok = false;
+            break;
+        }
+        if (parts.empty()) continue;
+        if (write) {
+            for (const auto& p : parts) std::memcpy((uint8_t*)map + p.at, d + at + p.at, p.n);
+            flush_mapped(sa, len);
+        }
+        ok = nocpu_run(true, [&](VkCommandBuffer cmd) {
+            for (const auto& p : parts) {
+                const VkBufferCopy r = write ? VkBufferCopy{p.at, p.offset, p.n} : VkBufferCopy{p.offset, p.at, p.n};
+                vkCmdCopyBuffer(cmd, write ? sb : bufs[p.buffer]->buffer, write ? bufs[p.buffer]->buffer : sb, 1, &r);
+            }
+        });
+        if (ok && !write) {
+            invalidate_mapped(sa, len);
+            for (const auto& p : parts) std::memcpy(d + at + p.at, (const uint8_t*)map + p.at, p.n);
+        }
+    }
+    destroy_buffer(sb, sa);
+    static std::atomic<int64_t> calls{0}, bytes{0};
+    const int64_t k = ++calls, b = bytes += (int64_t)n;
+    if (k <= 8 || k % 500 == 0)
+        logf("vk: pools in VRAM: %s %#llx +%#llx through a staging buffer: %s (%lld so, %lld KB)", write ? "written" : "read",
+             (unsigned long long)gpu, (unsigned long long)n, ok ? "done" : "FAILED", (long long)k, (long long)(b >> 10));
+    return ok;
+}
+void memory_device_prepare(uint64_t gpu, uint64_t n) {
+    if (!nocpu_on() || !n || n > UINT64_MAX - gpu) return;
+    std::vector<std::pair<uint64_t, uint64_t>> runs;   // (the guest ranges, by 64 KB page above 1 TB)
+    if (gpu < agvk_nocpu::kVirtualBase) {
+        runs.push_back({gpu, gpu + n});
+    } else {
+        for (uint64_t a = gpu; a < gpu + n;) {
+            const uint64_t k = std::min(gpu + n - a, agvk_nocpu::kVPage - (a & (agvk_nocpu::kVPage - 1)));
+            if (const uint64_t g = host->gpu_guest(a)) {
+                if (!runs.empty() && runs.back().second == g) runs.back().second = g + k;
+                else runs.push_back({g, g + k});
+            }
+            a += k;
+        }
+    }
+    ParLock plk;
+    std::lock_guard lk(pools_mu);
+    for (const auto& [lo, hi] : runs)
+        for (uint64_t a = lo; a < hi;) {   // (each game pool the run reaches: in VRAM now, or refused as at a GPU use; never imported)
+            auto it = std::upper_bound(guest_pools.begin(), guest_pools.end(), a, [](uint64_t v, const GuestPool& p) { return v < p.lo; });
+            if (it == guest_pools.begin() || (it - 1)->hi <= a) {
+                if (it == guest_pools.end()) break;
+                a = it->lo;   // (between pools: on to the next)
+                continue;
+            }
+            nocpu_pool_for(*(it - 1));
+            a = (it - 1)->hi;
+        }
+}
+namespace {
+
 Pool* pool_lookup(uint64_t guest, uint64_t size) {
     if (guest_pools.empty()) return nullptr;
     bg_drain();
@@ -1789,6 +2287,11 @@ Pool* pool_lookup(uint64_t guest, uint64_t size) {
     if (it == guest_pools.begin()) return nullptr;
     --it;
     if (guest < it->lo || guest >= it->hi || !size || size > it->hi - guest) return nullptr;
+    if (nocpu_on())
+        if (Pool* d = nocpu_pool_for(*it)) {   // (RX_VK_NOCPU_DEVICE: a CPU_NO_ACCESS pool in VRAM, never imported)
+            d->range_lo = guest, d->range_hi = guest + size;
+            return last_pool = d;
+        }
     // (imports by 16 MB chunk (RX_VK_IMPORT_CHUNK_MB), not by pool: each import cost 5-45 ms in the driver, more as
     // their number grew, and the game makes ~13 pools a second; a chunk covers the pools after it at no cost)
     static const uint64_t chunk = (uint64_t)(getenv("RX_VK_IMPORT_CHUNK_MB") ? std::max(0, atoi(getenv("RX_VK_IMPORT_CHUNK_MB"))) : 16) << 20;
@@ -1801,8 +2304,12 @@ Pool* pool_lookup(uint64_t guest, uint64_t size) {
     };
     auto imp = chunk ? covering() : imported.find(range.lo);
     if (chunk && range.hi > UINT64_MAX - (chunk - 1)) return nullptr;
-    const uint64_t want_lo = chunk ? range.lo / chunk * chunk : range.lo;
-    const uint64_t want_hi = chunk ? (range.hi + chunk - 1) / chunk * chunk : range.hi;
+    uint64_t want_lo = chunk ? range.lo / chunk * chunk : range.lo;
+    uint64_t want_hi = chunk ? (range.hi + chunk - 1) / chunk * chunk : range.hi;
+    if (chunk && nocpu_on()) {   // (a chunk reaches into no CPU_NO_ACCESS pool but its own: theirs stay uncommitted)
+        nocpu_list_for(it->lo);
+        nocpu_known.clip(range.lo, range.hi, want_lo, want_hi);
+    }
     if (chunk && imp == imported.end()) imp = imported.find(want_lo);   // (a smaller one there: made again, larger)
     if (imp == imported.end() || imp->second.hi < range.hi) {   // (under way in the background: waited for)
         bool waited = false;
@@ -1920,16 +2427,21 @@ Pool* pool_lookup(uint64_t guest, uint64_t size) {
 //   write generations) are copied in, in the recording's upload command buffer (submitted right before it).
 // - GPU -> guest: what the submission's shaders and copies may write into a mirror is copied back into the imported
 //   pool at the submission's end, so the CPU (and everything that reads guest memory) sees it.
-// RX_VK_MIRROR=1: mirrors; RX_VK_MIRROR_MB: their budget (default 3072).
-// (afterglow) off by default: Gameface's index and uniform data reached the GPU stale through them, every UI draw degenerate
-bool mirror_on() {
-    static const int on = [] {
+// RX_VK_MIRROR=1: mirrors; =2: read-only draw-input mirrors (mirror2_policy.h); RX_VK_MIRROR_MB: their budget (3072).
+// (afterglow) on by default (RX_VK_MIRROR=0 turns it off): with RX_VK_MIRROR_WB_SKIP_CPU its write-back leaves the
+// game thread's writes alone, so the HUD's glyphs survive; the mirror is the 5.9x phase-I GPU win.
+mirror2::Mode mirror_mode() {
+    static const mirror2::Mode m = [] {
         const char* e = getenv("RX_VK_MIRROR");
-        const int v = e ? atoi(e) != 0 : 0;
-        logf("vk: VRAM mirror of buffer pools %s", v ? "on" : "off");
+        const mirror2::Mode v = mirror2::mode_from_value(e ? atoi(e) : 1);
+        logf("vk: VRAM mirror of buffer pools %s", v == mirror2::Mode::Full ? "on"
+             : v == mirror2::Mode::ReadOnly ? "on (read-only draw inputs)" : "off");
         return v;
     }();
-    return on != 0;
+    return m;
+}
+bool mirror_on() {
+    return mirror_mode() != mirror2::Mode::Off;
 }
 } // namespace
 uint64_t device_vram_bytes() {
@@ -1961,6 +2473,18 @@ uint64_t mirror_budget() {
     // mirrors with the 4GB preset on, 2026-11-08)
     // (only on a card the preset is for: preset_caps_memory)
     if (opts.mirror_mb > 0 && !getenv("RX_VK_MIRROR_MB") && preset_caps_memory()) return (uint64_t)opts.mirror_mb << 20;
+    return b;
+}
+// (afterglow, desk) RX_VK_MIRROR_SKIP_MB: pools at most this large stay in system memory (mirror_skip.h). Mode 1's
+// write-backs can destroy a CPU write the game made while the submission was being recorded (SPEED.md M5), and the
+// HUD's glyphs are written once: a lost first write is missing for the run. RX_VK_MIRROR=1 keeps working.
+uint64_t mirror_skip_bytes() {
+    static const uint64_t b = [] {
+        const char* e = getenv("RX_VK_MIRROR_SKIP_MB");
+        const uint64_t v = mirrorskip::limit_bytes(e ? atoi(e) : 0);
+        if (v) logf("vk: pools of %llu MB or less stay in system memory (RX_VK_MIRROR_SKIP_MB)", (unsigned long long)(v >> 20));
+        return v;
+    }();
     return b;
 }
 uint64_t mirror_bytes = 0, mirror_epoch = 0;
@@ -2031,6 +2555,64 @@ void cut_cpu_words(const Pool& p, std::vector<VkBufferCopy>& runs) {
     runs.swap(out);
 }
 
+// (RX_VK_MIRROR_WB_SKIP_CPU) On when the write-back leaves out the pages the game's thread wrote while this
+// submission was recorded; RX_VK_WB_REPORTS keeps every page written back, as before. On by default (0 turns it off).
+bool mirror_wb_skip_on() {
+    const char* skip = getenv("RX_VK_MIRROR_WB_SKIP_CPU");
+    static const bool v = mirrorwb::on(skip ? skip : "1", getenv("RX_VK_WB_REPORTS"));
+    // (announced once: a write-back runs every submission, and this line grew a run's log by 10+ MB)
+    static const bool announced = v && (logf("vk: write-backs leave out pages the CPU wrote while a submission was recorded (RX_VK_MIRROR_WB_SKIP_CPU)"), true);
+    (void)announced;
+    return v;
+}
+int64_t st_wb_cpu_pages, st_wb_cpu_bytes, st_wb_cpu_subs;
+// The pages a capture the game's thread made holds for this pool and the replay has not taken: its marks were read
+// and cleared, so the soft write watch no longer has them, and the mirror was not synced from them either. A capture
+// keeps its pages in ascending order (collect_in walks ascending ranges).
+void queued_capture_pages(const Pool& p, std::vector<uint32_t>& out) {
+    std::lock_guard lk(cap_mu);
+    const uint32_t p0 = (uint32_t)(p.lo >> kPageShift), p1 = (uint32_t)((p.hi + 4095) >> kPageShift);
+    for (const auto& c : captures) {
+        auto a = std::lower_bound(c->pages.begin(), c->pages.end(), p0);
+        out.insert(out.end(), a, std::lower_bound(a, c->pages.end(), p1));
+    }
+}
+// The pages the CPU wrote into the pool and the mirror does not hold: the soft write watch's marks still set, the
+// capture a game thread made meanwhile, and one it took after this pool's sync. Cut whole pages out of `runs`: the
+// write-back's mirror copy would put its older page over them. Marked pages stay marked for the next collection.
+void cut_submission_cpu_pages(const Pool& p, std::vector<VkBufferCopy>& runs) {
+    if (runs.empty() || !host->collect_written_in) return;
+    std::vector<std::pair<uint64_t, uint64_t>> ranges;
+    ranges.reserve(runs.size());
+    for (const VkBufferCopy& r : runs) ranges.push_back({p.lo + r.srcOffset, p.lo + r.srcOffset + r.size});
+    uint32_t* pages = nullptr;
+    const int64_t n = host->collect_written_in(reinterpret_cast<const uint64_t(*)[2]>(ranges.data()), (int)ranges.size(), &pages);
+    std::vector<uint32_t> skip;
+    if (n > 0) {
+        skip.assign(pages, pages + n);
+        for (int64_t i = 0; i < n; i++) {   // (left marked: the next collection stamps them and the next sync copies them in)
+            uint64_t avail = 0;
+            if (const uint8_t* q = host->gpu_ptr((uint64_t)pages[i] << kPageShift, &avail)) host->mark_written(q, 4096);
+        }
+    }
+    if (pages) host->free_pages(pages);
+    queued_capture_pages(p, skip);
+    if (capture_on())
+        for (const VkBufferCopy& r : runs)
+            for (uint64_t page = (p.lo + r.srcOffset) >> kPageShift, end = (p.lo + r.srcOffset + r.size + 4095) >> kPageShift;
+                 page < end; page++)
+                if (cap_entry(page).gen > p.sync_gen) skip.push_back((uint32_t)page);
+    if (skip.empty()) return;
+    std::vector<std::pair<uint64_t, uint64_t>> rs;
+    rs.reserve(runs.size());
+    for (const VkBufferCopy& r : runs) rs.push_back({r.srcOffset, r.srcOffset + r.size});
+    const int64_t skipped = (int64_t)skip.size();
+    const uint64_t cut = mirrorwb::cut(p.lo, std::move(skip), rs);
+    if (cut) st_wb_cpu_pages += skipped, st_wb_cpu_bytes += (int64_t)cut;
+    runs.clear();
+    for (const auto& r : rs) runs.push_back({r.first, r.first, r.second - r.first});
+}
+
 // ---- a pool remade larger (a 16 MB chunk the game's next pool runs past): the old one leaves the table but stays
 // alive, as this submission's bindings, its mirror syncs and its write-backs still use it. Erasing it left those
 // lists pointing into a freed map node: the write-back copied with garbage handles and the device was lost (the
@@ -2050,7 +2632,8 @@ void retire_pool(std::map<uint64_t, Pool>::iterator it) {
     // foliage records, written by the GPU while the scene loaded and its pools were remade larger, came out zero: every
     // count 0, the trees' leaf clusters never drawn. RX_VK_NO_INHERIT=1: as before
     static const bool no_inherit = getenv("RX_VK_NO_INHERIT") != nullptr;
-    if (old->mstate == Pool::MIRROR_ON && !no_inherit) old->inherit_pending = true, old->retired_epoch = mirror_epoch;
+    if (old->mstate == Pool::MIRROR_ON && !no_inherit && mirror_mode() != mirror2::Mode::ReadOnly)
+        old->inherit_pending = true, old->retired_epoch = mirror_epoch;
     pools_gen++;
     guest_pools_gen.fetch_add(1, std::memory_order_relaxed);
     retired_pools.push_back(imported.extract(it));
@@ -2066,6 +2649,10 @@ std::unordered_map<uint64_t, int64_t> live_by_pool;
 std::unordered_map<uint64_t, std::pair<int64_t, int>> direct_by_pool;   // (bindings the GPU reads in guest memory: count, state)
 std::unordered_map<uint64_t, uint64_t> direct_bytes_by_pool;           // (and the bytes of those bindings: what the GPU may read over PCIe, a binding's whole range)
 int64_t live_seen = 0;   // (pool -> pages its syncs read live, since the last report)
+// (RX_VK_MIRROR=2) what the read-only mode refused, and where its bindings were served from, since the process began
+int64_t st_m2_refused = 0, st_m2_mirror_binds = 0, st_m2_guest_binds = 0;
+uint64_t st_m2_refused_bytes = 0;
+std::vector<Pool*> m2_give_back;   // (refused pools whose mirror the next submission gives back)
 
 void transfer_barrier(VkCommandBuffer cmd) {
     full_barrier(cmd, "barrier (write-back or sync)");   // (the same barrier; one right after another is left out)
@@ -2091,6 +2678,7 @@ void append_capture_copy(std::vector<VkBufferCopy>& runs, const VkBufferCopy& ne
 void mirror_sync(Pool& p) {
     p.synced_epoch = mirror_epoch;
     p.sync_seg = texture_segment();
+    p.sync_gen = gen_now;
     mirror_synced.push_back(&p);
     std::vector<VkBufferCopy> runs;   // (from guest memory)
     std::map<VkBuffer, std::vector<VkBufferCopy>> cap_runs;   // (from the captures' copies)
@@ -2229,7 +2817,7 @@ BufferRef gpu_buffer(uint64_t gpu, uint64_t size) {
     const uint64_t guest = host->gpu_guest(gpu);
     std::lock_guard lk(pools_mu);
     Pool* p = pool_of(guest, size);
-    if (!p) return {};
+    if (!p) return nocpu_note_unbound(gpu, guest, size), BufferRef{};
     if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;   // (in use: not given back under it, imports_give_back)
     return {p->buffer, guest - p->lo, size, p->address + (guest - p->lo)};
 }
@@ -2239,6 +2827,13 @@ void memory_pool_created(uint64_t gpu, uint64_t size) {
     // page locking stalled the game's threads (3-7 fps); chunked imports at first use are the default)
     static const bool on = getenv("RX_VK_BG_IMPORT") != nullptr;
     if (!on || !size || gpu >= (1ull << 40) || !dev.external_memory_host) return;   // (virtual pools are not imported)
+    if (nocpu_on()) {   // (RX_VK_NOCPU_DEVICE: a CPU_NO_ACCESS pool waits for its first use, which may put it in VRAM)
+        static thread_local std::vector<uint64_t> a(512), sz(512);
+        static thread_local std::vector<uint32_t> f(512);
+        const int n = std::clamp(nocpu_list_fn()(a.data(), sz.data(), f.data(), (int)a.size()), 0, (int)a.size());
+        for (int i = 0; i < n; i++)
+            if (a[i] == gpu && (f[i] & agvk_nocpu::kCpuNoAccess)) return;
+    }
     const uint64_t lo = gpu & ~(align - 1), hi = (gpu + size + align - 1) & ~(align - 1);
     std::lock_guard lk(bg_mu);
     bg_start();
@@ -2253,11 +2848,11 @@ int memory_guest_imported(uint64_t lo, uint64_t hi) {
     auto it = imported.upper_bound(hi);   // (pools by lo: those starting below hi, the last ones checked first)
     while (it != imported.begin()) {
         --it;
-        if (it->second.hi > lo) return 1;
+        if (it->second.hi > lo && !it->second.device_only) return 1;   // (a pool in VRAM: its guest range is not imported)
         if (it->second.hi + (1ull << 30) < lo) break;   // (imports are at most 1 GB: none further down reaches lo)
     }
     for (const auto& nh : retired_pools)
-        if (nh.mapped().memory && nh.mapped().lo < hi && lo < nh.mapped().hi) return 1;
+        if (nh.mapped().memory && !nh.mapped().device_only && nh.mapped().lo < hi && lo < nh.mapped().hi) return 1;
     return 0;
 }
 
@@ -2307,7 +2902,14 @@ uint64_t gpu_pool_end(uint64_t gpu) {
     // (afterglow) above 1 TB (NVN2's pools sit there) the end of the host's contiguous mapping, as gpu_buffer_bind checks it
     if (gpu >= (1ull << 40)) {
         uint64_t avail = 0;
-        return host->gpu_ptr(gpu, &avail) && avail ? gpu + avail : 0;
+        if (!host->gpu_ptr(gpu, &avail) || !avail) return 0;
+        if (nocpu_dev_count.load(std::memory_order_acquire)) {   // (RX_VK_NOCPU_DEVICE: a pool in VRAM is a buffer of its own:
+            const uint64_t g = host->gpu_guest(gpu);             // not past its edge, into it or out of it)
+            AcquireSRWLockShared(&nocpu_dev_mu);
+            if (g) avail = agvk_nocpu::clamp_run(nocpu_dev, g, avail);
+            ReleaseSRWLockShared(&nocpu_dev_mu);
+        }
+        return gpu + avail;
     }
     // (storage-buffer tables ask this per entry, and the entries of one table sit in one pool: the locked lookup of a
     // pool was ~8% of replay time before buffer binds cached it)
@@ -2362,7 +2964,33 @@ struct BindMemo {
 };
 thread_local BindMemo bind_memo[256];
 
+// (RX_VK_MIRROR=2) Refuse a pool for good: a storage or written binding, a stamp or a copy destination.
+// A live mirror goes at the next submission (the page table was never pointed at it, mode 2).
+void m2_refuse(Pool& p) {   // (pools_mu held)
+    if (p.m2_refused) return;
+    p.m2_refused = true;
+    st_m2_refused++;
+    st_m2_refused_bytes += p.hi - p.lo;
+    std::erase(mirror_wanted, &p);
+    if (p.mstate == Pool::MIRROR_WANTED) p.mstate = Pool::MIRROR_NONE;
+    if (p.mirror) m2_give_back.push_back(&p);
+    p.mstate = Pool::MIRROR_REFUSED;
+    pools_gen.fetch_add(1, std::memory_order_relaxed);   // (a memoized mirror is not served again)
+}
+void m2_refuse_range(uint64_t guest, uint64_t size) {
+    if (mirror_mode() != mirror2::Mode::ReadOnly || !guest || !size) return;
+    ParLock plk;   // (before pools_mu, always)
+    std::lock_guard lk(pools_mu);
+    if (Pool* p = pool_of(guest, size)) m2_refuse(*p);
+}
+
 BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
+    return gpu_buffer_bind_kind(gpu, size, written, (int)mirror2::BindKind::Unknown);
+}
+
+BufferRef gpu_buffer_bind_kind(uint64_t gpu, uint64_t size, bool written, int kind_int) {
+    const bool ro = mirror_mode() == mirror2::Mode::ReadOnly;
+    const mirror2::BindKind kind = (mirror2::BindKind)kind_int;
     if (written) texture_gpu_wrote(gpu, size);
     // (below 1 TB a GPU address is the guest address itself, and a pool holds the whole range or nothing: the host's
     // two translations are for the virtual pools above)
@@ -2375,11 +3003,11 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
     // (the same read, while that stamp still stands: the buffer and the offset are the ones found before. a miss
     // runs the lookup below, including a mirror sync, and remembers what it returned. a write is not remembered)
     auto remember = [&](BufferRef ref, Pool* pool) {
-        if (!written && ref.buffer != VK_NULL_HANDLE && size)
+        if (!written && !ro && ref.buffer != VK_NULL_HANDLE && size)
             bind_memo[bind_slot(guest, size)] = BindMemo{guest, size, gpu_bind_stamp(), pool, ref};
         return ref;
     };
-    if (!written) {
+    if (!written && !ro) {   // (mode 2: the memo's key has no kind, and a kind can refuse a pool)
         const BindMemo& m = bind_memo[bind_slot(guest, size)];
         if (bind_memo_hit(guest, size, gpu_bind_stamp(), m.guest, m.size, m.stamp, m.ref.buffer != VK_NULL_HANDLE)) {
             if (memo_stamp_on() && m.pool && m.pool->last_value < mem_rec_value) m.pool->last_value = mem_rec_value;
@@ -2391,7 +3019,7 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
     // lookup under the lock was ~8% of the replay's time in a race); the rest under it, as below)
     const bool par = par_active.load(std::memory_order_relaxed);
     TlPool& tl = tl_pools[(guest >> 16) & 1023];
-    if (!written && tl.p && tl.gen == pools_gen.load(std::memory_order_relaxed) && guest >= tl.p->lo &&
+    if (!written && !ro && tl.p && tl.gen == pools_gen.load(std::memory_order_relaxed) && guest >= tl.p->lo &&
         guest + size <= tl.p->hi) {
         Pool* p = tl.p;
         const uint64_t off = guest - p->lo;
@@ -2404,11 +3032,30 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
     ParLock plk;   // (before pools_mu, always: a mirror sync records into the shared upload command buffer)
     std::lock_guard lk(pools_mu);
     Pool* p = pool_of(guest, size);
-    if (!p) return {};
+    if (!p) return nocpu_note_unbound(gpu, guest, size), BufferRef{};
     tl = {p, pools_gen.load(std::memory_order_relaxed)};
     (void)par;
     if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;
     const uint64_t off = guest - p->lo;
+    if (ro) {   // (read-only draw inputs: the pool is mirrored once every binding seen is one of them)
+        const mirror2::Choice c = mirror2::choose(p->mstate == Pool::MIRROR_ON, kind, written);
+        if (c.refuse) {   // (also outside a recording: the refusal is for the pool's life)
+            m2_refuse(*p);
+            return remember({p->buffer, off, size, 0}, p);
+        }
+        p->m2_input = true;
+        if (!mirror_upload || p->mstate == Pool::MIRROR_REFUSED || !c.mirror) {
+            if (p->mstate == Pool::MIRROR_NONE) {   // (made at the next submission's start: a later bind may refuse it)
+                p->mstate = Pool::MIRROR_WANTED;
+                mirror_wanted.push_back(p);
+            }
+            st_m2_guest_binds++;
+            return remember({p->buffer, off, size, 0}, p);
+        }
+        if (p->synced_epoch != mirror_epoch || p->sync_seg > texture_segment()) mirror_sync(*p);
+        st_m2_mirror_binds++;
+        return remember({p->mirror, off, size, 0}, p);
+    }
     if (!mirror_on() || !mirror_upload || p->mstate == Pool::MIRROR_REFUSED) {
         if (mirror_on()) { auto& e = direct_by_pool[p->lo]; e.first++, e.second = mirror_upload ? (int)p->mstate : 9; direct_bytes_by_pool[p->lo] += size; }
         return remember({p->buffer, off, size, 0}, p);
@@ -2502,8 +3149,9 @@ void retired_imports_give_back() {   // (pools_mu held)
     for (auto& nh : retired_pools) {
         Pool& p = nh.mapped();
         if (!p.memory) continue;
-        if (!keep && p.mstate == Pool::MIRROR_NONE && !p.inherit_pending && p.retired_value <= mem_completed &&
-            p.last_value <= mem_completed) {
+        const bool done = p.retired_value <= mem_completed && p.last_value <= mem_completed;
+        // (a pool in VRAM is no import: its buffer goes, kept or not)
+        if ((p.device_only && done) || (!keep && p.mstate == Pool::MIRROR_NONE && !p.inherit_pending && done)) {
             dead_imports.push_back({p.buffer, p.memory, std::max(mem_rec_value, p.last_value), p.hi - p.lo, std::move(p.pieces)});
             p.pieces.clear();
             p.buffer = VK_NULL_HANDLE, p.memory = VK_NULL_HANDLE, p.address = 0;
@@ -2518,6 +3166,15 @@ void retired_imports_give_back() {   // (pools_mu held)
         logf("vk: imports: %zu live (%llu MB), %zu retired still imported (%llu MB), %llu retired given back (%llu MB)",
              imported.size(), (unsigned long long)(live_bytes >> 20), retired_alive, (unsigned long long)(retired_bytes >> 20),
              (unsigned long long)st_retired_imports_freed, (unsigned long long)(st_retired_import_bytes_freed >> 20));
+        if (nocpu_dev_count.load(std::memory_order_relaxed)) {   // (RX_VK_NOCPU_DEVICE: guest memory there committed = a CPU access)
+            uint64_t in_vram = 0, touched = 0, used = 0, budget = 0;
+            for (const agvk_nocpu::Range& x : nocpu_dev.r) in_vram += x.hi - x.lo, touched += nocpu_guest_committed(x.lo, x.hi);
+            vram_usage(&used, &budget);
+            logf("vk: pools in VRAM: %zu (%llu MB); their guest memory committed since: %llu KB (%llu KB of it copied in at the "
+                 "move); bindings over their edges not bound: %lld; VRAM %llu of %llu MB used", nocpu_dev.r.size(),
+                 (unsigned long long)(in_vram >> 20), (unsigned long long)(touched >> 10), (unsigned long long)(st_nocpu_copied >> 10),
+                 (long long)st_nocpu_unbound, (unsigned long long)(used >> 20), (unsigned long long)(budget >> 20));
+        }
     }
 }
 void mirror_free(Pool& p) {
@@ -2609,6 +3266,7 @@ void imports_give_back() {   // (pools_mu held)
     std::vector<std::map<uint64_t, Pool>::iterator> idle;
     for (auto it = imported.begin(); it != imported.end(); ++it) {
         const Pool& p = it->second;
+        if (p.device_only) continue;   // (in VRAM: what the GPU wrote is only there)
         if ((p.mstate == Pool::MIRROR_NONE || p.mstate == Pool::MIRROR_REFUSED) && p.last_value <= mem_completed &&
             mem_rec_value > p.last_value + kImportIdle)
             idle.push_back(it);
@@ -2655,11 +3313,20 @@ void memory_begin_submission() {
     imports_give_back();
     if (tex_capture_on()) publish_tex_spans(texture_frame_no());
     if (!mirror_on()) return;
+    for (Pool* p : m2_give_back) {   // (mode 2: refused since the last submission; the page table never pointed at these)
+        if (p->mirror) mirror_free(*p);
+        p->mstate = Pool::MIRROR_REFUSED;
+    }
+    m2_give_back.clear();
     {
         uint64_t want = 0;
         for (Pool* p : mirror_wanted) want += p->hi - p->lo;
         if (mirror_epoch % 64 == 0 || mirror_bytes + want > mirror_budget()) mirrors_give_back(want);
     }
+    if (mirror_mode() == mirror2::Mode::ReadOnly && mirror_epoch % 600 == 0)
+        logf("vk: RX_VK_MIRROR=2: read-only mirrors %llu MB, pools refused by use %lld (%llu MB); binds served from a "
+             "mirror %lld, from guest memory %lld", (unsigned long long)(mirror_bytes >> 20), (long long)st_m2_refused,
+             (unsigned long long)(st_m2_refused_bytes >> 20), (long long)st_m2_mirror_binds, (long long)st_m2_guest_binds);
     if (mirror_wanted.empty()) return;
     for (Pool* p : mirror_wanted) mirror_make(*p);
     mirror_wanted.clear();
@@ -2693,15 +3360,31 @@ void memory_sync_mirrors_before_segments() {
 /// given back) or over 1 GB (never)
 bool mirror_make(Pool& pool) {
     Pool* p = &pool;
+    const bool ro = mirror_mode() == mirror2::Mode::ReadOnly;
     {
         const uint64_t n = p->hi - p->lo;
+        if (n == 0) {   // (an empty pool: no buffer to mirror, and it must not be counted)
+            p->mstate = Pool::MIRROR_REFUSED;
+            return false;
+        }
         // (afterglow: RX_VK_MIRROR_TIGHT=1, none while VRAM is 90% full. Off: 8 GB cards sit there all the time, and without their mirrors
         // the GPU read game memory over PCIe)
         static const bool tight_rule = getenv("RX_VK_MIRROR_TIGHT") != nullptr;
         uint64_t used = 0, allowed = 0;
         const bool tight = tight_rule && vram_usage(&used, &allowed) && allowed && used > allowed / 100 * 90;
-        if (mirror_bytes + n > mirror_budget() || n > (1ull << 30) || tight) {
-            p->mstate = n > (1ull << 30) ? Pool::MIRROR_REFUSED : Pool::MIRROR_NONE;
+        const bool too_big = n > (1ull << 30);
+        // (afterglow) RX_VK_MIRROR_SKIP_MB: a small pool stays direct, refused for good like one over 1 GB, so its
+        // bindings are guest memory and no write-back can overwrite the CPU's newer bytes in it (see mirror_skip.h)
+        if (mirrorskip::skips(n, mirror_skip_bytes())) {
+            p->mstate = Pool::MIRROR_REFUSED;
+            static int logged;
+            if (logged++ < 16)
+                logf("vk: pool %#llx (%llu MB) stays in system memory: RX_VK_MIRROR_SKIP_MB is %llu",
+                     (unsigned long long)p->lo, (unsigned long long)(n >> 20), (unsigned long long)(mirror_skip_bytes() >> 20));
+            return false;
+        }
+        if (p->m2_refused || (ro && !p->m2_input) || mirror_bytes + n > mirror_budget() || too_big || tight) {
+            p->mstate = p->m2_refused || too_big ? Pool::MIRROR_REFUSED : Pool::MIRROR_NONE;
             static int logged;
             if (logged++ < 8)
                 logf("vk: pool %#llx (%llu MB) stays in system memory: the mirrors have %llu MB of %llu", (unsigned long long)p->lo,
@@ -2713,7 +3396,8 @@ bool mirror_make(Pool& pool) {
             p->mstate = Pool::MIRROR_REFUSED;
             return false;
         }
-        {   // (afterglow) the page table points at the mirror: what the GPU wrote is there, and guest memory has it only after the write-back
+        if (!ro) {   // (mode 2: no page-table redirection; pointer reads keep seeing guest memory)
+            // (afterglow) the page table points at the mirror: what the GPU wrote is there, and guest memory has it only after the write-back
             VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
             da.buffer = p->mirror;
             const uint64_t ma = vkGetBufferDeviceAddress(dev.device, &da);
@@ -2728,7 +3412,7 @@ bool mirror_make(Pool& pool) {
             gp.bytes = n;
             vkCmdCopyBuffer(upload_command_buffer(), p->buffer, p->mirror, 1, &all);   // (all of it, at this generation)
         }
-        {   // (EvilOOT) then the mirrors of the pools it took in, over their part: what the GPU wrote there and only there
+        if (!ro) {   // (EvilOOT) then the mirrors of the pools it took in, over their part: what the GPU wrote there and only there
             // (retire_pool). The captures' pages go over it after, as before: the CPU's newer writes win
             bool barrier_done = false;
             int inherited = 0;
@@ -2787,6 +3471,7 @@ bool mirror_make(Pool& pool) {
         p->mstate = Pool::MIRROR_ON;
         pools_gen.fetch_add(1, std::memory_order_relaxed);   // (the binding's buffer changes: guest memory, then this mirror)
         p->synced_gen = gen_now;
+        p->sync_gen = gen_now;
         p->synced_epoch = mirror_epoch;
         p->sync_seg = texture_segment();
         mirror_synced.push_back(p);
@@ -2799,6 +3484,7 @@ bool mirror_make(Pool& pool) {
 
 void memory_end_submission(VkCommandBuffer cmd) {
     std::lock_guard lk(pools_mu);
+    if (mirror_mode() == mirror2::Mode::ReadOnly) writebacks.clear();   // (mode 2 binds no mirror for a write)
     {   // (every 600 submissions: how the mirror syncs' dirty pages were read)
         static int64_t n, l_live, l_cap;
         if (++n % 600 == 0) {
@@ -2856,6 +3542,9 @@ void memory_end_submission(VkCommandBuffer cmd) {
     static const bool no_writeback = getenv("RX_VK_NO_WRITEBACK") != nullptr;   // (an experiment: none)
     if (no_writeback) writebacks.clear();
     if (!writebacks.empty()) {
+        // (RX_VK_MIRROR_WB_SKIP_CPU) Pages the game thread wrote while this submission was recorded: their write-back
+        // would put the older mirror page over them.
+        const bool skip_cpu = mirror_wb_skip_on();
         // per pool, the ranges merged, one copy each (mirror -> the guest's pool)
         std::sort(writebacks.begin(), writebacks.end(), [](const WriteBack& a, const WriteBack& b) {
             return a.pool != b.pool ? a.pool < b.pool : a.lo < b.lo;
@@ -2875,6 +3564,7 @@ void memory_end_submission(VkCommandBuffer cmd) {
                     runs.push_back({w.lo, w.lo, w.hi - w.lo});
             }
             cut_cpu_words(*p, runs);
+            if (skip_cpu) cut_submission_cpu_pages(*p, runs);
             if (runs.empty()) continue;
             checkpoint_mark(cmd, p->lo, 'b');
             vkCmdCopyBuffer(cmd, p->mirror, p->buffer, (uint32_t)runs.size(), runs.data());
@@ -2909,6 +3599,11 @@ void memory_end_submission(VkCommandBuffer cmd) {
         }
         transfer_barrier(cmd);
         writebacks.clear();
+        if (skip_cpu && ++st_wb_cpu_subs % 600 == 0) {
+            logf("vk: write-back left out %lld pages the CPU wrote while recording (%.2f MB a submission)",
+                 (long long)st_wb_cpu_pages, st_wb_cpu_bytes / 600.0 / 1048576.0);
+            st_wb_cpu_pages = st_wb_cpu_bytes = 0;
+        }
     }
     // (what this submission synced is current as of now: the GPU's own writes, stamped while it was recorded, are
     // in the mirror and written back; CPU writes collected at the next submission get a newer generation)

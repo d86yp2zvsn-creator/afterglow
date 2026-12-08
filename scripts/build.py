@@ -9,8 +9,12 @@ import subprocess
 import sys
 import time
 import env
-import build_vk
 import re
+
+WIN = os.name == "nt"   # (Windows: scripts/win_build.py has the target, the libraries and the link)
+if WIN:
+    import win_build
+    from win_build import POSIX_ON_WINDOWS
 
 def parse_args():
     env_opt = os.environ.get("BUILD_CHUNK_OPT", "O2").upper()
@@ -23,6 +27,8 @@ def parse_args():
     p.add_argument("--chunk-opt", choices=["O1", "O2", "o1", "o2"], default=default_chunk_opt,
                    help="Optimization level for lifted chunks: O2 (default, adds -march=x86-64-v3) or O1")
     p.add_argument("--dry-run", "-n", action="store_true", help="Print compilation commands without running them")
+    p.add_argument("--gui", action="store_true",
+                   help="Windows: also link duskbloods_game_gui.exe, without a console window (its log: afterglow_log.txt beside it)")
     return p.parse_args()
 
 def compile_file(cmd, src, obj):
@@ -45,9 +51,10 @@ def read_depfile(depfile):
     except OSError:
         return None
     text = text.replace("\\\n", " ")
-    if ":" not in text:
+    sep = ": " if WIN else ":"   # (Windows: the target's drive letter has a colon of its own)
+    if sep not in text:
         return None
-    text = text.split(":", 1)[1]
+    text = text.split(sep, 1)[1]
     text = text.replace("\\ ", "\x00")  # keep escaped spaces inside a path
     deps = []
     for dep in text.split():
@@ -56,6 +63,39 @@ def read_depfile(depfile):
             dep = dep[1:-1]
         deps.append(dep)
     return deps
+
+
+def build_version(host_dir, gen_dir):
+    """'<branch> <commit>[+mod] gen <stamp>': the source tree's branch and commit (+mod: host/ has uncommitted changes)
+    and the lift's gen stamp (<exe>.build.json "gen")"""
+    import build_speed
+    def git(*a):
+        r = subprocess.run(["git", "-C", host_dir] + list(a), capture_output=True, text=True, timeout=30)
+        return r.stdout.strip() if r.returncode == 0 else ""
+    try:
+        commit = git("rev-parse", "--short=10", "HEAD")
+        branch = git("rev-parse", "--abbrev-ref", "HEAD")
+        mod = git("status", "--porcelain", "--untracked-files=no", "--", ".")
+    except (OSError, subprocess.SubprocessError):
+        commit = branch = mod = ""
+    src = ("%s %s%s" % (branch, commit, "+mod" if mod else "")).strip() if commit else "nogit"
+    return "%s gen %s" % (src, build_speed.gen_stamp(gen_dir))
+
+
+def write_version(host_dir, gen_dir, build_dir, dry_run):
+    """<build_dir>/afterglow_version.h (host/hos_version.h reads it: log line 1, LichiiHost.emulator_version), rewritten
+    only when the version changed, so hos_main.o / hos_plugin.o rebuild through their depfiles"""
+    version = build_version(host_dir, gen_dir)
+    text = '#define AFTERGLOW_VERSION "%s"\n' % version.replace("\\", "/").replace('"', "'")
+    path = os.path.join(build_dir, "afterglow_version.h")
+    print("Build: version " + version)
+    if not dry_run:
+        os.makedirs(build_dir, exist_ok=True)
+        old = open(path).read() if os.path.exists(path) else None
+        if old != text:
+            with open(path, "w") as f:
+                f.write(text)
+    return build_dir
 
 
 def needs_build(src, obj, force=False, key=None):
@@ -281,17 +321,20 @@ def locate_entry_functions(gen_dir, addrs):
     """{addr: (file, line)}: the one code_*.c that defines void f_<addr>(Ctx *...). Hard error on 0 or >1."""
     if not addrs:
         return {}
-    pat = "^void f_(%s)\\(" % "|".join("%08x" % a for a in addrs)
+    # (scanned here, not through `grep -H`: grep is not on every PATH, and its `path:line:text` needs a POSIX path)
+    pat = re.compile(("^void f_(%s)\\(" % "|".join("%08x" % a for a in addrs)).encode(), re.M)
     chunks = [os.path.join(gen_dir, f) for f in sorted(os.listdir(gen_dir))
               if f.startswith("code_") and f.endswith(".c")]
-    r = subprocess.run(["grep", "-n", "-H", "-E", pat] + chunks, capture_output=True, text=True)
     found = {}
-    for line in r.stdout.splitlines():
-        path, _, rest = line.partition(":")
-        num, _, body = rest.partition(":")
-        m = re.match(r"void f_([0-9a-f]{8})\(", body)
-        if m and body.rstrip().endswith("{"):        # (a definition: declarations end with ");")
-            found.setdefault(int(m.group(1), 16), []).append((path, int(num)))
+    for path in chunks:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        for m in pat.finditer(data):
+            end = data.find(b"\n", m.start())
+            if not data[m.start():end if end >= 0 else len(data)].rstrip().endswith(b"{"):
+                continue                             # (a definition: declarations end with ");")
+            addr = int(m.group(1).decode(), 16)
+            found.setdefault(addr, []).append((path, data.count(b"\n", 0, m.start()) + 1))
     out = {}
     for addr in addrs:
         hits = found.get(addr, [])
@@ -380,7 +423,7 @@ def build_a62_fix5_chunks(gen_dir, hook_dir, already=None):
             sys.exit("A62 fix5: no #include in %s" % src)
         protos = "int hos_a62_fix5_sub(Ctx *c);\nint hos_a62_fix5_vcall(Ctx *c);\n"
         lines.insert(inc + 1, protos)
-        hits = [i for i, l in enumerate(lines) if l.strip() == needle]
+        hits = [i for i, l in enumerate(lines) if _offset_form(l.strip()) == _offset_form(needle)]
         if len(hits) != 1:
             sys.exit("A62 fix5: %d matches for %r in %s (need 1)" % (len(hits), needle, src))
         if needle.endswith(":;"):
@@ -425,7 +468,16 @@ def find_static_libatomic(pkg_libs):
 
 
 TEXPOOL_FUNC = "void f_81c11d30("
-TEXPOOL_ANCHOR = "recomp_store32_sp(c,c->x[31] + 480,c->x[8]);"
+# the store of the texture pool's size word (sp+480): the lifter's offset form, and the absolute form it used before
+TEXPOOL_ANCHORS = ("recomp_store32_sp_o(c,c->x[31],480,c->x[8]);", "recomp_store32_sp(c,c->x[31] + 480,c->x[8]);")
+
+_WRAPPED_RE = re.compile(r"recomp_(\w+)\(c,([^,()]+?) \+ (\d+)([,)])")
+
+
+def _offset_form(line):
+    """The lifter's offset call for an absolute-offset one: recomp_x(c, base + n, ...) -> recomp_x_o(c, base, n, ...),
+    so an anchor written against either form matches the lift's (PR #1's sites predate the offset forms)."""
+    return _WRAPPED_RE.sub(r"recomp_\1_o(c,\2,\3\4", line)
 
 
 def build_texpool_extra_chunk(gen_dir, hook_dir, hooked=None):
@@ -454,7 +506,8 @@ def build_texpool_extra_chunk(gen_dir, hook_dir, hooked=None):
         sys.exit("texpool knob: %d definitions of f_81c11d30 in %s" % (len(heads), src))
     head = heads[0]
     end = next((i for i in range(head + 1, len(lines)) if lines[i].startswith("}")), len(lines))
-    hits = [i for i in range(head, end) if TEXPOOL_ANCHOR in lines[i]]
+    norm = {_offset_form(a) for a in TEXPOOL_ANCHORS}
+    hits = [i for i in range(head, end) if _offset_form(lines[i].strip()) in norm]
     if len(hits) != 1:
         sys.exit("texpool knob: %d anchor lines, need exactly 1, in %s" % (len(hits), src))
     lines.insert(hits[0] + 1, "  hos_texpool_extra_splice(c);\n")
@@ -508,23 +561,33 @@ def main():
     args = parse_args()
     args.jobs = jobs_memcap(args.jobs)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), 'third_party', 'a64-kit', 'tools'))
+    sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "third_party", "a64-kit", "tools"))
     import toolchain
     win = toolchain.windows()
+    win_msvc = WIN and not toolchain.mingw()
+    win_mingw = win and not win_msvc
+    win_any = win_msvc or win_mingw
     import overload_check
     if not overload_check.check(args.host, args.work):
         print("Build stopped: fix the overload check above", file=sys.stderr)
         sys.exit(1)
     args.chunk_opt = args.chunk_opt.upper()
+    import build_speed
+    speed = build_speed.Speed(args.chunk_opt)   # (speed knobs, all off by default: scripts/build_speed.py)
+    if speed.describe():
+        print("Build: speed knobs: " + speed.describe())
     gen_dir = os.path.join(args.work, "sa", "gen")
+    speed.check_pgo(gen_dir)   # (AFTERGLOW_PGO_USE: a profile from another lift is refused)
     build_dir = os.path.join(args.work, "sa", "build")
     # soft CPU write watch (A64_WRITE_TRACK), default on; AFTERGLOW_WRITE_TRACK=0 builds without it in obj_<opt>
     wt_flags = ["-DA64_WRITE_TRACK"] if os.environ.get("AFTERGLOW_WRITE_TRACK", "1") != "0" else []
+    # AG_LIFT_BLR_IC=1: the lifted BLR/BR site checks its second target inline (rt/a64.h A64_ICALL_IC2)
+    ic_flags = ["-DA64_ICALL_IC2"] if os.environ.get("AG_LIFT_BLR_IC") else []
     # FMA codegen changes every chunk object, so a nofma build needs its own obj dir: A64_FPX_FMA3=0
     # -> obj_O2_wt_nofma. Chunk flags only (host/gen sources never take -mfma).
     fma3_on = os.environ.get("A64_FPX_FMA3", "1") != "0"
-    opt_tag = args.chunk_opt + ("_wt" if wt_flags else "") + ("" if fma3_on else "_nofma")
-    obj_subdir = f"obj_win_{opt_tag}" if win else f"obj_{opt_tag}"
+    opt_tag = args.chunk_opt + ("_wt" if wt_flags else "") + ("_ic" if ic_flags else "") + ("" if fma3_on else "_nofma") + speed.chunk_tag()
+    obj_subdir = f"obj_win_{opt_tag}" if win_mingw else f"obj_{opt_tag}"
     obj_dir = os.path.join(build_dir, obj_subdir)
     if not args.dry_run:
         # Link legacy obj to obj_O1 when available to preserve seeded caches
@@ -534,7 +597,7 @@ def main():
             except OSError:
                 pass
         os.makedirs(obj_dir, exist_ok=True)
-    exe_path = os.path.join(args.work, "duskbloods_game.exe" if win else "duskbloods_game")
+    exe_path = os.path.join(args.work, "duskbloods_game" + (".exe" if win_any else ""))
     global ROOTS
     ROOTS = tuple(sorted((args.work, os.path.dirname(os.path.abspath(args.host))), key=len, reverse=True))
     if OBJ_CACHE:
@@ -564,7 +627,7 @@ def main():
     gen_helper_srcs = [
         os.path.join(gen_dir, f) for f in [
             "a64_table.c", "a64_hooks.c", "a64_rt.c", "a64_suyu.c",
-            "hos_image.c", "a64_stubs.c", "nvn2_exports.c"
+            "hos_image.c", "a64_stubs.c", "nvn2_exports.c", "a64_plugin.c"
         ]
         if os.path.exists(os.path.join(gen_dir, f))
     ]
@@ -576,11 +639,19 @@ def main():
     posix_dir = os.path.join(args.host, "posix")
     if os.path.isdir(posix_dir):
         for f in os.listdir(posix_dir):
-            if not f.endswith(".c"):
-                continue
-            if win and f not in ("display_sdl.c", "linux_stubs.c"):
-                continue
-            host_srcs.append(os.path.join(posix_dir, f))
+            if f.endswith(".c") and (not win_any or f in ("display_sdl.c", "linux_stubs.c")):
+                host_srcs.append(os.path.join(posix_dir, f))
+    win_dir = os.path.join(args.host, "win")   # (windows only: what host/posix has for Linux, e.g. prof.c)
+    if win_any and os.path.isdir(win_dir):
+        host_srcs += [os.path.join(win_dir, f) for f in sorted(os.listdir(win_dir)) if f.endswith(".c")]
+    # (afterglow) AFTERGLOW_EXTRA_HOST_DIR: extra host sources outside the repo (default <work>/hle_native), e.g. the
+    # HOS_NATIVE_HOT kernels: game-specific, never in git. A clean checkout has no such dir and builds without them.
+    extra_host_dir = os.environ.get("AFTERGLOW_EXTRA_HOST_DIR") or os.path.join(args.work, "hle_native")
+    extra_host_inc = []
+    if os.path.isdir(extra_host_dir):
+        host_srcs += [os.path.join(extra_host_dir, f) for f in sorted(os.listdir(extra_host_dir))
+                      if f.endswith(".c")]
+        extra_host_inc = ["-I" + extra_host_dir]
 
     # C++: the vendored Kraken decoder and its C door (host/gparam_fx_ooz.cpp, third_party/ooz)
     host_cpp = []
@@ -598,75 +669,85 @@ def main():
     pkg_libs = []
     # openssl is the host's TLS stack for nn::ssl (host/nn_ssl.c), the same "ssl"+"crypto" the SDK's ssl
     # service would have provided on the console
-    win_sysroot = os.environ.get("RX_WIN_SYSROOT", "")
-    if win and win_sysroot:
-        pkg_cflags = [
-            "-I" + os.path.join(win_sysroot, "include"),
-            "-I" + os.path.join(win_sysroot, "include", "SDL2"),
-            "-I" + os.path.join(win_sysroot, "include", "opus"),
-        ]
-        pkg_libs = [
-            "-L" + os.path.join(win_sysroot, "lib"),
-            "-lSDL2", "-lavcodec", "-lswscale", "-lswresample", "-lavutil", "-lopus", "-lssl", "-lcrypto",
-        ]
-    else:
-        pkgs = ["sdl2", "libavcodec", "libswscale", "libswresample", "libavutil", "opus", "openssl"]
-        try:
-            r = subprocess.run(["pkg-config", "--cflags"] + pkgs,
-                               capture_output=True, text=True, check=True)
-            pkg_cflags = r.stdout.split()
-            r = subprocess.run(["pkg-config", "--libs"] + pkgs,
-                               capture_output=True, text=True, check=True)
-            pkg_libs = r.stdout.split()
-        except Exception as e:
-            print(f"Warning: pkg-config failed: {e}", file=sys.stderr)
-        # hos_sdl.c dlopens SDL3 first (window icon, newer input); its -L only becomes an rpath, nothing links it
-        if not win and shutil.which("pkg-config"):
-            r = subprocess.run(["pkg-config", "--libs-only-L", "sdl3"], capture_output=True, text=True)
-            if r.returncode == 0:
-                pkg_libs += r.stdout.split()
-
     win_cc = os.environ.get("RX_MINGW_CC") or (
         toolchain.find("clang") if toolchain.mingw() else (shutil.which("x86_64-w64-mingw32-clang") or "clang")
     )
     win_target = toolchain.native_target() if toolchain.mingw() else ["--target=x86_64-w64-mingw32", "-fms-extensions"]
-    cc_bin = [win_cc] + win_target if win else ["clang"]
     win_cxx = os.environ.get("RX_MINGW_CXX") or (
         toolchain.find("clang++") if toolchain.mingw() else (shutil.which("x86_64-w64-mingw32-clang++") or "clang++")
     )
-    cxx_bin = [win_cxx] + win_target if win else ["clang++"]   # (rc's ooz decoder is C++: it needs the Windows target too)
+    if win_msvc:
+        pkg_cflags, pkg_libs = win_build.deps(args.work, make=not args.dry_run)
+        cc = ["clang"] + win_build.target()
+        cxx = ["clang++"] + win_build.target() + ["-fms-runtime-lib=static", "-DNDEBUG", "-D_CRT_SECURE_NO_WARNINGS"]
+    else:
+        cc = ([win_cc] + win_target) if win_mingw else ["clang"]
+        cxx = ([win_cxx] + win_target) if win_mingw else ["clang++"]
+        win_sysroot = os.environ.get("RX_WIN_SYSROOT", "")
+        if win_mingw and win_sysroot:
+            pkg_cflags = [
+                "-I" + os.path.join(win_sysroot, "include"),
+                "-I" + os.path.join(win_sysroot, "include", "SDL2"),
+                "-I" + os.path.join(win_sysroot, "include", "opus"),
+            ]
+            pkg_libs = [
+                "-L" + os.path.join(win_sysroot, "lib"),
+                "-lSDL2", "-lavcodec", "-lswscale", "-lswresample", "-lavutil", "-lopus", "-lssl", "-lcrypto",
+            ]
+        else:
+            pkgs = ["sdl2", "libavcodec", "libswscale", "libswresample", "libavutil", "opus", "openssl"]
+            try:
+                r = subprocess.run(["pkg-config", "--cflags"] + pkgs, capture_output=True, text=True, check=True)
+                pkg_cflags = r.stdout.split()
+                r = subprocess.run(["pkg-config", "--libs"] + pkgs, capture_output=True, text=True, check=True)
+                pkg_libs = r.stdout.split()
+            except Exception as e:
+                print(f"Warning: pkg-config failed: {e}", file=sys.stderr)
+        # hos_sdl.c dlopens SDL3 first (window icon, newer input); its -L only becomes an rpath, nothing links it
+        if not win_any and shutil.which("pkg-config"):
+            r = subprocess.run(["pkg-config", "--libs-only-L", "sdl3"], capture_output=True, text=True)
+            if r.returncode == 0:
+                pkg_libs += r.stdout.split()
 
     all_jobs = []
     # 1. Chunks
-    chunk_cflags = ["-O2", "-march=x86-64-v3"] if args.chunk_opt == "O2" else ["-O1"]
-    chunk_cflags += [
+    chunk_base = ["-O2", "-march=x86-64-v3"] if args.chunk_opt == "O2" else ["-O1"]
+    chunk_tail = [
         "-g0",
         "-fno-vectorize", "-fno-slp-vectorize",
         "-fno-unroll-loops",
         "-I" + gen_dir,
-    ] + wt_flags
+    ] + wt_flags + ic_flags
     if fma3_on:
         print("Build: A64_FPX_FMA3 enabled (-mfma -ffp-contract=off)")
-        chunk_cflags += ["-mfma", "-ffp-contract=off"]
-    for src in chunk_srcs:
-        base = os.path.splitext(os.path.basename(src))[0]
-        src = hooked_chunks.get(base, src)      # (ENTRY_HOOK: the spliced copy, same object name)
+        chunk_tail += ["-mfma", "-ffp-contract=off"]
+    selected = set(speed.select_chunks(chunk_srcs)) if speed.selective() else None
+    if selected is not None:
+        print("Build: selective ThinLTO: %d of %d chunks (top %d order symbols), the rest stay native"
+              % (len(selected), len(chunk_srcs), speed.lto_top))
+    for s in chunk_srcs:
+        base = os.path.splitext(os.path.basename(s))[0]
+        src = hooked_chunks.get(base, s)        # (ENTRY_HOOK: the spliced copy, same object name)
         o = os.path.join(obj_dir, base + ".o")
-        cmd = cc_bin + chunk_cflags + [
+        flags = speed.chunk_flags_for_chunk(chunk_base, s in selected) if selected is not None \
+            else speed.chunk_flags(chunk_base)
+        cmd = cc + flags + chunk_tail + [
             "-MD", "-MF", o + ".d",
             "-c", src, "-o", o
         ]
-        all_jobs.append((cmd, src, o, job_key(src, cc_bin + chunk_cflags, [gen_dir]), keys.get(base, "")))
+        all_jobs.append((cmd, src, o, job_key(src, cc + flags + chunk_tail, [gen_dir]), keys.get(base, "")))
         # (T137: the 5th field is the chunk's hook key; every other job has 4)
 
     # 2. Gen helpers
+    helper_obj_dir = os.path.join(obj_dir, "helpers" + speed.helper_tag()) if speed.helper_tag() else obj_dir
+    if not args.dry_run:
+        os.makedirs(helper_obj_dir, exist_ok=True)
     for s in gen_helper_srcs:
         base = os.path.splitext(os.path.basename(s))[0]
-        o = os.path.join(obj_dir, base + ".o")
-        gen_flags = [
-            *cc_bin, "-O1", "-g0",
+        o = os.path.join(helper_obj_dir, base + ".o")
+        gen_flags = cc + speed.helper_flags(["-O1", "-g0"]) + [
             "-I" + gen_dir,
-        ] + wt_flags
+        ] + wt_flags + ic_flags
         cmd = gen_flags + [
             "-MD", "-MF", o + ".d",
             "-c", s, "-o", o
@@ -674,43 +755,48 @@ def main():
         all_jobs.append((cmd, s, o, job_key(s, gen_flags, [gen_dir])))
 
     # 3. Host sources
+    host_obj_dir = os.path.join(obj_dir, "host" + speed.host_tag()) if speed.host_tag() else obj_dir
+    if not args.dry_run:
+        os.makedirs(host_obj_dir, exist_ok=True)
+    version_dir = write_version(args.host, gen_dir, build_dir, args.dry_run)
     for s in host_srcs:
         base = os.path.splitext(os.path.basename(s))[0]
         if "posix" in s:
             base = "posix_" + base
-        o = os.path.join(obj_dir, base + ".o")
-        host_flags = [
-            *cc_bin, "-O2", "-g0",
+        elif os.path.basename(os.path.dirname(s)) == "win":
+            base = "win_" + base
+        o = os.path.join(host_obj_dir, base + ".o")
+        host_flags = cc + [
+            "-O2", "-g0",
             "-I" + gen_dir,
             "-I" + args.host,
-            *([] if win else ["-I" + os.path.join(args.host, "posix")]),
+            "-I" + version_dir,
+        ] + extra_host_inc + ([] if win_any else ["-I" + os.path.join(args.host, "posix")]) + [
             "-I" + os.path.join(os.path.dirname(args.host), "third_party", "stb"),
-            *(["-D_WIN32_WINNT=0x0A00"] if win else ["-D_GNU_SOURCE"]),
-            build_vk.version_flag(os.path.dirname(os.path.abspath(args.host))),   # (the log's first line names the
-            # same build the menu's header does: the host is <repo>/host)
-        ] + wt_flags + pkg_cflags
+            "-D_WIN32_WINNT=0x0A00" if win_mingw else "-D_GNU_SOURCE",
+        ] + wt_flags + ic_flags + speed.host_flags() + pkg_cflags
         cmd = host_flags + [
             "-MD", "-MF", o + ".d",
             "-c", s, "-o", o
         ]
         all_jobs.append((cmd, s, o, job_key(s, host_flags, [
-            gen_dir, args.host, os.path.join(args.host, "posix"),
+            gen_dir, args.host, version_dir, os.path.join(args.host, "posix"),
             os.path.join(os.path.dirname(args.host), "third_party", "stb")])))
 
     # 4. C++ (the ooz decoder half): kraken.cpp carries its own main(), renamed so it does not clash
     for s_cpp in host_cpp + ooz_srcs:
         base = "cpp_" + os.path.splitext(os.path.basename(s_cpp))[0]
-        o = os.path.join(obj_dir, base + ".o")
+        o = os.path.join(host_obj_dir, base + ".o")
         cpp_cflags = ["-O2", "-g0", "-std=c++17", "-fno-exceptions", "-fno-rtti",
                       "-I" + ooz_dir, "-I" + args.host, "-I" + gen_dir]
         if s_cpp in ooz_srcs:
             cpp_cflags.append("-Dmain=ooz_vendored_main_unused")
         cpp_all = cpp_cflags + wt_flags
-        cmd = cxx_bin + cpp_all + [
+        cmd = cxx + cpp_all + [
             "-MD", "-MF", o + ".d",
             "-c", s_cpp, "-o", o
         ]
-        all_jobs.append((cmd, s_cpp, o, job_key(s_cpp, cxx_bin + cpp_all, [ooz_dir, args.host, gen_dir])))
+        all_jobs.append((cmd, s_cpp, o, job_key(s_cpp, cxx + cpp_all, [ooz_dir, args.host, gen_dir])))
 
     # Filter needed compilations
     to_compile = []
@@ -727,6 +813,8 @@ def main():
         print(f"Dry run ({args.chunk_opt}): {len(all_jobs)} targets, obj_dir={obj_dir}")
         for job in all_jobs:
             print(" ".join(job[0]))
+        if speed.describe():   # (the knobs' link flags; the default dry run prints what it always did)
+            print("link: ... " + " ".join(speed.link_flags(exe_path, os.path.join(build_dir, "lto_cache_" + opt_tag))))
         return
 
     print(f"Total compilation targets: {len(all_jobs)} ({len(to_compile)} to rebuild, {len(all_jobs) - len(to_compile)} up-to-date)")
@@ -760,22 +848,22 @@ def main():
     with open(rsp_path, "w") as f:
         f.write("\n".join(f'"{o}"' for o in all_objs) + "\n")
 
-    if win:
+    if win_msvc:
+        link_cmd = win_build.link_cmd(rsp_path, exe_path, pkg_libs)
+    elif win_mingw:
         res_path = write_win_icon(args.work, build_dir, toolchain)
-        link_cmd = cc_bin + [
+        link_cmd = cc + [
             "-fuse-ld=lld",
             "@" + rsp_path,
             *([res_path] if res_path else []),
         ] + pkg_libs + [
             "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic", "-lws2_32", "-lwinmm", "-lole32", "-lavrt", "-lbcrypt",
-            "-lgdi32", "-luser32", "-lkernel32", "-ladvapi32", "-lshell32",
+            "-lpsapi", "-ldwmapi", "-lshlwapi", "-lgdi32", "-luser32", "-lkernel32", "-ladvapi32", "-lshell32",
             "-o", exe_path
         ]
     else:
         rpaths = [f"-Wl,-rpath,{arg[2:]}" for arg in pkg_libs if arg.startswith("-L")]
-        # Link libatomic.a statically from the fixed toolchain
         atomic_link = [find_static_libatomic(pkg_libs)]
-
         link_cmd = [
             "clang",
             "-fuse-ld=lld",
@@ -787,6 +875,7 @@ def main():
         ] + atomic_link + pkg_libs + rpaths + [
             "-o", exe_path
         ]
+    link_cmd += speed.link_flags(exe_path, os.path.join(build_dir, "lto_cache_" + opt_tag))
     t_link = time.time()
     res = subprocess.run(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
@@ -809,14 +898,25 @@ def main():
         print(banner)
         sys.exit(1)
 
+    speed.write_stamp(exe_path, gen_dir, opt_tag, speed.chunk_flags(chunk_base) + chunk_tail)
     exe_size_mb = os.path.getsize(exe_path) / (1024 * 1024)
     print(f"Successfully linked {exe_path} ({exe_size_mb:.1f} MB) in {time.time() - t_link:.2f}s")
-    if not win:
-        write_icon(os.path.dirname(exe_path))
+    if win_msvc and args.gui:   # (same objects; with no console, hos_main.c sends stderr to afterglow_log.txt)
+        gui_path = exe_path[:-len(".exe")] + "_gui.exe"
+        gui_cmd = ["-Wl,/SUBSYSTEM:WINDOWS" if a == "-Wl,/SUBSYSTEM:CONSOLE" else a
+                   for a in win_build.link_cmd(rsp_path, gui_path, pkg_libs)] + ["-Wl,/ENTRY:mainCRTStartup"]
+        gui_cmd += speed.link_flags(gui_path, os.path.join(build_dir, "lto_cache_" + opt_tag))   # (PGO runtime, LTO)
+        res = subprocess.run(gui_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if res.returncode != 0:
+            print(f"GUI exe NOT linked: {((res.stderr or '') + (res.stdout or '')).strip()}", file=sys.stderr)
+            sys.exit(1)
+        print(f"Successfully linked {gui_path} (no console window)")
+    if not win_mingw:
+        write_icon(os.path.dirname(exe_path), args.work, win_msvc)
 
 
 def write_win_icon(out_dir, build_dir, toolchain):
-    """Embed afterglow.ico into the Windows executable via .rc -> .res."""
+    """Embed afterglow.ico into the Windows MinGW executable via .rc -> .res."""
     ico = next((p for p in (os.path.join(build_dir, "afterglow.ico"), str(env.REPO / "branding" / "afterglow.ico"),
                             os.path.join(out_dir, "afterglow.ico")) if os.path.exists(p)), None)
     svg = str(env.REPO / "branding" / "afterglow-sigil.svg")
@@ -831,7 +931,6 @@ def write_win_icon(out_dir, build_dir, toolchain):
     res = os.path.join(build_dir, "afterglow.res")
     with open(rc, "w") as f:
         f.write(f'1 ICON "{ico.replace(os.sep, "/")}"\n')
-    # llvm-mingw ships llvm-windres, which is llvm-rc under the windres name; -O coff is the object lld links as a resource
     for name in ("llvm-windres", "windres", "x86_64-w64-mingw32-windres", "llvm-rc"):
         tool = toolchain.find(name) if toolchain.mingw() else ""
         tool = tool if tool and os.path.isfile(tool) else shutil.which(name)
@@ -844,10 +943,16 @@ def write_win_icon(out_dir, build_dir, toolchain):
     print("Windows icon skipped: no llvm-windres, windres or llvm-rc to compile the .rc")
     return None
 
-def write_icon(out_dir):
+
+def write_icon(out_dir, work, win_msvc=False):
     """afterglow.png beside the game: the window icon display_sdl.c loads (SDL 3.4+)."""
     svg = str(env.REPO / "branding" / "afterglow-sigil.svg")
     png = os.path.join(out_dir, "afterglow.png")
+    made = os.path.join(work, "deps", "icon", "afterglow.png")   # (windows: win_build.icon's, with the exe's icon)
+    if win_msvc and os.path.exists(made) and os.path.abspath(made) != os.path.abspath(png):
+        if not os.path.exists(png) or os.path.getmtime(png) < os.path.getmtime(made):
+            shutil.copyfile(made, png)
+        return
     if not os.path.exists(svg) or (os.path.exists(png) and os.path.getmtime(png) >= os.path.getmtime(svg)):
         return
     for tool in (["rsvg-convert", "-w", "256", "-h", "256", "-o", png, svg],

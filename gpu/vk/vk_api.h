@@ -17,6 +17,11 @@ extern "C" {
 
 #define AGVK_API_VERSION 14
 
+/* (afterglow) Besides the table below, the DLL looks up by name in the executable's exports (not part of the version):
+   int hos_nvn_pool_list(uint64_t *addr, uint64_t *size, uint32_t *flags, int max): the live NVN memory pools with guest
+   storage (host/nvn_native.c), read again when maps_generation() changes; RX_VK_NOCPU_DEVICE keeps the CPU_NO_ACCESS ones in
+   VRAM (gpu/vk/vk_memory.cpp). Missing in an older executable: that switch stays off. */
+
 /* (afterglow) the controls' names (host/nn_hid.c, host/pad_sdl.c, the pad_ and key_ lines of afterglow_options.ini):
    the Switch's buttons in nn::hid's bit order, and a gamepad's inputs by position, SDL's order (the bottom face
    button first: A on an Xbox pad, cross on a DualSense) */

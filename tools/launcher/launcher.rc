@@ -1,0 +1,4 @@
+// the launcher's manifest (per-monitor DPI awareness, the common controls 6 look) and the game's icon
+// (build_launcher.cmd draws afterglow.ico from branding\afterglow-sigil.svg into its obj folder)
+1 24 "app.manifest"
+1 ICON "afterglow.ico"

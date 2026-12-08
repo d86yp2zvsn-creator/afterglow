@@ -91,6 +91,7 @@ std::string program_textures(const NvnState& s, const Program& p);   // (aftergl
 std::string program_code_keys(const NvnState& s);   // (afterglow) " stage:key" for each of the bound program's codes
 const Program* program_pick(const NvnState& s, ProgramKind kind, const uint8_t color_types[8]);   // (program_for without its cache)
 void program_wait(const Program* p);
+void program_promote(const Program* p);   // (RX_VK_TRANSLATE_URGENT: a queued translation a draw waits for, to the front)
 uint64_t program_cache_stamp();   // (what the kept programs and pipelines are good for)
 size_t program_cache_load_some(const std::unordered_set<uint64_t>& wanted, const std::function<void(Program&)>& fn,
                                bool computes = true);   // (computes: and every kept compute program)

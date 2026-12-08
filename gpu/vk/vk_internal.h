@@ -162,6 +162,14 @@ struct ParLock {
 void memory_pool_created(uint64_t gpu, uint64_t size);
 /// Whether guest memory in [lo, hi) is in an imported pool, live or retired (the GPU may read or write it)
 int memory_guest_imported(uint64_t lo, uint64_t hi);
+/// (RX_VK_NOCPU_DEVICE) whether the GPU range lies in CPU_NO_ACCESS pools held in VRAM only: their guest memory holds nothing
+bool memory_device_only(uint64_t gpu, uint64_t size);
+/// (RX_VK_NOCPU_DEVICE) those pools' bytes [gpu, gpu + n) read from their buffers in VRAM into data (write: written there from
+/// it), after the GPU work given before, waited for; unmapped virtual pages read as zero. False: a page in no such pool
+bool memory_device_io(uint64_t gpu, void* data, uint64_t n, bool write);
+/// (RX_VK_NOCPU_DEVICE) a CPU read of [gpu, gpu + n) to come: CPU_NO_ACCESS pools there are put in VRAM first, as at a GPU use
+/// (reading their guest memory would commit it, and the pool would stay imported)
+void memory_device_prepare(uint64_t gpu, uint64_t n);
 void memory_stats(int64_t* mirrors, uint64_t* mirror_mb, int64_t* sync_bytes, int64_t* sync_copies, int64_t* wb_bytes);
 // Page write generations (vk_memory.cpp, after totk-pc-recomp's vk_memory.c): at each submit the guest pages the CPU
 // wrote since the last one (the soft write watch) are stamped with a new generation; a texture uploaded at
@@ -189,7 +197,7 @@ uint32_t memory_page_stamp(uint64_t gpu); // (that address's page only)
 uint64_t gpu_pool_end(uint64_t gpu);   // (afterglow) where the memory pool holding that address ends, 0: in none (vk_memory.cpp)
 uint64_t gpu_pool_start(uint64_t gpu); // (EvilOOT) and where it begins
 bool create_buffer_cached(uint64_t size, VkBufferUsageFlags usage, VkBuffer& buffer, VmaAllocation& allocation,
-                          void** mapped, bool dedicated = false);   // (vk_vma.cpp: cached host memory, mapped)
+                          void** mapped, bool dedicated = false, const char* tag = nullptr);   // (vk_vma.cpp: cached host memory, mapped)
 void flush_mapped(VmaAllocation allocation, uint64_t size);
 void invalidate_mapped(VmaAllocation allocation, uint64_t size);   // (the CPU is to read what the GPU wrote: a no-op in coherent memory)
 void memory_stamp_gpu(uint64_t guest, uint64_t size);   // (a GPU write: memory_stamp, and the pages noted)
@@ -236,9 +244,17 @@ void destroy_image(VkImage image, VmaAllocation allocation);
 uint64_t allocation_size(VmaAllocation allocation);
 /// (dedicated: its own memory object, not a share of a 64 MB block: for the 16 to 32 MB ones that fit two to a block and leave
 /// the rest of it free; RX_VK_BLOCK_BUFFERS=1: as before)
+/// (tag: the mapped buffer's name in HOS_MEM_REPORT's report; none: vk-mapped / vk-cached. destroy_buffer takes it back)
 bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, VkBuffer& buffer,
-                   VmaAllocation& allocation, void** mapped, bool dedicated = false);
+                   VmaAllocation& allocation, void** mapped, bool dedicated = false, const char* tag = nullptr);
 void destroy_buffer(VkBuffer buffer, VmaAllocation allocation);
+/// (HOS_MEM_REPORT set) the exe's hos_mem_tag / hos_mem_untag, found once at vma_init; null otherwise (vk_vma.cpp)
+extern void (*mem_tag_fn)(const void* p, uint64_t size, const char* name);
+extern void (*mem_untag_fn)(const void* p);
+/// Names (or renames) a mapped block in the memory report; unset HOS_MEM_REPORT: the null check only
+inline void mem_tag(const void* p, uint64_t size, const char* name) {
+    if (mem_tag_fn) mem_tag_fn(p, size, name);
+}
 /// A buffer in VRAM only (within the driver's budget), or false
 bool create_device_buffer(uint64_t size, VkBufferUsageFlags usage, VkBuffer& buffer, VmaAllocation& allocation, bool dedicated = false);
 /// Device-local memory this process uses and what the driver allows it now (VK_EXT_memory_budget), summed over the
@@ -264,8 +280,11 @@ void fill_replay_table(AgVkRenderer& t);     // vk_replay.cpp
 // ---- a scoped timer per phase of the replay (logged per frame with the frame statistics) ----
 namespace agvk {
 enum ProfPhase { PROF_SUBMIT, PROF_PRESENT, PROF_DRAW, PROF_DESC, PROF_TEXGET, PROF_UPLOAD, PROF_PIPE, PROF_PROGRAM,
-                 PROF_CMDS, PROF_DISPATCH, PROF_MEMSYNC, PROF_QSUBMIT, PROF_SLOTWAIT, PROF_COUNT };
+                 PROF_CMDS, PROF_DISPATCH, PROF_MEMSYNC, PROF_QSUBMIT, PROF_SLOTWAIT,
+                 PROF_WAITPROG, PROF_WAITPIPE,   // (inside "draw": its wait for its program's translation, for its pipeline's build)
+                 PROF_COUNT };
 extern int64_t prof_ns[PROF_COUNT];
+extern const char* const prof_names[PROF_COUNT];   // (vk_main.cpp: the log lines' names)
 /// Nanoseconds from a performance-counter reading. An integer number of nanoseconds per tick is a multiply, so a
 /// reading past 2^53 does not lose its low bits the way the double divide does.
 inline int64_t perf_ticks_to_ns(int64_t ticks, int64_t freq) {

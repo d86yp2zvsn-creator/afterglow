@@ -1,14 +1,18 @@
 #!/usr/bin/env python3
-"""Build Afterglow Vulkan renderer shared library (afterglow_vk.so)."""
+"""Build Afterglow Vulkan renderer shared library (afterglow_vk.so; afterglow_vk.dll on Windows)."""
 import argparse
 import concurrent.futures
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import sys
 import time
 import env
+
+# (windows: clang for the MSVC target and lld-link, under vcvars; scripts/build_vk_win.cmd sets the environment)
+WINDOWS = os.name == "nt"
 
 # (AFTERGLOW_SHADER_STAMP keys the on-disk program cache; hashed from the translator so a stale cache is refused)
 TRANSLATOR_DIRS = (("gpu", "vk"), ("gpu", "compat"), ("host", "posix"), ("third_party", "stb"),
@@ -65,6 +69,14 @@ def parse_args():
                    help="shader stamp to build with, hex or decimal (default: hashed from the translator's sources)")
     return p.parse_args()
 
+def get_win_paths():
+    """(windows) the header folders from the environment, never nix-build; the loader is not linked (vk_main.cpp loads vulkan-1.dll)"""
+    keys = ("VULKAN_HEADERS_DIR", "SPIRV_HEADERS_DIR", "VMA_DIR")
+    missing = [k for k in keys if not os.environ.get(k)]
+    if missing:
+        sys.exit("build_vk.py: set " + ", ".join(missing) + " (scripts/build_vk_win.cmd does)")
+    return tuple(os.environ[k] for k in keys) + (os.environ.get("VULKAN_LOADER_DIR", ""),)
+
 def get_nix_paths():
     given = [os.environ.get(k) for k in ("VULKAN_HEADERS_DIR", "SPIRV_HEADERS_DIR", "VMA_DIR", "VULKAN_LOADER_DIR")]
     if all(given):   # (set by flake.nix: the sandbox has no nix-build)
@@ -95,7 +107,7 @@ def compile_file(cmd, src, obj):
         os.remove(obj + ".d")
     except OSError:
         pass
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
     if res.returncode != 0:
         return False, src, res.stderr or res.stdout, time.time() - t0
     return True, src, None, time.time() - t0
@@ -108,9 +120,11 @@ def read_depfile(depfile):
     except OSError:
         return None
     text = text.replace("\\\n", " ")
-    if ":" not in text:
+    # (the target ends at a colon before white space: a Windows drive letter's colon is not it)
+    parts = re.split(r":\s", text, maxsplit=1)
+    if len(parts) < 2:
         return None
-    text = text.split(":", 1)[1]
+    text = parts[1]
     text = text.replace("\\ ", "\x00")  # keep escaped spaces inside a path
     deps = []
     for dep in text.split():
@@ -146,14 +160,14 @@ def main():
     sys.path.insert(0, os.path.join(args.repo, "third_party", "a64-kit", "tools"))
     import toolchain
     win = toolchain.windows()
+    win_msvc = WINDOWS and not toolchain.mingw()
+    win_mingw = win and not win_msvc
     vk_dir = os.path.join(args.repo, "gpu", "vk")
-    obj_dir = os.path.join(args.work, "vk_build", "obj_win" if win else "obj")
+    obj_dir = os.path.join(args.work, "vk_build", "obj_win" if win_mingw else "obj")
     os.makedirs(obj_dir, exist_ok=True)
-    out_so = os.path.join(args.work, "afterglow_vk.so")
-    if win:
-        out_so = os.path.join(args.work, "afterglow_vk.dll")
+    out_so = os.path.join(args.work, "afterglow_vk.so" if not (win_msvc or win_mingw) else "afterglow_vk.dll")
 
-    vk_headers, spirv_headers, vma, vk_loader = get_nix_paths()
+    vk_headers, spirv_headers, vma, vk_loader = get_win_paths() if win_msvc else get_nix_paths()
 
     includes = [
         "-I" + os.path.join(vk_dir, "compat"),
@@ -167,7 +181,7 @@ def main():
         "-I" + os.path.join(vk_headers, "include"),
         "-I" + os.path.join(vma, "include"),
         "-I" + vk_dir,
-        *([] if win else ["-I" + os.path.join(args.repo, "host", "posix")]),
+        *([] if (win_msvc or win_mingw) else ["-I" + os.path.join(args.repo, "host", "posix")]),
         "-I" + os.path.join(args.repo, "third_party", "stb"),
     ]
 
@@ -175,19 +189,29 @@ def main():
         toolchain.find("clang++") if toolchain.mingw() else (shutil.which("x86_64-w64-mingw32-clang++") or "clang++")
     )
     win_target = toolchain.native_target() if toolchain.mingw() else ["--target=x86_64-w64-mingw32", "-fms-extensions"]
-    cxx_flags = (
-        [win_cxx, "-std=c++20", "-O2", "-g0"] + win_target + [
+    if win_msvc:   # (static C and C++ runtime, as -static-libstdc++ on Linux: the DLL needs no runtime DLLs)
+        cxx_flags = [
+            "clang++", "--target=x86_64-pc-windows-msvc", "-fms-extensions", "-fms-runtime-lib=static",
+            "-std=c++20", "-O2", "-g0",
+            "-ffile-prefix-map=" + os.path.abspath(args.repo) + "=src",
+            "-D_CRT_SECURE_NO_WARNINGS", "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING",
+            "-DAGVK_INCLUDES=2",
+            "-DNDEBUG", "-Wno-everything"
+        ] + includes
+    elif win_mingw:
+        cxx_flags = [win_cxx, "-std=c++20", "-O2", "-g0"] + win_target + [
             "-ffile-prefix-map=" + os.path.abspath(args.repo) + "=src",
             "-D_WIN32_WINNT=0x0A00", "-DVK_USE_PLATFORM_WIN32_KHR",
             "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING", "-DAGVK_INCLUDES=2", "-DNDEBUG", "-Wno-everything"
         ] + includes
-    ) if win else ([
-        "clang++", "-std=c++20", "-O2", "-g0", "-fPIC",
-        "-ffile-prefix-map=" + os.path.abspath(args.repo) + "=src",
-        "-D_GNU_SOURCE", "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING",
-        "-DAGVK_INCLUDES=2",
-        "-DNDEBUG", "-Wno-everything"
-    ] + includes)
+    else:
+        cxx_flags = [
+            "clang++", "-std=c++20", "-O2", "-g0", "-fPIC",
+            "-ffile-prefix-map=" + os.path.abspath(args.repo) + "=src",
+            "-D_GNU_SOURCE", "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING",
+            "-DAGVK_INCLUDES=2",
+            "-DNDEBUG", "-Wno-everything"
+        ] + includes
     stamp, stamp_files, stamp_bytes = translator_stamp(args.repo, stamp_flags(cxx_flags, args.repo))
     if args.stamp:
         print(f"shader stamp 0x{int(args.stamp, 0):016x} (given; the translator's {stamp_files} sources and its flags "
@@ -218,15 +242,16 @@ def main():
         if os.path.exists(p):
             cpp_srcs.append(p)
 
-    c_srcs = [] if win else [
+    c_srcs = [
         os.path.join(args.repo, "host", "posix", "win32_posix.c"),
         os.path.join(args.repo, "host", "posix", "gdi_posix.c"),
-    ]
+    ] if not (win_msvc or win_mingw) else []   # (windows: kernel32, user32 and gdi32 themselves)
 
+    obj_ext = ".obj" if win_msvc else ".o"
     all_jobs = []
     for s in sorted(cpp_srcs):
         name = os.path.relpath(s, args.repo).replace(os.sep, "_")[:-4]
-        obj = os.path.join(obj_dir, "vk_" + name + ".o")
+        obj = os.path.join(obj_dir, "vk_" + name + obj_ext)
         cmd = cxx_flags + ["-MD", "-MF", obj + ".d", "-c", s, "-o", obj]
         all_jobs.append((cmd, s, obj))
 
@@ -266,27 +291,40 @@ def main():
     with open(rsp, "w") as f:
         f.write("\n".join(f'"{o}"' for o in all_objs) + "\n")
 
-    loader_lib = os.path.join(vk_loader, "lib")
-    link_cmd = (
-        [win_cxx, "-shared"] + win_target + [
+    if win_msvc:   # (the objects name their runtime libraries themselves; vcvars' LIB finds them; agvk_init is the one export)
+        link_cmd = [
+            "lld-link", "/nologo", "/dll", "/machine:x64", "/opt:ref", "/opt:icf", "/incremental:no",
+            "/implib:" + os.path.join(args.work, "vk_build", "afterglow_vk.lib"),
+            "/map:" + os.path.join(args.work, "afterglow_vk.map"),   # (RX_VK_HANG_DUMP's offsets to functions)
+            "@" + rsp,
+            "kernel32.lib", "user32.lib", "gdi32.lib",
+            "/out:" + out_so
+        ]
+    elif win_mingw:
+        link_cmd = [win_cxx, "-shared"] + win_target + [
             "-fuse-ld=lld", "-Wl,--gc-sections",
             "-static-libstdc++", "-static-libgcc",
             "@" + rsp,
             "-lkernel32", "-luser32", "-lgdi32",
             "-o", out_so
         ]
-    ) if win else [
-        "clang++", "-fuse-ld=lld", "-shared",
-        "-Wl,-Bsymbolic", "-Wl,--gc-sections",
-        "-static-libstdc++", "-static-libgcc",
-        "-Wl,-rpath," + loader_lib,
-        "-L" + loader_lib,
-        "@" + rsp,
-        "-ldl", "-lpthread", "-lm",
-        "-o", out_so
-    ]
+    else:
+        loader_lib = os.path.join(vk_loader, "lib")
+        link_cmd = [
+            "clang++", "-fuse-ld=lld", "-shared",
+            "-Wl,-Bsymbolic", "-Wl,--gc-sections",
+            "-static-libstdc++", "-static-libgcc",
+            "-Wl,-rpath," + loader_lib,
+            "-L" + loader_lib,
+            "@" + rsp,
+            "-ldl", "-lpthread", "-lm",
+            "-o", out_so
+        ]
     t_link = time.time()
-    res = subprocess.run(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        res = subprocess.run(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    except FileNotFoundError as e:   # (windows: no lld-link on PATH)
+        res = subprocess.CompletedProcess(link_cmd, 1, "", str(e))
     if res.returncode != 0:
         # A failed link leaves the previous binary in place: say so loudly, on stdout as well as stderr, and
         # name the usual cause. 98% of these are a shell without the toolchain (see $D/wt/env.sh).
@@ -297,11 +335,14 @@ def main():
             note = f"\nthe previous {os.path.basename(out_so)} is still in place, unchanged since {time.strftime('%Y-%m-%d %H:%M:%S', time.localtime(st.st_mtime))}"
         except OSError:
             note = f"\n{os.path.basename(out_so)} does not exist: nothing was produced"
+        hint = ("Hint: run scripts/build_vk_win.cmd, which sets up vcvars (LIB) and puts clang and lld-link on PATH.\n"
+                if WINDOWS else
+                f"Hint: put clang, lld and pkg-config on PATH first (and "
+                f"LIBRARY_PATH); without lld the error is \"invalid linker name in argument '-fuse-ld=lld'\", "
+                f"without pkg-config it is '-lSDL2' or ffmpeg undefined symbols.\n")
         banner = (f"\n*** LINK FAILED ***  {os.path.basename(out_so)} was NOT produced.{note}\n"
                   f"{detail.strip()}\n"
-                  f"Hint: put clang, lld and pkg-config on PATH first (and "
-                  f"LIBRARY_PATH); without lld the error is \"invalid linker name in argument '-fuse-ld=lld'\", "
-                  f"without pkg-config it is '-lSDL2' or ffmpeg undefined symbols.\n"
+                  f"{hint}"
                   f"Exit code 1.\n")
         print(banner, file=sys.stderr)
         print(banner)

@@ -88,11 +88,94 @@ static uint64_t get_info(uint32_t id0, uint64_t id1, int *ok) {
    waiter back to its mutex, or gives it the mutex if free (switchbrew "SVC", libnx mutex.c / condvar.c). */
 #define HANDLE_WAIT_MASK 0x40000000u
 #define R_TIMED_OUT 0xEA01
+#define HS0() const uint64_t _hs0 = hos_sync_stats_on() ? hos_sync_rdtsc() : 0
+#define HSE(idx) do { if (_hs0) hos_sync_stat((idx), hos_sync_rdtsc() - _hs0); } while (0)
 
-typedef struct { HosThread *t; uint64_t mutex, key; uint32_t tag; int on_key; } Waiter;
+typedef struct { HosThread *t; uint64_t mutex, key; uint32_t tag; int on_key; int next, prev, used; uint64_t seq; } Waiter;
 static Waiter waiters[1024];
 static int nwaiters;
+static int nactive, nfree, free_stack[1024];
+static uint64_t wait_seq;
+#define WAIT_BUCKETS 256
+static int wb_head[WAIT_BUCKETS], wb_init;
+static int wait_buckets = -1;
+static int buckets_on(void) {
+    int on = __atomic_load_n(&wait_buckets, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char *v = getenv("HOS_WAIT_BUCKETS");
+        const int want = v && *v && strcmp(v, "0") != 0;
+        int was = -1;
+        if (__atomic_compare_exchange_n(&wait_buckets, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
+            hos_log("kernel: per-key waiter buckets (HOS_WAIT_BUCKETS=1)");
+        on = __atomic_load_n(&wait_buckets, __ATOMIC_RELAXED);
+    }
+    return on;
+}
+static void wb_ensure(void) {
+    if (!wb_init) {
+        for (int i = 0; i < WAIT_BUCKETS; i++) wb_head[i] = -1;
+        wb_init = 1;
+    }
+}
+static unsigned wb_of(uint64_t addr, int on_key) {
+    return (unsigned)(((addr >> 3) ^ (addr >> 11) ^ ((uint64_t)on_key * 0x9E3779B1u)) & (WAIT_BUCKETS - 1));
+}
+static void wb_link(int i) {
+    const unsigned b = wb_of(waiters[i].on_key ? waiters[i].key : waiters[i].mutex, waiters[i].on_key);
+    waiters[i].prev = -1;
+    waiters[i].next = wb_head[b];
+    if (wb_head[b] >= 0) waiters[wb_head[b]].prev = i;
+    wb_head[b] = i;
+}
+static void wb_unlink(int i) {
+    Waiter *w = &waiters[i];
+    const unsigned b = wb_of(w->on_key ? w->key : w->mutex, w->on_key);
+    if (w->prev >= 0) waiters[w->prev].next = w->next; else wb_head[b] = w->next;
+    if (w->next >= 0) waiters[w->next].prev = w->prev;
+    w->next = w->prev = -1;
+}
+static int waiter_add(Waiter w) {
+    if (!buckets_on()) {
+        if (nwaiters == 1024) hos_fatal(NULL, "kernel: too many waiters");
+        waiters[nwaiters] = w;
+        waiters[nwaiters].used = 1;
+        waiters[nwaiters].seq = ++wait_seq;
+        return nwaiters++;
+    }
+    wb_ensure();
+    int i;
+    if (nfree) i = free_stack[--nfree];
+    else if (nwaiters < 1024) i = nwaiters++;
+    else hos_fatal(NULL, "kernel: too many waiters");
+    waiters[i] = w;
+    waiters[i].used = 1;
+    waiters[i].seq = ++wait_seq;
+    wb_link(i);
+    nactive++;
+    return i;
+}
+static void waiter_rekey(int i, int on_key) {
+    if (!buckets_on()) { waiters[i].on_key = on_key; return; }
+    wb_unlink(i);
+    waiters[i].on_key = on_key;
+    wb_link(i);
+}
+static int waiter_live(int i) { return !buckets_on() || waiters[i].used; }
+static int waiter_count(void) { return buckets_on() ? nactive : nwaiters; }
 static SRWLOCK klock = SRWLOCK_INIT;
+/* klock taken / let go, with HOS_HANDOFF_STATS=1 the time waited for it and held */
+static _Thread_local int64_t klock_at;
+static void klock_take(void) {
+    if (!hos_ws_on()) { AcquireSRWLockExclusive(&klock); return; }
+    const int64_t t0 = hos_now_ns();
+    AcquireSRWLockExclusive(&klock);
+    klock_at = hos_now_ns();
+    hos_ws_count(HWS_KLOCK_WAIT, klock_at - t0);
+}
+static void klock_give(void) {
+    if (klock_at) hos_ws_count(HWS_KLOCK_HOLD, hos_now_ns() - klock_at), klock_at = 0;
+    ReleaseSRWLockExclusive(&klock);
+}
 
 static uint32_t word_get(uint64_t a) { return __atomic_load_n((uint32_t *)GP(a), __ATOMIC_SEQ_CST); }
 static void word_set(uint64_t a, uint32_t v) { __atomic_store_n((uint32_t *)GP(a), v, __ATOMIC_SEQ_CST); }
@@ -106,31 +189,210 @@ static int word_cas(uint64_t a, uint32_t expect, uint32_t v) {
 static int best_waiter(uint64_t addr, int on_key, int *others) {
     int best = -1;
     *others = 0;
-    for (int i = 0; i < nwaiters; i++) {
+    if (!buckets_on()) {
+        for (int i = 0; i < nwaiters; i++) {
+            Waiter *w = &waiters[i];
+            if (w->on_key != on_key || (on_key ? w->key : w->mutex) != addr) continue;
+            if (best < 0) best = i;
+            else {
+                (*others)++;
+                if (hos_thread_prio(w->t) < hos_thread_prio(waiters[best].t)) best = i;
+            }
+        }
+        return best;
+    }
+    wb_ensure();
+    const unsigned b = wb_of(addr, on_key);
+    for (int i = wb_head[b]; i >= 0; i = waiters[i].next) {
         Waiter *w = &waiters[i];
-        if (w->on_key != on_key || (on_key ? w->key : w->mutex) != addr) continue;
+        if (!w->used || w->on_key != on_key || (on_key ? w->key : w->mutex) != addr) continue;
         if (best < 0) best = i;
         else {
             (*others)++;
-            if (hos_thread_prio(w->t) < hos_thread_prio(waiters[best].t)) best = i;
+            const int pw = hos_thread_prio(w->t), pb = hos_thread_prio(waiters[best].t);
+            if (pw < pb || (pw == pb && w->seq < waiters[best].seq)) best = i;
         }
     }
     return best;
 }
-static void remove_waiter(int i) { memmove(&waiters[i], &waiters[i + 1], (nwaiters - i - 1) * sizeof *waiters); nwaiters--; }
+static void remove_waiter(int i) {
+    if (!buckets_on()) {
+        memmove(&waiters[i], &waiters[i + 1], (nwaiters - i - 1) * sizeof *waiters);
+        nwaiters--;
+        return;
+    }
+    if (!waiters[i].used) return;
+    wb_unlink(i);
+    waiters[i].used = 0;
+    free_stack[nfree++] = i;
+    nactive--;
+}
 static int find_thread(HosThread *t) {
-    for (int i = 0; i < nwaiters; i++) if (waiters[i].t == t) return i;
+    if (!buckets_on()) {
+        for (int i = 0; i < nwaiters; i++) if (waiters[i].t == t) return i;
+        return -1;
+    }
+    for (int i = 0; i < nwaiters; i++) if (waiters[i].used && waiters[i].t == t) return i;
     return -1;
 }
+void hos_kernel_dump(void);
 
-/* Hand a held mutex to its next waiter, or free it. Caller holds klock. */
-static void release_locked(uint64_t mutex) {
+/* ---- (afterglow) HOS_KERNEL_LONG_WAITS=<ms> (diagnostic, off by default; 1 or not a number = 5000, 0 = off) ---------
+   HOS_LONG_WAITS for this kernel's waits. A thread still blocked in svcArbitrateLock, svcWaitProcessWideKey or
+   svcWaitForAddress after that long is logged: the thread, the wait, the address and its word, the mutex's owner (the
+   handle in the word, by thread name), the other waiters on it, the guest caller. Then it goes on waiting, and when the
+   wait ends a second line says after how long and which thread signaled it / handed it the mutex (or that it timed
+   out). A mutex wait past the limit also dumps the kernel's waiter table (hos_kernel_dump: every waiting thread, its
+   words, the handles), 4 times at most: who holds what in a hang. Under HOS_MUTEX_FAST every contended nn::os mutex and
+   condition variable wait comes here (the HLE's own 10 s line and HOS_LONG_WAITS do not see them), with or without
+   HOS_KERNEL_WAITADDR; the sdk's own SdkMutex / SdkConditionVariable always did. Lines: 64 pairs for waits on a mutex
+   (svcArbitrateLock, or a signaled svcWaitProcessWideKey now queued on its mutex) and 64 pairs for the condition
+   variable / address waits, 4 per thread each: the game's ~40 idle pool threads wait on condition variables for
+   minutes and would otherwise use up the lines in the boot, before a hang. tests/win/mutex_fast.cmd. */
+static int64_t klong_ns(void) {
+    static int64_t v = -1;
+    int64_t l = __atomic_load_n(&v, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(l >= 0, 1)) return l;
+    const char *e = getenv("HOS_KERNEL_LONG_WAITS");
+    char *end = NULL;
+    const long ms = e ? strtol(e, &end, 10) : 0;
+    l = !e || (end != e && ms == 0) ? 0 : ms > 1 ? (int64_t)ms * 1000000 : 5000000000LL;
+    int64_t was = -1;
+    if (__atomic_compare_exchange_n(&v, &was, l, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && l)
+        hos_log("kernel: waits in svcArbitrateLock / svcWaitProcessWideKey / svcWaitForAddress over %.0f ms are logged "
+                "with the owner and who ended them (HOS_KERNEL_LONG_WAITS; 64 pairs of lines for mutex waits, 64 for "
+                "condition variable / address waits, 4 per thread each)", l / 1e6);
+    return __atomic_load_n(&v, __ATOMIC_ACQUIRE);
+}
+/* who signaled a waiting thread and who handed it its mutex (written by them under klock, read by it under klock) */
+#define KLONG_WHO 512
+static struct { HosThread *t; const char *sig, *hand; } klong_who[KLONG_WHO];
+static unsigned klong_slot(HosThread *t) { return (unsigned)(((uintptr_t)t >> 4) * 2654435761u >> 7) % KLONG_WHO; }
+static const char *klong_me(void) {
+    HosThread *me = hos_self();
+    return me ? hos_thread_name(me) : "a host thread";
+}
+static void klong_clear(HosThread *t) {   /* (klock held: a new wait of t) */
+    if (!klong_ns()) return;
+    const unsigned i = klong_slot(t);
+    klong_who[i].t = t, klong_who[i].sig = klong_who[i].hand = NULL;
+}
+static void klong_note(HosThread *t, int hand) {   /* (klock held: the calling thread signals t, or hands it a mutex) */
+    if (!klong_ns()) return;
+    const unsigned i = klong_slot(t);
+    if (klong_who[i].t != t) klong_who[i].t = t, klong_who[i].sig = klong_who[i].hand = NULL;
+    if (hand) klong_who[i].hand = klong_me();
+    else klong_who[i].sig = klong_me();
+}
+static const char *klong_got(HosThread *t, int hand) {   /* (klock held) */
+    const unsigned i = klong_slot(t);
+    const char *n = klong_who[i].t == t ? (hand ? klong_who[i].hand : klong_who[i].sig) : NULL;
+    return n ? n : "not seen";
+}
+enum { KW_LOCK, KW_KEY, KW_ADDR };
+static const char *const kw_name[] = {"svcArbitrateLock", "svcWaitProcessWideKey", "svcWaitForAddress"};
+typedef struct { int64_t t0; int told; } KLong;   /* (one wait; told: 1 a line went out, 2 none may) */
+static const char *klong_owner(uint32_t word, char *buf, size_t cap) {   /* the thread whose handle is in a mutex word */
+    const uint32_t h = word & ~HANDLE_WAIT_MASK;
+    if (!h) return "nobody (free)";
+    HosThread *o = hos_thread_by_handle(h);
+    if (o) snprintf(buf, cap, "%s, handle %#x", hos_thread_name(o), h);
+    else snprintf(buf, cap, "no thread has handle %#x", h);
+    return buf;
+}
+/* a pair of lines may go out: 64 for waits on a mutex (cls 1) and 64 for condition variable / address waits (cls 0),
+   4 per thread each (the idle pool threads' condition variable waits cannot use up the mutex lines of a later hang) */
+static int klong_lines(int cls) {
+    static int n[2];
+    static _Thread_local int mine[2];
+    if (mine[cls] >= 4) return 0;
+    mine[cls]++;
+    return __atomic_fetch_add(&n[cls], 1, __ATOMIC_RELAXED) < 64;
+}
+/* the limit passed: the line, if the thread still waits (woken meanwhile: none) */
+static void klong_tell(HosThread *self, int kind, uint64_t addr, int64_t limit, KLong *lw) {
+    klock_take();
+    const int i = find_thread(self);
+    if (i < 0) { klock_give(); return; }
+    const Waiter w = waiters[i];
+    int others = 0;
+    for (int k = 0; k < nwaiters; k++)
+        if (k != i && waiter_live(k) && waiters[k].on_key == w.on_key &&
+            (w.on_key ? waiters[k].key == w.key : waiters[k].mutex == w.mutex))
+            others++;
+    const uint32_t mw = w.mutex ? word_get(w.mutex) : 0, kv = word_get(addr);
+    const char *sig = klong_got(self, 0);
+    klock_give();
+    if (!klong_lines(kind != KW_ADDR && !w.on_key)) { lw->told = 2; return; }
+    lw->told = 1;
+    const Ctx *c = hos_thread_ctx(self);
+    const unsigned long long lr = c ? (unsigned long long)c->x[30] : 0;
+    char ob[96];
+    const char *me = hos_thread_name(self);
+    if (kind == KW_ADDR)
+        hos_log("wait: %s blocked %.0f ms in svcWaitForAddress on address %#llx = %#x (%d other waiters; lr %#llx)", me,
+                limit / 1e6, (unsigned long long)addr, kv, others, lr);
+    else if (kind == KW_LOCK)
+        hos_log("wait: %s blocked %.0f ms in svcArbitrateLock on mutex %#llx = %#x (held by %s; %d other waiters; lr "
+                "%#llx)", me, limit / 1e6, (unsigned long long)w.mutex, mw, klong_owner(mw, ob, sizeof ob), others, lr);
+    else if (w.on_key)
+        hos_log("wait: %s blocked %.0f ms in svcWaitProcessWideKey on key %#llx = %#x (mutex %#llx = %#x held by %s; %d "
+                "other waiters; lr %#llx)", me, limit / 1e6, (unsigned long long)addr, kv, (unsigned long long)w.mutex, mw,
+                klong_owner(mw, ob, sizeof ob), others, lr);
+    else
+        hos_log("wait: %s blocked %.0f ms in svcWaitProcessWideKey: key %#llx signaled by %s, now waits for mutex %#llx = "
+                "%#x (held by %s; %d other waiters; lr %#llx)", me, limit / 1e6, (unsigned long long)addr, sig,
+                (unsigned long long)w.mutex, mw, klong_owner(mw, ob, sizeof ob), others, lr);
+    static int dumps;
+    if (!w.on_key && __atomic_fetch_add(&dumps, 1, __ATOMIC_RELAXED) < 4) hos_kernel_dump();
+}
+/* hos_thread_wait with the limit: up to it, the line if the thread still waits, then the rest of the timeout (ns, < 0:
+   none). As hos_thread_wait for the caller: *to = 1 only when its own timeout passed. */
+static void kwait(HosThread *self, int64_t timeout, int *to, int kind, uint64_t addr, KLong *lw) {
+    const int64_t limit = klong_ns();
+    if (!limit || lw->told || (timeout >= 0 && timeout <= limit)) { hos_thread_wait(self, timeout, to); return; }
+    if (!lw->t0) lw->t0 = hos_now_ns();
+    int64_t first = lw->t0 + limit - hos_now_ns();
+    hos_thread_wait(self, first > 0 ? first : 0, to);
+    if (!*to) return;
+    klong_tell(self, kind, addr, limit, lw);
+    if (!lw->told) lw->told = 2;   /* (woken meanwhile: its wake-up is pending, the wait below takes it) */
+    if (timeout < 0) { hos_thread_wait(self, -1, to); return; }
+    const int64_t left = lw->t0 + timeout - hos_now_ns();
+    if (left <= 0) { *to = 1; return; }
+    hos_thread_wait(self, left, to);
+}
+/* the wait's end, after a line */
+static void klong_end(HosThread *self, int kind, uint64_t addr, int timed_out, const KLong *lw) {
+    if (lw->told != 1) return;
+    klock_take();
+    const char *sig = klong_got(self, 0), *hand = klong_got(self, 1);
+    klock_give();
+    const double ms = (hos_now_ns() - lw->t0) / 1e6;
+    const char *me = hos_thread_name(self);
+    if (timed_out)
+        hos_log("wait: %s's %s on %#llx timed out after %.0f ms", me, kw_name[kind], (unsigned long long)addr, ms);
+    else if (kind == KW_LOCK)
+        hos_log("wait: %s's svcArbitrateLock on mutex %#llx came after %.0f ms, handed over by %s", me,
+                (unsigned long long)addr, ms, hand);
+    else if (kind == KW_KEY)
+        hos_log("wait: %s's svcWaitProcessWideKey on key %#llx came after %.0f ms, signaled by %s, its mutex handed over "
+                "by %s", me, (unsigned long long)addr, ms, sig, hand);
+    else
+        hos_log("wait: %s's svcWaitForAddress on address %#llx came after %.0f ms, signaled by %s", me,
+                (unsigned long long)addr, ms, sig);
+}
+
+/* Hand a held mutex to its next waiter, or free it. Caller holds klock; the wake is the caller's, after it lets go. */
+static HosThread *release_locked(uint64_t mutex) {
     int others, i = best_waiter(mutex, 0, &others);
-    if (i < 0) { word_set(mutex, 0); return; }
+    if (i < 0) { word_set(mutex, 0); return NULL; }
     Waiter w = waiters[i];
     remove_waiter(i);
     word_set(mutex, w.tag | (others ? HANDLE_WAIT_MASK : 0));
-    hos_thread_wake(w.t);
+    if (hos_ws_on()) hos_ws_count(HWS_KERNEL_HANDOFF, 0);   /* (owned by a thread not yet running) */
+    klong_note(w.t, 1);
+    return w.t;
 }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__EMSCRIPTEN__)
@@ -145,17 +407,19 @@ static int spin_for_release(uint64_t mutex, uint32_t held) {
     const unsigned slot = (unsigned)(mutex >> 3 ^ mutex >> 11) & 255;
     const int m = __atomic_load_n(&misses[slot], __ATOMIC_RELAXED);
     if (limit <= 0 || (m >= 4 && (__atomic_add_fetch(&tries[slot], 1, __ATOMIC_RELAXED) & 31))) return 0;
-    const int64_t end = hos_now_ns() + limit;
-    for (;;) {
+    const int64_t start = hos_now_ns(), end = start + limit;
+    for (int64_t loops = 1;; loops++) {
         for (int i = 0; i < 16; i++) {
             if (word_get(mutex) != held) {
                 __atomic_store_n(&misses[slot], 0, __ATOMIC_RELAXED);
+                if (hos_ws_on()) hos_ws_spin("spin: svcArbitrateLock", hos_now_ns() - start, 1, loops);
                 return 1;
             }
             _mm_pause();
         }
         if (hos_now_ns() >= end) {
             if (m < 4) __atomic_store_n(&misses[slot], m + 1, __ATOMIC_RELAXED);
+            if (hos_ws_on()) hos_ws_spin("spin: svcArbitrateLock", hos_now_ns() - start, 0, loops);
             return 0;
         }
     }
@@ -165,76 +429,116 @@ static int spin_for_release(uint64_t mutex, uint32_t held) { (void)mutex; (void)
 #endif
 
 /* svcArbitrateLock(owner handle, mutex address, own tag) */
+static uint32_t arbitrate_lock_word(uint32_t owner, uint64_t mutex, uint32_t tag);
 static uint32_t arbitrate_lock(uint32_t owner, uint64_t mutex, uint32_t tag) {
+    HS0();
     if (hos_sync_is_host_object(mutex))
         hos_fatal(NULL, "svcArbitrateLock called on host-managed sync object %#llx", (unsigned long long)mutex);
+    const uint32_t r = arbitrate_lock_word(owner, mutex, tag);
+    HSE(HSS_KARB_LOCK);
+    return r;
+}
+/* (the *_word functions: the kernel side alone, without the svc's check for an HLE object at the address; also called
+   by HOS_MUTEX_FAST's nn::os mutexes and condition variables (nn_os_sync.c), whose words are the guest's own
+   structures by construction: an HLE object left at the same address (finalized never, memory reused) must not stop
+   them) */
+static uint32_t arbitrate_lock_word(uint32_t owner, uint64_t mutex, uint32_t tag) {
     HosThread *self = hos_self();
     if (spin_for_release(mutex, owner | HANDLE_WAIT_MASK)) return 0;
-    AcquireSRWLockExclusive(&klock);
+    klock_take();
     if (word_get(mutex) != (owner | HANDLE_WAIT_MASK)) {   /* released meanwhile: let user mode retry */
-        ReleaseSRWLockExclusive(&klock);
+        klock_give();
         return 0;
     }
-    if (nwaiters == 1024) hos_fatal(NULL, "kernel: too many waiters");
-    waiters[nwaiters++] = (Waiter){self, mutex, 0, tag, 0};
-    ReleaseSRWLockExclusive(&klock);
+    waiter_add((Waiter){self, mutex, 0, tag, 0});
+    klong_clear(self);
+    klock_give();
     int to;
+    KLong lw = {0, 0};
     hos_thread_set_wait(self, "svcArbitrateLock", mutex);
-    hos_thread_wait(self, -1, &to);   /* woken once release_locked made us the owner */
+    kwait(self, -1, &to, KW_LOCK, mutex, &lw);   /* woken once release_locked made us the owner */
     hos_thread_clear_wait(self);
+    klong_end(self, KW_LOCK, mutex, 0, &lw);
     return 0;
 }
 
 /* svcArbitrateUnlock(mutex address) */
+static uint32_t arbitrate_unlock_word(uint64_t mutex);
 static uint32_t arbitrate_unlock(uint64_t mutex) {
+    HS0();
     if (hos_sync_is_host_object(mutex))
         hos_fatal(NULL, "svcArbitrateUnlock called on host-managed sync object %#llx", (unsigned long long)mutex);
-    AcquireSRWLockExclusive(&klock);
-    release_locked(mutex);
-    ReleaseSRWLockExclusive(&klock);
+    const uint32_t r = arbitrate_unlock_word(mutex);
+    HSE(HSS_KARB_UNLOCK);
+    return r;
+}
+static uint32_t arbitrate_unlock_word(uint64_t mutex) {
+    klock_take();
+    HosThread *wake = release_locked(mutex);
+    klock_give();
+    if (wake) hos_thread_wake(wake);
     return 0;
 }
 
 /* svcWaitProcessWideKeyAtomic(mutex address, key address, own tag, timeout ns) */
+static uint32_t wait_key_word(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout);
 static uint32_t wait_key(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout) {
+    HS0();
     if (hos_sync_is_host_object(mutex) || hos_sync_is_host_object(key))
         hos_fatal(NULL, "svcWaitProcessWideKeyAtomic called on host-managed sync object mtx=%#llx key=%#llx",
                   (unsigned long long)mutex, (unsigned long long)key);
+    const uint32_t r = wait_key_word(mutex, key, tag, timeout);
+    HSE(HSS_KWAIT_KEY);
+    return r;
+}
+static uint32_t wait_key_word(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout) {
     HosThread *self = hos_self();
-    AcquireSRWLockExclusive(&klock);
+    klock_take();
     /* The key says "a waiter" before the mutex is released (as Horizon's kernel does): user mode signals only when it
        reads a nonzero key, so a signaller that took the mutex the moment it was free saw 0, skipped the signal, and
        this thread slept forever (the rare stall while loading: a thread on a key of 1 with its mutex free). */
     word_set(key, 1);
-    if (nwaiters == 1024) hos_fatal(NULL, "kernel: too many waiters");
-    waiters[nwaiters++] = (Waiter){self, mutex, key, tag, 1};
-    release_locked(mutex);
-    ReleaseSRWLockExclusive(&klock);
+    waiter_add((Waiter){self, mutex, key, tag, 1});
+    klong_clear(self);
+    HosThread *wake = release_locked(mutex);
+    klock_give();
+    if (wake) hos_thread_wake(wake);
     int to;
+    KLong lw = {0, 0};
     hos_thread_set_wait(self, "svcWaitProcessWideKey", key);
-    hos_thread_wait(self, timeout, &to);
-    if (!to) { hos_thread_clear_wait(self); return 0; }
-    AcquireSRWLockExclusive(&klock);
+    kwait(self, timeout, &to, KW_KEY, key, &lw);
+    if (!to) { hos_thread_clear_wait(self); klong_end(self, KW_KEY, key, 0, &lw); return 0; }
+    klock_take();
     int i = find_thread(self);
     if (i >= 0 && waiters[i].on_key) {   /* still waiting on the key: a real timeout; user mode relocks */
         remove_waiter(i);
-        ReleaseSRWLockExclusive(&klock);
+        klock_give();
         hos_thread_clear_wait(self);
+        klong_end(self, KW_KEY, key, 1, &lw);
         return R_TIMED_OUT;
     }
-    ReleaseSRWLockExclusive(&klock);
+    klock_give();
     /* signaled meanwhile: either moved to the mutex queue (wait for the hand-over) or already handed the mutex
        (the wake is pending); both end with one wake-up */
-    hos_thread_wait(self, -1, &to);
+    kwait(self, -1, &to, KW_KEY, key, &lw);
     hos_thread_clear_wait(self);
+    klong_end(self, KW_KEY, key, 0, &lw);
     return 0;
 }
 
 /* svcSignalProcessWideKey(key address, count): count <= 0 wakes all */
+static void signal_key_word(uint64_t key, int32_t count);
 static void signal_key(uint64_t key, int32_t count) {
+    HS0();
     if (hos_sync_is_host_object(key))
         hos_fatal(NULL, "svcSignalProcessWideKey called on host-managed sync object key=%#llx", (unsigned long long)key);
-    AcquireSRWLockExclusive(&klock);
+    signal_key_word(key, count);
+    HSE(HSS_KSIGNAL_KEY);
+}
+static void signal_key_word(uint64_t key, int32_t count) {
+    HosThread *wake[1024];
+    int nwake = 0;
+    klock_take();
     for (int n = 0; count <= 0 || n < count; n++) {
         int others, i = best_waiter(key, 1, &others);
         if (i < 0) break;
@@ -248,17 +552,46 @@ static void signal_key(uint64_t key, int32_t count) {
                 if (!word_cas(w->mutex, 0, w->tag)) continue;
                 HosThread *t = w->t;
                 remove_waiter(i);
-                hos_thread_wake(t);
+                klong_note(t, 0), klong_note(t, 1);
+                if (nwake < 1024) wake[nwake++] = t;
             } else {                                  /* queue on the mutex */
                 if (!(cur & HANDLE_WAIT_MASK) && !word_cas(w->mutex, cur, cur | HANDLE_WAIT_MASK)) continue;
-                w->on_key = 0;
+                waiter_rekey(i, 0);
+                klong_note(w->t, 0);
             }
             break;
         }
     }
     int others;
     if (best_waiter(key, 1, &others) < 0) word_set(key, 0);
-    ReleaseSRWLockExclusive(&klock);
+    klock_give();
+    for (int i = 0; i < nwake; i++) hos_thread_wake(wake[i]);
+}
+
+/* The same four for HOS_MUTEX_FAST (nn_os_sync.c: the nn::os mutex and condition variable HLEs run the SDK's own
+   user-mode code on the guest words and come here on contention, as the SDK's svc calls would). */
+uint32_t hos_kernel_arbitrate_lock(uint32_t owner, uint64_t mutex, uint32_t tag) {
+    HS0();
+    const uint32_t r = arbitrate_lock_word(owner, mutex, tag);
+    HSE(HSS_KARB_LOCK);
+    return r;
+}
+uint32_t hos_kernel_arbitrate_unlock(uint64_t mutex) {
+    HS0();
+    const uint32_t r = arbitrate_unlock_word(mutex);
+    HSE(HSS_KARB_UNLOCK);
+    return r;
+}
+uint32_t hos_kernel_wait_key(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout_ns) {
+    HS0();
+    const uint32_t r = wait_key_word(mutex, key, tag, timeout_ns);
+    HSE(HSS_KWAIT_KEY);
+    return r;
+}
+void hos_kernel_signal_key(uint64_t key, int32_t count) {
+    HS0();
+    signal_key_word(key, count);
+    HSE(HSS_KSIGNAL_KEY);
 }
 
 /* ---- (afterglow) the address arbiter: svcWaitForAddress / svcSignalToAddress -----------------------------------
@@ -268,24 +601,35 @@ static void signal_key(uint64_t key, int32_t count) {
    Signal types: 0 Signal, 1 SignalAndIncrementIfEqual, 2 SignalAndModifyByWaitingCountIfEqual. */
 #define R_INVALID_STATE 0xFA01   /* svc::ResultInvalidState: the value did not match */
 static int addr_waiters(uint64_t addr) {
+    if (!buckets_on()) {
+        int n = 0;
+        for (int i = 0; i < nwaiters; i++) if (waiters[i].on_key == 2 && waiters[i].key == addr) n++;
+        return n;
+    }
+    wb_ensure();
     int n = 0;
-    for (int i = 0; i < nwaiters; i++) if (waiters[i].on_key == 2 && waiters[i].key == addr) n++;
+    const unsigned b = wb_of(addr, 2);
+    for (int i = wb_head[b]; i >= 0; i = waiters[i].next)
+        if (waiters[i].used && waiters[i].on_key == 2 && waiters[i].key == addr) n++;
     return n;
 }
-static void wake_address_locked(uint64_t addr, int32_t count) {
+static int wake_address_locked(uint64_t addr, int32_t count, HosThread **out, int cap) {
+    int nwake = 0;
     for (int n = 0; count <= 0 || n < count; n++) {
         int others, i = best_waiter(addr, 2, &others);
         if (i < 0) break;
         HosThread *t = waiters[i].t;
         remove_waiter(i);
-        hos_thread_wake(t);
+        klong_note(t, 0);
+        if (nwake < cap) out[nwake++] = t;
     }
+    return nwake;
 }
 static uint32_t wait_address(uint64_t addr, uint32_t type, uint64_t value, int64_t timeout) {
     if (hos_sync_is_host_object(addr))
         hos_fatal(NULL, "svcWaitForAddress called on host-managed sync object %#llx", (unsigned long long)addr);
     HosThread *self = hos_self();
-    AcquireSRWLockExclusive(&klock);
+    klock_take();
     int wait;
     switch (type) {
     case 0: wait = (int32_t)word_get(addr) < (int32_t)value; break;
@@ -301,36 +645,41 @@ static uint32_t wait_address(uint64_t addr, uint32_t type, uint64_t value, int64
     case 2: wait = (int32_t)word_get(addr) == (int32_t)value; break;
     case 3: wait = __atomic_load_n((uint64_t *)GP(addr), __ATOMIC_SEQ_CST) == value; break;
     default:
-        ReleaseSRWLockExclusive(&klock);
+        klock_give();
         hos_log("svcWaitForAddress: arbitration type %u", type);
         return R_INVALID_ENUM;
     }
-    if (!wait) { ReleaseSRWLockExclusive(&klock); return R_INVALID_STATE; }
-    if (timeout == 0) { ReleaseSRWLockExclusive(&klock); return R_TIMED_OUT; }
-    if (nwaiters == 1024) hos_fatal(NULL, "kernel: too many waiters");
-    waiters[nwaiters++] = (Waiter){self, 0, addr, 0, 2};
-    ReleaseSRWLockExclusive(&klock);
+    if (!wait) { klock_give(); return R_INVALID_STATE; }
+    if (timeout == 0) { klock_give(); return R_TIMED_OUT; }
+    waiter_add((Waiter){self, 0, addr, 0, 2});
+    klong_clear(self);
+    klock_give();
     int to;
+    KLong lw = {0, 0};
     hos_thread_set_wait(self, "svcWaitForAddress", addr);
-    hos_thread_wait(self, timeout, &to);
-    if (!to) { hos_thread_clear_wait(self); return 0; }
-    AcquireSRWLockExclusive(&klock);
+    kwait(self, timeout, &to, KW_ADDR, addr, &lw);
+    if (!to) { hos_thread_clear_wait(self); klong_end(self, KW_ADDR, addr, 0, &lw); return 0; }
+    klock_take();
     int i = find_thread(self);
     if (i >= 0 && waiters[i].on_key == 2) {   /* still queued: a real timeout */
         remove_waiter(i);
-        ReleaseSRWLockExclusive(&klock);
+        klock_give();
         hos_thread_clear_wait(self);
+        klong_end(self, KW_ADDR, addr, 1, &lw);
         return R_TIMED_OUT;
     }
-    ReleaseSRWLockExclusive(&klock);
+    klock_give();
     hos_thread_wait(self, -1, &to);   /* signaled meanwhile: take the pending wake-up */
     hos_thread_clear_wait(self);
+    klong_end(self, KW_ADDR, addr, 0, &lw);
     return 0;
 }
 static uint32_t signal_address(uint64_t addr, uint32_t type, int32_t value, int32_t count) {
     if (hos_sync_is_host_object(addr))
         hos_fatal(NULL, "svcSignalToAddress called on host-managed sync object %#llx", (unsigned long long)addr);
-    AcquireSRWLockExclusive(&klock);
+    HosThread *wake[1024];
+    int nwake = 0;
+    klock_take();
     uint32_t r = 0;
     if (type == 1) {
         if (!word_cas(addr, (uint32_t)value, (uint32_t)value + 1)) r = R_INVALID_STATE;
@@ -345,28 +694,30 @@ static uint32_t signal_address(uint64_t addr, uint32_t type, int32_t value, int3
         } else nv = value + 1;
         if (!word_cas(addr, (uint32_t)value, (uint32_t)nv)) r = R_INVALID_STATE;
     } else if (type != 0) {
-        ReleaseSRWLockExclusive(&klock);
+        klock_give();
         hos_log("svcSignalToAddress: signal type %u", type);
         return R_INVALID_ENUM;
     }
-    if (!r) wake_address_locked(addr, count);
-    ReleaseSRWLockExclusive(&klock);
+    if (!r) nwake = wake_address_locked(addr, count, wake, 1024);
+    klock_give();
+    for (int i = 0; i < nwake; i++) hos_thread_wake(wake[i]);
     return r;
 }
 
 /* Every thread waiting in the kernel's locks and condition variables, with the words they wait on (printed with the
    thread stacks at HOS_EXIT_AFTER: who holds what in a hang). */
 void hos_kernel_dump(void) {
-    AcquireSRWLockExclusive(&klock);
-    hos_log("kernel: %d threads waiting", nwaiters);
+    klock_take();
+    hos_log("kernel: %d threads waiting", waiter_count());
     for (int i = 0; i < nwaiters; i++) {
+        if (!waiter_live(i)) continue;
         const Waiter *w = &waiters[i];
         hos_log("kernel:   %s (tag %#x) on %s %#llx: mutex %#llx = %#x, key %#llx = %#x", hos_thread_name(w->t), w->tag,
                 w->on_key ? "key" : "mutex", (unsigned long long)(w->on_key ? w->key : w->mutex),
                 (unsigned long long)w->mutex, w->mutex ? word_get(w->mutex) : 0, (unsigned long long)w->key,
                 w->key ? word_get(w->key) : 0);
     }
-    ReleaseSRWLockExclusive(&klock);
+    klock_give();
     void hos_thread_log_handles(void);
     hos_thread_log_handles();
 }
@@ -512,6 +863,7 @@ void a64_svc(Ctx *c, uint32_t imm) {
     }
     case 0x10:   /* GetCurrentProcessorNumber */
         c->x[0] = (uint32_t)hos_thread_core(hos_self());
+        hos_ws_core(hos_self(), (int)c->x[0]);
         return;
     case 0x1E:   /* GetSystemTick */
         c->x[0] = hos_ticks();
@@ -537,7 +889,7 @@ void a64_svc(Ctx *c, uint32_t imm) {
         return;
     }
     case 0x2C:   /* MapPhysicalMemory(address, size) */
-        hos_commit(c->x[0], c->x[1]);
+        hos_commit_mapped(c->x[0], c->x[1]);
         if (hos_trace) hos_log("MapPhysicalMemory(%#llx, %#llx)", (unsigned long long)c->x[0], (unsigned long long)c->x[1]);
         c->x[0] = R_OK;
         return;

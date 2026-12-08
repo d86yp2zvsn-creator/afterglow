@@ -637,6 +637,10 @@ static int output_try(int candidate, const WAVEFORMATEX *f) {
 }
 static DWORD WINAPI renderer_main(void *p);
 static HANDLE renderer_thread;
+static void renderer_start(void) {   /* (once: a second mixer thread, from a start race, pulled the stream twice) */
+    static volatile LONG started;
+    if (!InterlockedExchange(&started, 1)) renderer_thread = CreateThread(NULL, 0, renderer_main, NULL, 0, NULL);
+}
 static void output_open(void) {
     static int dump_done;
     const char *d = getenv("HOS_AUDIO_DUMP");
@@ -646,6 +650,7 @@ static void output_open(void) {
     }
     dump_done = 1;
     if (getenv("HOS_AUDIO") && atoi(getenv("HOS_AUDIO")) == 0) return;
+    if (wout) return;   /* (open already: its blocks may be queued in the device, not to be reset) */
     WAVEFORMATEX f = {0};
     f.wFormatTag = WAVE_FORMAT_PCM;
     f.nChannels = 2;
@@ -670,7 +675,7 @@ static void output_open(void) {
     out_opened = au_ms();
     out_stall_since = 0;
     out_played = out_peak = out_reported = 0;
-    if (!renderer_thread) renderer_thread = CreateThread(NULL, 0, renderer_main, NULL, 0, NULL);
+    renderer_start();
 }
 static void output_reopen(void) {
     static int reopens;
@@ -743,6 +748,35 @@ static void wwise_fifo_pull(int16_t *dst, int nframes) {
     }
 }
 
+/* The game's sound over the whole run, device or not (the 10 s line below covers only the boot, which is silent until
+   the title's music, ~35 s in): one line at the first frame with a nonzero sample, then one per 60 s of output (12000
+   frames of 5 ms) with that minute's loudest sample and share of nonzero samples. scripts/win/audio_summary.py reads
+   them for the run's SUMMARY. Called with out_frame_lock held. */
+static void sound_level(const int16_t *pcm) {
+    static unsigned frames, minute, peak, first_done;
+    static uint64_t nonzero;
+    unsigned fpeak = 0, fnz = 0;
+    for (int i = 0; i < FRAME * 2; i++) {
+        const unsigned a = (unsigned)(pcm[i] < 0 ? -pcm[i] : pcm[i]);
+        if (a > fpeak) fpeak = a;
+        fnz += a != 0;
+    }
+    if (!first_done && fpeak) {
+        first_done = 1;
+        hos_log("audio: first sound at vi present %lld, %.1f s of output in (loudest sample %u of 32767 in its 5 ms)",
+                (long long)hos_vi_presents(), ((double)minute * 12000.0 + frames) * FRAME / RATE, fpeak);
+    }
+    if (fpeak > peak) peak = fpeak;
+    nonzero += fnz;
+    if (++frames == 12000) {
+        minute++;
+        hos_log("audio: minute %u of output: loudest sample %u of 32767, %.1f%% of samples nonzero (vi present %lld)",
+                minute, peak, 100.0 * (double)nonzero / (12000.0 * FRAME * 2), (long long)hos_vi_presents());
+        frames = peak = 0;
+        nonzero = 0;
+    }
+}
+
 static void output_frame(const int16_t *pcm) {
     AcquireSRWLockExclusive(&out_frame_lock);
     trace_renderer_calls++;
@@ -780,6 +814,7 @@ static void output_frame(const int16_t *pcm) {
             fseek(dump, at, SEEK_SET);
         }
     }
+    sound_level(pcm);
     if (!wout) goto out;
     for (int i = 0; i < FRAME * 2; i++) {
         const unsigned a = (unsigned)(pcm[i] < 0 ? -pcm[i] : pcm[i]);
@@ -967,9 +1002,12 @@ static volatile int renderer_running;
 static volatile int64_t elapsed_frames;
 
 static DWORD WINAPI renderer_main(void *p) {
+    SetThreadDescription(GetCurrentThread(), L"hos audio mixer");
     (void)p;
     hos_thread_boost(2);
+    AcquireSRWLockExclusive(&out_frame_lock);
     output_open();
+    ReleaseSRWLockExclusive(&out_frame_lock);
     int64_t period = 5000000, next = hos_now_ns() + period;   /* one audio frame: 240 samples at 48 kHz */
     static int16_t render_pcm[FRAME * 2];
     static int16_t wwise_pcm[FRAME * 2];
@@ -1007,7 +1045,7 @@ HLE(_ZN2nn5audio17OpenAudioRendererEPNS0_19AudioRendererHandleEPNS_2os11SystemEv
     hos_system_event_init(renderer_event, 1);
     au_lock();
     au_unlock();
-    if (!renderer_thread) renderer_thread = CreateThread(NULL, 0, renderer_main, NULL, 0, NULL);
+    renderer_start();
     hos_log("audio: renderer opened");
     RET(0);
 }
@@ -1624,6 +1662,7 @@ static void output_stream_drain(OutputStream *os) {
 /* (afterglow) the device signals as it plays, empty or not: signalled only while frames were queued, Wwise woke on
    its own timeout instead, rendered 79% of realtime and the device starved (lag, crackle) */
 static DWORD WINAPI stream_pacer(void *p) {
+    SetThreadDescription(GetCurrentThread(), L"hos audio pacer");
     (void)p;
     hos_thread_boost(2);
     for (;;) {
@@ -1773,7 +1812,12 @@ HLE(_ZN2nn5audio17WriteOutputStreamEPNS0_16OutputStreamTypeEPKvi) {
 
     /* (afterglow) once: reopening on every write reset the block headers while SDL still played them, and no sound came */
     static int output_tried;
-    if (!output_tried) { output_tried = 1; output_open(); }
+    if (!output_tried) {
+        output_tried = 1;
+        AcquireSRWLockExclusive(&out_frame_lock);
+        output_open();
+        ReleaseSRWLockExclusive(&out_frame_lock);
+    }
 
     static uint32_t write_count = 0;
     write_count++;

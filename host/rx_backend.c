@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include "../gpu/vk/vk_api.h"
+#include "rx_slow.h"   /* HOS_RX_SLOW_CALL_MS: a game thread's long calls into the renderer, logged */
 
 /* the WebGPU renderer (gpu/render, renamed) */
 int wgr_start(void *hwnd);
@@ -90,6 +91,31 @@ int hos_gpu_guest_ranges(uint64_t (*out)[2], int max);
 /* The soft write watch's marks (rt/a64.h A64_MARK, hos_mark_written) over the GPU-visible ranges, read and cleared:
    the Vulkan back end's own collection (gpu/render's rx_collect_written works only with the WebGPU renderer started).
    One consumer: with Vulkan the WebGPU renderer never runs. */
+static void take_pages(uint64_t p, uint64_t p1, uint32_t **out, size_t *n, size_t *cap) {
+    for (; p < p1;) {
+        if (!(p & 31) && p + 32 <= p1) {   /* (32 pages at a time while none is marked) */
+            uint64_t w[4];
+            memcpy(w, &a64_dirty[p], 32);
+            if (!(w[0] | w[1] | w[2] | w[3])) {
+                p += 32;
+                continue;
+            }
+        }
+        if (!(p & 7) && p + 8 <= p1) {   /* (eight pages a load while none is marked) */
+            uint64_t w;
+            memcpy(&w, &a64_dirty[p], 8);
+            if (!w) {
+                p += 8;
+                continue;
+            }
+        }
+        if (__atomic_load_n(&a64_dirty[p], __ATOMIC_RELAXED) && __atomic_exchange_n(&a64_dirty[p], 0, __ATOMIC_ACQUIRE)) {
+            if (*n == *cap) *out = realloc(*out, (*cap *= 2) * sizeof **out);
+            (*out)[(*n)++] = (uint32_t)p;
+        }
+        p++;
+    }
+}
 static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **pages) {
     size_t n = 0, cap = 4096;
     uint32_t *out = malloc(cap * sizeof *out);
@@ -97,29 +123,23 @@ static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **p
         const uint64_t lo = ranges[r][0], hi = ranges[r][1] < hos_guest_size() ? ranges[r][1] : hos_guest_size();
         uint64_t p1 = (hi + 4095) >> 12;
         if (p1 > A64_DIRTY_PAGES) p1 = A64_DIRTY_PAGES;
-        for (uint64_t p = lo >> 12; p < p1;) {
-            if (!(p & 31) && p + 32 <= p1) {   /* (32 pages at a time while none is marked) */
-                uint64_t w[4];
-                memcpy(w, &a64_dirty[p], 32);
-                if (!(w[0] | w[1] | w[2] | w[3])) {
-                    p += 32;
-                    continue;
-                }
-            }
-            if (!(p & 7) && p + 8 <= p1) {   /* (eight pages a load while none is marked) */
-                uint64_t w;
-                memcpy(&w, &a64_dirty[p], 8);
-                if (!w) {
-                    p += 8;
-                    continue;
-                }
-            }
-            if (__atomic_load_n(&a64_dirty[p], __ATOMIC_RELAXED) && __atomic_exchange_n(&a64_dirty[p], 0, __ATOMIC_ACQUIRE)) {
-                if (n == cap) out = realloc(out, (cap *= 2) * sizeof *out);
-                out[n++] = (uint32_t)p;
-            }
-            p++;
+#ifdef A64_DIRTY_SUM
+        /* (lift knob AG_LIFT_DIRTYSUM: a group of 64 pages without its summary mark has no page marked, but a store's
+           first page may end the group before the one marked. A mark is cleared only by a scan of all 65 pages it may
+           stand for; otherwise it stays for the range that covers the rest) */
+        const uint64_t p0 = lo >> 12;
+        for (uint64_t g = p0 >> 6; g << 6 < p1; g++) {
+            const uint64_t a = g << 6 > p0 ? g << 6 : p0, b = (g + 1) << 6 < p1 ? (g + 1) << 6 : p1;
+            if (!__atomic_load_n(&a64_dirty_sum[g], __ATOMIC_RELAXED)) continue;
+            if (a == g << 6 && a > p0 && b == (g + 1) << 6) __atomic_exchange_n(&a64_dirty_sum[g], 0, __ATOMIC_ACQUIRE);
+            else __atomic_thread_fence(__ATOMIC_ACQUIRE);
+            take_pages(a > p0 ? a - 1 : a, b, &out, &n, &cap);
         }
+        if (!(p1 & 63) && p1 > p0 && p1 < A64_DIRTY_PAGES && __atomic_load_n(&a64_dirty_sum[p1 >> 6], __ATOMIC_ACQUIRE))
+            take_pages(p1 - 1, p1, &out, &n, &cap);   /* (the range's last page, when it ends a group) */
+#else
+        take_pages(lo >> 12, p1, &out, &n, &cap);
+#endif
     }
     *pages = out;
     return (int64_t)n;
@@ -308,23 +328,48 @@ const char *rx_describe(void) { return vk ? vk->describe() : wgr_describe(); }
 void rx_stats(int64_t *draws, int64_t *skipped, int64_t *pipelines) {
     vk ? vk->stats(draws, skipped, pipelines) : wgr_stats(draws, skipped, pipelines);
 }
-void rx_nvn_submit(const uint64_t *handles, int n) { vk ? vk->nvn_submit(handles, n) : wgr_nvn_submit(handles, n); }
+/* (HOS_RX_SLOW_CALL_MS, rx_slow.h: each call below that a game thread makes is timed when it is set) */
+void rx_nvn_submit(const uint64_t *handles, int n) {
+    const int64_t t0 = rx_slow_begin();
+    vk ? vk->nvn_submit(handles, n) : wgr_nvn_submit(handles, n);
+    rx_slow_end("a submit (replayed on this thread unless RX_VK_ASYNC)", t0);
+}
 void rx_nvn_submit_q(const uint64_t *handles, int n, uint64_t queue) {
+    const int64_t t0 = rx_slow_begin();
     if (vk && vk->nvn_submit_q) vk->nvn_submit_q(handles, n, queue);
-    else rx_nvn_submit(handles, n);
+    else vk ? vk->nvn_submit(handles, n) : wgr_nvn_submit(handles, n);
+    rx_slow_end("a submit (replayed on this thread unless RX_VK_ASYNC)", t0);
 }
 uint64_t rx_nvn_fence(void) { return vk ? vk->nvn_fence() : wgr_nvn_fence(); }
-uint64_t rx_nvn_fence_q(uint64_t queue) { return vk && vk->nvn_fence_q ? vk->nvn_fence_q(queue) : rx_nvn_fence(); }
+uint64_t rx_nvn_fence_q(uint64_t queue) {
+    const int64_t t0 = rx_slow_begin();
+    const uint64_t f = vk && vk->nvn_fence_q ? vk->nvn_fence_q(queue) : rx_nvn_fence();
+    rx_slow_end("FenceSync (a queue's fence value)", t0);
+    return f;
+}
 uint64_t rx_nvn_pushed(void) { return vk ? vk->nvn_pushed() : wgr_nvn_pushed(); }
 uint64_t rx_nvn_replayed(void) { return vk ? vk->nvn_replayed() : wgr_nvn_replayed(); }
 int rx_nvn_wait(uint64_t fence, uint64_t timeout_ns) {
-    return vk ? vk->nvn_wait(fence, timeout_ns) : wgr_nvn_wait(fence, timeout_ns);
+    const int64_t t0 = rx_slow_begin();
+    const int r = vk ? vk->nvn_wait(fence, timeout_ns) : wgr_nvn_wait(fence, timeout_ns);
+    rx_slow_end(timeout_ns ? "a fence wait (SyncWait: GPU work)" : "a fence poll (SyncWait, no timeout)", t0);
+    return r;
 }
 void rx_wait_writebacks_reading(const void *p, uint64_t n) {
+    const int64_t t0 = rx_slow_begin();
     vk ? vk->wait_writebacks_reading(p, n) : wgr_wait_writebacks_reading(p, n);
+    rx_slow_end("a CPU read waiting for the GPU's writes", t0);
 }
-void rx_nvn_finish(void) { vk ? vk->nvn_finish() : wgr_nvn_finish(); }
-void rx_nvn_present(const nvn_tex *t, const int crop[4]) { vk ? vk->nvn_present(t, crop) : wgr_nvn_present(t, crop); }
+void rx_nvn_finish(void) {
+    const int64_t t0 = rx_slow_begin();
+    vk ? vk->nvn_finish() : wgr_nvn_finish();
+    rx_slow_end("QueueFinish (GPU work)", t0);
+}
+void rx_nvn_present(const nvn_tex *t, const int crop[4]) {
+    const int64_t t0 = rx_slow_begin();
+    vk ? vk->nvn_present(t, crop) : wgr_nvn_present(t, crop);
+    rx_slow_end("a present", t0);
+}
 static void forward(const early_call *c) {
     switch (c->kind) {
     case 0: {
@@ -349,7 +394,9 @@ void rx_nvn_register_texture(int id, const nvn_tex *t, const nvn_view *v) {
         if (v) c.v = *v, c.has_view = 1;
         if (keep_early(&c)) return;
     }
+    const int64_t t0 = rx_slow_begin();
     vk ? vk->nvn_register_texture(id, t, v) : wgr_nvn_register_texture(id, t, v);
+    rx_slow_end("a texture registration (TexturePool RegisterTexture)", t0);
 }
 void rx_nvn_register_sampler(int id, const nvn_samp_par *p) {
     if (!started && p) {
@@ -357,14 +404,18 @@ void rx_nvn_register_sampler(int id, const nvn_samp_par *p) {
         c.p = *p;
         if (keep_early(&c)) return;
     }
+    const int64_t t0 = rx_slow_begin();
     vk ? vk->nvn_register_sampler(id, p) : wgr_nvn_register_sampler(id, p);
+    rx_slow_end("a sampler registration (SamplerPool RegisterSampler)", t0);
 }
 void rx_nvn_set_texture_pool_size(int n) {
     if (!started) {
         early_call c = {2, n};
         if (keep_early(&c)) return;
     }
+    const int64_t t0 = rx_slow_begin();
     vk ? vk->nvn_set_texture_pool_size(n) : wgr_nvn_set_texture_pool_size(n);
+    rx_slow_end("a texture pool size", t0);
 }
 void rx_nvn_texture_released(const nvn_tex *t) {
     if (!started && t) {
@@ -372,7 +423,9 @@ void rx_nvn_texture_released(const nvn_tex *t) {
         c.t = *t;
         if (keep_early(&c)) return;
     }
+    const int64_t t0 = rx_slow_begin();
     vk ? vk->nvn_texture_released(t) : wgr_nvn_texture_released(t);
+    rx_slow_end("a texture release (TextureFinalize, or Initialize again)", t0);
 }
 void rx_nvn_texture_created(const nvn_tex *t) {
     if (!started && t) {
@@ -380,12 +433,20 @@ void rx_nvn_texture_created(const nvn_tex *t) {
         c.t = *t;
         if (keep_early(&c)) return;
     }
+    const int64_t t0 = rx_slow_begin();
     if (vk && vk->nvn_texture_created) vk->nvn_texture_created(t);
+    rx_slow_end("a texture creation (TextureInitialize)", t0);
 }
-void rx_nvn_program_released(const nvn_prog *p) { vk ? vk->nvn_program_released(p) : wgr_nvn_program_released(p); }
+void rx_nvn_program_released(const nvn_prog *p) {
+    const int64_t t0 = rx_slow_begin();
+    vk ? vk->nvn_program_released(p) : wgr_nvn_program_released(p);
+    rx_slow_end("a program release (ProgramFinalize, or SetShaders again)", t0);
+}
 void rx_nvn_read_texels(const nvn_tex *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst,
                         size_t row, size_t img) {
+    const int64_t t0 = rx_slow_begin();
     vk ? vk->nvn_read_texels(t, level, layer0, r, dst, row, img) : wgr_nvn_read_texels(t, level, layer0, r, dst, row, img);
+    rx_slow_end("ReadTexels", t0);
 }
 void rx_nvn_write_texels(const nvn_tex *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, const uint8_t *src,
                          size_t row, size_t img) {
@@ -407,19 +468,25 @@ void rx_nvn_write_texels(const nvn_tex *t, unsigned level, unsigned layer0, cons
             }
         }
     }
+    const int64_t t0 = rx_slow_begin();
     vk ? vk->nvn_write_texels(t, level, layer0, r, src, row, img)
        : wgr_nvn_write_texels(t, level, layer0, r, src, row, img);
+    rx_slow_end("WriteTexels", t0);
 }
 void rx_nvn_invalidate(uint64_t gpu, uint64_t size) {
     /* The callback can wait for replay or GPU write-back: let another guest thread use this core meanwhile. */
     const int away = hos_vcore_away();
+    const int64_t t0 = rx_slow_begin();
     vk ? vk->nvn_invalidate(gpu, size) : wgr_nvn_invalidate(gpu, size);
+    rx_slow_end("a flush / invalidate of mapped memory", t0);
     if (away) hos_vcore_back();
 }
 int rx_guest_imported(uint64_t lo, uint64_t hi) {
     /* (afterglow: it takes the back end's pool lock, which the replay holds at times: no virtual core held) */
     const int away = hos_vcore_away();
+    const int64_t t0 = rx_slow_begin();
     const int r = vk && vk->guest_imported ? vk->guest_imported(lo, hi) : 0;
+    rx_slow_end("a pool import lookup", t0);
     if (away) hos_vcore_back();
     return r;
 }
@@ -427,16 +494,22 @@ int rx_guest_imported(uint64_t lo, uint64_t hi) {
 int rx_option(int id, int otherwise) { return vk && vk->option ? vk->option(id) : otherwise; }
 void rx_option_set(int id, int value) { if (vk && vk->option_set) vk->option_set(id, value); }
 void rx_nvn_event_signal(uint64_t gpu, uint32_t value) {
+    const int64_t t0 = rx_slow_begin();
     if (vk && vk->nvn_event_signal) vk->nvn_event_signal(gpu, value);
+    rx_slow_end("an event signal from the CPU (EventSignal)", t0);
 }
 /* (nvn_native.c: virtual pages about to be unmapped or remapped) the Vulkan back end writes what the GPU drew there into
    their memory first */
 void rx_nvn_vmap_changing(uint64_t gpu, uint64_t size) {
     /* (afterglow: it may wait for the replay and the GPU's texels: no virtual core held meanwhile) */
     const int away = hos_vcore_away();
+    const int64_t t0 = rx_slow_begin();
     if (vk && vk->nvn_vmap_changing) vk->nvn_vmap_changing(gpu, size);
+    rx_slow_end("a pool's pages remapped or unmapped", t0);
     if (away) hos_vcore_back();
 }
 void rx_nvn_pool_created(uint64_t gpu, uint64_t size) {
+    const int64_t t0 = rx_slow_begin();
     if (vk && vk->nvn_pool_created) vk->nvn_pool_created(gpu, size);
+    rx_slow_end("a memory pool creation", t0);
 }

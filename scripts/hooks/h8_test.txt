@@ -1,0 +1,5 @@
+# Harmless test hooks (host/hos_plugin.c hos_hook_probe_*): each logs its first call once and changes nothing.
+main _init BEFORE hos_hook_probe_before
+main _init AFTER hos_hook_probe_after
+main 0x24 AT hos_hook_probe_at     # the second instruction of main's _init
+main nnMain PLUGIN                 # for tests/plugin_test (AG_TEST_PLUGIN_HOOK=main+<offset of nnMain>)

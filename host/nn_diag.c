@@ -1,8 +1,19 @@
 /* nn::diag: the game's own log lines and aborts. */
 #include "hos.h"
-#include <pthread.h>
 #include <stdio.h>
-#if defined(__linux__)
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+/* (windows) the log lines' thread name comes from the host's own thread record */
+#define pthread_self() 0
+static int pthread_getname_np(int t, char *buf, size_t n) {
+    (void)t;
+    HosThread *h = hos_self();
+    snprintf(buf, n, "%s", h ? hos_thread_name(h) : "");
+    return 0;
+}
+#else
+#include <pthread.h>
 #include <link.h>
 #endif
 
@@ -62,7 +73,7 @@ void hos_null_child_report(Ctx *c, uint64_t node, uint64_t idx) {
     fflush(stderr);
 }
 /* step36/38: f_81adbfa0 entered with a NULL or wild param (first 3 hits) */
-#if defined(__linux__)
+#ifndef _WIN32
 static int diag_main_phdr(struct dl_phdr_info *info, size_t size, void *data) {
     (void)size;
     if (info->dlpi_name && info->dlpi_name[0]) return 0;
@@ -87,7 +98,15 @@ void hos_null_param_report(Ctx *c) {
     if (pthread_getname_np(pthread_self(), tname, sizeof tname) != 0) tname[0] = 0;
     const uint64_t x0 = c->x[0], x1 = c->x[1], sp = c->x[31], fp0 = c->x[29];
     uint64_t bin[2] = {0, 0}, stk[2] = {0, 0};
-#if defined(__linux__)
+#ifdef _WIN32   /* (the exe's image from its PE header, the stack from the thread's limits) */
+    const uint8_t *img = (const uint8_t *)GetModuleHandleA(NULL);
+    const IMAGE_NT_HEADERS *nt = (const IMAGE_NT_HEADERS *)(img + ((const IMAGE_DOS_HEADER *)img)->e_lfanew);
+    bin[0] = (uint64_t)(uintptr_t)img;
+    bin[1] = bin[0] + nt->OptionalHeader.SizeOfImage;
+    ULONG_PTR slo = 0, shi = 0;
+    GetCurrentThreadStackLimits(&slo, &shi);
+    stk[0] = slo, stk[1] = shi;
+#else
     dl_iterate_phdr(diag_main_phdr, bin);
     pthread_attr_t at;
     if (pthread_getattr_np(pthread_self(), &at) == 0) {

@@ -1,0 +1,1 @@
+/* test stub: this test exercises only rt/a64.h A64_ICALL */

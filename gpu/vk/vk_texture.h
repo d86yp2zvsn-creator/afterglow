@@ -12,6 +12,7 @@
 
 #include <string>
 #include <cstdint>
+#include <source_location>
 #include <unordered_map>
 #include <vector>
 
@@ -78,6 +79,7 @@ struct Texture {
     uint32_t id = 0;          // (its creation number: diagnostics tell images at one address apart)
     uint64_t first_seen = 0;  // (the present it was made at)
     uint64_t owned_frame = 0; // (the present its storage was last noted as render targets' (gpu_owned))
+    uint64_t prev_render_frame = 0;   // (the present it was rendered into before owned_frame's: RX_VK_PIPE_SKIP_RECENT)
     uint32_t key_layout = 0, key_cls = 0;   // (the key's storage layout and format class)
     bool vw_listed = false;   // (in the list of GPU-written textures of virtual pools: texture_flush_to_guest)
     std::unordered_map<uint64_t, VkImageView> views;
@@ -121,6 +123,7 @@ uint64_t texture_destroy_generation();
 /// The texture an NVN texture's storage is (made and uploaded at first use, uploaded again when the CPU wrote its
 /// storage since). null for formats and targets that have no image (buffers, unknown formats).
 Texture* texture_get(const nvn_tex* t, bool for_sampling);
+Texture* texture_find(const nvn_tex* t);   // (the one texture_get returns, if made: none made, none touched)
 /// Newest submission value across all textures sharing this GPU address
 uint64_t texture_last_value_at(uint64_t gpu);
 /// A view of it: the view's levels and layers (all when v is null), as view_type, in the view's format
@@ -163,15 +166,39 @@ bool texture_gpu_written_in(uint64_t gpu, uint64_t size);
 /// would have left them there: before those virtual pages are unmapped or remapped (the work recorded before is
 /// submitted; the replay's lock held). How many were.
 int texture_flush_to_guest(uint64_t gpu, uint64_t size);
+/// (afterglow; WriteTexels, before its CPU write; the replay's lock held, the work that used the texture done) the image of
+/// `t` the GPU wrote (a clear, a draw, a copy), when `flush`: read back and written into its memory, block linear, as the
+/// console has it there all along, so the upload after the write keeps it (1; -1 when that failed). Without `flush`, or
+/// for one that cannot be (ASTC kept as BC3, sparse, over 16 MB ...): only logged (0, as for one the GPU did not write)
+int texture_flush_for_cpu_write(const nvn_tex* t, bool flush);
 size_t texture_count();
 uint64_t texture_made();
 void texture_unswizzle_stats(int64_t* bytes, int64_t* ns);
 uint64_t texture_bytes();
 /// A full memory barrier (all commands, all accesses): what separates dependent work for now
-/// (why: its label in RX_VK_PASS_TIMING's barrier lines)
-void full_barrier(VkCommandBuffer cmd, const char* why = "barrier (other)");
+/// (why: its label in RX_VK_PASS_TIMING's barrier lines; at: its call site, counted by barrier_sites_line)
+void full_barrier(VkCommandBuffer cmd, const char* why = "barrier (other)",
+                  std::source_location at = std::source_location::current());
 /// Full barriers recorded and left out (RX_VK_BARRIER_DEDUPE_OFF=1: none), since the start
 void barrier_stats(int64_t* made, int64_t* left_out);
+/// RX_VK_GAME_BARRIER_NARROW=1 (default off): the game's nvnCommandBufferBarrier as the barrier its bits ask for
+/// (game_barrier_map.h)
+bool game_barrier_narrow_on();
+/// (the switch on) The game's barrier with these NVN bits, in a command buffer with this recording mode
+/// (nvnCommandBufferSetRecordingMode's), recorded narrowed, or left out when the barrier recorded right before it on this
+/// command buffer (nothing since) orders all it would: true. false: its bits or mode do not narrow, the caller records the full
+/// one (counted as kept full).
+bool narrow_barrier(VkCommandBuffer cmd, uint32_t nvn_bits, uint32_t rec_mode);
+/// The game's barriers since the start: narrowed and recorded, narrowed and left out, kept full, and of those kept full the ones
+/// in a recording mode other than 0 / 3 (all 0 with the switch off)
+void game_barrier_stats(int64_t* narrowed, int64_t* left_out, int64_t* kept_full, int64_t* kept_mode);
+/// A full barrier that only stands in for the game's ordering (a pass start, a dispatch): with the switch on, left out also
+/// when a narrowed game barrier came right before it on this command buffer (nothing since), as on the Switch, where the
+/// game's barrier is all that orders there. Otherwise full_barrier.
+void order_barrier(VkCommandBuffer cmd, const char* why, std::source_location at = std::source_location::current());
+/// The full barriers by call site since the last call, made / left out a frame (frames: presents since then), the
+/// busiest first: the stats line's (vk_replay.cpp)
+std::string barrier_sites_line(double frames);
 void texture_stats(int64_t* uploads, int64_t* astc_gpu, int64_t* bytes_uploaded);
 /// RX_VK_DUMP_TEX: the textures uploaded next written to that folder as PPM (diagnostics)
 void texture_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, uint8_t* dst,

@@ -17,6 +17,11 @@
 #include <mutex>
 #include <string>
 #include <vector>
+#ifdef _WIN32
+#include <io.h>       // (_commit: the options file on the disk before it replaces the old one)
+#else
+#include <unistd.h>   // (fsync)
+#endif
 
 #include "vk_paths.h"
 #include "vk_menu.h"
@@ -462,6 +467,20 @@ void sync_row_tabs(void) {
             r.help = "The display mode the game runs in, from the display's own list. Applies at once.";
     }
 }
+// (afterglow) HOS_OPTIONS_ATOMIC=1: the ini is written to <ini>.tmp and replaces the old one only once written whole,
+// so a crash or a full disk mid-save keeps the old settings (off: written in place, as before)
+bool options_atomic() {
+    static const bool on = getenv("HOS_OPTIONS_ATOMIC") && atoi(getenv("HOS_OPTIONS_ATOMIC")) != 0;
+    return on;
+}
+// (the .tmp on the disk before the rename: after a power cut the ini is the old one or the new one, never empty)
+bool sync_to_disk(FILE* f) {
+#ifdef _WIN32
+    return _commit(_fileno(f)) == 0;
+#else
+    return fsync(fileno(f)) == 0;
+#endif
+}
 void save() {
     apply_fps_limit();   /* (afterglow) the ini's FPS limit reaches the host's pacing */
     sync_row_tabs();
@@ -477,7 +496,8 @@ void save() {
             if (!strncmp(line, "pad_", 4) || !strncmp(line, "key_", 4)) kept += line;
         fclose(f);
     }
-    if (FILE* f = fopen(ini_path().c_str(), "w")) {
+    const std::string path = ini_path(), tmp = path + ".tmp";
+    if (FILE* f = fopen((options_atomic() ? tmp : path).c_str(), "w")) {
         for (const Row& r : rows) {
             if (r.tab >= TAB_COUNT) continue;   /* (afterglow) a hidden row never writes the ini */
             if (r.value == &opts.display_mode) {   /* (afterglow) the host parses WxH; written only for a known mode,
@@ -494,7 +514,16 @@ void save() {
             if (i < HOS_SW_N) fprintf(f, "pad_%s=%d\n", bind_names[i], host->binding(HOS_BIND_PAD, i, 0));
             fprintf(f, "key_%s=%d,%d\n", bind_names[i], host->binding(HOS_BIND_KEY, i, 0), host->binding(HOS_BIND_KEY, i, 1));
         }
-        fclose(f);
+        const bool whole = fflush(f) == 0 && !ferror(f) && (!options_atomic() || sync_to_disk(f));
+        if (fclose(f) == 0 && whole && options_atomic()) {
+            if (!MoveFileExA(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+                remove(tmp.c_str());
+                if (host && host->log) host->log("menu: afterglow_options.ini.tmp could not replace afterglow_options.ini; the old options stay");
+            }
+        } else if (options_atomic()) {
+            remove(tmp.c_str());
+            if (host && host->log) host->log("menu: afterglow_options.ini was not written whole; the old options stay");
+        }
     }
 }
 

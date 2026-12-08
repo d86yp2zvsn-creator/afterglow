@@ -31,6 +31,58 @@ COND = ["(c->z)", "(!c->z)", "(c->c)", "(!c->c)", "(c->n)", "(!c->n)", "(c->v)",
 CHUNK_BYTES = 24 << 20
 
 
+def _knob(name):
+    return os.environ.get(name, "").strip().lower() not in ("", "0", "off", "no")
+
+
+def bitops_on():
+    """AG_LIFT_BITOPS: RBIT/REV/CLZ/CLS as host intrinsics and the RBIT->CLZ fusion (default off)"""
+    return _knob("AG_LIFT_BITOPS")
+
+
+def fpx_slow_on():
+    """AG_LIFT_FPX_SLOW: the scalar fallback behind the a64_vfpx_* guards out of line (default off)"""
+    return _knob("AG_LIFT_FPX_SLOW")
+
+
+def ordered_loads_on():
+    """AG_LIFT_ORDERED_LOADS: LDAR/STLR as host acquire/release atomics, and a compiler fence at the backward branch
+    of a loop with a guest load and no call, so the load cannot be hoisted out of a spin wait (default off)"""
+    return _knob("AG_LIFT_ORDERED_LOADS")
+
+
+# (AG_LIFT_ORDERED_LOADS) a guest load in an instruction's C: the recomp_load* family, the pair and exclusive forms,
+# and the acquire loads the same knob emits.
+LOAD_TEXT = re.compile(r"recomp_load\d|recomp_ldp\d|recomp_ldxr|recomp_ldxp|a64_ldar")
+CALL_KINDS = ("bl", "blr", "svc")   # (a loop with one of these cannot have its loads hoisted: no fence needed)
+FENCE = "__atomic_signal_fence(__ATOMIC_SEQ_CST);"
+
+
+def vint_on():
+    """AG_LIFT_VINT: NEON integer ADD/SUB/MUL as one SSE op per vector (default off)"""
+    return _knob("AG_LIFT_VINT")
+
+
+def vfma_on():
+    """AG_LIFT_VFMA: same-register FMLA/FMLS .2S/.4S as one SSE fused multiply-add (default off)"""
+    return _knob("AG_LIFT_VFMA")
+
+
+def vdiv_on():
+    """AG_LIFT_VFDIV: FDIV .2S/.4S as one SSE divide (default off)"""
+    return _knob("AG_LIFT_VFDIV")
+
+
+def vsimd2_on():
+    """AG_LIFT_VSIMD2: TBL/TBX/EXT/ZIP/UZP/TRN, integer compares, bit select and 32-bit cvt on SSSE3/SSE4 (default off)"""
+    return _knob("AG_LIFT_VSIMD2")
+
+
+def vsimd3_on():
+    """AG_LIFT_VSIMD3: integer ABS/NEG/SMAX/SMIN/UMAX/UMIN on SSE (default off)"""
+    return _knob("AG_LIFT_VSIMD3")
+
+
 def sx(v, bits):
     return v - (1 << bits) if v & (1 << (bits - 1)) else v
 
@@ -64,6 +116,14 @@ def classify(w, pc):
 
 def pc_relative(w):
     return (w & 0x1F000000) == 0x10000000 or (w & 0x3B000000) == 0x18000000
+
+
+def acquire_release(w):
+    """("ld" | "st", bits) for LDAR / STLR (size 00-11), else None. suyu emits them as a plain recomp_load / store, so
+    this is the only place the instruction's ordering can be told apart (a64_lift.emit_function, AG_LIFT_ORDERED_LOADS)."""
+    if (w & 0x3F000000) != 0x08000000 or not w & 0x00800000 or w & 0x00200000 or ((w >> 10) & 31) != 31:
+        return None   # (not the o2=1, o1=0, Rt2=31 load/store-exclusive row that holds LDAR / STLR)
+    return ("ld" if w & 0x00400000 else "st", 8 << (w >> 30))
 
 
 # suyu's FPX1 guard around every FP lane op: native fast path, exact integer body as the fallback. Inline at every
@@ -115,6 +175,912 @@ VFCMPZ = re.compile(r"\{ uint32_t _n\[4\],_r\[4\]=\{0\}; memcpy\(_n,c->vreg\[(\d
                     r"if\((_eq\|\|_gt|_gt|_eq)\) _v=~\(uint64_t\)0; \} _r\[_i\]=\(uint32_t\)_v; \} memcpy\(c->vreg\[(\d+)\],_r,16\); \}")
 
 
+# FMIN/FMAX (.2S / .4S): the emitter unrolls each lane into the exact integer body (FZ flush, NaN selection, the +/-0
+# rule and the DN test, ~4 branches a lane). vectorize_fminmax swaps a whole block for one SSE min/max when no lane is
+# a NaN (IOC/selection), no lane is a subnormal under FZ (IDC) and no lane is a +/-0 tie (SSE returns its second
+# operand, the ARM rule does not); otherwise the exact block stays. A64_NO_VFMIN=1 at lift time: off.
+VFMINMAX_LANE = re.compile(
+    r"\{ uint64_t _a=_n\[(\d)\],_b=_m\[(\d)\],_v; const uint64_t _sign=0x80000000ULL,_exp=0x7f800000ULL,"
+    r"_frac=0x7fffffULL,_quiet=0x400000ULL;\s*"
+    r"if\(c->fpcr & \(1ULL<<24\)\) \{ if\(!\(_a&_exp\)&&\(_a&_frac\)\) \{ _a&=_sign; c->fpsr\|=128; \} "
+    r"if\(!\(_b&_exp\)&&\(_b&_frac\)\) \{ _b&=_sign; c->fpsr\|=128; \} \}\s*"
+    r"\{ int _an=\(_a&_exp\)==_exp&&\(_a&_frac\), _bn=\(_b&_exp\)==_exp&&\(_b&_frac\); "
+    r"int _as=_an&&!\(_a&_quiet\),_bs=_bn&&!\(_b&_quiet\); if\(_as\|\|_bs\) \{ c->fpsr\|=1; "
+    r"_v=\(_as\?_a:_b\)\|_quiet; \}\s*"
+    r"else if\(_an\|\|_bn\) _v=\(_an\?_a:_b\)\|_quiet; else if\(!\(\(_a\|_b\)&~_sign\)\) _v=(\(_a\|_b\)|\(_a&_b\)); "
+    r"else \{ int _less=\(\(_a\^_b\)&_sign\)\?!!\(_a&_sign\): \(\(_a&_sign\)\?_a>_b:_a<_b\); "
+    r"_v=(\(_less\?_a:_b\)|\(_less\?_b:_a\)); \}\s*"
+    r"if\(\(c->fpcr&\(1ULL<<25\)\)&&\(\(_v&_exp\)==_exp\)&&\(_v&_frac\)\) \{ _v=_exp\|_quiet; \} "
+    r"_r\[(\d)\]=\(uint32_t\)_v; \} \}")
+VFMINMAX = re.compile(
+    r"\{ uint32_t _n\[4\],_m\[4\],_r\[4\]=\{0\}; memcpy\(_n,c->vreg\[(?P<rn>\d+)\],16\); memcpy\(_m,c->vreg\[(?P<rm>\d+)\],16\);\s*"
+    r"(?P<body>(?:" + VFMINMAX_LANE.pattern + r"\s*)+)"
+    r"memcpy\(c->vreg\[(?P<rd>\d+)\],_r,16\); \}")
+
+# FADDP (.2S / .4S): two scalar adds per 64-bit half, an add32_add32 call a lane. One horizontal add each when every pair
+# would have taken the scalar fast path. A64_NO_VFADDP=1 at lift time: off.
+VFADDP_LANE = re.compile(r"\{uint64_t _a=(?P<src>_n|_m)\[(\d)\],_b=(?P=src)\[(\d)\],_v=0;"
+                         r"_v=a64_fpx_add32_add32\(c,_a,_b\);_r\[(\d)\]=\(uint32_t\)_v;\}")
+VFADDP = re.compile(
+    r"\{ uint32_t _n\[4\],_m\[4\],_r\[4\]=\{0\};memcpy\(_n,c->vreg\[(?P<rn>\d+)\],16\);memcpy\(_m,c->vreg\[(?P<rm>\d+)\],16\);\s*"
+    r"(?P<body>(?:" + VFADDP_LANE.pattern + r"\s*)+)"
+    r"memcpy\(c->vreg\[(?P<rd>\d+)\],_r,16\);\}")
+
+# FMUL / FMLA by indexed element (.2S / .4S): one broadcast lane from another register, a scalar loop over the lanes.
+# One SSE multiply (or fused multiply-add) per lane through a64_vfpx_mul32_lane / a64_vfpx_fma32; a lane that needs the
+# scalar fast path's FZ/flag handling runs the loop's original call. A64_NO_VFBYEL=1 at lift time: off.
+VFBYEL = re.compile(
+    r"\{ uint32_t _a\[(?P<k>[24])\],_r\[(?P=k)\],_m; memcpy\(_a,c->vreg\[(?P<rn>\d+)\],(?P<sz>16|8)\); "
+    r"memcpy\(&_m,\(const uint8_t\*\)c->vreg\[(?P<rm>\d+)\]\+(?P<off>\d+),4\); memcpy\(_r,c->vreg\[(?P<rd0>\d+)\],(?P<sz2>16|8)\);"
+    r"for\(int _i=0;_i<(?P<k2>[24]);\+\+_i\)\{uint64_t _n=_a\[_i\],_z0=_r\[_i\];\{uint64_t _a=_n,_b=_m,_z=_z0,_v;"
+    r"(?P<zline>_z=\(_a\^_b\)&0x80000000ULL;)?"
+    r"_v=a64_fpx_(?P<fast>mul32|fma32)_fma32\(c,_a,_b,_z\);_r\[_i\]=\(uint32_t\)_v;\}\}"
+    r"c->vreg\[(?P<rd1>\d+)\]\[0\]=0; c->vreg\[(?P<rd2>\d+)\]\[1\]=0; memcpy\(c->vreg\[(?P<rd3>\d+)\],_r,(?P<sz3>16|8)\); \}")
+
+# NEON integer ADD/SUB/MUL (.8B/.16B/.4H/.8H/.2S/.4S/.2D) are exact wrapping loops: one SSE2 op each, no fallback.
+# VINTX matches suyu's ADD/SUB and MUL blocks; A64_NO_VINT=1 or AG_LIFT_VINT off leaves them as emitted.
+VINTX = re.compile(
+    r"\{ uint(?P<tb>\d+)_t _a\[(?P<ne>\d+)\],_b\[(?P=ne)\],_r\[(?P=ne)\]; "
+    r"memcpy\(_a,c->vreg\[(?P<rn>\d+)\],(?P<vb>16|8)\); "
+    r"memcpy\(_b,c->vreg\[(?P<rm>\d+)\],(?P=vb)\); "
+    r"for\(int _i=0;_i<(?P=ne);_i\+\+\) _r\[_i\]=\(uint(?P<tb2>\d+)_t\)\(_a\[_i\](?P<op>[+\-*])_b\[_i\]\); "
+    r"memcpy\(c->vreg\[(?P<rd>\d+)\],_r,(?P=vb)\); "
+    r"(?:c->vreg\[(?P<rd2>\d+)\]\[1\]=0; )?\}")
+
+# FMLA/FMLS by register (.2S/.4S): the per-lane a64_fpx_fma32_fma32 loop becomes one SSE FMA (fnmadd for the FMLS
+# sign flip) with the scalar helper's per-lane keep test; a rejected lane runs the scalar loop out of line.
+VFPX_FMA_REG = re.compile(
+    r"\{uint32_t _n\[(?P<ne>[24])\],_m\[(?P=ne)\],_d\[(?P=ne)\];"
+    r"memcpy\(_n,c->vreg\[(?P<rn>\d+)\],(?P<vb>16|8)\);"
+    r"memcpy\(_m,c->vreg\[(?P<rm>\d+)\],(?P=vb)\);"
+    r"memcpy\(_d,c->vreg\[(?P<rd>\d+)\],(?P=vb)\);"
+    r"for\(unsigned _j=0;_j<(?P=ne);\+\+_j\)\{uint64_t _a=_n\[_j\],_b=_m\[_j\],_z=_d\[_j\],_v;\s*"
+    r"(?P<sign>_a\^=0x80000000ULL;\s*)?"
+    r"_v=a64_fpx_fma32_fma32\(c,_a,_b,_z\);\s*"
+    r"_d\[_j\]=\(uint32_t\)_v;\}memcpy\(c->vreg\[(?P<rd2>\d+)\],_d,(?P=vb)\);\s*"
+    r"(?P<zline>c->vreg\[(?P<rd3>\d+)\]\[1\]=0;)?\s*\}")
+
+# FDIV by register (.2S/.4S): the per-lane a64_fpx_div32_div32 loop becomes one SSE divide with the scalar helper's
+# per-lane keep test (RECOMP_FPX_KEEPDIV32 / FZ operands); a rejected lane runs the scalar loop out of line.
+VFPX_DIV_REG = re.compile(
+    r"\{uint32_t _n\[(?P<ne>[24])\],_m\[(?P=ne)\],_d\[(?P=ne)\];"
+    r"memcpy\(_n,c->vreg\[(?P<rn>\d+)\],(?P<vb>16|8)\);"
+    r"memcpy\(_m,c->vreg\[(?P<rm>\d+)\],(?P=vb)\);"
+    r"for\(unsigned _j=0;_j<(?P=ne);\+\+_j\)\{uint64_t _a=_n\[_j\],_b=_m\[_j\],_v;\s*"
+    r"_v=a64_fpx_div32_div32\(c,_a,_b\);\s*"
+    r"_d\[_j\]=\(uint32_t\)_v;\}memcpy\(c->vreg\[(?P<rd>\d+)\],_d,(?P=vb)\);\s*"
+    r"(?P<zline>c->vreg\[(?P<rd2>\d+)\]\[1\]=0;)?\s*\}")
+
+
+def vectorize_fminmax(text, vfpx, slow):
+    if text.count("_quiet=0x400000ULL") < 2 or "_r[4]={0}; memcpy(_n,c->vreg[" not in text:
+        return text
+
+    def sub(m):
+        body = m.group("body")
+        lanes = VFMINMAX_LANE.findall(body)
+        if len(lanes) not in (2, 4) or VFMINMAX_LANE.sub("", body).strip():
+            return m.group(0)
+        kinds = {(z, l) for _, _, z, l, _ in lanes}
+        if len(kinds) != 1:
+            return m.group(0)
+        kind = kinds.pop()
+        if kind not in (("(_a|_b)", "(_less?_a:_b)"), ("(_a&_b)", "(_less?_b:_a)")):
+            return m.group(0)
+        if any(not (int(a) == int(b) == int(r) == i) for i, (a, b, _, _, r) in enumerate(lanes)):
+            return m.group(0)
+        vfpx.add("vfminmax")
+        is_max = 1 if kind[0] == "(_a&_b)" else 0
+        call = "a64_vfpx_minmax(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%d,%d)" % (
+            m.group("rd"), m.group("rn"), m.group("rm"), len(lanes), is_max)
+        if fpx_slow_on():
+            # (AG_LIFT_FPX_SLOW: the exact per-lane block out of line, once per lane count and min/max)
+            name = "a64_vfpx_minmax_slow%d%s" % (len(lanes), "max" if is_max else "")
+            slow[name] = ("Ctx *c, uint64_t *d, const uint64_t *n, const uint64_t *m",
+                          "{ uint32_t _n[4],_m[4],_r[4]={0}; memcpy(_n,n,16); memcpy(_m,m,16);" +
+                          body + "memcpy(d,_r,16); }")
+            return "if (!%s) %s(c,c->vreg[%s],c->vreg[%s],c->vreg[%s]);" % (
+                call, name, m.group("rd"), m.group("rn"), m.group("rm"))
+        return "if (!%s) %s" % (call, m.group(0))
+    return VFMINMAX.sub(sub, text)
+
+
+def vectorize_addp(text, vfpx, slow):
+    if "a64_fpx_add32_add32(c,_a,_b)" not in text or "memcpy(_n,c->vreg[" not in text:
+        return text
+
+    def sub(m):
+        body = m.group("body")
+        lanes = VFADDP_LANE.findall(body)
+        if len(lanes) not in (2, 4) or VFADDP_LANE.sub("", body).strip():
+            return m.group(0)
+        want = [("_n", 0), ("_n", 2), ("_m", 0), ("_m", 2)] if len(lanes) == 4 else [("_n", 0), ("_m", 0)]
+        if any((src, int(a)) != want[i] or int(b) != int(a) + 1 or int(r) != i
+               for i, (src, a, b, r) in enumerate(lanes)):
+            return m.group(0)
+        vfpx.add("vfaddp")
+        call = "a64_vfpx_addp32(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%d)" % (
+            m.group("rd"), m.group("rn"), m.group("rm"), len(lanes))
+        if fpx_slow_on():
+            # (AG_LIFT_FPX_SLOW: the exact per-lane block out of line, once per lane count)
+            name = "a64_vfpx_addp32_slow%d" % len(lanes)
+            slow[name] = ("Ctx *c, uint64_t *d, const uint64_t *n, const uint64_t *m",
+                          "{ uint32_t _n[4],_m[4],_r[4]={0};memcpy(_n,n,16);memcpy(_m,m,16);" +
+                          body + "memcpy(d,_r,16);}")
+            return "if (!%s) %s(c,c->vreg[%s],c->vreg[%s],c->vreg[%s]);" % (
+                call, name, m.group("rd"), m.group("rn"), m.group("rm"))
+        return "if (!%s) %s" % (call, m.group(0))
+    return VFADDP.sub(sub, text)
+
+
+def vectorize_byel(text, vfpx, slow):
+    if "a64_fpx_mul32_fma32(c,_a,_b,_z)" not in text and "a64_fpx_fma32_fma32(c,_a,_b,_z)" not in text:
+        return text
+
+    def sub(m):
+        k = int(m.group("k"))
+        off = int(m.group("off"))
+        if int(m.group("k2")) != k or not (m.group("sz") == m.group("sz2") == m.group("sz3") == str(
+                16 if k == 4 else 8)) or not (m.group("rd0") == m.group("rd1") == m.group("rd2") == m.group("rd3")) \
+                or off % 4 or off + 4 > 16:
+            return m.group(0)
+        fast = m.group("fast")
+        if (fast == "mul32") != (m.group("zline") is not None):
+            return m.group(0)
+        kind = "mul32_lane" if fast == "mul32" else "fma32"
+        vfpx.add("vfmul32_lane" if fast == "mul32" else "vffma32")
+        call = "a64_vfpx_%s(c,c->vreg[%s],c->vreg[%s],(const uint8_t*)c->vreg[%s]+%d,%d)" % (
+            kind, m.group("rd0"), m.group("rn"), m.group("rm"), off, k)
+        if fpx_slow_on():
+            # (AG_LIFT_FPX_SLOW: the exact scalar loop out of line, once per op and lane count)
+            name = "a64_vfpx_%s_slow%d" % (kind, k)
+            slow[name] = ("Ctx *c, uint64_t *d, const uint64_t *n, const void *mb",
+                          ("{ uint32_t _a[%d],_r[%d],_m; memcpy(_a,n,%d); memcpy(&_m,mb,4); memcpy(_r,d,%d);"
+                           "for(int _i=0;_i<%d;++_i){uint64_t _n=_a[_i],_z0=_r[_i];{uint64_t _a=_n,_b=_m,_z=_z0,_v;%s"
+                           "_v=a64_fpx_%s_fma32(c,_a,_b,_z);_r[_i]=(uint32_t)_v;}}"
+                           "d[0]=0; d[1]=0; memcpy(d,_r,%d); }") % (
+                              k, k, 4 * k, 4 * k, k, m.group("zline") or "", fast, 4 * k))
+            return "if (!%s) %s(c,c->vreg[%s],c->vreg[%s],(const uint8_t*)c->vreg[%s]+%d);" % (
+                call, name, m.group("rd0"), m.group("rn"), m.group("rm"), off)
+        return "if (!%s) %s" % (call, m.group(0))
+    return VFBYEL.sub(sub, text)
+
+
+def vectorize_vint(text, vint):
+    """NEON integer ADD/SUB/MUL as one exact SSE2 op (no fallback: wrapping arithmetic is bit-identical)."""
+    if not vint_on() or os.environ.get("A64_NO_VINT") or "_r[_i]=" not in text:
+        return text
+
+    def sub(m):
+        tb, tb2 = int(m.group("tb")), int(m.group("tb2"))
+        op, ne, vb = m.group("op"), int(m.group("ne")), int(m.group("vb"))
+        if tb != tb2 or op not in "+-*" or ne * (tb // 8) != vb:
+            return m.group(0)
+        # (.2D MUL is not one of suyu's emitted forms; a lone 64-bit lane has nothing to gain)
+        if op == "*" and tb == 64:
+            return m.group(0)
+        if vb == 8 and tb == 64:
+            return m.group(0)
+        if vb == 16 and m.group("rd2") is not None:
+            return m.group(0)
+        if vb == 8 and m.group("rd2") != m.group("rd"):
+            return m.group(0)
+        name = {"+": "add", "-": "sub", "*": "mul"}[op] + str(tb)
+        vint.add("vint")
+        return "a64_vintx_%s(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%d);" % (
+            name, m.group("rd"), m.group("rn"), m.group("rm"), vb)
+    return VINTX.sub(sub, text)
+
+
+def vectorize_vfma_reg(text, vfpx):
+    """Same-register FMLA/FMLS .2S/.4S as one SSE FMA; a rejected lane runs the scalar loop out of line."""
+    if not vfma_on() or os.environ.get("A64_NO_VFPX") or os.environ.get("A64_NO_VFMA") \
+            or "a64_fpx_fma32_fma32(c,_a,_b,_z)" not in text:
+        return text
+
+    def sub(m):
+        ne, vb = int(m.group("ne")), int(m.group("vb"))
+        if ne * 4 != vb or m.group("rd") != m.group("rd2"):
+            return m.group(0)
+        if vb == 16 and m.group("zline") is not None:
+            return m.group(0)
+        if vb == 8 and (m.group("zline") is None or m.group("rd3") != m.group("rd")):
+            return m.group(0)
+        fmls = 1 if m.group("sign") else 0
+        vfpx.add("vfmls32_reg" if fmls else "vffma32_reg")
+        return "a64_vfpx_fma32_reg(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%d,%d);" % (
+            m.group("rd"), m.group("rn"), m.group("rm"), vb, fmls)
+    return VFPX_FMA_REG.sub(sub, text)
+
+
+def vectorize_vdiv(text, vfpx):
+    """FDIV .2S/.4S as one SSE divide; a rejected lane runs the scalar loop out of line."""
+    if not vdiv_on() or os.environ.get("A64_NO_VFPX") or os.environ.get("A64_NO_VFDIV") \
+            or "a64_fpx_div32_div32(c,_a,_b)" not in text:
+        return text
+
+    def sub(m):
+        ne, vb = int(m.group("ne")), int(m.group("vb"))
+        if ne * 4 != vb:
+            return m.group(0)
+        if vb == 16 and m.group("zline") is not None:
+            return m.group(0)
+        if vb == 8 and (m.group("zline") is None or m.group("rd2") != m.group("rd")):
+            return m.group(0)
+        vfpx.add("vfdiv32")
+        return "a64_vfpx_div32(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%d);" % (
+            m.group("rd"), m.group("rn"), m.group("rm"), vb)
+    return VFPX_DIV_REG.sub(sub, text)
+
+
+# W23 VSIMD2 (AG_LIFT_VSIMD2=1 at lift time): TBL/TBX, EXT, ZIP/UZP/TRN, integer compares, BIT/BIF/BSL and 32-bit
+# SCVTF/UCVTF/FCVTZS are scalar per-lane loops; the helpers below turn each into SSSE3/SSE4. The table lookup masks
+# indices 16 and above (TBL zero, TBX keeps the destination), the conversions keep the scalar helper for NaN,
+# saturation or any non-default FPCR.
+VSIMD2_TBL = re.compile(
+    r"\{ uint8_t _t\[(?P<tlen>16|32|48|64)\],_x\[16\],_r\[16\]; "
+    r"(?P<copies>(?:memcpy\(_t\+\d+,c->vreg\[\d+\],16\); ?)+)"
+    r"memcpy\(_x,c->vreg\[(?P<rm>\d+)\],16\); "
+    r"(?P<init>memcpy\(_r,c->vreg\[(?P<rd0>\d+)\],16\); )?"
+    r"for\(int _i=0;_i<16;_i\+\+\)\{ unsigned _k=_x\[_i\]; if\(_k<(?P<lim>16|32|48|64)U\) _r\[_i\]=_t\[_k\]; "
+    r"(?:else _r\[_i\]=0; )?\} c->vreg\[(?P<rd>\d+)\]\[0\]=0; c->vreg\[(?P=rd)\]\[1\]=0; "
+    r"memcpy\(c->vreg\[(?P=rd)\],_r,16\); \}")
+VSIMD2_EXT = re.compile(
+    r"\{ uint8_t _a\[16\],_b\[16\],_r\[16\]; memcpy\(_a,c->vreg\[(?P<rn>\d+)\],16\); "
+    r"memcpy\(_b,c->vreg\[(?P<rm>\d+)\],16\); for\(int _i=0;_i<16;_i\+\+\)\{ int _k=_i\+(?P<imm>\d+); "
+    r"_r\[_i\] = \(_k<16\) \? _a\[_k\] : _b\[_k-16\]; \} c->vreg\[(?P<rd>\d+)\]\[0\]=0; "
+    r"c->vreg\[(?P=rd)\]\[1\]=0; memcpy\(c->vreg\[(?P=rd)\],_r,16\); \}")
+VSIMD2_EXT8 = re.compile(
+    r"\{ uint8_t _a\[8\],_b\[8\],_r\[8\]; memcpy\(_a,c->vreg\[(?P<rn>\d+)\],8\); "
+    r"memcpy\(_b,c->vreg\[(?P<rm>\d+)\],8\); for\(int _i=0;_i<8;_i\+\+\)\{ int _k=_i\+(?P<imm>\d+); "
+    r"_r\[_i\] = \(_k<8\) \? _a\[_k\] : _b\[_k-8\]; \} c->vreg\[(?P<rd>\d+)\]\[0\]=0; "
+    r"c->vreg\[(?P=rd)\]\[1\]=0; memcpy\(c->vreg\[(?P=rd)\],_r,8\); \}")
+VSIMD2_ZIP = re.compile(
+    r"\{ (?P<ty>uint(?:8|16|32|64)_t) _a\[(?P<n>16|8|4|2)\],_b\[(?P=n)\],_r\[(?P=n)\]; "
+    r"memcpy\(_a,c->vreg\[(?P<rn>\d+)\],(?P<bytes>16|8)\); memcpy\(_b,c->vreg\[(?P<rm>\d+)\],(?P=bytes)\); "
+    r"for\(int _i=0;_i<(?P<half>8|4|2|1);_i\+\+\)\{ _r\[2\*_i\]=_a\[(?P<off>0|8|4|2|1)\+_i\]; "
+    r"_r\[2\*_i\+1\]=_b\[(?P=off)\+_i\]; \} c->vreg\[(?P<rd>\d+)\]\[0\]=0; c->vreg\[(?P=rd)\]\[1\]=0; "
+    r"memcpy\(c->vreg\[(?P=rd)\],_r,(?P=bytes)\); \}")
+VSIMD2_UZP = re.compile(
+    r"\{ (?P<ty>uint(?:8|16|32|64)_t) _a\[(?P<n>16|8|4|2)\],_b\[(?P=n)\],_r\[(?P=n)\]; "
+    r"memcpy\(_a,c->vreg\[(?P<rn>\d+)\],(?P<bytes>16|8)\); memcpy\(_b,c->vreg\[(?P<rm>\d+)\],(?P=bytes)\); "
+    r"for\(int _i=0;_i<(?P<half>8|4|2|1);_i\+\+\)\{ _r\[_i\]=_a\[2\*_i\+(?P<off>0|1)\]; "
+    r"_r\[(?P=half)\+_i\]=_b\[2\*_i\+(?P=off)\]; \} c->vreg\[(?P<rd>\d+)\]\[0\]=0; c->vreg\[(?P=rd)\]\[1\]=0; "
+    r"memcpy\(c->vreg\[(?P=rd)\],_r,(?P=bytes)\); \}")
+VSIMD2_TRN = re.compile(
+    r"\{ (?P<ty>uint(?:8|16|32|64)_t) _a\[(?P<n>16|8|4|2)\],_b\[(?P=n)\],_r\[(?P=n)\]; "
+    r"memcpy\(_a,c->vreg\[(?P<rn>\d+)\],(?P<bytes>16|8)\); memcpy\(_b,c->vreg\[(?P<rm>\d+)\],(?P=bytes)\); "
+    r"for\(int _i=0;_i<(?P<half>8|4|2|1);_i\+\+\)\{ _r\[2\*_i\]=_a\[2\*_i\+(?P<off>0|1)\]; "
+    r"_r\[2\*_i\+1\]=_b\[2\*_i\+(?P=off)\]; \} c->vreg\[(?P<rd>\d+)\]\[0\]=0; c->vreg\[(?P=rd)\]\[1\]=0; "
+    r"memcpy\(c->vreg\[(?P=rd)\],_r,(?P=bytes)\); \}")
+VSIMD2_CMPS = re.compile(
+    r"\{ (?P<ty>int(?:8|16|32|64)_t) _a\[(?P<n>16|8|4|2)\],_b\[(?P=n)\]; (?P<oty>uint(?:8|16|32|64)_t) "
+    r"_r\[(?P=n)\]; memcpy\(_a,c->vreg\[(?P<rn>\d+)\],16\); memcpy\(_b,c->vreg\[(?P<rm>\d+)\],16\); "
+    r"for\(int _i=0;_i<(?P=n);_i\+\+\) _r\[_i\]=\(_a\[_i\](?P<op>>=|>)_b\[_i\]\)\?\("
+    r"(?P<oty2>uint(?:8|16|32|64)_t)\)~\((?P=oty2)\)0:0; memset\(c->vreg\[(?P<rd>\d+)\],0,16\); "
+    r"memcpy\(c->vreg\[(?P=rd)\],_r,16\); \}")
+VSIMD2_CMPU = re.compile(
+    r"\{ (?P<ty>uint(?:8|16|32|64)_t) _a\[(?P<n>16|8|4|2)\],_b\[(?P=n)\]; (?P<oty>uint(?:8|16|32|64)_t) "
+    r"_r\[(?P=n)\]; memcpy\(_a,c->vreg\[(?P<rn>\d+)\],16\); memcpy\(_b,c->vreg\[(?P<rm>\d+)\],16\); "
+    r"for\(int _i=0;_i<(?P=n);_i\+\+\) _r\[_i\]=\(_a\[_i\](?P<op>>=|>)_b\[_i\]\)\?\("
+    r"(?P<oty2>uint(?:8|16|32|64)_t)\)~\((?P=oty2)\)0:0; memset\(c->vreg\[(?P<rd>\d+)\],0,16\); "
+    r"memcpy\(c->vreg\[(?P=rd)\],_r,16\); \}")
+VSIMD2_CMEQ = re.compile(
+    r"\{ uint(?P<bits>8|16|32|64)_t _a\[(?P<n>16|8|4|2)\],_b\[(?P=n)\],_r\[(?P=n)\]; "
+    r"memcpy\(_a,c->vreg\[(?P<rn>\d+)\],16\); memcpy\(_b,c->vreg\[(?P<rm>\d+)\],16\); "
+    r"for\(int _i=0;_i<(?P=n);_i\+\+\) _r\[_i\]=\(_a\[_i\]==_b\[_i\]\)\?\(uint(?P=bits)_t\)"
+    r"~\(uint(?P=bits)_t\)0:\(uint(?P=bits)_t\)0; c->vreg\[(?P<rd>\d+)\]\[0\]=0; "
+    r"c->vreg\[(?P=rd)\]\[1\]=0; memcpy\(c->vreg\[(?P=rd)\],_r,16\); \}")
+VSIMD2_BIT = re.compile(
+    r"\{ c->vreg\[(?P<rd>\d+)\]\[0\] = \(c->vreg\[(?P=rd)\]\[0\] & ~c->vreg\[(?P<rm>\d+)\]\[0\]\) \| "
+    r"\(c->vreg\[(?P<rn>\d+)\]\[0\] & c->vreg\[(?P=rm)\]\[0\]\); c->vreg\[(?P=rd)\]\[1\] = "
+    r"\(c->vreg\[(?P=rd)\]\[1\] & ~c->vreg\[(?P=rm)\]\[1\]\) \| \(c->vreg\[(?P=rn)\]\[1\] & "
+    r"c->vreg\[(?P=rm)\]\[1\]\); \}")
+VSIMD2_BIF = re.compile(
+    r"\{ c->vreg\[(?P<rd>\d+)\]\[0\] = \(c->vreg\[(?P=rd)\]\[0\] & c->vreg\[(?P<rm>\d+)\]\[0\]\) \| "
+    r"\(c->vreg\[(?P<rn>\d+)\]\[0\] & ~c->vreg\[(?P=rm)\]\[0\]\); c->vreg\[(?P=rd)\]\[1\] = "
+    r"\(c->vreg\[(?P=rd)\]\[1\] & c->vreg\[(?P=rm)\]\[1\]\) \| \(c->vreg\[(?P=rn)\]\[1\] & "
+    r"~c->vreg\[(?P=rm)\]\[1\]\); \}")
+VSIMD2_BSL = re.compile(
+    r"\{ c->vreg\[(?P<rd>\d+)\]\[0\] = \(c->vreg\[(?P=rd)\]\[0\] & c->vreg\[(?P<rn>\d+)\]\[0\]\) \| "
+    r"\(~c->vreg\[(?P=rd)\]\[0\] & c->vreg\[(?P<rm>\d+)\]\[0\]\); c->vreg\[(?P=rd)\]\[1\] = "
+    r"\(c->vreg\[(?P=rd)\]\[1\] & c->vreg\[(?P=rn)\]\[1\]\) \| \(~c->vreg\[(?P=rd)\]\[1\] & "
+    r"c->vreg\[(?P=rm)\]\[1\]\); \}")
+VSIMD2_CVT = re.compile(
+    r"\{ uint32_t _a\[4\],_r\[4\]=\{0\}; memcpy\(_a,c->vreg\[(?P<rn>\d+)\],16\); "
+    r"for\(int _i=0;_i<(?P<lanes>4|2);_i\+\+\) _r\[_i\]=\(uint32_t\)recomp_(?P<how>fixed_to_fp|fp_to_int)"
+    r"\(_a\[_i\],32,32,(?P<a1>0|1),(?P<a2>0|1|3),c->fpcr,&c->fpsr\); memcpy\(c->vreg\[(?P<rd>\d+)\],_r,16\); \}")
+
+_ty_bits = {"uint8_t": 8, "uint16_t": 16, "uint32_t": 32, "uint64_t": 64, "int8_t": 8, "int16_t": 16,
+            "int32_t": 32, "int64_t": 64}
+
+
+def _perm_width(m):
+    bits = _ty_bits[m.group("ty")]
+    n = int(m.group("n"))
+    if n * bits != 128 or int(m.group("bytes")) != 16 or int(m.group("half")) != n // 2:
+        return None
+    return bits
+
+
+def vectorize_vsimd2(text, used):
+    if not vsimd2_on() or os.environ.get("A64_NO_VSIMD2"):
+        return text
+
+    def tbl(m):
+        copies = re.findall(r"memcpy\(_t\+(\d+),c->vreg\[(\d+)\],16\)", m.group("copies"))
+        n = len(copies)
+        if not n or int(m.group("tlen")) != 16 * n or int(m.group("lim")) != 16 * n:
+            return m.group(0)
+        rn = int(copies[0][1])
+        if any(int(o) != 16 * i or int(r) != rn + i for i, (o, r) in enumerate(copies)):
+            return m.group(0)
+        if m.group("rd0") and m.group("rd0") != m.group("rd"):
+            return m.group(0)
+        used.add("vsimd2")
+        return "a64_vsimd2_tbl(c,c->vreg[%s],c->vreg[%d],c->vreg[%s],%d,%d);" % (
+            m.group("rd"), rn, m.group("rm"), n, 1 if m.group("init") else 0)
+
+    def ext(m):
+        if m.group("rn") == m.group("rm"):
+            return m.group(0)
+        used.add("vsimd2")
+        return "a64_vsimd2_ext(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%s);" % (
+            m.group("rd"), m.group("rn"), m.group("rm"), m.group("imm"))
+
+    def ext8(m):
+        if m.group("rn") == m.group("rm"):
+            return m.group(0)
+        used.add("vsimd2")
+        return "a64_vsimd2_ext8(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%s);" % (
+            m.group("rd"), m.group("rn"), m.group("rm"), m.group("imm"))
+
+    def perm(op):
+        def sub(m):
+            bits = _perm_width(m)
+            if bits is None:
+                return m.group(0)
+            high = 1 if m.group("off") not in ("0",) else 0
+            used.add("vsimd2")
+            return "a64_vsimd2_permute(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%d,%d);" % (
+                m.group("rd"), m.group("rn"), m.group("rm"), bits, op + high)
+        return sub
+
+    def cmps(m):
+        bits = _ty_bits[m.group("ty")]
+        if bits * int(m.group("n")) != 128:
+            return m.group(0)
+        used.add("vsimd2")
+        return "a64_vsimd2_cmp(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%d,%d);" % (
+            m.group("rd"), m.group("rn"), m.group("rm"), bits, 0 if m.group("op") == ">=" else 1)
+
+    def cmpu(m):
+        bits = _ty_bits[m.group("ty")]
+        if bits * int(m.group("n")) != 128:
+            return m.group(0)
+        used.add("vsimd2")
+        return "a64_vsimd2_cmp(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%d,%d);" % (
+            m.group("rd"), m.group("rn"), m.group("rm"), bits, 4 if m.group("op") == ">=" else 3)
+
+    def cmeq(m):
+        bits = int(m.group("bits"))
+        if bits * int(m.group("n")) != 128:
+            return m.group(0)
+        used.add("vsimd2")
+        return "a64_vsimd2_cmp(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%d,2);" % (
+            m.group("rd"), m.group("rn"), m.group("rm"), bits)
+
+    def bitsel(op):
+        def sub(m):
+            used.add("vsimd2")
+            return "a64_vsimd2_bitsel(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%d);" % (
+                m.group("rd"), m.group("rn"), m.group("rm"), op)
+        return sub
+
+    def cvt(m):
+        used.add("vsimd2")
+        how, a1, a2 = m.group("how"), m.group("a1"), m.group("a2")
+        kind = 0 if (how == "fixed_to_fp" and a2 == "1") else 1 if how == "fixed_to_fp" else \
+            3 if a1 == "0" else 2
+        return "a64_vsimd2_cvt(c,c->vreg[%s],c->vreg[%s],%s,%d);" % (
+            m.group("rd"), m.group("rn"), m.group("lanes"), kind)
+
+    text = VSIMD2_TBL.sub(tbl, text)
+    text = VSIMD2_EXT.sub(ext, text)
+    text = VSIMD2_EXT8.sub(ext8, text)
+    text = VSIMD2_ZIP.sub(perm(0), text)
+    text = VSIMD2_UZP.sub(perm(2), text)
+    text = VSIMD2_TRN.sub(perm(4), text)
+    text = VSIMD2_CMPS.sub(cmps, text)
+    text = VSIMD2_CMPU.sub(cmpu, text)
+    text = VSIMD2_CMEQ.sub(cmeq, text)
+    text = VSIMD2_BIT.sub(bitsel(0), text)
+    text = VSIMD2_BIF.sub(bitsel(1), text)
+    text = VSIMD2_BSL.sub(bitsel(2), text)
+    return VSIMD2_CVT.sub(cvt, text)
+
+
+VSIMD2_HEADER = r"""
+/* ---- W23 VSIMD2 (AG_LIFT_VSIMD2 in a64_lift.py): TBL/TBX, EXT, ZIP/UZP/TRN, integer compares, BIT/BIF/BSL and
+   32-bit SCVTF/UCVTF/FCVTZS on SSSE3/SSE4; a scalar path keeps the same result off x86-64 or without SSE4. ---- */
+#if (defined(__x86_64__) || defined(_M_X64)) && defined(__SSSE3__) && defined(__SSE4_1__) && defined(__SSE4_2__)
+#define A64_VSIMD2_HOST 1
+#include <immintrin.h>
+#else
+#define A64_VSIMD2_HOST 0
+#endif
+static inline __attribute__((always_inline)) void a64_vsimd2_tbl(Ctx *c, uint64_t *d, const uint64_t *t,
+                                                                  const uint64_t *x, int len, int tbx) {
+    (void)c;
+#if A64_VSIMD2_HOST
+    const __m128i idx = _mm_loadu_si128((const __m128i *)x);
+    __m128i r = tbx ? _mm_loadu_si128((const __m128i *)d) : _mm_setzero_si128();
+    for (int j = 0; j < len; j++) {
+        const __m128i mask = _mm_cmpeq_epi8(_mm_and_si128(idx, _mm_set1_epi8((char)0xF0)),
+                                           _mm_set1_epi8((char)(16 * j)));
+        const __m128i v = _mm_shuffle_epi8(_mm_loadu_si128((const __m128i *)(t + 2 * j)), idx);
+        r = _mm_or_si128(_mm_andnot_si128(mask, r), _mm_and_si128(mask, v));
+    }
+    _mm_storeu_si128((__m128i *)d, r);
+#else
+    const uint8_t *tt = (const uint8_t *)t, *xx = (const uint8_t *)x;
+    uint8_t rr[16]; memcpy(rr, d, 16);
+    for (int i = 0; i < 16; i++) {
+        unsigned k = xx[i];
+        if (k < (unsigned)(16 * len)) rr[i] = tt[k];
+        else if (!tbx) rr[i] = 0;
+    }
+    memcpy(d, rr, 16);
+#endif
+}
+static inline __attribute__((always_inline)) void a64_vsimd2_ext(Ctx *c, uint64_t *d, const uint64_t *a,
+                                                                  const uint64_t *b, int imm) {
+    (void)c;
+#if A64_VSIMD2_HOST
+    __m128i va, vb; memcpy(&va, a, 16); memcpy(&vb, b, 16); __asm__ __volatile__("" ::: "memory");
+    uint8_t ma[16], mb[16];
+    for (int i = 0; i < 16; i++) {
+        const int k = i + imm;
+        ma[i] = k < 16 ? (uint8_t)k : 0x80;
+        mb[i] = k < 16 ? 0x80 : (uint8_t)(k - 16);
+    }
+    const __m128i r = _mm_or_si128(_mm_shuffle_epi8(va, _mm_loadu_si128((const __m128i *)ma)),
+                                   _mm_shuffle_epi8(vb, _mm_loadu_si128((const __m128i *)mb)));
+    _mm_storeu_si128((__m128i *)d, r);
+#else
+    const uint8_t *aa = (const uint8_t *)a, *bb = (const uint8_t *)b; uint8_t rr[16];
+    for (int i = 0; i < 16; i++) { int k = i + imm; rr[i] = k < 16 ? aa[k] : bb[k - 16]; }
+    memcpy(d, rr, 16);
+#endif
+}
+static inline __attribute__((always_inline)) void a64_vsimd2_ext8(Ctx *c, uint64_t *d, const uint64_t *a,
+                                                                   const uint64_t *b, int imm) {
+    (void)c;
+#if A64_VSIMD2_HOST
+    __m128i va, vb; memcpy(&va, a, 16); memcpy(&vb, b, 16); __asm__ __volatile__("" ::: "memory");
+    uint8_t ma[16], mb[16];
+    memset(ma, 0x80, 16); memset(mb, 0x80, 16);
+    for (int i = 0; i < 8; i++) {
+        const int k = i + imm;
+        ma[i] = k < 8 ? (uint8_t)k : 0x80;
+        mb[i] = k < 8 ? 0x80 : (uint8_t)(k - 8);
+    }
+    const __m128i r = _mm_or_si128(_mm_shuffle_epi8(va, _mm_loadu_si128((const __m128i *)ma)),
+                                   _mm_shuffle_epi8(vb, _mm_loadu_si128((const __m128i *)mb)));
+    memset(d, 0, 16); memcpy(d, &r, 8);
+#else
+    const uint8_t *aa = (const uint8_t *)a, *bb = (const uint8_t *)b; uint8_t rr[8];
+    for (int i = 0; i < 8; i++) { int k = i + imm; rr[i] = k < 8 ? aa[k] : bb[k - 8]; }
+    memset(d, 0, 16); memcpy(d, rr, 8);
+#endif
+}
+static inline __attribute__((always_inline)) void a64_vsimd2_permute(Ctx *c, uint64_t *d, const uint64_t *a,
+                                                                      const uint64_t *b, int width, int op) {
+    (void)c;
+#if A64_VSIMD2_HOST
+    __m128i va, vb; memcpy(&va, a, 16); memcpy(&vb, b, 16); __asm__ __volatile__("" ::: "memory");
+    const int by = width / 8, n = 16 / by, half = n / 2, high = op & 1;
+    uint8_t ma[16], mb[16];
+    memset(ma, 0x80, 16); memset(mb, 0x80, 16);
+    for (int e = 0; e < n; e++) {
+        int src, s;
+        if (op < 2) { src = e & 1; s = (e >> 1) + high * half; }
+        else if (op < 4) { src = e >= half; s = 2 * (e % half) + high; }
+        else { src = e & 1; s = 2 * (e >> 1) + high; }
+        for (int k = 0; k < by; k++) {
+            if (!src) ma[e * by + k] = (uint8_t)(s * by + k);
+            else mb[e * by + k] = (uint8_t)(s * by + k);
+        }
+    }
+    const __m128i r = _mm_or_si128(_mm_shuffle_epi8(va, _mm_loadu_si128((const __m128i *)ma)),
+                                   _mm_shuffle_epi8(vb, _mm_loadu_si128((const __m128i *)mb)));
+    _mm_storeu_si128((__m128i *)d, r);
+#else
+    const int by = width / 8, n = 16 / by, half = n / 2, high = op & 1;
+    const uint8_t *aa = (const uint8_t *)a, *bb = (const uint8_t *)b; uint8_t rr[16];
+    for (int e = 0; e < n; e++) {
+        int src, s;
+        if (op < 2) { src = e & 1; s = (e >> 1) + high * half; }
+        else if (op < 4) { src = e >= half; s = 2 * (e % half) + high; }
+        else { src = e & 1; s = 2 * (e >> 1) + high; }
+        memcpy(rr + e * by, (src ? bb : aa) + s * by, by);
+    }
+    memcpy(d, rr, 16);
+#endif
+}
+static inline __attribute__((always_inline)) void a64_vsimd2_cmp(Ctx *c, uint64_t *d, const uint64_t *a,
+                                                                 const uint64_t *b, int width, int op) {
+    (void)c;
+#if A64_VSIMD2_HOST
+    __m128i va, vb; memcpy(&va, a, 16); memcpy(&vb, b, 16); __asm__ __volatile__("" ::: "memory");
+    const __m128i ones = _mm_set1_epi32(-1);
+    __m128i r;
+    if (width == 8) {
+        const __m128i s = _mm_set1_epi8((char)0x80);
+        if (op == 0) r = _mm_xor_si128(_mm_cmpgt_epi8(vb, va), ones);
+        else if (op == 1) r = _mm_cmpgt_epi8(va, vb);
+        else if (op == 2) r = _mm_cmpeq_epi8(va, vb);
+        else if (op == 3) r = _mm_cmpgt_epi8(_mm_xor_si128(va, s), _mm_xor_si128(vb, s));
+        else r = _mm_xor_si128(_mm_cmpgt_epi8(_mm_xor_si128(vb, s), _mm_xor_si128(va, s)), ones);
+    } else if (width == 16) {
+        const __m128i s = _mm_set1_epi16((short)0x8000);
+        if (op == 0) r = _mm_xor_si128(_mm_cmpgt_epi16(vb, va), ones);
+        else if (op == 1) r = _mm_cmpgt_epi16(va, vb);
+        else if (op == 2) r = _mm_cmpeq_epi16(va, vb);
+        else if (op == 3) r = _mm_cmpgt_epi16(_mm_xor_si128(va, s), _mm_xor_si128(vb, s));
+        else r = _mm_xor_si128(_mm_cmpgt_epi16(_mm_xor_si128(vb, s), _mm_xor_si128(va, s)), ones);
+    } else if (width == 32) {
+        const __m128i s = _mm_set1_epi32((int)0x80000000u);
+        if (op == 0) r = _mm_xor_si128(_mm_cmpgt_epi32(vb, va), ones);
+        else if (op == 1) r = _mm_cmpgt_epi32(va, vb);
+        else if (op == 2) r = _mm_cmpeq_epi32(va, vb);
+        else if (op == 3) r = _mm_cmpgt_epi32(_mm_xor_si128(va, s), _mm_xor_si128(vb, s));
+        else r = _mm_xor_si128(_mm_cmpgt_epi32(_mm_xor_si128(vb, s), _mm_xor_si128(va, s)), ones);
+    } else {
+        const __m128i s = _mm_set1_epi64x((long long)0x8000000000000000ULL);
+        if (op == 0) r = _mm_xor_si128(_mm_cmpgt_epi64(vb, va), ones);
+        else if (op == 1) r = _mm_cmpgt_epi64(va, vb);
+        else if (op == 2) r = _mm_cmpeq_epi64(va, vb);
+        else if (op == 3) r = _mm_cmpgt_epi64(_mm_xor_si128(va, s), _mm_xor_si128(vb, s));
+        else r = _mm_xor_si128(_mm_cmpgt_epi64(_mm_xor_si128(vb, s), _mm_xor_si128(va, s)), ones);
+    }
+    _mm_storeu_si128((__m128i *)d, r);
+#else
+    const int by = width / 8, n = 16 / by;
+    const uint8_t *aa = (const uint8_t *)a, *bb = (const uint8_t *)b; uint8_t rr[16];
+    for (int i = 0; i < n; i++) {
+        uint64_t x = 0, y = 0; memcpy(&x, aa + i * by, by); memcpy(&y, bb + i * by, by);
+        int t;
+        if (width == 64) {
+            if (op == 0) t = (int64_t)x >= (int64_t)y; else if (op == 1) t = (int64_t)x > (int64_t)y;
+            else if (op == 2) t = x == y; else if (op == 3) t = x > y; else t = x >= y;
+        } else {
+            const uint64_t sign = (uint64_t)1 << (width - 1);
+            const int64_t sx = (int64_t)(x ^ sign) - (int64_t)sign, sy = (int64_t)(y ^ sign) - (int64_t)sign;
+            if (op == 0) t = sx >= sy; else if (op == 1) t = sx > sy; else if (op == 2) t = x == y;
+            else if (op == 3) t = x > y; else t = x >= y;
+        }
+        memset(rr + i * by, t ? 0xFF : 0, by);
+    }
+    memcpy(d, rr, 16);
+#endif
+}
+static inline __attribute__((always_inline)) void a64_vsimd2_bitsel(Ctx *c, uint64_t *d, const uint64_t *a,
+                                                                    const uint64_t *m, int op) {
+    (void)c;
+#if A64_VSIMD2_HOST
+    const __m128i vd = _mm_loadu_si128((const __m128i *)d), va = _mm_loadu_si128((const __m128i *)a),
+                  vm = _mm_loadu_si128((const __m128i *)m);
+    __m128i r;
+    if (op == 0) r = _mm_or_si128(_mm_andnot_si128(vm, vd), _mm_and_si128(va, vm));
+    else if (op == 1) r = _mm_or_si128(_mm_and_si128(vd, vm), _mm_andnot_si128(vm, va));
+    else r = _mm_or_si128(_mm_and_si128(vd, va), _mm_andnot_si128(vd, vm));
+    _mm_storeu_si128((__m128i *)d, r);
+#else
+    uint64_t dd[2], aa[2], mm[2]; memcpy(dd, d, 16); memcpy(aa, a, 16); memcpy(mm, m, 16);
+    for (int i = 0; i < 2; i++)
+        dd[i] = op == 0 ? (dd[i] & ~mm[i]) | (aa[i] & mm[i]) :
+                op == 1 ? (dd[i] & mm[i]) | (aa[i] & ~mm[i]) : (dd[i] & aa[i]) | (~dd[i] & mm[i]);
+    memcpy(d, dd, 16);
+#endif
+}
+static inline __attribute__((always_inline)) void a64_vsimd2_cvt(Ctx *c, uint64_t *d, const uint64_t *a,
+                                                                 int lanes, int kind) {
+#if A64_VSIMD2_HOST
+    if (c->fpcr == 0 && kind == 2) {
+        const int used = (1 << lanes) - 1;
+        __m128i ai; memcpy(&ai, a, 16);
+        const __m128 f = _mm_castsi128_ps(ai);
+        const __m128 lo = _mm_set1_ps(-2147483648.0f), hi = _mm_set1_ps(2147483648.0f);
+        const __m128 rng = _mm_and_ps(_mm_and_ps(_mm_cmpge_ps(f, lo), _mm_cmplt_ps(f, hi)), _mm_cmpord_ps(f, f));
+        if ((_mm_movemask_ps(rng) & used) != used) goto scalar;
+        __m128i r = _mm_cvttps_epi32(f);
+        if ((_mm_movemask_ps(_mm_and_ps(_mm_cmpeq_ps(_mm_cvtepi32_ps(r), f), rng)) & used) != used) goto scalar;
+        if (lanes == 2) r = _mm_and_si128(r, _mm_set_epi64x(0, -1));
+        _mm_storeu_si128((__m128i *)d, r);
+        return;
+    }
+scalar:
+#endif
+    {
+        uint32_t in[4], out[4] = {0};
+        memcpy(in, a, 16);
+        for (int i = 0; i < lanes; i++)
+            out[i] = kind == 0 ? (uint32_t)recomp_fixed_to_fp(in[i], 32, 32, 0, 1, c->fpcr, &c->fpsr) :
+                     kind == 1 ? (uint32_t)recomp_fixed_to_fp(in[i], 32, 32, 0, 0, c->fpcr, &c->fpsr) :
+                     kind == 2 ? (uint32_t)recomp_fp_to_int(in[i], 32, 32, 1, 3, c->fpcr, &c->fpsr) :
+                                 (uint32_t)recomp_fp_to_int(in[i], 32, 32, 0, 3, c->fpcr, &c->fpsr);
+        memcpy(d, out, 16);
+    }
+}
+"""
+
+
+# W24 VSIMD3 (AG_LIFT_VSIMD3=1): vector bitwise, FABS/FNEG, integer ABS/NEG and signed/unsigned SMAX/SMIN/UMAX/UMIN.
+VSIMD3_BIT = re.compile(
+    r"\{ c->vreg\[(?P<rd>\d+)\]\[0\]=c->vreg\[(?P<rn>\d+)\]\[0\](?P<op>&~|\|~|&|\||\^)c->vreg\[(?P<rm>\d+)\]\[0\]; "
+    r"c->vreg\[(?P=rd)\]\[1\]=c->vreg\[(?P=rn)\]\[1\](?P=op)c->vreg\[(?P=rm)\]\[1\]; \}")
+VSIMD3_NOT = re.compile(
+    r"\{ uint8_t _a\[16\]; memcpy\(_a,c->vreg\[(?P<rn>\d+)\],16\); for\(int _i=0;_i<16;_i\+\+\) "
+    r"_a\[_i\]=\(uint8_t\)~_a\[_i\]; c->vreg\[(?P<rd>\d+)\]\[0\]=0; c->vreg\[(?P=rd)\]\[1\]=0; "
+    r"memcpy\(c->vreg\[(?P=rd)\],_a,16\); \}")
+VSIMD3_FABS = re.compile(
+    r"\{ uint32_t _a\[(?P<n>4|2)\],_r\[(?P=n)\]; memcpy\(_a,c->vreg\[(?P<rn>\d+)\],(?P<bytes>16|8)\); "
+    r"for\(int _i=0;_i<(?P=n);_i\+\+\) _r\[_i\]=_a\[_i\](?P<op>&~|\^)0x80000000U; "
+    r"c->vreg\[(?P<rd>\d+)\]\[0\]=0; c->vreg\[(?P=rd)\]\[1\]=0; memcpy\(c->vreg\[(?P=rd)\],_r,(?P=bytes)\); \}")
+VSIMD3_ABS = re.compile(
+    r"\{ uint(?P<bits>8|16|32)_t _a\[(?P<n>16|8|4)\],_r\[(?P=n)\]; memcpy\(_a,c->vreg\[(?P<rn>\d+)\],16\); "
+    r"for\(int _i=0;_i<(?P=n);_i\+\+\) _r\[_i\]=\(\(int(?P=bits)_t\)_a\[_i\]<0\) \? "
+    r"\(uint(?P=bits)_t\)\(0-_a\[_i\]\) : _a\[_i\]; c->vreg\[(?P<rd>\d+)\]\[0\]=0; c->vreg\[(?P=rd)\]\[1\]=0; "
+    r"memcpy\(c->vreg\[(?P=rd)\],_r,16\); \}")
+VSIMD3_NEG = re.compile(
+    r"\{ uint(?P<bits>8|16|32)_t _a\[(?P<n>16|8|4)\],_r\[(?P=n)\]; memcpy\(_a,c->vreg\[(?P<rn>\d+)\],16\); "
+    r"for\(int _i=0;_i<(?P=n);_i\+\+\) _r\[_i\]=\(uint(?P=bits)_t\)\(0-_a\[_i\]\); c->vreg\[(?P<rd>\d+)\]\[0\]=0; "
+    r"c->vreg\[(?P=rd)\]\[1\]=0; memcpy\(c->vreg\[(?P=rd)\],_r,16\); \}")
+VSIMD3_MAXS = re.compile(
+    r"\{ uint(?P<bits>8|16|32)_t _a\[(?P<n>16|8|4)\],_b\[(?P=n)\],_r\[(?P=n)\]; memcpy\(_a,c->vreg\[(?P<rn>\d+)\],16\); "
+    r"memcpy\(_b,c->vreg\[(?P<rm>\d+)\],16\); for\(int _i=0;_i<(?P=n);_i\+\+\) \{ int(?P=bits)_t _x=\(int(?P=bits)_t\)_a\[_i\],"
+    r"_y=\(int(?P=bits)_t\)_b\[_i\]; _r\[_i\]=\(uint(?P=bits)_t\)\(_x(?P<op>>|<)_y\?_x:_y\); \} "
+    r"c->vreg\[(?P<rd>\d+)\]\[0\]=0; c->vreg\[(?P=rd)\]\[1\]=0; memcpy\(c->vreg\[(?P=rd)\],_r,16\); \}")
+VSIMD3_MAXU = re.compile(
+    r"\{ uint(?P<bits>8|16|32)_t _a\[(?P<n>16|8|4)\],_b\[(?P=n)\],_r\[(?P=n)\]; memcpy\(_a,c->vreg\[(?P<rn>\d+)\],16\); "
+    r"memcpy\(_b,c->vreg\[(?P<rm>\d+)\],16\); for\(int _i=0;_i<(?P=n);_i\+\+\) "
+    r"_r\[_i\]=\(_a\[_i\](?P<op>>|<)_b\[_i\]\)\?_a\[_i\]:_b\[_i\]; c->vreg\[(?P<rd>\d+)\]\[0\]=0; "
+    r"c->vreg\[(?P=rd)\]\[1\]=0; memcpy\(c->vreg\[(?P=rd)\],_r,16\); \}")
+
+
+def vectorize_vsimd3(text, used):
+    if not vsimd3_on() or os.environ.get("A64_NO_VSIMD3"):
+        return text
+    opmap = {"&": 0, "|": 1, "^": 2, "&~": 3, "|~": 4}
+
+    def bit(m):
+        return m.group(0)
+
+    def not_(m):
+        return m.group(0)
+
+    def fabs(m):
+        return m.group(0)
+
+    def iabs(m):
+        bits, neg = int(m.group("bits")), 0
+        if bits * int(m.group("n")) != 128:
+            return m.group(0)
+        used.add("vsimd3")
+        return "a64_vsimd3_iabs(c,c->vreg[%s],c->vreg[%s],%d,%d);" % (m.group("rd"), m.group("rn"), bits, neg)
+
+    def ineg(m):
+        bits = int(m.group("bits"))
+        if bits * int(m.group("n")) != 128:
+            return m.group(0)
+        used.add("vsimd3")
+        return "a64_vsimd3_iabs(c,c->vreg[%s],c->vreg[%s],%d,1);" % (m.group("rd"), m.group("rn"), bits)
+
+    def imaxs(m):
+        bits = int(m.group("bits"))
+        if bits * int(m.group("n")) != 128:
+            return m.group(0)
+        used.add("vsimd3")
+        return "a64_vsimd3_iminmax(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%d,1,%d);" % (
+            m.group("rd"), m.group("rn"), m.group("rm"), bits, 1 if m.group("op") == ">" else 0)
+
+    def imaxu(m):
+        bits = int(m.group("bits"))
+        if bits * int(m.group("n")) != 128:
+            return m.group(0)
+        used.add("vsimd3")
+        return "a64_vsimd3_iminmax(c,c->vreg[%s],c->vreg[%s],c->vreg[%s],%d,0,%d);" % (
+            m.group("rd"), m.group("rn"), m.group("rm"), bits, 1 if m.group("op") == ">" else 0)
+
+    if not os.environ.get("X_NO_BIT"): text = VSIMD3_BIT.sub(bit, text)
+    if not os.environ.get("X_NO_NOT"): text = VSIMD3_NOT.sub(not_, text)
+    if not os.environ.get("X_NO_FABS"): text = VSIMD3_FABS.sub(fabs, text)
+    text = VSIMD3_ABS.sub(iabs, text)
+    text = VSIMD3_NEG.sub(ineg, text)
+    text = VSIMD3_MAXS.sub(imaxs, text)
+    return VSIMD3_MAXU.sub(imaxu, text)
+
+
+VSIMD3_HEADER = r"""
+/* ---- W24 VSIMD3 (AG_LIFT_VSIMD3 in a64_lift.py): vector bitwise, FABS/FNEG and integer ABS/NEG/MIN/MAX ---- */
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#define A64_VSIMD3_HOST 1
+#else
+#define A64_VSIMD3_HOST 0
+#endif
+#ifndef A64_OPAQUE
+#define A64_OPAQUE(x) ((void)0)
+#endif
+static inline __attribute__((always_inline)) void a64_vsimd3_bit(Ctx *c, uint64_t *d, const uint64_t *a,
+                                                                 const uint64_t *b, int op) {
+    (void)c;
+#if A64_VSIMD3_HOST
+    __m128i va, vb; memcpy(&va, a, 16); memcpy(&vb, b, 16); __asm__ __volatile__("" ::: "memory");
+    __m128i r;
+    if (op == 0) r = _mm_and_si128(va, vb);
+    else if (op == 1) r = _mm_or_si128(va, vb);
+    else if (op == 2) r = _mm_xor_si128(va, vb);
+    else if (op == 3) r = _mm_andnot_si128(vb, va);
+    else r = _mm_or_si128(va, _mm_xor_si128(vb, _mm_set1_epi32(-1)));
+    _mm_storeu_si128((__m128i *)d, r);
+#else
+    uint64_t dd[2], aa[2], bb[2]; memcpy(aa, a, 16); memcpy(bb, b, 16);
+    for (int i = 0; i < 2; i++)
+        dd[i] = op == 0 ? aa[i] & bb[i] : op == 1 ? aa[i] | bb[i] : op == 2 ? aa[i] ^ bb[i] :
+                op == 3 ? aa[i] & ~bb[i] : aa[i] | ~bb[i];
+    memcpy(d, dd, 16);
+#endif
+}
+static inline __attribute__((always_inline)) void a64_vsimd3_not(Ctx *c, uint64_t *d, const uint64_t *a) {
+    (void)c;
+#if A64_VSIMD3_HOST
+    __m128i va; memcpy(&va, a, 16); __asm__ __volatile__("" ::: "memory");
+    __m128i r = _mm_xor_si128(va, _mm_set1_epi32(-1)); A64_OPAQUE(r); _mm_storeu_si128((__m128i *)d, r);
+#else
+    uint64_t aa[2]; memcpy(aa, a, 16); aa[0] = ~aa[0]; aa[1] = ~aa[1]; memcpy(d, aa, 16);
+#endif
+}
+static inline __attribute__((always_inline)) void a64_vsimd3_fabs(Ctx *c, uint64_t *d, const uint64_t *a,
+                                                                  int lanes, int neg) {
+    (void)c;
+#if A64_VSIMD3_HOST
+    __m128i va; memcpy(&va, a, 16); __asm__ __volatile__("" ::: "memory");
+    const __m128i s = _mm_set1_epi32((int)0x80000000u);
+    __m128i r = neg ? _mm_xor_si128(va, s) : _mm_andnot_si128(s, va);
+    if (lanes == 2) r = _mm_and_si128(r, _mm_set_epi64x(0, -1));
+    _mm_storeu_si128((__m128i *)d, r);
+#else
+    uint32_t aa[4], rr[4] = {0}; memcpy(aa, a, 16);
+    for (int i = 0; i < lanes; i++) rr[i] = neg ? aa[i] ^ 0x80000000u : aa[i] & ~0x80000000u;
+    memcpy(d, rr, 16);
+#endif
+}
+static inline __attribute__((always_inline)) void a64_vsimd3_iabs(Ctx *c, uint64_t *d, const uint64_t *a,
+                                                                  int width, int neg) {
+    (void)c;
+#if A64_VSIMD3_HOST
+    __m128i va; memcpy(&va, a, 16); __asm__ __volatile__("" ::: "memory");
+    __m128i r;
+    if (!neg) r = width == 8 ? _mm_abs_epi8(va) : width == 16 ? _mm_abs_epi16(va) : _mm_abs_epi32(va);
+    else r = _mm_sub_epi8(_mm_setzero_si128(), va);
+    if (neg && width != 8) r = width == 16 ? _mm_sub_epi16(_mm_setzero_si128(), va) : _mm_sub_epi32(_mm_setzero_si128(), va);
+    _mm_storeu_si128((__m128i *)d, r);
+#else
+    const int by = width / 8, n = 16 / by; uint8_t aa[16]; memcpy(aa, a, 16); uint8_t rr[16];
+    for (int i = 0; i < n; i++) {
+        uint64_t v = 0; memcpy(&v, aa + i * by, by);
+        if (neg) v = (uint64_t)0 - v;
+        else if (width == 8) { const int8_t s = (int8_t)v; v = s < 0 ? (uint8_t)(0 - v) : v; }
+        else if (width == 16) { const int16_t s = (int16_t)v; v = s < 0 ? (uint16_t)(0 - v) : v; }
+        else { const int32_t s = (int32_t)v; v = s < 0 ? (uint32_t)(0 - v) : v; }
+        memcpy(rr + i * by, &v, by);
+    }
+    memcpy(d, rr, 16);
+#endif
+}
+static inline __attribute__((always_inline)) void a64_vsimd3_iminmax(Ctx *c, uint64_t *d, const uint64_t *a,
+                                                                     const uint64_t *b, int width, int sgn, int max) {
+    (void)c;
+#if A64_VSIMD3_HOST
+    __m128i va, vb; memcpy(&va, a, 16); memcpy(&vb, b, 16); __asm__ __volatile__("" ::: "memory");
+    __m128i r;
+    if (sgn) r = width == 8 ? (max ? _mm_max_epi8(va, vb) : _mm_min_epi8(va, vb)) :
+                    width == 16 ? (max ? _mm_max_epi16(va, vb) : _mm_min_epi16(va, vb)) :
+                                  (max ? _mm_max_epi32(va, vb) : _mm_min_epi32(va, vb));
+    else r = width == 8 ? (max ? _mm_max_epu8(va, vb) : _mm_min_epu8(va, vb)) :
+                  width == 16 ? (max ? _mm_max_epu16(va, vb) : _mm_min_epu16(va, vb)) :
+                                (max ? _mm_max_epu32(va, vb) : _mm_min_epu32(va, vb));
+    _mm_storeu_si128((__m128i *)d, r);
+#else
+    const int by = width / 8, n = 16 / by; const uint8_t *aa = (const uint8_t *)a, *bb = (const uint8_t *)b;
+    uint8_t rr[16];
+    for (int i = 0; i < n; i++) {
+        uint64_t x = 0, y = 0; memcpy(&x, aa + i * by, by); memcpy(&y, bb + i * by, by);
+        int take;
+        if (sgn && width == 8) { const int8_t sx = (int8_t)x, sy = (int8_t)y; take = max ? sx > sy : sx < sy; }
+        else if (sgn && width == 16) { const int16_t sx = (int16_t)x, sy = (int16_t)y; take = max ? sx > sy : sx < sy; }
+        else if (sgn) { const int32_t sx = (int32_t)x, sy = (int32_t)y; take = max ? sx > sy : sx < sy; }
+        else take = max ? x > y : x < y;
+        memcpy(rr + i * by, take ? &x : &y, by);
+    }
+    memcpy(d, rr, 16);
+#endif
+}
+"""
+
+
+# W18 BitOps (AG_LIFT_BITOPS=1 at lift time): suyu emits RBIT, REV16, REV32, REV and CLZ as one-bit or one-byte C loops
+# and CLS as a bit-by-bit loop. The bitmap slab allocator and its scan (f_846f6174 415k blocks a frame, f_84107bc0
+# 337k, f_849027a4 228k, f_846f62f8 220k) run them, ~12% of a frame; each becomes one host intrinsic call with the same
+# AArch64 result: RBIT32 zero-extends, REV16/32/64 keep their container widths, CLZ(0) is the width, CLS leaves out the
+# sign bit. The helpers are in a64_fpx.h (BITOPS_HEADER). Off by default.
+RBIT32 = re.compile(r"\{ uint64_t _v=(?P<src>[^;\n]+), _r=0; for\(int _i=0;_i<32;_i\+\+\)\{ "
+                    r"_r=\(_r<<1\)\|\(\(_v>>_i\)&1ULL\); \} c->x\[(?P<rd>\d+)\]=_r; \}")
+RBIT64 = re.compile(r"\{ uint64_t _v=(?P<src>[^;\n]+), _r=0; for\(int _i=0;_i<64;_i\+\+\)\{ "
+                    r"_r=\(_r<<1\)\|\(\(_v>>_i\)&1ULL\); \} c->x\[(?P<rd>\d+)\]=_r; \}")
+REV16_32 = re.compile(r"\{ uint64_t _v=(?P<src>[^;\n]+), _r=0; for\(int _i=0;_i<32/8;_i\+\+\)\{ int _p=\(_i\^1\)\*8; "
+                      r"_r\|=\(\(_v>>\(_i\*8\)\)&0xFFULL\)<<_p; \} c->x\[(?P<rd>\d+)\]=_r; \}")
+REV16_64 = re.compile(r"\{ uint64_t _v=(?P<src>[^;\n]+), _r=0; for\(int _i=0;_i<64/8;_i\+\+\)\{ int _p=\(_i\^1\)\*8; "
+                      r"_r\|=\(\(_v>>\(_i\*8\)\)&0xFFULL\)<<_p; \} c->x\[(?P<rd>\d+)\]=_r; \}")
+REV32_32 = re.compile(r"\{ uint64_t _v=(?P<src>[^;\n]+), _r=0; for\(int _i=0;_i<4;_i\+\+\)\{ "
+                      r"_r\|=\(\(_v>>\(_i\*8\)\)&0xFFULL\)<<\(\(3-_i\)\*8\); \} c->x\[(?P<rd>\d+)\]=_r; \}")
+REV32_64 = re.compile(r"\{ uint64_t _v=(?P<src>[^;\n]+), _r=0; for\(int _i=0;_i<8;_i\+\+\)\{ "
+                      r"int _p=\(\(_i&4\)\|\(3-\(_i&3\)\)\)\*8; _r\|=\(\(_v>>\(_i\*8\)\)&0xFFULL\)<<_p; \} "
+                      r"c->x\[(?P<rd>\d+)\]=_r; \}")
+REV64 = re.compile(r"\{ uint64_t _v=(?P<src>[^;\n]+), _r=0; for\(int _i=0;_i<8;_i\+\+\)\{ "
+                   r"_r\|=\(\(_v>>\(_i\*8\)\)&0xFFULL\)<<\(\(7-_i\)\*8\); \} c->x\[(?P<rd>\d+)\]=_r; \}")
+CLZ32 = re.compile(r"\{ uint64_t _v=(?P<src>[^;\n]+); int _n=0; while\(_n<32 && !\(\(_v>>\(32-1-_n\)\)&1ULL\)\) _n\+\+; "
+                   r"c->x\[(?P<rd>\d+)\]=\(uint64_t\)_n; \}")
+CLZ64 = re.compile(r"\{ uint64_t _v=(?P<src>[^;\n]+); int _n=0; while\(_n<64 && !\(\(_v>>\(64-1-_n\)\)&1ULL\)\) _n\+\+; "
+                   r"c->x\[(?P<rd>\d+)\]=\(uint64_t\)_n; \}")
+CLS32 = re.compile(r"\{ uint64_t _v=(?P<src>[^;\n]+); int _n=0; while\(_n<32-1 && "
+                   r"\(\(\(_v>>\(32-1-_n\)\)&1ULL\)==\(\(_v>>\(32-2-_n\)\)&1ULL\)\)\) _n\+\+; c->x\[(?P<rd>\d+)\]=\(uint64_t\)_n; \}")
+CLS64 = re.compile(r"\{ uint64_t _v=(?P<src>[^;\n]+); int _n=0; while\(_n<64-1 && "
+                   r"\(\(\(_v>>\(64-1-_n\)\)&1ULL\)==\(\(_v>>\(64-2-_n\)\)&1ULL\)\)\) _n\+\+; c->x\[(?P<rd>\d+)\]=\(uint64_t\)_n; \}")
+BITOPS_FORMS = [
+    (RBIT32, "{ uint64_t _v=%(src)s; c->x[%(rd)s]=(uint64_t)a64_bitrev32((uint32_t)_v); }"),
+    (RBIT64, "{ uint64_t _v=%(src)s; c->x[%(rd)s]=(uint64_t)a64_bitrev64(_v); }"),
+    (REV16_32, "{ uint64_t _v=%(src)s; c->x[%(rd)s]=(uint64_t)a64_rev16_32((uint32_t)_v); }"),
+    (REV16_64, "{ uint64_t _v=%(src)s; c->x[%(rd)s]=(uint64_t)a64_rev16_64(_v); }"),
+    (REV32_32, "{ uint64_t _v=%(src)s; c->x[%(rd)s]=(uint64_t)a64_rev32_32((uint32_t)_v); }"),
+    (REV32_64, "{ uint64_t _v=%(src)s; c->x[%(rd)s]=(uint64_t)a64_rev32_64(_v); }"),
+    (REV64, "{ uint64_t _v=%(src)s; c->x[%(rd)s]=(uint64_t)a64_rev64(_v); }"),
+    (CLZ32, "{ uint64_t _v=%(src)s; c->x[%(rd)s]=(uint64_t)a64_clz32((uint32_t)_v); }"),
+    (CLZ64, "{ uint64_t _v=%(src)s; c->x[%(rd)s]=(uint64_t)a64_clz64(_v); }"),
+    (CLS32, "{ uint64_t _v=%(src)s; c->x[%(rd)s]=(uint64_t)a64_cls32((uint32_t)_v); }"),
+    (CLS64, "{ uint64_t _v=%(src)s; c->x[%(rd)s]=(uint64_t)a64_cls64(_v); }"),
+]
+
+# RBIT then CLZ on one register is the bitmap scan's find-first-set: CLZ(RBIT(v)) is CTZ(v), and the RBIT result is dead
+# (its register is the one CLZ overwrites). Fused on the lifted function's text, after bitops(). A different CLZ target
+# leaves the RBIT result observable at the return, so that form is left alone.
+RBIT_CLZ32 = re.compile(
+    r"\{ uint64_t _v=(?P<src>[^;\n]+); c->x\[(?P<rd>\d+)\]=\(uint64_t\)a64_bitrev32\(\(uint32_t\)_v\); \}\n\s*"
+    r"\{ uint64_t _v=\(c->x\[(?P=rd)\] & 0xFFFFFFFFULL\); c->x\[(?P=rd)\]=(?:\(uint64_t\))?a64_clz32\(\(uint32_t\)_v\); \}")
+RBIT_CLZ64 = re.compile(
+    r"\{ uint64_t _v=(?P<src>[^;\n]+); c->x\[(?P<rd>\d+)\]=\(uint64_t\)a64_bitrev64\(_v\); \}\n\s*"
+    r"\{ uint64_t _v=c->x\[(?P=rd)\]; c->x\[(?P=rd)\]=(?:\(uint64_t\))?a64_clz64\(_v\); \}")
+
+
+def bitops(text):
+    if not bitops_on() or ("for(int _i=0;_i<" not in text and "while(_n<" not in text):
+        return text
+    for rx, fmt in BITOPS_FORMS:
+        text = rx.sub(lambda m, f=fmt: f % m.groupdict(), text)
+    return text
+
+
+def fuse_rbit_clz(text):
+    if not bitops_on() or "a64_bitrev" not in text:
+        return text
+    text = RBIT_CLZ32.sub(lambda m: "{ uint64_t _v=%s; c->x[%s]=(uint64_t)a64_ctz32((uint32_t)_v); }"
+                          % (m.group("src"), m.group("rd")), text)
+    return RBIT_CLZ64.sub(lambda m: "{ uint64_t _v=%s; c->x[%s]=(uint64_t)a64_ctz64(_v); }"
+                          % (m.group("src"), m.group("rd")), text)
+
+
 # Scalar FCMP / FCMPE (S and D, against a register or #0.0): exact integer code too (FZ, NaN and ordering tests, ~5
 # branches; ~65k sites in TOTK). One native compare sets the flags when neither operand is a NaN (and, under FZ, neither
 # is subnormal); the exact block stays behind it. A64_NO_SFCMP=1 at lift time: off.
@@ -140,10 +1106,9 @@ def vectorize_fcmp(text):
                      % (m.group(5), m.group(1), m.group(2), m.group(3), VFCMP_OP[m.group(4)], m.group(0)), text)
 
     def zero(m):
-        src = "c->vreg[%s]" % m.group(1)
-        a, b = ("a64_vzero", src) if m.group(3).startswith("_a=0") else (src, "a64_vzero")
-        return "if (!a64_vfcmp(c,c->vreg[%s],%s,%s,%s,%d)) %s" % (m.group(5), a, b, m.group(2), VFCMP_OP[m.group(4)],
-                                                                  m.group(0))
+        zfirst = 1 if m.group(3).startswith("_a=0") else 0
+        return "if (!a64_vfcmp0(c,c->vreg[%s],c->vreg[%s],%s,%d,%d)) %s" % (
+            m.group(5), m.group(1), m.group(2), VFCMP_OP[m.group(4)], zfirst, m.group(0))
     return VFCMPZ.sub(zero, text)
 
 
@@ -464,13 +1429,50 @@ static inline __attribute__((always_inline)) int a64_vfcmp(Ctx *c, uint64_t *d, 
     return 0;
 #endif
 }
+/* Against +0.0 (VFCMPZ): the constant operand is neither a NaN nor a subnormal, so only the register side is tested.
+   zfirst: the zero is the left operand (order matters for GE/GT). */
+static inline __attribute__((always_inline)) int a64_vfcmp0(Ctx *c, uint64_t *d, const uint64_t *n, int k, int op, int zfirst) {
+#if RECOMP_FPX_HOST == 2
+    const __m128i a = _mm_loadu_si128((const __m128i *)n), z = _mm_setzero_si128();
+    const __m128i abs_mask = _mm_set1_epi32(0x7fffffff), inf = _mm_set1_epi32(0x7f800000);
+    const __m128i abs_a = _mm_and_si128(a, abs_mask);
+    __m128i bad = _mm_cmpgt_epi32(abs_a, inf);   /* NaN */
+    if (c->fpcr & (1ULL << 24)) {   /* FZ: a subnormal is flushed (and flagged) by the exact block */
+        const __m128i sub_a = _mm_andnot_si128(_mm_cmpeq_epi32(_mm_and_si128(a, inf), inf),
+                                                _mm_and_si128(_mm_cmpeq_epi32(_mm_and_si128(a, inf), z),
+                                                              _mm_cmpgt_epi32(abs_a, z)));
+        bad = _mm_or_si128(bad, sub_a);
+    }
+    if (_mm_movemask_epi8(bad) & (k == 4 ? 0xFFFF : 0x00FF)) return 0;
+    const __m128 fa = _mm_castsi128_ps(a), fz = _mm_castsi128_ps(z);
+    const __m128 x = zfirst ? fz : fa, y = zfirst ? fa : fz;
+    const __m128i r = _mm_castps_si128(op == 0 ? _mm_cmpge_ps(x, y) : op == 1 ? _mm_cmpgt_ps(x, y) : _mm_cmpeq_ps(x, y));
+    if (k == 4) _mm_storeu_si128((__m128i *)d, r); else a64_vst_lo64(d, r);
+    return 1;
+#else
+    (void)c; (void)d; (void)n; (void)k; (void)op; (void)zfirst;
+    return 0;
+#endif
+}
 """
 
 
-def vectorize_fpx(text):
+def vectorize_fpx(text, vfpx=None, slow=None):
     text = vectorize_fcmp(text)
-    if "a64_fpx_" not in text or os.environ.get("A64_NO_VFPX"):
+    if os.environ.get("A64_NO_VFPX"):
         return text
+    if vfpx is None:
+        vfpx = set()
+    if slow is None:
+        slow = {}
+    if not os.environ.get("A64_NO_VFMIN"):
+        text = vectorize_fminmax(text, vfpx, slow)
+    if "a64_fpx_" not in text:
+        return text
+    if not os.environ.get("A64_NO_VFADDP"):
+        text = vectorize_addp(text, vfpx, slow)
+    if not os.environ.get("A64_NO_VFBYEL"):
+        text = vectorize_byel(text, vfpx, slow)
 
     def add(m):
         lanes = VFPX_LANE.findall(m.group(3))
@@ -513,6 +1515,56 @@ static inline __attribute__((always_inline)) uint32_t a64_fcmp64k(Ctx *c, const 
 }
 """
 
+BITOPS_HEADER = r"""
+/* ---- W18 BitOps (AG_LIFT_BITOPS in a64_lift.py): RBIT, REV16, REV32, REV, CLZ and CLS as host intrinsics, with the
+   AArch64 result (RBIT32 zero-extends, the REVs keep their container widths, CLZ(0) is the width, CLS the sign bit
+   left out) ---- */
+#ifndef __has_builtin
+#define __has_builtin(x) 0
+#endif
+static inline __attribute__((always_inline)) uint64_t a64_bitrev64(uint64_t v) {
+#if __has_builtin(__builtin_bitreverse64)
+    return __builtin_bitreverse64(v);
+#else
+    v = ((v >> 1) & 0x5555555555555555ULL) | ((v & 0x5555555555555555ULL) << 1);
+    v = ((v >> 2) & 0x3333333333333333ULL) | ((v & 0x3333333333333333ULL) << 2);
+    v = ((v >> 4) & 0x0F0F0F0F0F0F0F0FULL) | ((v & 0x0F0F0F0F0F0F0F0FULL) << 4);
+    return __builtin_bswap64(v);
+#endif
+}
+static inline __attribute__((always_inline)) uint32_t a64_bitrev32(uint32_t v) {
+#if __has_builtin(__builtin_bitreverse32)
+    return __builtin_bitreverse32(v);
+#else
+    v = ((v >> 1) & 0x55555555u) | ((v & 0x55555555u) << 1);
+    v = ((v >> 2) & 0x33333333u) | ((v & 0x33333333u) << 2);
+    v = ((v >> 4) & 0x0F0F0F0Fu) | ((v & 0x0F0F0F0Fu) << 4);
+    return __builtin_bswap32(v);
+#endif
+}
+static inline __attribute__((always_inline)) uint32_t a64_rev16_32(uint32_t v) {
+    return (uint32_t)__builtin_bswap16((uint16_t)v) | (uint32_t)__builtin_bswap16((uint16_t)(v >> 16)) << 16;
+}
+static inline __attribute__((always_inline)) uint64_t a64_rev16_64(uint64_t v) {
+    return (uint64_t)a64_rev16_32((uint32_t)v) | (uint64_t)a64_rev16_32((uint32_t)(v >> 32)) << 32;
+}
+static inline __attribute__((always_inline)) uint32_t a64_rev32_32(uint32_t v) { return __builtin_bswap32(v); }
+static inline __attribute__((always_inline)) uint64_t a64_rev32_64(uint64_t v) {
+    return (uint64_t)__builtin_bswap32((uint32_t)v) | (uint64_t)__builtin_bswap32((uint32_t)(v >> 32)) << 32;
+}
+static inline __attribute__((always_inline)) uint64_t a64_rev64(uint64_t v) { return __builtin_bswap64(v); }
+static inline __attribute__((always_inline)) uint32_t a64_clz32(uint32_t v) { return v ? (uint32_t)__builtin_clz(v) : 32u; }
+static inline __attribute__((always_inline)) uint32_t a64_clz64(uint64_t v) { return v ? (uint32_t)__builtin_clzll(v) : 64u; }
+static inline __attribute__((always_inline)) uint32_t a64_ctz32(uint32_t v) { return v ? (uint32_t)__builtin_ctz(v) : 32u; }
+static inline __attribute__((always_inline)) uint32_t a64_ctz64(uint64_t v) { return v ? (uint32_t)__builtin_ctzll(v) : 64u; }
+/* CLS: leading bits equal to the sign bit, the sign itself not counted (all zero -> width - 1) */
+static inline __attribute__((always_inline)) uint32_t a64_cls32(uint32_t v) {
+    const uint32_t t = v ^ (v << 1); return t ? (uint32_t)__builtin_clz(t) : 31u;
+}
+static inline __attribute__((always_inline)) uint32_t a64_cls64(uint64_t v) {
+    const uint64_t t = v ^ (v << 1); return t ? (uint32_t)__builtin_clzll(t) : 63u;
+}
+"""
 VFPX_HEADER = r"""
 /* ---- 2/4-lane single-precision ops on SSE (vectorize_fpx in a64_lift.py): a lane kept only where the scalar fast
    path would keep it (the same tests, on every lane); otherwise each lane goes through its scalar helper ---- */
@@ -599,6 +1651,247 @@ static inline __attribute__((always_inline)) void a64_vfpx_mul32(Ctx *c, uint64_
     a64_vfpx_mul32_lanes(c, d, n, m);
 }
 """
+VFPX_MINMAX_HEADER = r"""
+/* ---- FMIN/FMAX .2S/.4S (vectorize_fminmax): one SSE min/max when no lane is a NaN (IOC/selection), no lane is a
+   subnormal under FZ (IDC) and no lane is a +/-0 tie (SSE returns its second operand; ARM's zero rule differs).
+   Anything else stays on the exact per-lane block. ---- */
+static inline __attribute__((always_inline)) int a64_vfpx_minmax(Ctx *c, uint64_t *d, const uint64_t *n, const uint64_t *m,
+                                                                 int k, int is_max) {
+#if RECOMP_FPX_HOST == 2
+    if (RECOMP_LIKELY(RECOMP_FPX_OPEN(c))) {
+        const __m128i a = _mm_loadu_si128((const __m128i *)n), b = _mm_loadu_si128((const __m128i *)m);
+        const __m128i inf = _mm_set1_epi32(0x7f800000), sign = _mm_set1_epi32((int)0x80000000u);
+        const __m128i abs_a = a64_v_abs(a), abs_b = a64_v_abs(b);
+        __m128i bad = _mm_or_si128(_mm_cmpgt_epi32(abs_a, inf), _mm_cmpgt_epi32(abs_b, inf));   /* NaN */
+        const __m128i tie = _mm_and_si128(_mm_and_si128(a64_v_zero(a), a64_v_zero(b)),
+                                          _mm_cmpeq_epi32(_mm_and_si128(_mm_xor_si128(a, b), sign), sign));
+        bad = _mm_or_si128(bad, tie);
+        if (RECOMP_FPX_FZ(c)) bad = _mm_or_si128(bad, _mm_or_si128(a64_v_subn(a), a64_v_subn(b)));
+        if (RECOMP_LIKELY(!(_mm_movemask_epi8(bad) & (k == 4 ? 0xFFFF : 0x00FF)))) {
+            const __m128 fa = _mm_castsi128_ps(a), fb = _mm_castsi128_ps(b);
+            const __m128i r = _mm_castps_si128(is_max ? _mm_max_ps(fa, fb) : _mm_min_ps(fa, fb));
+            if (k == 4) _mm_storeu_si128((__m128i *)d, r); else a64_vst_lo64(d, r);
+            return 1;
+        }
+    }
+#else
+    (void)c; (void)d; (void)n; (void)m; (void)k; (void)is_max;
+#endif
+    return 0;
+}
+"""
+VFPX_ADDP_HEADER = r"""
+/* ---- FADDP .2S/.4S (vectorize_addp): the same two adds an input half, one SSE add pair when every used pair would have
+   taken the scalar add's fast path; 0 leaves the per-lane exact block to run. ---- */
+static inline __attribute__((always_inline)) int a64_vfpx_addp32(Ctx *c, uint64_t *d, const uint64_t *n, const uint64_t *m, int k) {
+#if RECOMP_FPX_HOST == 2
+    if (RECOMP_LIKELY(RECOMP_FPX_OPEN(c))) {
+        const __m128 fa = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)n));
+        const __m128 fb = _mm_castsi128_ps(_mm_loadu_si128((const __m128i *)m));
+        /* {a0,a2,b0,b2} and {a1,a3,b1,b3}: their sum is {a0+a1, a2+a3, b0+b1, b2+b3} */
+        const __m128 pa = _mm_shuffle_ps(fa, fb, _MM_SHUFFLE(2, 0, 2, 0));
+        const __m128 pb = _mm_shuffle_ps(fa, fb, _MM_SHUFFLE(3, 1, 3, 1));
+        const __m128 t = _mm_add_ps(pa, pb);
+        const __m128i ti = _mm_castps_si128(t), pai = _mm_castps_si128(pa), pbi = _mm_castps_si128(pb);
+        __m128i bad = a64_v_nonfin(ti);   /* kept only when the scalar add's fast path would keep it */
+        if (RECOMP_FPX_FZ(c)) {
+            bad = _mm_or_si128(bad, _mm_or_si128(a64_v_subn(pai), a64_v_subn(pbi)));
+            bad = _mm_or_si128(bad, _mm_andnot_si128(_mm_or_si128(a64_v_big(ti), a64_v_zero(ti)),
+                                                     _mm_set1_epi32(-1)));
+        }
+        /* (k == 2 uses only the a and b low pairs, lanes 0 and 2 of t: check them with the mask after moving lane 2 down) */
+        if (k == 2) bad = _mm_shuffle_epi32(bad, _MM_SHUFFLE(3, 2, 2, 0));
+        if (RECOMP_LIKELY(!(_mm_movemask_epi8(bad) & (k == 4 ? 0xFFFF : 0x00FF)))) {
+            if (k == 4) _mm_storeu_si128((__m128i *)d, _mm_castps_si128(t));
+            else a64_vst_lo64(d, _mm_castps_si128(_mm_shuffle_ps(t, t, _MM_SHUFFLE(3, 3, 2, 0))));
+            return 1;
+        }
+    }
+#else
+    (void)c; (void)d; (void)n; (void)m; (void)k;
+#endif
+    return 0;
+}
+"""
+VFPX_BYEL_HEADER = r"""
+/* ---- FMUL/FMLA by indexed element (vectorize_byel): one broadcast lane, one SSE multiply or fused multiply-add a lane,
+   kept only where the scalar helper's fast path would keep it (RECOMP_FPX_KEEP32, and under FZ no subnormal operand);
+   0 leaves the scalar loop (the exact block) to run. ---- */
+#if RECOMP_FPX_HOST == 2 && defined(__FMA__)
+#include <immintrin.h>
+#endif
+static inline __attribute__((always_inline)) int a64_vfpx_mul32_lane(Ctx *c, uint64_t *d, const uint64_t *n,
+                                                                     const void *mb, int k) {
+#if RECOMP_FPX_HOST == 2
+    if (RECOMP_LIKELY(RECOMP_FPX_OPEN(c))) {
+        uint32_t b; memcpy(&b, mb, 4);
+        const __m128i a = _mm_loadu_si128((const __m128i *)n), bv = _mm_set1_epi32((int)b);
+        const __m128i t = _mm_castps_si128(_mm_mul_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(bv)));
+        const __m128i keep = _mm_or_si128(a64_v_big(t), _mm_andnot_si128(a64_v_nonfin(t), _mm_or_si128(a64_v_zero(a), a64_v_zero(bv))));
+        __m128i bad = _mm_andnot_si128(keep, _mm_set1_epi32(-1));
+        if (RECOMP_FPX_FZ(c)) bad = _mm_or_si128(bad, _mm_or_si128(a64_v_subn(a), a64_v_subn(bv)));
+        if (RECOMP_LIKELY(!(_mm_movemask_epi8(bad) & (k == 4 ? 0xFFFF : 0x00FF)))) {
+            if (k == 4) _mm_storeu_si128((__m128i *)d, t); else a64_vst_lo64(d, t);
+            return 1;
+        }
+    }
+#else
+    (void)c; (void)d; (void)n; (void)mb; (void)k;
+#endif
+    return 0;
+}
+static inline __attribute__((always_inline)) int a64_vfpx_fma32(Ctx *c, uint64_t *d, const uint64_t *n,
+                                                                const void *mb, int k) {
+#if RECOMP_FPX_HOST == 2 && defined(__FMA__)
+    if (RECOMP_LIKELY(RECOMP_FPX_OPEN(c))) {
+        uint32_t b; memcpy(&b, mb, 4);
+        const __m128i a = _mm_loadu_si128((const __m128i *)n), bv = _mm_set1_epi32((int)b);
+        const __m128i z = _mm_loadu_si128((const __m128i *)d);
+        const __m128i t = _mm_castps_si128(_mm_fmadd_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(bv), _mm_castsi128_ps(z)));
+        const __m128i keep = _mm_or_si128(a64_v_big(t), _mm_andnot_si128(a64_v_nonfin(t), _mm_or_si128(a64_v_zero(a), a64_v_zero(bv))));
+        __m128i bad = _mm_andnot_si128(keep, _mm_set1_epi32(-1));
+        if (RECOMP_FPX_FZ(c)) bad = _mm_or_si128(bad, _mm_or_si128(_mm_or_si128(a64_v_subn(a), a64_v_subn(bv)), a64_v_subn(z)));
+        if (RECOMP_LIKELY(!(_mm_movemask_epi8(bad) & (k == 4 ? 0xFFFF : 0x00FF)))) {
+            if (k == 4) _mm_storeu_si128((__m128i *)d, t); else a64_vst_lo64(d, t);
+            return 1;
+        }
+    }
+#else
+    (void)c; (void)d; (void)n; (void)mb; (void)k;
+#endif
+    return 0;
+}
+"""
+VINTX_HEADER = r"""
+/* ---- W19 integer vector ADD/SUB/MUL (a64_lift.py: vectorize_vint, AG_LIFT_VINT): exact wrapping arithmetic, one
+   SSE2 op a vector (the scalar loop on other hosts), with no fallback. ---- */
+#if RECOMP_FPX_HOST == 2
+static inline __attribute__((always_inline)) __m128i a64_vintx_mullo32(__m128i a, __m128i b) {
+#if defined(__SSE4_1__)
+    return _mm_mullo_epi32(a, b);
+#else
+    const __m128i lo = _mm_mul_epu32(a, b);
+    const __m128i hi = _mm_mul_epu32(_mm_srli_si128(a, 4), _mm_srli_si128(b, 4));
+    return _mm_unpacklo_epi32(_mm_shuffle_epi32(lo, _MM_SHUFFLE(0, 0, 2, 0)),
+                              _mm_shuffle_epi32(hi, _MM_SHUFFLE(0, 0, 2, 0)));
+#endif
+}
+static inline __attribute__((always_inline)) __m128i a64_vintx_mullo8(__m128i a, __m128i b) {
+    const __m128i m = _mm_set1_epi16(0x00ff);
+    const __m128i e = _mm_mullo_epi16(_mm_and_si128(a, m), _mm_and_si128(b, m));
+    const __m128i o = _mm_mullo_epi16(_mm_srli_epi16(a, 8), _mm_srli_epi16(b, 8));
+    return _mm_or_si128(_mm_and_si128(e, m), _mm_slli_epi16(_mm_and_si128(o, m), 8));
+}
+#define A64_VINTX_BIN(name, simd) \
+static inline __attribute__((always_inline)) void a64_vintx_##name(Ctx *c, uint64_t *d, const uint64_t *n, \
+                                                                   const uint64_t *m, int bytes) { \
+    (void)c; \
+    const __m128i a = _mm_loadu_si128((const __m128i *)n), b = _mm_loadu_si128((const __m128i *)m); \
+    const __m128i r = (simd); \
+    if (bytes == 16) _mm_storeu_si128((__m128i *)d, r); else a64_vst_lo64(d, r); }
+A64_VINTX_BIN(add8, _mm_add_epi8(a, b))
+A64_VINTX_BIN(add16, _mm_add_epi16(a, b))
+A64_VINTX_BIN(add32, _mm_add_epi32(a, b))
+A64_VINTX_BIN(add64, _mm_add_epi64(a, b))
+A64_VINTX_BIN(sub8, _mm_sub_epi8(a, b))
+A64_VINTX_BIN(sub16, _mm_sub_epi16(a, b))
+A64_VINTX_BIN(sub32, _mm_sub_epi32(a, b))
+A64_VINTX_BIN(sub64, _mm_sub_epi64(a, b))
+A64_VINTX_BIN(mul8, a64_vintx_mullo8(a, b))
+A64_VINTX_BIN(mul16, _mm_mullo_epi16(a, b))
+A64_VINTX_BIN(mul32, a64_vintx_mullo32(a, b))
+#undef A64_VINTX_BIN
+#else
+#define A64_VINTX_BIN(name, ty, expr) \
+static inline __attribute__((always_inline)) void a64_vintx_##name(Ctx *c, uint64_t *d, const uint64_t *n, \
+                                                                   const uint64_t *m, int bytes) { \
+    (void)c; \
+    ty a[16 / sizeof(ty)], b[16 / sizeof(ty)], r[16 / sizeof(ty)]; \
+    const int cnt = bytes / (int)sizeof(ty); \
+    uint64_t out[2] = {0, 0}; \
+    memcpy(a, n, bytes); memcpy(b, m, bytes); \
+    for (int j = 0; j < cnt; j++) r[j] = (ty)(expr); \
+    memcpy(out, r, bytes); a64_vset128(d, out[0], out[1]); }
+A64_VINTX_BIN(add8, uint8_t, a[j] + b[j])
+A64_VINTX_BIN(add16, uint16_t, a[j] + b[j])
+A64_VINTX_BIN(add32, uint32_t, a[j] + b[j])
+A64_VINTX_BIN(add64, uint64_t, a[j] + b[j])
+A64_VINTX_BIN(sub8, uint8_t, a[j] - b[j])
+A64_VINTX_BIN(sub16, uint16_t, a[j] - b[j])
+A64_VINTX_BIN(sub32, uint32_t, a[j] - b[j])
+A64_VINTX_BIN(sub64, uint64_t, a[j] - b[j])
+A64_VINTX_BIN(mul8, uint8_t, (unsigned)a[j] * (unsigned)b[j])
+A64_VINTX_BIN(mul16, uint16_t, (unsigned)a[j] * (unsigned)b[j])
+A64_VINTX_BIN(mul32, uint32_t, a[j] * b[j])
+#undef A64_VINTX_BIN
+#endif
+"""
+VFPX_FMA_REG_HEADER = r"""
+/* ---- FMLA/FMLS by register .2S/.4S (vectorize_vfma_reg, AG_LIFT_VFMA): one SSE FMA with the scalar helper's
+   per-lane keep test; a rejected lane runs the scalar loop out of line, exactly as before. ---- */
+static __attribute__((noinline, cold)) void a64_vfpx_fma32_reg_lanes(Ctx *c, uint64_t *d, const uint64_t *n,
+                                                                     const uint64_t *m, int bytes, int fmls) {
+    uint32_t a[4], b[4], z[4], r[4];
+    const int cnt = bytes / 4;
+    memcpy(a, n, 16); memcpy(b, m, 16); memcpy(z, d, 16);
+    for (int j = 0; j < cnt; j++)
+        r[j] = (uint32_t)a64_fpx_fma32_fma32(c, fmls ? (a[j] ^ 0x80000000u) : a[j], b[j], z[j]);
+    if (bytes == 16) memcpy(d, r, 16); else { uint64_t v = 0; memcpy(&v, r, 8); a64_vset64(d, v); }
+}
+static inline __attribute__((always_inline)) void a64_vfpx_fma32_reg(Ctx *c, uint64_t *d, const uint64_t *n,
+                                                                     const uint64_t *m, int bytes, int fmls) {
+    (void)c;
+#if RECOMP_FPX_HOST == 2 && defined(__FMA__)
+    if (RECOMP_LIKELY(RECOMP_FPX_OPEN(c))) {
+        const __m128i a = _mm_loadu_si128((const __m128i *)n), b = _mm_loadu_si128((const __m128i *)m);
+        const __m128i z = _mm_loadu_si128((const __m128i *)d);
+        const __m128 t = fmls ? _mm_fnmadd_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), _mm_castsi128_ps(z))
+                              : _mm_fmadd_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b), _mm_castsi128_ps(z));
+        const __m128i ti = _mm_castps_si128(t);
+        const __m128i keep = _mm_or_si128(a64_v_big(ti), _mm_andnot_si128(a64_v_nonfin(ti),
+                                                                         _mm_or_si128(a64_v_zero(a), a64_v_zero(b))));
+        __m128i bad = _mm_andnot_si128(keep, _mm_set1_epi32(-1));
+        if (RECOMP_FPX_FZ(c))
+            bad = _mm_or_si128(bad, _mm_or_si128(_mm_or_si128(a64_v_subn(a), a64_v_subn(b)), a64_v_subn(z)));
+        if (RECOMP_LIKELY(!(_mm_movemask_epi8(bad) & (bytes == 16 ? 0xFFFF : 0x00FF)))) {
+            if (bytes == 16) _mm_storeu_si128((__m128i *)d, ti); else a64_vst_lo64(d, ti);
+            return;
+        }
+    }
+#endif
+    a64_vfpx_fma32_reg_lanes(c, d, n, m, bytes, fmls);
+}
+"""
+VFPX_DIV_HEADER = r"""
+/* ---- FDIV by register .2S/.4S (vectorize_vdiv, AG_LIFT_VFDIV): one SSE divide with the scalar helper's per-lane
+   keep test (RECOMP_FPX_KEEPDIV32 and, under FZ, no subnormal operand); a rejected lane runs the scalar loop. ---- */
+static __attribute__((noinline, cold)) void a64_vfpx_div32_lanes(Ctx *c, uint64_t *d, const uint64_t *n,
+                                                                 const uint64_t *m, int bytes) {
+    uint32_t a[4], b[4], r[4];
+    const int cnt = bytes / 4;
+    memcpy(a, n, 16); memcpy(b, m, 16);
+    for (int j = 0; j < cnt; j++) r[j] = (uint32_t)a64_fpx_div32_div32(c, a[j], b[j]);
+    if (bytes == 16) memcpy(d, r, 16); else { uint64_t v = 0; memcpy(&v, r, 8); a64_vset64(d, v); }
+}
+static inline __attribute__((always_inline)) void a64_vfpx_div32(Ctx *c, uint64_t *d, const uint64_t *n,
+                                                                 const uint64_t *m, int bytes) {
+    (void)c;
+#if RECOMP_FPX_HOST == 2
+    if (RECOMP_LIKELY(RECOMP_FPX_OPEN(c))) {
+        const __m128i a = _mm_loadu_si128((const __m128i *)n), b = _mm_loadu_si128((const __m128i *)m);
+        const __m128i ti = _mm_castps_si128(_mm_div_ps(_mm_castsi128_ps(a), _mm_castsi128_ps(b)));
+        const __m128i keep = _mm_or_si128(a64_v_big(ti), _mm_andnot_si128(a64_v_nonfin(ti), a64_v_zero(a)));
+        __m128i bad = _mm_andnot_si128(keep, _mm_set1_epi32(-1));
+        if (RECOMP_FPX_FZ(c)) bad = _mm_or_si128(bad, _mm_or_si128(a64_v_subn(a), a64_v_subn(b)));
+        if (RECOMP_LIKELY(!(_mm_movemask_epi8(bad) & (bytes == 16 ? 0xFFFF : 0x00FF)))) {
+            if (bytes == 16) _mm_storeu_si128((__m128i *)d, ti); else a64_vst_lo64(d, ti);
+            return;
+        }
+    }
+#endif
+    a64_vfpx_div32_lanes(c, d, n, m, bytes);
+}
+"""
 
 
 # Results past the fast path's range once their flags are already raised (TOTK's threads: FPSR = 0x9f, every cumulative
@@ -665,7 +1958,7 @@ def devirt_sites():
     return sites
 
 
-def fpx_header(used):
+def fpx_header(used, vfpx=None, slow=None, vint=None, vsimd2=None, vsimd3=None):
     out = ["/* Generated by a64_lift.py: one helper per FPX1 guard shape (see FPX_GUARD). A64_FPX_FN decides whether",
            "   the guard is inlined (fast code, slow compile) or called (default). */",
            "#ifndef A64_FPX_FN", "#define A64_FPX_FN static __attribute__((noinline))", "#endif",
@@ -687,7 +1980,8 @@ def fpx_header(used):
                                                        fast, exact, ", ".join("a%d" % i for i in range(ne))))
     out.append(VSET_HEADER)
     out.append(VFCMP_HEADER)
-    if any(e[:2] in (("add32", "add32"), ("sub32", "sub32"), ("mul32", "fma32")) for e in used):
+    vfpx = vfpx or set()
+    if vfpx or any(e[:2] in (("add32", "add32"), ("sub32", "sub32"), ("mul32", "fma32")) for e in used):
         out.append(VFPX_HEADER)
         if ("add32", "add32", 2, 2) in used:
             out.append("A64_VFPX_SUM(add32, _mm_add_ps, a64_fpx_add32_add32)")
@@ -695,6 +1989,28 @@ def fpx_header(used):
             out.append("A64_VFPX_SUM(sub32, _mm_sub_ps, a64_fpx_sub32_sub32)")
         if ("mul32", "fma32", 2, 3) in used:
             out.append(VFPX_MUL_HEADER)
+    if "vfminmax" in vfpx:
+        out.append(VFPX_MINMAX_HEADER)
+    if "vfaddp" in vfpx:
+        out.append(VFPX_ADDP_HEADER)
+    if vfpx & {"vfmul32_lane", "vffma32"}:
+        out.append(VFPX_BYEL_HEADER)
+    if vfpx & {"vffma32_reg", "vfmls32_reg"}:
+        out.append(VFPX_FMA_REG_HEADER)
+    if "vfdiv32" in vfpx:
+        out.append(VFPX_DIV_HEADER)
+    if vint:
+        out.append(VINTX_HEADER)
+    # (AG_LIFT_FPX_SLOW: the exact per-lane fallbacks, one per shape the vectorizers turned into a guarded call)
+    for name in sorted(slow or {}):
+        params, body = slow[name]
+        out.append("static __attribute__((noinline, cold)) void %s(%s) { %s }" % (name, params, body))
+    if bitops_on():
+        out.append(BITOPS_HEADER)
+    if vsimd2:
+        out.append(VSIMD2_HEADER)
+    if vsimd3:
+        out.append(VSIMD3_HEADER)
     return "\n".join(out) + "\n"
 
 
@@ -708,6 +2024,9 @@ class Lifter:
         # (hookshot) C emitted right after the instruction at a guest address ({pc: text}): a game patch that adds to an
         # instruction instead of replacing a function (nx2/oot_wide.py). Only after plain instructions (kind "op")
         self.after = {}
+        # (afterglow) C run before the instruction at a guest address ({pc: fn(lifter, pc, i, labels, body) -> text}): the
+        # address hooks of lifter/addr_hooks.py. After the label, so a branch to the address runs it too
+        self.before = {}
         self.funcs = {}       # entry -> (body {pc: kind}, labels set)
         self.jt = {}          # br pc -> [targets]
         self.jt_missing = {}      # br pc -> its register, for BRs whose table address was not found
@@ -752,11 +2071,11 @@ class Lifter:
 
     def find_setjmp_owners(self):
         """(hookshot) the functions that call __setjmp, with the call's return addresses: entries (walked here), so
-        a longjmp can run the owner's code after its setjmp (emit_function wraps the owner's callers)"""
+        a longjmp can run the owner's code after its setjmp (emit_function wraps the owner: setjmp_wrapper)"""
         self.setjmp_owner = {}
         for e, (body, _) in list(self.funcs.items()):
             for pc, (k, w) in body.items():
-                if k[0] == "bl" and self.names.get(self.callee(k[1])) in self.SETJMP_NAMES:
+                if k[0] == "bl" and self.names.get(self.plt_final(k[1])) in self.SETJMP_NAMES:
                     self.setjmp_owner.setdefault(e, []).append(pc + 4)
         for rets in self.setjmp_owner.values():
             for r in rets:
@@ -807,6 +2126,7 @@ class Lifter:
 
     def walk(self, entry):
         img, entries = self.img, self.entries
+        catch = getattr(self, "v8_catch", None) or {}   # (afterglow: lifter/v8catch.py, call pc -> its V8 handler)
         body, labels, todo = {}, set(), [entry]
 
         def visit(t):
@@ -840,6 +2160,8 @@ class Lifter:
                     break
                 elif kind in ("ret", "trap"):
                     break
+                elif pc in catch and kind in ("bl", "blr"):
+                    visit(catch[pc])   # (the call's exception edge: its handler is a label here, emit_function goes there)
                 pc += 4
         return body, labels
 
@@ -1217,6 +2539,15 @@ class Lifter:
             seen += 1
         return t
 
+    def plt_final(self, t):
+        """(afterglow) where a call of t ends, through main's own PLT stubs as well: callee() keeps those (hos_trace_plt),
+        and find_setjmp_owners, going by callee(), missed every setjmp main calls through its stub"""
+        seen = 0
+        while t in self.plt and seen < 4:
+            t = self.plt[t][0]
+            seen += 1
+        return t
+
     def fname(self, t):
         # Hooked addresses keep their f_ name too (a64_hooks.c defines it as a tail call of the hook), so hooking
         # or unhooking a function changes one small file instead of every call site in the lifted code.
@@ -1233,6 +2564,16 @@ class Lifter:
             return SYNC_TAIL % self.cur_i + "TAILCALL(%s);" % name
         self.stats["bad_target"] += 1
         return SYNC_TAIL % self.cur_i + "a64_trap(c, 0x%xULL, 0); return;" % t
+
+    def v8_catch_wrap(self, pc, call, labels, body):
+        """(afterglow) C for a call inside a V8 builtin that its handler table names (lifter/v8catch.py): CEntry's BR
+        to the handler, with fp = this builtin's frame, comes back here (host/hos_setjmp.c hos_v8_unwind matches the
+        slot by fp), and this frame reads the registers CEntry set again and goes to the handler"""
+        h = self.v8_catch[pc]
+        self.stats["v8_catch_sites"] = self.stats.get("v8_catch_sites", 0) + 1
+        return ("{ void **_v8 = recomp_v8_push(c, 0x%xULL, c->x[31], c->x[29]); if (recomp_sj_setjmp(_v8) == 0) { %s "
+                "recomp_v8_pop(_v8); } else { recomp_v8_pop(_v8); %s%s } }"
+                % (h, call, SYNC_RELOAD % self.cur_i, self.transfer(pc, h, labels, body)))
 
     def dead_flags(self, body, pcs, texts):
         """pc -> the flags an instruction stores that nothing reads (FLAG_BIT bits; see FLAG_WRITE)"""
@@ -1362,8 +2703,16 @@ class Lifter:
             name = self.fname(self.callee(t))
             self.refs.add(name)
             if 0x84927690 <= e <= 0x8492ad80:
+                # (afterglow) the trace only when a trace knob is on: the stub tests one word (hos_plt_trace_on, set
+                # once at start-up from HOS_TRACE / --trace / HOS_TRACE_FIRST) and tail-calls its target. The call sits
+                # in a cold twin of its own, so the stub needs no frame: Windows x64 code is not shrink-wrapped, and
+                # a call anywhere in the stub put a prologue and an epilogue on every PLT call.
                 idx = (e - 0x84927690) // 16
-                out.append("hos_trace_plt(c, %u); c->x[16] = 0x%xULL; c->x[17] = 0x%xULL; TAILCALL(%s);\n}" % (idx, slot, t, name))
+                out.insert(0, "static __attribute__((noinline, cold)) void f_%08x_trace(Ctx *A64_NOESC c) { "
+                              "hos_trace_plt(c, %u); TAILCALL(%s); }" % (e, idx, name))
+                out.append("c->x[16] = 0x%xULL; c->x[17] = 0x%xULL; "
+                           "if (__builtin_expect(hos_plt_trace_on, 0)) TAILCALL(f_%08x_trace); TAILCALL(%s);\n}"
+                           % (slot, t, e, name))
             else:
                 out.append("c->x[16] = 0x%xULL; c->x[17] = 0x%xULL; TAILCALL(%s);\n}" % (slot, t, name))
             return "\n".join(out) + "\n", self.refs
@@ -1375,6 +2724,17 @@ class Lifter:
         frame = not os.environ.get("A64_MARK_FRAME")
         local = local_regs() and e not in self.no_local
         dirty = self.dirty_regs(body, pcs, texts) if local else None
+        # (AG_LIFT_ORDERED_LOADS) per prefix of pcs: guest loads and calls, to place a fence at a loop's back edge.
+        # Built only with the knob on: the default lift pays nothing for it.
+        ordered = ordered_loads_on()
+        nload = ncall = None
+        if ordered:
+            nload, ncall = [0], [0]
+            for p in pcs:
+                kp, wp = body[p]
+                t = texts[(wp, p) if pc_relative(wp) else wp][0] if kp[0] == "op" else ""
+                nload.append(nload[-1] + (1 if LOAD_TEXT.search(t) else 0))
+                ncall.append(ncall[-1] + (1 if kp[0] in CALL_KINDS else 0))
         for i, pc in enumerate(pcs):
             self.cur_i = i
             (k, w) = body[pc]
@@ -1383,6 +2743,20 @@ class Lifter:
                 out.append("L_%08x:;" % pc)
             if self.comments:
                 out.append("/* %08x: %08x */" % (pc, w))
+            if ordered:
+                # (a back edge: its loop body is pcs[t..pc]. LLVM hoists a plain guest load out of a loop whose body
+                # only reads it and never calls, so a spin wait on that word never ends: the fence keeps the load
+                # inside the iteration. A loop with a call needs none: a call is already a barrier.)
+                t = k[1] if kind in ("b", "bcond", "cbz", "tbz") else None
+                if kind == "br":   # (a switch whose cases include the loop header: a computed back edge)
+                    back = [x for x in self.jt.get(pc) or () if x <= pc]
+                    t = min(back) if back else None
+                if t is not None and t <= pc:
+                    lo = bisect.bisect_left(pcs, t)
+                    if nload[i + 1] > nload[lo] and ncall[i + 1] == ncall[lo] and (not out or out[-1] != FENCE):
+                        out.append(FENCE)
+            if pc in self.before:
+                out.append(self.before[pc](self, pc, i, labels, body))
             nxt = pc + 4
             falls = True
             if kind == "op":
@@ -1399,6 +2773,17 @@ class Lifter:
                     if pc in dead:
                         text = drop_flag_stores(text, dead[pc])
                         self.stats["dead_flag_stores"] += bin(dead[pc]).count("1")
+                    if ordered:
+                        ar = acquire_release(w)
+                        if ar:
+                            ar_kind, ar_bits = ar
+                            if not text:   # (Rt = XZR: suyu writes nothing; the acquire must still happen)
+                                text = "(void)a64_ldar%d(c,c->x[%d]);" % (ar_bits, (w >> 5) & 31)
+                            elif ar_kind == "ld":
+                                text = text.replace("recomp_load%d(" % ar_bits, "a64_ldar%d(" % ar_bits)
+                            else:
+                                text = text.replace("recomp_store%d(" % ar_bits, "a64_stlr%d(" % ar_bits)
+                            self.stats["ordered_atomics"] += 1
                     out.append(text.rstrip("\n"))
                     if pc in self.after:
                         out.append(self.after[pc])
@@ -1418,20 +2803,21 @@ class Lifter:
                 out.append("if (%s%s) { %s }" % ("" if nz else "!", v, self.transfer(pc, t, labels, body)))
             elif kind == "bl":
                 t = self.callee(k[1])
-                if t in self.entries and t in getattr(self, "setjmp_owner", {}):
-                    # (hookshot) a call of a function that calls __setjmp: this frame takes a host setjmp. A guest
-                    # longjmp's BR to one of the owner's setjmp return addresses comes back here (host/hos_setjmp.c),
-                    # with the registers it restored, and runs the owner's code from there, as the owner would.
-                    # (recomp_sj_setjmp, not __builtin_setjmp: on Win64 clang's frame pointer sits above the frame
-                    # address the builtin saves, and its longjmp restored rbp to that, so the frame's spill slots
-                    # were read 128 bytes off: c and _sj came back as garbage)
-                    rets = (self.setjmp_owner[t] + [0, 0, 0, 0])[:4]
-                    out.append("c->x[30] = 0x%xULL; %s{ void **_sj = recomp_sj_push(c, 0x%xULL, 0x%xULL, 0x%xULL, 0x%xULL); "
-                               "if (recomp_sj_setjmp(_sj) == 0) %s(c); else a64_icall(c, recomp_sj_target(_sj)); "
-                               "recomp_sj_pop(_sj); }%s"
-                               % (nxt, SYNC_CALL % i, rets[0], rets[1], rets[2], rets[3], self.fname(t), SYNC_BACK % i))
+                v8 = getattr(self, "v8_entry", {}).get(pc)
+                if v8 in self.entries and t in self.entries:
+                    # (afterglow) V8 JSEntry's trampoline call (lifter/v8entry.py): an exception's BR to the handler v8
+                    # comes back here (host/hos_setjmp.c hos_v8_unwind), and this frame runs the handler entry and returns
+                    out.append("c->x[30] = 0x%xULL; %s{ void **_v8 = recomp_v8_push(c, 0x%xULL, c->x[31], c->x[29]); "
+                               "if (recomp_sj_setjmp(_v8) == 0) { %s(c); recomp_v8_pop(_v8); } "
+                               "else { recomp_v8_pop(_v8); %s(c); return; } }%s"
+                               % (nxt, SYNC_CALL % i, v8, self.fname(t), self.fname(v8), SYNC_BACK % i))
                     self.refs.add(self.fname(t))
-                    self.stats["setjmp_call_sites"] = self.stats.get("setjmp_call_sites", 0) + 1
+                    self.refs.add(self.fname(v8))
+                    self.stats["v8_entry_sites"] = self.stats.get("v8_entry_sites", 0) + 1
+                elif t in self.entries and pc in getattr(self, "v8_catch", {}):
+                    out.append("c->x[30] = 0x%xULL; %s%s%s" % (nxt, SYNC_CALL % i, self.v8_catch_wrap(
+                        pc, "%s(c);" % self.fname(t), labels, body), SYNC_BACK % i))
+                    self.refs.add(self.fname(t))
                 elif t in self.entries:
                     out.append("c->x[30] = 0x%xULL; %s%s(c);%s" % (nxt, SYNC_CALL % i, self.fname(t), SYNC_BACK % i))
                     self.refs.add(self.fname(t))
@@ -1440,7 +2826,26 @@ class Lifter:
                     out.append(SYNC_ALL % i + "a64_trap(c, 0x%xULL, 0x%08xu); return;" % (pc, w))
             elif kind == "blr":
                 usual = self.devirt.get(pc)
-                if usual in self.entries:
+                v8 = getattr(self, "v8_entry", {}).get(pc)
+                if v8 in self.entries:
+                    # (afterglow) V8's interpreter dispatch (lifter/v8entry.py): an exception this frame catches comes
+                    # back here (host/hos_setjmp.c hos_v8_unwind), and the frame calls the handler v8 in its place
+                    name = self.fname(v8)
+                    self.refs.add(name)
+                    out.append("{ uint64_t _t = c->x[%d]; c->x[30] = 0x%xULL; %s{ void **_v8 = recomp_v8_push(c, 0x%xULL, "
+                               "c->x[31], c->x[29]); if (recomp_sj_setjmp(_v8) == 0) { A64_ICALL(c, _t); } else { %s(c); } "
+                               "recomp_v8_pop(_v8); } %s}" % (k[1], nxt, SYNC_CALL % i, v8, name, SYNC_BACK % i))
+                    self.stats["v8_entry_sites"] = self.stats.get("v8_entry_sites", 0) + 1
+                elif pc in getattr(self, "v8_catch", {}):
+                    call = "A64_ICALL(c, _t);"
+                    if usual in self.entries:
+                        name = self.fname(self.callee(usual))
+                        self.refs.add(name)
+                        self.stats["devirt_sites"] += 1
+                        call = "if (RECOMP_LIKELY(_t == 0x%xULL)) %s(c); else A64_ICALL(c, _t);" % (usual, name)
+                    out.append("{ uint64_t _t = c->x[%d]; c->x[30] = 0x%xULL; %s%s %s}" % (
+                        k[1], nxt, SYNC_CALL % i, self.v8_catch_wrap(pc, call, labels, body), SYNC_BACK % i))
+                elif usual in self.entries:
                     name = self.fname(self.callee(usual))
                     self.refs.add(name)
                     self.stats["devirt_sites"] += 1
@@ -1476,9 +2881,35 @@ class Lifter:
                 out.append(self.transfer(pc, nxt, labels, body))
         out.append("}")
         text = "\n".join(out)
+        if bitops_on():
+            text = fuse_rbit_clz(text)
         if frame:
             text = frame_stores(text)
-        return localize_regs(text, local, dirty) + "\n", self.refs
+        text = localize_regs(text, local, dirty) + "\n"
+        if e in getattr(self, "setjmp_owner", {}):
+            text = self.setjmp_wrapper(e, text)
+        return text, self.refs
+
+    def setjmp_wrapper(self, e, text):
+        """(hookshot, afterglow) f_<owner> = a host setjmp around the owner's lifted body (f_<owner>_sj). A guest
+        longjmp's BR to one of the owner's setjmp return addresses comes back here (host/hos_setjmp.c), with the
+        registers it restored, and runs the owner's code from there, as the owner would. In the owner itself, so every
+        way in has it: a call, a tail call, a PLT stub, a pointer (it was at the direct calls only: tail calls into
+        libpng's and the pthread start's owners missed). (recomp_sj_setjmp, not __builtin_setjmp: on Win64 clang's
+        frame pointer sits above the frame address the builtin saves, and its longjmp restored rbp to that.)"""
+        head = "void f_%08x(Ctx *__restrict A64_NOESC c) {" % e
+        at = text.find(head)
+        if at < 0:
+            raise SystemExit("setjmp owner %#x: no function head to wrap" % e)
+        rets = (self.setjmp_owner[e] + [0, 0, 0, 0])[:4]
+        if len(self.setjmp_owner[e]) > 4:
+            print("setjmp owner %#x: %d setjmp calls, only the first 4 are longjmp targets" % (e, len(self.setjmp_owner[e])))
+        # (the wrapper first: its line is the function's definition line for lifted_c.HEAD, so chunks keep the body with it)
+        wrapper = ("%s\n    void f_%08x_sj(Ctx *A64_NOESC);\n    void **_sj = recomp_sj_push(c, 0x%xULL, 0x%xULL, 0x%xULL, "
+                   "0x%xULL);\n    if (recomp_sj_setjmp(_sj) == 0) f_%08x_sj(c); else a64_icall(c, recomp_sj_target(_sj));\n"
+                   "    recomp_sj_pop(_sj);\n}\n" % (head, e, rets[0], rets[1], rets[2], rets[3], e))
+        body = text[at:].replace(head, "__attribute__((noinline)) void f_%08x_sj(Ctx *__restrict A64_NOESC c) {" % e, 1)
+        return text[:at] + wrapper + body
 
     def write(self, out_dir, chunk_bytes=CHUNK_BYTES):
         os.makedirs(out_dir, exist_ok=True)
@@ -1491,10 +2922,28 @@ class Lifter:
         order = list(keys)
         tx, fl = a64emit.translate([keys[x] for x in order])
         fpx = set()
-        texts = dict(zip(order, zip((stack_stores(pack_flags(widen_vstores(vectorize_fpx(outline_fpx(t, fpx))))) for t in tx), fl)))
+        vfpx = set()
+        slow = {}
+        vint = set()
+        vsimd2 = set()
+        vsimd3 = set()
+
+        def pipe(t):
+            if bitops_on():
+                t = bitops(t)
+            t = outline_fpx(t, fpx)
+            t = vectorize_fpx(t, vfpx, slow)
+            t = vectorize_vint(t, vint)
+            t = vectorize_vfma_reg(t, vfpx)
+            t = vectorize_vdiv(t, vfpx)
+            t = vectorize_vsimd2(t, vsimd2)
+            t = vectorize_vsimd3(t, vsimd3)
+            return stack_stores(pack_flags(widen_vstores(t)))
+
+        texts = dict(zip(order, zip((pipe(t) for t in tx), fl)))
         del tx, fl, keys, order
         with open(os.path.join(out_dir, "a64_fpx.h"), "w", newline="\n") as f:
-            f.write(fpx_header(fpx))
+            f.write(fpx_header(fpx, vfpx, slow, vint, vsimd2, vsimd3))
             if local_flags():
                 f.write(FCMPK_HEADER)
 

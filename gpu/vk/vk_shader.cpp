@@ -75,6 +75,7 @@ inline size_t GuardFragmentOutputs(IR::Program& program, u32 float_targets) {
 #include "vk_internal.h"
 #include "vk_jobs.h"
 #include "vk_draw.h"
+#include "guest_page_windows.h"   // (the page table's windows: the shaders' lookup is emitted from them)
 
 // (EvilOOT, RX_VK_PTR_DIAG) the pointer pass's counts for this thread's translations
 // (global_memory_to_storage_buffer_pass.cpp, declared by hand so no Eden header changes)
@@ -974,6 +975,10 @@ uint64_t disk_stamp() {
     add(&translator, sizeof translator);
     const uint32_t depth = host->depth_minus_w() != 0;   // (d3zessete's PR 54: programs made in either depth mode are kept apart)
     add(&depth, sizeof depth);
+    // (the page table's windows: a shader's lookup is emitted from them, and the default grew once without a knob to show it)
+    const agvk_gp::Layout& gp = agvk_gp::layout();
+    add(&gp.w[0].bytes, sizeof gp.w[0].bytes);
+    add(&gp.entries, sizeof gp.entries);
     // (and a GPU's mesh shaders: a file of native task and mesh programs is no use to the compute fallback, nor its to one)
     const uint32_t mesh = (dev.mesh_shader ? 1u : 0u) | (dev.mesh_fallback ? 2u : 0u);
     add(&mesh, sizeof mesh);
@@ -997,9 +1002,14 @@ uint64_t disk_stamp() {
     // every env knob that changes emitted SPIR-V; scripts/check_translation_env.py fails when one is missing
     static const char* const translation_env[] = {
         "RX_VK_AFTERGLOW", "RX_VK_MMA", "RX_VK_NATIVE", "RX_VK_NAN", "RX_VK_TASK_CAP", "RX_VK_NETWORK", "RX_VK_GP",
-        "RX_VK_FOLLOW", "RX_VK_NO_FOLLOW", "RX_VK_NO_F16", "RX_VK_SHARED", "RX_VK_MESH", "EDEN_",
+        "RX_VK_FOLLOW", "RX_VK_NO_FOLLOW", "RX_VK_NO_F16", "RX_VK_SHARED", "RX_VK_MESH",
+        // (exactly the translator's 7 EDEN_ knobs, whole names with "=": a bare "EDEN_" also took the online plugin's
+        // EDEN_NX2_DUSK_* settings, new at each sign-in. scripts/check_translation_env.py keeps this set exact)
+        "EDEN_NX2_GM_LEGACY=", "EDEN_NX2_GM_SPLIT=", "EDEN_NX2_GM_NATIVE=", "EDEN_NX2_GM_COMPETING=",
+        "EDEN_NX2_UNDEF_ZERO=", "EDEN_NX2_LOCAL_ZERO=", "EDEN_F32_ADD_TRACK=",
         "RX_VK_PTR_SPLIT_FALLBACK", "RX_VK_NO_CBUF_LOAD_RULE", "RX_VK_MISS_LOG", "RX_VK_BLOCK_PROBE", "RX_VK_ALL_GLOBAL_PROGS",
         "RX_VK_NO_DRAW_PARAMS", "RX_VK_TESS_DOMAIN", "RX_VK_GLOBAL_PAGE_FIRST", "RX_VK_GLOBAL_LOOKUP_DEDUP", "RX_VK_STENCIL_VIEW",
+        "RX_VK_DIRECT_BIND",
     };
     for (char** e = _environ; e && *e; e++)
         for (const char* pre : translation_env)
@@ -1387,12 +1397,19 @@ struct ProgramTranslationKnobs {
             return false;
         };
 
-        // on unless RX_VK_GLOBAL_LOOKUP_DEDUP=0, implies page-first
-        bool page_first = knob_matches("RX_VK_GLOBAL_PAGE_FIRST", false);
-        const bool lookup_dedup = knob_matches("RX_VK_GLOBAL_LOOKUP_DEDUP", true);
+        // on unless RX_VK_GLOBAL_LOOKUP_DEDUP=0, implies page-first. RX_VK_DIRECT_BIND=<key prefix>[,...]: the bound
+        // buffers searched before the page table, so an address a buffer holds never walks (the dedup goes with the table)
+        const bool direct_bind = knob_matches("RX_VK_DIRECT_BIND", false);
+        bool page_first = direct_bind ? false : knob_matches("RX_VK_GLOBAL_PAGE_FIRST", false);
+        const bool lookup_dedup = direct_bind ? false : knob_matches("RX_VK_GLOBAL_LOOKUP_DEDUP", true);
         if (lookup_dedup) page_first = true;
         Shader::Optimization::g_nvn2_page_first_this = page_first;
         Shader::Optimization::g_nvn2_lookup_dedup_this = lookup_dedup;
+        if (direct_bind) {
+            static std::atomic<int> log_bind{0};
+            if (log_bind++ < 64)
+                logf("vk: program %s: the bound buffers first, the page table after them (RX_VK_DIRECT_BIND)", hex);
+        }
     }
     ~ProgramTranslationKnobs() {
         Shader::Optimization::g_nvn2_page_first_this = false;
@@ -1455,7 +1472,7 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
             // (issues 38, 43). Left out, the last pass becomes a linear upscale of the movie (upscale_stub in vk_draw.cpp): the same picture at 60
             // fps, a little softer. The gameplay TAAU network stays. RX_VK_NETWORK_KEEP=<key prefixes>, "all": every one runs
             if (t->program.info.uses_cooperative_matrix) {
-                static const std::string keep = getenv("RX_VK_NETWORK_KEEP") ? getenv("RX_VK_NETWORK_KEEP") : "fd029a317a9a4b94,9dc98871eb7fc101";   // (amd-fix: 9dc98871 resolves the dynamic-resolution scene to 2048x1152; left out, the 3D picture is black under the HUD)
+                static const std::string keep = getenv("RX_VK_NETWORK_KEEP") ? getenv("RX_VK_NETWORK_KEEP") : "fd029a317a9a4b94,9dc98871eb7fc101";   // (two programs of the game this renderer was first written for; no Duskbloods program is known to match them)
                 char hex[24];
                 snprintf(hex, sizeof hex, "%016llx", (unsigned long long)p.key);
                 bool kept_one = keep == "all";
@@ -1827,6 +1844,54 @@ void translate_mesh_into(Program& p, const NvnState& s, const Code* task, const 
     p.ready.store(true, std::memory_order_release);
 }
 
+// ---- (afterglow, RX_VK_TRANSLATE_URGENT=1) a translation a draw waits for while it is still queued behind other jobs (the look-ahead's
+// later programs and pipelines, ~80 ms a pipeline on 4 workers) is queued again in front; whichever copy runs first translates ----
+namespace {
+bool translate_urgent_on() {
+    static const bool on = [] {
+        const bool v = getenv("RX_VK_TRANSLATE_URGENT") && atoi(getenv("RX_VK_TRANSLATE_URGENT")) != 0;
+        if (v) logf("vk: RX_VK_TRANSLATE_URGENT on: a translation a draw waits for goes to the front of the queue");
+        return v;
+    }();
+    return on;
+}
+std::mutex queued_mu;
+std::unordered_map<const Program*, std::function<void()>> queued_runs;   // (translations queued, not started: by program)
+std::atomic<int64_t> st_promoted{0};
+}
+/// A program's translation onto the workers' queue (kept findable for program_promote when the switch is on)
+static void push_translation(const Program* p, std::function<void()> run) {
+    if (!translate_urgent_on()) return jobs_push(std::move(run));
+    auto claimed = std::make_shared<std::atomic<bool>>(false);
+    std::function<void()> once = [claimed, p, run = std::move(run)] {
+        if (claimed->exchange(true)) return;
+        {
+            std::lock_guard lk(queued_mu);
+            queued_runs.erase(p);
+        }
+        run();
+    };
+    {
+        std::lock_guard lk(queued_mu);
+        queued_runs[p] = once;
+    }
+    jobs_push(std::move(once));
+}
+void promote_translation(const Program* p) {
+    if (!p || !translate_urgent_on() || p->ready.load(std::memory_order_acquire)) return;
+    std::function<void()> run;
+    {
+        std::lock_guard lk(queued_mu);
+        auto it = queued_runs.find(p);
+        if (it == queued_runs.end()) return;   // (running already, or translated where it was asked for)
+        run = std::move(it->second);
+        queued_runs.erase(it);
+    }
+    jobs_push(std::move(run), true);
+    const int64_t n = ++st_promoted;
+    if (n <= 8 || !(n & (n - 1))) logf("vk: RX_VK_TRANSLATE_URGENT: %lld waited-for translations moved to the front", (long long)n);
+}
+
 /// An NVN2 mesh program: the stages that write the internal stage buffer are its task (attribute writes only, when
 /// there are two) and mesh programs; a header-only stage, its per-primitive outputs (shader_lock held)
 const Program* mesh_program_locked(const NvnState& s, const uint8_t color_types[8]) {
@@ -1877,7 +1942,7 @@ const Program* mesh_program_locked(const NvnState& s, const uint8_t color_types[
     if (prim) job->prim = *prim;
     if (fsc) job->fs = *fsc;
     std::memcpy(job->ct, color_types, 8);
-    jobs_push([job] {
+    push_translation(raw, [job] {
         translate_mesh_into(*job->p, job->s, job->has_task ? &job->task : nullptr, job->mesh,
                             job->has_prim ? &job->prim : nullptr, job->has_fs ? &job->fs : nullptr, job->ct);
     });
@@ -2140,15 +2205,19 @@ const Program* program_pick(const NvnState& s, ProgramKind kind, const uint8_t c
     job->has_tes = stage_code[4] != nullptr;
     if (job->has_tes) job->tes = *stage_code[4];
     std::memcpy(job->ct, color_types, 8);
-    jobs_push([job] {
+    push_translation(raw, [job] {
         translate_into(*job->p, job->s, &job->vs, job->has_fs ? &job->fs : nullptr, nullptr,
                        job->has_tcs ? &job->tcs : nullptr, job->has_tes ? &job->tes : nullptr, job->ct);
     });
     return raw;
 }
 
+void program_promote(const Program* p) { promote_translation(p); }
 void program_wait(const Program* p) {
-    if (p && !p->ready.load(std::memory_order_acquire)) jobs_wait(p->ready);
+    if (p && !p->ready.load(std::memory_order_acquire)) {
+        promote_translation(p);
+        jobs_wait(p->ready);
+    }
 }
 
 uint64_t program_cache_stamp() { return disk_stamp(); }
@@ -2185,7 +2254,8 @@ size_t program_cache_load_some(const std::unordered_set<uint64_t>& wanted, const
     {
         const unsigned cpus = std::max(1u, std::thread::hardware_concurrency());
         std::vector<std::thread> threads;
-        for (unsigned i = 1; i < std::min({cpus, 16u, (unsigned)work.size()}); i++) threads.emplace_back(worker);
+        for (unsigned i = 1; i < std::min({cpus, 16u, (unsigned)work.size()}); i++)
+            threads.emplace_back([&worker] { SetThreadDescription(GetCurrentThread(), L"agvk program cache read"); worker(); });
         worker();
         for (std::thread& t : threads) t.join();
     }

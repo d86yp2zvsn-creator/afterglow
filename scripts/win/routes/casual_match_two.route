@@ -1,0 +1,25 @@
+# TWO port instances (H3's two-port kit: game A on 127.0.0.1, game B on 127.0.0.2, B started --stagger s after A)
+# from the title into ONE Casual Match of the stand-in (matchmaking of exactly 2). For tools/bridge/two_route.py
+# (`run --kit KIT -- <two_port.py run arguments>`, or `drive` beside a two_port.py run); the steps are
+# casual_match.route's, read by scripts/win/ab_run.py's parser.
+#
+# Each game walks the steps on its OWN game.log (each marker is a line the port always logs, no trace env):
+#   title    the first decoded sound packet = the title music; press A 8 s later
+#   cont     the sign-in burst after the title press; CONTINUE 3 s after its last handshake
+#   both_hub the hub's first 3D frame (`nvn: SetDepthBounds`, logged once) + 15 s: a BARRIER. Game A (there ~stagger s
+#            earlier) waits in the hub until B is there too; then both get MINUS (Dusk Battle tab, Casual Match
+#            selected) and Y (Begin matchmaking) in the same pass, so both tickets reach the matchmaking together.
+#   join-go  checks only: dusk_plugin's Host channel lines.
+# No `standin` line: two_port.py starts the stand-in itself (--two --beside, front door 28443, relay 27040).
+# The kit's user folders (two_port.py prepare --user-from) must be a test user whose Terms of Service are accepted.
+
+step title     after 'codec: queued decode'  settle 8  timeout 400  press '0:A'
+step cont      after 'ssl: handshake with-cert-buffer host=phx-'  quiet 5  settle 3  timeout 240  press '0:A'
+step both_hub  after 'nvn: SetDepthBounds'  settle 15  timeout 600  press '0:MINUS,8:Y'
+# matched + the game's own join 0x32; the Host's load start 0x73; the intermission map (the game's c2 00); the Host's
+# start list 0x51 = phase I's load; the game's 0x47 00000000 = phase I begun
+step join      after 'Dusk host: game -> Host type=0x32 size='  timeout 180
+step mload     after 'Dusk host: Host -> game type=0x73 size='  timeout 120
+step inter     after 'Dusk host: game -> Host type=0xc2 size=1 data=00 '  timeout 300
+step pload     after 'Dusk host: Host -> game type=0x51 size='  timeout 180
+step go        after 'Dusk host: game -> Host type=0x47 size=4 data=00000000 '  timeout 180

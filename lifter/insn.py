@@ -18,7 +18,10 @@ Model:
   - Pointer authentication is the identity, as in Eglantine's dynarmic: PAC*/AUT* (register forms) and XPAC* leave
     Xd unchanged, PACGA writes 0. Nothing in the game's own code can tell, since no pointer is ever signed.
   - MTE: tags are always 0. STG/ST2G only do their base-register writeback.
+  - SDIV (unless AG_LIFT_SDIVSAFE=0): INT_MIN / -1 = INT_MIN as on A64; suyu's C divides and x86 traps there.
 """
+import os
+
 import a64emit
 import a64_lift
 
@@ -219,8 +222,20 @@ def ldar_stlr(w):
             % (rn, T, T, xr(rt), 1 << size))
 
 
+def sdiv(w):
+    """SDIV Rd, Rn, Rm with A64's results: x / 0 = 0, INT_MIN / -1 = INT_MIN (computed as 0 - x, never divided)"""
+    sf, rm, rn, rd = w >> 31, (w >> 16) & 31, (w >> 5) & 31, w & 31
+    if sf:
+        return "{ int64_t _a = (int64_t)%s, _b = (int64_t)%s; %s }" % (
+            xr(rn), xr(rm), xw(rd, "_b == -1 ? 0 - (uint64_t)_a : (uint64_t)(_b ? _a / _b : 0)"))
+    return "{ int32_t _a = (int32_t)(uint32_t)%s, _b = (int32_t)(uint32_t)%s; %s }" % (
+        xr(rn), xr(rm), xw(rd, "(uint64_t)(_b == -1 ? 0u - (uint32_t)_a : (uint32_t)(_b ? _a / _b : 0))"))
+
+
 def emit(w):
     """C for one of the forms above, or None (then suyu translates it)"""
+    if _sdiv_safe and (w & 0x7FE0FC00) == 0x1AC00C00:   # SDIV Wd / Xd
+        return sdiv(w)
     if (w & 0x3FBF7C00) == 0x089F7C00:                # LDAR, STLR, LDLAR, STLLR (o0 = bit 15)
         return ldar_stlr(w)
     if (w & 0xBF20FC00) == 0x0E209000 or (w & 0xBF00F400) == 0x0F003000:
@@ -256,10 +271,12 @@ def is_identity_model(w):
 
 # ---- install -------------------------------------------------------------------------------------------
 _installed = False
+_sdiv_safe = False    # (AG_LIFT_SDIVSAFE, read by install)
 
 
 def install():
-    global _installed
+    global _installed, _sdiv_safe
+    _sdiv_safe = os.environ.get("AG_LIFT_SDIVSAFE", "1").strip().lower() not in ("0", "off", "no")
     if _installed:
         return
     _installed = True

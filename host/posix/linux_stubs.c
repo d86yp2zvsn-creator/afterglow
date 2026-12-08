@@ -1,4 +1,4 @@
-/* (linux) What the Windows build has and Linux does without:
+/* (linux, and the Windows port: win_build.py POSIX_ON_WINDOWS) What Hookshot's Windows build had and these do without:
 
    - Media Foundation's AV1 decoder (host/mf_av1.c): FFmpeg decodes AV1 itself here, with dav1d (host/nn_video.c asks
      FFmpeg first), so these are never reached with a dav1d build; without one, AV1 movies are skipped.
@@ -15,7 +15,7 @@ void mf_av1_decode(void *m, const uint8_t *data, size_t n, int64_t pts, mf_av1_p
 void mf_av1_flush(void *m) { (void)m; }
 void mf_av1_close(void *m) { (void)m; }
 
-int wgr_start(void *hwnd) { (void)hwnd; hos_log("rx: no WebGPU renderer in the Linux build: nothing is drawn"); return 0; }
+int wgr_start(void *hwnd) { (void)hwnd; hos_log("rx: no WebGPU renderer in this build: nothing is drawn"); return 0; }
 void wgr_resize(int width, int height) { (void)width, (void)height; }
 const char *wgr_describe(void) { return "none"; }
 void wgr_stats(int64_t *draws, int64_t *skipped, int64_t *pipelines) { *draws = *skipped = *pipelines = 0; }
@@ -44,7 +44,7 @@ void wgr_nvn_invalidate(uint64_t gpu, uint64_t size) { (void)gpu, (void)size; }
 /* (gpu/render/rx_core.cpp's, for the soft write watch's other consumer) */
 uint32_t *rx_collect_written(int64_t *count) { *count = -1; return NULL; }
 /* (gpu/render's debugging commands: host/nn_hid.c's live input "!dump", "!shots", "!rdoc", "!flasharm") */
-void rx_request_frame_dump(void) { hos_log("rx: frame dumps are the WebGPU renderer's: not in the Linux build"); }
+void rx_request_frame_dump(void) { hos_log("rx: frame dumps are the WebGPU renderer's: not in this build"); }
 void rx_set_screenshot_ms(int64_t ms) { (void)ms; hos_log("rx: !shots is the WebGPU renderer's: RX_VK_SHOTS instead"); }
 void rx_request_rdoc_capture(int frames) { (void)frames; }
 void rx_flash_dark_arm(void) {}

@@ -8,12 +8,26 @@
 #include <vk_mem_alloc.h>
 #include <algorithm>
 #include <cstdlib>
+#include "mem_tags.h"
 
 namespace agvk {
 
 VmaAllocator vma;
 
+// (HOS_MEM_REPORT set: the exe's report names our mapped buffers, host/win/mem_report.c; an exe without the exports: nothing)
+void (*mem_tag_fn)(const void* p, uint64_t size, const char* name) = nullptr;
+void (*mem_untag_fn)(const void* p) = nullptr;
+void mem_tags_find() {
+    const char* e = getenv("HOS_MEM_REPORT");
+    if (!e || atoi(e) <= 0) return;
+    const agvk_memtag::Fns f = agvk_memtag::find(e);
+    mem_tag_fn = f.tag, mem_untag_fn = f.untag;
+    logf("vk: HOS_MEM_REPORT: %s", mem_tag_fn ? "the mapped buffers are named in the memory report (vk-staging, vk-stream, ...)"
+                                              : "buffers not named (this executable does not export hos_mem_tag)");
+}
+
 bool vma_init(PFN_vkGetInstanceProcAddr gipa) {
+    mem_tags_find();
     VmaVulkanFunctions f{};
     f.vkGetInstanceProcAddr = gipa;
     f.vkGetDeviceProcAddr = vkGetDeviceProcAddr;
@@ -102,7 +116,7 @@ uint64_t allocation_size(VmaAllocation allocation) {
     return info.size;
 }
 bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, VkBuffer& buffer,
-                   VmaAllocation& allocation, void** mapped, bool dedicated) {
+                   VmaAllocation& allocation, void** mapped, bool dedicated, const char* tag) {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = size;
     bi.usage = usage;
@@ -116,12 +130,13 @@ bool create_buffer(uint64_t size, VkBufferUsageFlags usage, bool host_visible, V
     VmaAllocationInfo info{};
     if (vmaCreateBuffer(vma, &bi, &ai, &buffer, &allocation, &info) != VK_SUCCESS) return false;
     if (mapped) *mapped = info.pMappedData;
+    if (mem_tag_fn && info.pMappedData) mem_tag_fn(info.pMappedData, info.size, tag ? tag : "vk-mapped");
     return true;
 }
 /// A buffer in cached host memory, mapped: written on one thread, read back on the CPU too (the captures: the game's
 /// threads copy pages into it, the replay reads texture pages out of it and the GPU copies the rest from it)
 bool create_buffer_cached(uint64_t size, VkBufferUsageFlags usage, VkBuffer& buffer, VmaAllocation& allocation,
-                          void** mapped, bool dedicated) {
+                          void** mapped, bool dedicated, const char* tag) {
     VkBufferCreateInfo bi{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
     bi.size = size;
     bi.usage = usage;
@@ -132,6 +147,7 @@ bool create_buffer_cached(uint64_t size, VkBufferUsageFlags usage, VkBuffer& buf
     VmaAllocationInfo info{};
     if (vmaCreateBuffer(vma, &bi, &ai, &buffer, &allocation, &info) != VK_SUCCESS) return false;
     if (mapped) *mapped = info.pMappedData;
+    if (mem_tag_fn && info.pMappedData) mem_tag_fn(info.pMappedData, info.size, tag ? tag : "vk-cached");
     return true;
 }
 void flush_mapped(VmaAllocation allocation, uint64_t size) {
@@ -141,6 +157,11 @@ void invalidate_mapped(VmaAllocation allocation, uint64_t size) {
     if (size) vmaInvalidateAllocation(vma, allocation, 0, size);
 }
 void destroy_buffer(VkBuffer buffer, VmaAllocation allocation) {
+    if (mem_untag_fn && allocation) {
+        VmaAllocationInfo info{};
+        vmaGetAllocationInfo(vma, allocation, &info);
+        if (info.pMappedData) mem_untag_fn(info.pMappedData);
+    }
     vmaDestroyBuffer(vma, buffer, allocation);
 }
 bool create_device_buffer(uint64_t size, VkBufferUsageFlags usage, VkBuffer& buffer, VmaAllocation& allocation, bool dedicated) {

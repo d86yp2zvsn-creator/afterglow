@@ -112,7 +112,7 @@ int a64_call_miss(Ctx *c, uint64_t target) {
         return 1;
     }
     if (target < HOS_HOSTCALL_BASE || (target - HOS_HOSTCALL_BASE) % 16) {
-        if (target >= 0x80010000ULL && target <= 0x800a0000ULL) {
+        if (target >= 0x80010000ULL && target < 0x8016c810ULL) {   /* (V8's embedded blob ends at 0x8016c810) */
             extern const uint32_t a64_fn_addr[];
             extern const uint32_t a64_fn_count;
             uint32_t nearest = 0, a = (uint32_t)target, lo = 0, hi = a64_fn_count;

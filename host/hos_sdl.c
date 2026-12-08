@@ -17,6 +17,7 @@ static struct {
     void *CreateWindow, *SetWindowPosition, *SetWindowFullscreen, *SetRelativeMouseMode, *GetPrimaryDisplay,
         *GetDesktopDisplayMode, *Vulkan_CreateSurface, *PixelSize, *GetKeyboardState, *GetMouseState, *WaitEventTimeout,
         *PollEvent, *GetWindowSize, *SetWindowSize, *LoadPNG, *SetWindowIcon, *DestroySurface;
+    void *GetDisplayForWindow, *GetClosestMode, *SetWindowFullscreenMode;   /* (SDL3: exclusive fullscreen) */
     /* sound */
     void *OpenAudioDevice, *PauseAudioDevice, *OpenAudioDeviceStream, *ResumeAudioStreamDevice, *PutAudioStreamData;
     /* controllers */
@@ -73,6 +74,9 @@ static int get_all(HMODULE m, int three) {
         *(FARPROC *)&f.LoadPNG = GetProcAddress(m, "SDL_LoadPNG");   /* (3.4 on: the icon, when there) */
         *(FARPROC *)&f.SetWindowIcon = GetProcAddress(m, "SDL_SetWindowIcon");
         *(FARPROC *)&f.DestroySurface = GetProcAddress(m, "SDL_DestroySurface");
+        *(FARPROC *)&f.GetDisplayForWindow = GetProcAddress(m, "SDL_GetDisplayForWindow");
+        *(FARPROC *)&f.GetClosestMode = GetProcAddress(m, "SDL_GetClosestFullscreenDisplayMode");
+        *(FARPROC *)&f.SetWindowFullscreenMode = GetProcAddress(m, "SDL_SetWindowFullscreenMode");
     } else {
         GET(OpenAudioDevice, "SDL_OpenAudioDevice");
         GET(PauseAudioDevice, "SDL_PauseAudioDevice");
@@ -141,6 +145,26 @@ void *hos_sdl_window(const char *title, int width, int height) {
     return w;
 }
 void hos_sdl_fullscreen(void *window, int on) {
+#ifdef _WIN32
+    /* (windows, SDL3: mode 2 is exclusive, at the display mode nearest the window's size, as SDL2's FULLSCREEN; mode 1 the
+       desktop's own, borderless. SDL3 has one fullscreen call, and its mode decides which.) */
+    if (version == 3 && on && f.GetDisplayForWindow && f.GetClosestMode && f.SetWindowFullscreenMode) {
+        _Alignas(8) uint8_t mode[64] = {0};   /* (SDL_DisplayMode: w, h at 8 and 12, refresh_rate float at 20) */
+        int w = 0, h = 0, have = 0;
+        if (on == 2) {
+            CALL(_Bool (*)(void *, int *, int *), GetWindowSize)(window, &w, &h);
+            const uint32_t display = CALL(uint32_t (*)(void *), GetDisplayForWindow)(window);
+            have = display && w > 0 && h > 0 && CALL(_Bool (*)(uint32_t, int, int, float, _Bool, void *), GetClosestMode)(display, w, h, 0.0f, 1, mode);
+            if (!have) hos_log("sdl: no display mode near %dx%d: borderless fullscreen instead (%s)", w, h, hos_sdl_error());
+        }
+        CALL(_Bool (*)(void *, const void *), SetWindowFullscreenMode)(window, have ? mode : NULL);
+        if (have) {
+            float hz = 0;
+            memcpy(&w, mode + 8, 4), memcpy(&h, mode + 12, 4), memcpy(&hz, mode + 20, 4);
+            hos_log("sdl: exclusive fullscreen %dx%d at %.2f Hz", w, h, hz);
+        }
+    }
+#endif
     if (version == 3) CALL(_Bool (*)(void *, _Bool), SetWindowFullscreen)(window, on != 0);
     else CALL(int (*)(void *, uint32_t), SetWindowFullscreen)(window, on == 2 ? 0x0001 /* FULLSCREEN */ : on ? 0x1001 /* FULLSCREEN_DESKTOP */ : 0);
 }
@@ -244,6 +268,28 @@ void hos_sdl_window_size(void *window, int *width, int *height) {
     if (version == 3) CALL(_Bool (*)(void *, int *, int *), GetWindowSize)(window, width, height);
     else CALL(void (*)(void *, int *, int *), GetWindowSize)(window, width, height);
 }
+#ifdef _WIN32
+/* (windows) the window's HWND for the renderer (SDL3's window property; NULL on SDL2) */
+void *hos_sdl_hwnd(void *window) {
+    if (version != 3 || !window) return NULL;
+    HMODULE m = load_one("SDL3.dll");
+    void *props = m ? (void *)GetProcAddress(m, "SDL_GetWindowProperties") : NULL;
+    void *get = m ? (void *)GetProcAddress(m, "SDL_GetPointerProperty") : NULL;
+    if (!props || !get) return NULL;
+    const uint32_t id = ((uint32_t (*)(void *))props)(window);
+    return ((void *(*)(uint32_t, const char *, void *))get)(id, "SDL.window.win32.hwnd", NULL);
+}
+/* (windows) fn sees each message SDL takes off this thread's queue before SDL does; 0 from fn: SDL skips it (SDL3) */
+static int (*message_fn)(void *user, void *msg);
+static _Bool message_hook(void *user, void *msg) { return message_fn(user, msg) != 0; }
+void hos_sdl_message_hook(int (*fn)(void *user, void *msg), void *user) {
+    if (version != 3) return;
+    HMODULE m = load_one("SDL3.dll");
+    void *set = m ? (void *)GetProcAddress(m, "SDL_SetWindowsMessageHook") : NULL;
+    message_fn = fn;
+    if (set) ((void (*)(_Bool (*)(void *, void *), void *))set)(message_hook, user);
+}
+#endif
 void hos_sdl_set_window_size(void *window, int width, int height) {
     if (version == 3) CALL(_Bool (*)(void *, int, int), SetWindowSize)(window, width, height);
     else CALL(void (*)(void *, int, int), SetWindowSize)(window, width, height);

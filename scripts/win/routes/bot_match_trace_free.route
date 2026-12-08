@@ -1,0 +1,52 @@
+# Title -> CONTINUE -> hub -> Battle Remembrance > Tutorials > Bot Match (Solo) -> OK -> the match, the intermission
+# map and phase I, with NO trace env: the same presses as bot_match_solo.route, but every marker is a line the port
+# always logs (nn_codec.c, nn_ssl.c, nvn_native.c, the save mounts of host/nn_fs, afterglow_vk.dll's stats line every
+# 120 presents). For scripts/win/ab_run.py (`run ... --route`). The step names are casual_match.route's (title, cont,
+# hub, mload, inter, pload, go), so `--from r_go` and the spans of notes/afterglow/SPEED.md ("Run spec: in-match
+# speed") work on either route. This route has no `join` (no matchmaking) and two extra steps: `play` (the dialog's
+# OK) and `imap` (the intermission map is up). The match is not casual_match.route's (8 players, CPU bots): its
+# numbers are not comparable with that route's.
+#
+# No launcher: ab_run starts the console exe, which logs into <run>\game.log, where the route reads it live. Through the
+# launcher the game is duskbloods_game_gui.exe and logs into <work>\afterglow_log.txt (headless_run --no-std copies it
+# into the run only at the end), so the route would see no line. Bot Match without the launcher: HOS_DUSK_FULLMAP=2
+# (below; host/nn_bcat.c serves the regulation with the full-map missions, as the launcher sets it) and the menu text
+# the launcher wrote into <work>\mods\Bot Match, given as HOS_MODS (host/mods.c).
+# The run also needs (machine-specific; ab_run options):
+#   --standin <dir>   ab_run starts H3's stand-in servers fresh for each run (the sign-in after the title press), no
+#                     Host: no --standin-arg=--host / --relay (a new <dir> needs --standin-arg=--src=<the folder with
+#                     npln_server/ and dusk_server/>, or AG_STANDIN_SRC)
+#   --env HOS_MODS=<a mods folder holding "Bot Match">   (the launcher writes one into <work>\mods)
+#   --runner-arg=--user-from=<a test user whose Terms of Service are accepted>   (never press the Terms screen)
+#
+# What each marker is, and where it is in H1's offline runs (`ab_run.py route <this file> --scan <run>`; lines in
+# notes/afterglow/SPEED.md): 20261205_170250Z (no trace env, phase I drawn), 165934Z (no trace env, stopped at the
+# Tutorials menu), 155755Z / 150045Z / 143314Z (trace env; each crashed at phase I's load).
+#   mload  the first save after the dialog's OK: the game saves as it takes the Bot Match, then loads the match
+#   inter  the next save: the intermission's save pair (online the same pair comes ~1 s after the game's c2 00)
+#   imap   the first renderer window of 1-9 draws after it: the intermission map ("Select starting phase area", 4
+#          draws a frame, 20 s timer)
+#   pload  the first window of 10+ draws after the map: phase I's load (online the 4-draw map ends at the Host's
+#          start list 0x51: 164921Z)
+#   go     the first window of 500+ draws after that: phase I's world drawn. Later than casual_match.route's `go`
+#          (the game's 0x47 at its start point): online that came ~9 s before the first 500+ window (164921Z), the
+#          first world frames being slow submits (pipelines). So `--skip` is set per route.
+# The renderer windows are 2 s apart at 60 fps; the vi clock steps 5 s.
+
+standin
+env HOS_DUSK_FULLMAP=2    # (Bot Match: the Tutorials entries with 7 CPU players)
+
+# the title screen: the title music starts (8 s spare before the press)
+step title  after 'codec: queued decode'  settle 8  timeout 400  press '0:A'
+# the sign-in after the title press: a burst of handshakes; CONTINUE is up 3 s after the last one in 143314Z
+step cont   after 'ssl: handshake with-cert-buffer host=phx-'  quiet 5  settle 3  timeout 240  press '0:A'
+# the hub's first 3D frame (logged once, just after the arrival save); the menu opens within 3 s of MINUS
+step hub    after 'nvn: SetDepthBounds'  settle 15  timeout 600  press '0:MINUS,5:R,9:R,13:UP,17:UP,25:A'
+# the Bot Match (Solo) dialog: OK
+step play   settle 35  press '0:A'
+# checks, nothing pressed (the intermission's 20 s timer goes on by itself)
+step mload  after 'fs: mounted save:'  timeout 120
+step inter  after 'fs: mounted save:'  timeout 300
+step imap   after 'vk: \d+ presents, [\d.]+ fps; a frame: [1-9] draws '  timeout 120
+step pload  after 'vk: \d+ presents, [\d.]+ fps; a frame: \d\d+ draws '  timeout 120
+step go     after 'vk: \d+ presents, [\d.]+ fps; a frame: (?:[5-9]\d\d|[1-9]\d\d\d+) draws '  timeout 300

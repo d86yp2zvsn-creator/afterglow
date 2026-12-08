@@ -13,6 +13,9 @@
 #include "hos.h"
 #include "hos_paths.h"
 #include <stdlib.h>
+#ifndef _WIN32
+#include <unistd.h>   /* access, F_OK: the test-mode marker (HOS_TEST_PCT_STEPS) */
+#endif
 
 #define RENDER_PCT_MIN 1
 #define RENDER_PCT_MAX 400
@@ -130,7 +133,11 @@ static void test_steps_poll(void) {
     if (!nsteps || idx >= nsteps) return;
     const uint64_t now = GetTickCount64();
     if (!t0) {
+#ifdef _WIN32
+        if (GetFileAttributesA("corridor_marker") == INVALID_FILE_ATTRIBUTES) return;
+#else
         if (access("corridor_marker", F_OK) != 0) return;
+#endif
         t0 = now;
     }
     while (idx < nsteps && (now - t0) >= (uint64_t)(t[idx] * 1000.0)) {

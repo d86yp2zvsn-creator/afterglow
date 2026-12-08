@@ -17,6 +17,7 @@
 #include "vk_internal.h"
 #include "gpu_choice.h"
 #include "vk_menu.h"
+#include "vk_present_rules.h"
 
 namespace vkx {
 #define VKX_DEFINE(f) PFN_##f f;
@@ -59,6 +60,10 @@ namespace agvk {
 std::vector<std::string> gpu_device_names;
 const AgVkHost* host;
 int64_t prof_ns[PROF_COUNT];
+const char* const prof_names[] = {"submit", "present", "draw", "descriptors", "texture lookups", "uploads", "pipelines", "programs",
+                                  "commands", "dispatch", "memory sync", "queue submit", "slot wait", "shader waits",
+                                  "pipeline waits"};
+static_assert(sizeof prof_names / sizeof prof_names[0] == PROF_COUNT, "a name for every ProfPhase");
 Device dev;
 PFN_vkGetInstanceProcAddr instance_proc() { return vkx::instance_proc_addr(); }
 
@@ -496,6 +501,8 @@ bool create_device() {
 
 } // namespace
 
+HWND app_window();   // (the Insert menu's Fullscreen row changes it)
+
 bool create_swapchain(uint32_t width, uint32_t height) {
     VkSurfaceCapabilitiesKHR caps;
     VkResult result = vkGetPhysicalDeviceSurfaceCapabilitiesKHR(dev.physical, dev.surface, &caps);
@@ -549,23 +556,32 @@ bool create_swapchain(uint32_t width, uint32_t height) {
     if (const char* e = getenv("RX_VK_PRESENT_MODE")) pref = std::min(std::max(atoi(e), 0), 2);
     if (getenv("RX_VK_FIFO")) pref = 1;
     if (getenv("RX_VK_IMMEDIATE")) pref = 2;
-    VkPresentModeKHR mode = VK_PRESENT_MODE_FIFO_KHR;
+    // (only an exclusive-fullscreen surface is alone on its output; a window, or a borderless one, is composited)
+    bool exclusive_held = false;
+#ifdef _WIN32
+    // (fullscreen_tick's test: no caption is fullscreen, and the row says which one)
+    if (const HWND w = app_window()) exclusive_held = opts.window_mode == 2 && !(GetWindowLongA(w, GWL_STYLE) & WS_CAPTION);
+#else
+    exclusive_held = opts.window_mode == 2;   // (SDL's exclusive fullscreen: no style to read here)
+#endif
+    const bool windowed = !exclusive_held;
+    const char* const sync_env = getenv("RX_VK_PRESENT_WINDOWED_SYNC");
+    const bool windowed_sync = !sync_env || atoi(sync_env) != 0;   // (0: a window keeps the request, immediate too)
+#ifdef _WIN32
+    const bool immediate_fallback = true;   // (a mailbox-less driver: immediate fullscreen, as before)
+#else
+    const bool immediate_fallback = false;
+#endif
     auto has_mode = [&](VkPresentModeKHR target) {
         for (auto m : modes) if (m == target) return true;
         return false;
     };
-    if (pref == 0) {
-        if (has_mode(VK_PRESENT_MODE_MAILBOX_KHR)) mode = VK_PRESENT_MODE_MAILBOX_KHR;
-#ifdef _WIN32
-        // Windows AMD lacks mailbox; fall back to immediate to avoid 30 fps cap
-        else if (has_mode(VK_PRESENT_MODE_IMMEDIATE_KHR)) mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-#else
-        else logf("vk: mailbox present mode unavailable, falling back to FIFO");
-#endif
-    } else if (pref == 2) {
-        if (has_mode(VK_PRESENT_MODE_IMMEDIATE_KHR)) mode = VK_PRESENT_MODE_IMMEDIATE_KHR;
-        else logf("vk: immediate present mode unavailable, falling back to FIFO");
-    }
+    const agvk_present::Mode pick =
+        agvk_present::select(pref, windowed, exclusive_held, windowed_sync, has_mode(VK_PRESENT_MODE_MAILBOX_KHR),
+                             has_mode(VK_PRESENT_MODE_IMMEDIATE_KHR), immediate_fallback);
+    VkPresentModeKHR mode = pick == agvk_present::kMailbox     ? VK_PRESENT_MODE_MAILBOX_KHR
+                            : pick == agvk_present::kImmediate ? VK_PRESENT_MODE_IMMEDIATE_KHR
+                                                               : VK_PRESENT_MODE_FIFO_KHR;
     VkSwapchainCreateInfoKHR ci{VK_STRUCTURE_TYPE_SWAPCHAIN_CREATE_INFO_KHR};
     ci.surface = dev.surface;
     ci.minImageCount = std::max(caps.minImageCount, 4u);   // (afterglow: mailbox with frame interpolation: an image always free)
@@ -623,9 +639,12 @@ bool create_swapchain(uint32_t width, uint32_t height) {
     vkGetSwapchainImagesKHR(dev.device, sc, &n, nullptr);
     dev.swap_images.resize(n);
     vkGetSwapchainImagesKHR(dev.device, sc, &n, dev.swap_images.data());
-    logf("vk: swapchain %ux%u, %u images, %s, %s (%d)", width, height, n,
+    logf("vk: swapchain %ux%u, %u images, %s, %s (%d) (%s)", width, height, n,
          mode == VK_PRESENT_MODE_MAILBOX_KHR ? "mailbox" : mode == VK_PRESENT_MODE_IMMEDIATE_KHR ? "immediate" : "fifo",
-         swap_format_name(fmt.format), (int)fmt.format);
+         swap_format_name(fmt.format), (int)fmt.format,
+         exclusive_held ? "exclusive fullscreen"
+                        : windowed_sync ? "windowed surface: synced"
+                                        : "windowed surface: RX_VK_PRESENT_WINDOWED_SYNC=0, the request");
     return true;
 }
 
@@ -813,6 +832,7 @@ const AgVkRenderer* agvk_init(const AgVkHost* h) {
         logf("vk: this GPU has no mesh shaders: the game's foliage, grass and many effects cannot be drawn");
 #ifdef _WIN32
         std::thread([name = std::string(dev.props.deviceName)] {
+            SetThreadDescription(GetCurrentThread(), L"agvk mesh warning");
             const std::string text = "Your graphics card (" + name + ") or its driver has no mesh shader support, which the game "
                 "uses for foliage, grass and many effects, so parts of the picture will be missing or broken.\n\nAfterglow needs a GPU "
                 "with mesh shaders: NVIDIA GeForce RTX 20 series or newer, AMD Radeon RX 6000 series or newer, or Intel Arc. If your "

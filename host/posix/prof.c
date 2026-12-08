@@ -125,6 +125,8 @@ static DWORD WINAPI prof_thread(void *p) {
             len += snprintf(line + len, sizeof line - len, " %s %.0f,", cur[i].name, delta[i] / (ms * 10000.0));
         snprintf(line + len, sizeof line - len, " all %.0f", total / (ms * 10000.0));
         hos_log("%s", line);
+        hos_handoff_report(ms * 1e6);   /* (HOS_HANDOFF_STATS=1) */
+        hos_setjmp_report(ms * 1e6);    /* (HOS_SETJMP_STATS=1) */
     }
     return 0;
 }

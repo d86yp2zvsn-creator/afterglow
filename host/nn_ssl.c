@@ -17,22 +17,39 @@
         - one "ssl: ..." log line per call type on first use, and one line per handshake with host, verify
           bits, result, TLS version, cipher, ALPN and the peer's CN. No keys or tokens are logged. */
 #include "hos.h"
+#include "hos_plugin.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <pthread.h>
 #include <errno.h>
+#include <time.h>
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
 #include <windows.h>
-SOCKET nn_socket_win_handle(int fd);
-int nn_socket_set_nonblock(int fd, int nb, int *prev_nb);
+/* (windows) a guest fd indexes host/nn_socket.c's socket table: its SOCKET, blocking mode and waits come from there */
+uintptr_t nn_socket_win(int fd);
+int nn_socket_nonblock(int fd, int on);
+int nn_socket_wait(int fd, int write, int ms);
+#define SSL_FD(fd) ((int)nn_socket_win(fd))   /* (OpenSSL on Windows takes the SOCKET as an int) */
+typedef INIT_ONCE pthread_once_t;
+#define PTHREAD_ONCE_INIT INIT_ONCE_STATIC_INIT
+static BOOL CALLBACK ssl_once_call(PINIT_ONCE o, PVOID fn, PVOID *ctx) { (void)o, (void)ctx; ((void (*)(void))fn)(); return TRUE; }
+static int pthread_once(pthread_once_t *o, void (*fn)(void)) { return InitOnceExecuteOnce(o, ssl_once_call, (PVOID)fn, NULL) ? 0 : -1; }
+typedef SRWLOCK pthread_mutex_t;
+#define PTHREAD_MUTEX_INITIALIZER SRWLOCK_INIT
+#define pthread_mutex_lock(m) AcquireSRWLockExclusive(m)
+#define pthread_mutex_unlock(m) ReleaseSRWLockExclusive(m)
+#define pthread_mutex_trylock(m) (TryAcquireSRWLockExclusive(m) ? 0 : 1)
+struct ssl_pollfd { int fd; short events, revents; };
+#define pollfd ssl_pollfd
+#define poll(p, n, ms) nn_socket_wait((p)->fd, ((p)->events & POLLOUT) != 0, (ms))
 #else
+#include <pthread.h>
 #include <fcntl.h>
 #include <poll.h>
-#include <time.h>
 #include <unistd.h>
+#define SSL_FD(fd) (fd)
 #endif
 #include <openssl/ssl.h>
 #include <openssl/err.h>
@@ -249,7 +266,8 @@ static void ssl_log_ssl_error(const char *what) {
 
 static int ssl_set_nonblock(int fd, int *saved) {
 #ifdef _WIN32
-    return nn_socket_set_nonblock(fd, 1, saved);
+    *saved = nn_socket_nonblock(fd, 1);   /* (the earlier mode: 0 blocking, 1 not, -1 no socket) */
+    return *saved < 0 ? -1 : 0;
 #else
     *saved = fcntl(fd, F_GETFL, 0);
     if (*saved < 0) return -1;
@@ -260,25 +278,9 @@ static int ssl_set_nonblock(int fd, int *saved) {
 
 static void ssl_restore_flags(int fd, int saved) {
 #ifdef _WIN32
-    if (saved == 0) nn_socket_set_nonblock(fd, 0, NULL);
+    if (saved == 0) nn_socket_nonblock(fd, 0);
 #else
     if (saved >= 0 && (saved & O_NONBLOCK) == 0) fcntl(fd, F_SETFL, saved);
-#endif
-}
-
-static int ssl_wait_fd(int fd, short ev, int timeout_ms) {
-#ifdef _WIN32
-    SOCKET s = nn_socket_win_handle(fd);
-    if (s == INVALID_SOCKET) return -1;
-    WSAPOLLFD p = { .fd = s, .events = ev, .revents = 0 };
-    return WSAPoll(&p, 1, timeout_ms);
-#else
-    for (;;) {
-        struct pollfd p = { .fd = fd, .events = ev, .revents = 0 };
-        int pr = poll(&p, 1, timeout_ms);
-        if (pr < 0 && errno == EINTR) continue;
-        return pr;
-    }
 #endif
 }
 
@@ -359,8 +361,9 @@ static int ssl_io_connect(SSL *ssl, int fd) {
         if (!ev) return -1;
         int64_t left = deadline - ssl_now_ms();
         if (left <= 0) return -2;
-        int pr = ssl_wait_fd(fd, ev, (int)left);
-        if (pr < 0) return -1;
+        struct pollfd p = { .fd = fd, .events = ev, .revents = 0 };
+        int pr = poll(&p, 1, (int)left);
+        if (pr < 0) { if (errno == EINTR) continue; return -1; }
         if (pr == 0) return -2;
     }
 }
@@ -378,8 +381,9 @@ static int ssl_io_read(SSL *ssl, int fd, void *buf, uint32_t size, int peek) {
         if (!ev) return -1;
         int64_t left = deadline - ssl_now_ms();
         if (left <= 0) return -2;
-        int pr = ssl_wait_fd(fd, ev, (int)left);
-        if (pr < 0) return -1;
+        struct pollfd p = { .fd = fd, .events = ev, .revents = 0 };
+        int pr = poll(&p, 1, (int)left);
+        if (pr < 0) { if (errno == EINTR) continue; return -1; }
         if (pr == 0) return -2;
     }
 }
@@ -396,8 +400,9 @@ static int ssl_io_write(SSL *ssl, int fd, const void *buf, uint32_t size) {
         if (!ev) return -1;
         int64_t left = deadline - ssl_now_ms();
         if (left <= 0) return -2;
-        int pr = ssl_wait_fd(fd, ev, (int)left);
-        if (pr < 0) return -1;
+        struct pollfd p = { .fd = fd, .events = ev, .revents = 0 };
+        int pr = poll(&p, 1, (int)left);
+        if (pr < 0) { if (errno == EINTR) continue; return -1; }
         if (pr == 0) return -2;
     }
 }
@@ -427,6 +432,10 @@ static uint32_t ssl_do_handshake(SslConnSlot *cn, const char *kind, uint64_t a1,
     if (cn->fd < 0) {
         hos_log("ssl: handshake %s without a socket descriptor (host=%s)", kind, cn->host[0] ? cn->host : "-");
         return SSL_R_INVALID;
+    }
+    if (nn_socket_prologue(cn->fd) < 0) {   /* (EDEN_NX2_PLUGIN: a connect prologue goes ahead of the TLS bytes) */
+        hos_log("ssl: handshake %s: the plugin's connect prologue could not be sent (fd=%d)", kind, cn->fd);
+        return SSL_R_DEAD;
     }
     ssl_apply_verify(cn);
     ssl_apply_alpn(cn);
@@ -648,11 +657,7 @@ HLE(nnsslConnectionSetSocketDescriptor) {
     if (cn) {
         cn->fd = fd;
         if (fd >= 0 && fd < 1024) s_conn_by_fd[fd] = (int)(cn - s_conn);
-        #ifdef _WIN32
-        if (SSL_set_fd(cn->ssl, (int)nn_socket_win_handle(fd)) != 1) ssl_log_ssl_error("SSL_set_fd");
-#else
-        if (SSL_set_fd(cn->ssl, fd) != 1) ssl_log_ssl_error("SSL_set_fd");
-#endif
+        if (SSL_set_fd(cn->ssl, SSL_FD(fd)) != 1) ssl_log_ssl_error("SSL_set_fd");
     }
     pthread_mutex_unlock(&s_lock);
     hos_log("ssl: SetSocketDescriptor(fd=%d) -> 0 (guest fd == host fd)", fd);

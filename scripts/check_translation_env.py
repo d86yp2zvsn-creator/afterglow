@@ -11,6 +11,9 @@ This fails when a knob name read in the translator's sources is covered by neith
   - a prefix in translation_env[],
   - a mode that disk_stamp() hashes by value (the backend flags vk_coopmat.cpp coopmat_init() sets), or
   - RUNTIME_ONLY below (with the reason it needs no line).
+An entry ending in "=" is one whole name. It also fails on an EDEN_ entry that is not one whole name the translator
+reads: EDEN_ is shared with the online plugin, whose EDEN_NX2_DUSK_* settings change at each sign-in, and a bare
+"EDEN_" made every sign-in and every online / offline switch throw the cache away.
 
 It also reports prefixes in the list that no name matches (not an error: a prefix is meant to cover names it does
 not spell out, and some are kept for knobs a build has not been made with yet), so a list entry left behind by a
@@ -38,6 +41,7 @@ SCANNED = [
 MODE_HASHED = {
     "RX_VK_NO_NAN_GUARD": "modes[] frag_nan_guard (a NaN on a colour output -> 0, the rest clamped)",
     "RX_VK_NO_INVARIANT": "modes[] position_invariant (Invariant on the position output)",
+    "RX_VK_INVARIANT": "modes[] position_invariant (Invariant on the position output, on an NVIDIA card too)",
 }
 
 # (read where the cache is not: logging, dumps, and what the renderer does with a program once it is made or picked.
@@ -58,6 +62,9 @@ RUNTIME_ONLY = {
     "RX_VK_REJECT_KEYS": "which programs are refused at pick time, for bisecting a bad translation",
     "RX_VK_REJECT_STAGES": "the stages of RX_VK_REJECT_KEYS",
     "RX_VK_SYNC_SHADERS": "translating on the call's thread or on the job pool",
+    "RX_VK_TRANSLATE_URGENT": "the translation queue's order: a queued translation a draw waits for is queued again in "
+                              "front (push_translation / promote_translation); the same job runs the same translate_into, "
+                              "once, either way. Like RX_VK_SYNC_SHADERS it moves only when a translation runs",
 }
 
 NAME_IN_getenv = re.compile(r'getenv\s*\(\s*"((?:RX_VK|EDEN|HOS)_[A-Z0-9_]+)"')
@@ -92,7 +99,8 @@ def main():
     ap.add_argument("--src", default=None, help="the tree holding gpu/vk (default: ../../src beside this script)")
     ap.add_argument("--verbose", action="store_true", help="print every name and where it is covered")
     args = ap.parse_args()
-    root = pathlib.Path(args.src) if args.src else pathlib.Path(__file__).resolve().parents[2] / "src"
+    here = pathlib.Path(__file__).resolve().parents[1]   # (the tree this script is in, else ../../src as before)
+    root = pathlib.Path(args.src) if args.src else here if (here / "gpu/vk/vk_shader.cpp").is_file() else here.parent / "src"
     if not (root / "gpu/vk/vk_shader.cpp").is_file():
         sys.exit("check_translation_env: %s: no gpu/vk/vk_shader.cpp (wrong --src?)" % root)
 
@@ -103,13 +111,18 @@ def main():
     where = {}   # name -> the files it is read in
     for f in sources(root):
         text = f.read_text(errors="replace")
+        if f == vk_shader:   # (the list's own entries are not names read: else no entry could ever show up unused)
+            text = re.sub(r"translation_env\[\]\s*=\s*\{.*?\n\s*\};", "", text, count=1, flags=re.S)
         rel = str(f.relative_to(root))
         for name in set(ANY_NAME.findall(text)):   # (any literal, so a helper taking the name as an argument counts)
             where.setdefault(name, set()).add(rel)
 
+    def covers(p, name):   # (an entry ending in "=" is one whole name, as disk_stamp() matches it against NAME=VALUE)
+        return name == p[:-1] if p.endswith("=") else name.startswith(p)
+
     missing, covered = [], {}
     for name in sorted(where):
-        pre = next((p for p in prefixes if name.startswith(p)), None)
+        pre = next((p for p in prefixes if covers(p, name)), None)
         if pre:
             covered[name] = "translation_env: %s" % pre
         elif name in MODE_HASHED and modes_hashed:
@@ -119,7 +132,7 @@ def main():
         else:
             missing.append(name)
 
-    unused = [p for p in prefixes if not any(n.startswith(p) for n in where)]
+    unused = [p for p in prefixes if not any(covers(p, n) for n in where)]
 
     if args.verbose:
         for name in sorted(where):
@@ -132,6 +145,15 @@ def main():
         print("translation_env[] prefixes no name in these sources starts with (kept for something else, or left behind):")
         for p in unused:
             print("  %s" % p)
+    # (EDEN_ names are shared with the online plugin, whose EDEN_NX2_DUSK_* settings change at each sign-in: an EDEN_ entry
+    # must be one whole name ("NAME=") the translator reads, never a prefix, or a sign-in can throw the cache away)
+    loose = [p for p in prefixes if p.startswith("EDEN") and (not p.endswith("=") or p in unused)]
+    if loose:
+        print("EDEN_ ENTRIES THAT ARE NOT ONE KNOB THE TRANSLATOR READS (write them as \"NAME=\"; a prefix can take the online")
+        print("plugin's EDEN_NX2_DUSK_* settings into the stamp):")
+        for p in loose:
+            print("  %s" % p)
+        return 1
     if missing:
         print("NOT IN THE STAMP: the translator reads these, and a cache made under one value is read back under the other:")
         for name in missing:

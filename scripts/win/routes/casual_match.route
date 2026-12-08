@@ -1,0 +1,38 @@
+# Title -> CONTINUE -> hub -> MINUS (the Dusk Battle tab, Casual Match selected) -> Y (Begin matchmaking) -> the
+# stand-in Host's solo match: the join, the match load, the intermission map ("Select starting phase area"; its 20 s
+# timer runs out by itself), phase I. For scripts/win/ab_run.py (`run ... --route`). The quickest way into a match:
+# in H1's runs 20261205_161927Z / 162338Z the join came within a second of Y, with no menu walk and no intro.
+#
+# Every marker is a line the port always logs, so the route needs no trace env and a timed series measures the game
+# without trace logging:
+#   title    the first decoded sound packet = the title music (5 lines after its file opens in 143314Z)
+#   cont     the sign-in burst after the title press (as in bot_match_solo.route)
+#   hub      `nvn: SetDepthBounds`, logged once: the hub's first 3D frame (just after the arrival save in 143314Z and
+#            161927Z)
+#   join-go  dusk_plugin's Host channel lines (`Dusk host: game -> Host` / `Host -> game type=0x..`)
+#
+# The run also needs (machine-specific; ab_run options):
+#   --standin <dir> --standin-arg=--relay=<dusk-relay.exe with the Host module> --standin-arg=--host=<rules file>
+#   (a new <dir> also needs --standin-arg=--src=<the folder with npln_server/ and dusk_server/>, or AG_STANDIN_SRC)
+#   --env EDEN_NX2_PLUGIN=<dusk_plugin.dll>   (+ --env AG_PLUGIN_SWITCHES=<the channel's nx2_switches.txt>, as players)
+#   --runner-arg=--user-from=<a test user whose Terms of Service are accepted>   (never press the Terms screen)
+# ab_run starts the stand-in fresh before each run (--beside: front door 28443, relay 27040) and stops it after.
+# Seen in order in H1's runs 20261205_161927Z, 162338Z, 164306Z (each crashed ~4 s after `go`, phase I not drawn yet).
+
+standin --solo
+
+# the title screen: the title music starts (8 s spare before the press)
+step title  after 'codec: queued decode'  settle 8  timeout 400  press '0:A'
+# the sign-in after the title press: a burst of handshakes; CONTINUE is up 3 s after the last one in 143314Z
+step cont   after 'ssl: handshake with-cert-buffer host=phx-'  quiet 5  settle 3  timeout 240  press '0:A'
+# the hub: 15 s to settle, then MINUS opens the Dusk Battle tab with Casual Match selected (up within 3 s in 161927Z);
+# Y = "Begin matchmaking"
+step hub    after 'nvn: SetDepthBounds'  settle 15  timeout 600  press '0:MINUS,8:Y'
+# checks, nothing pressed: matched + the game's own join 0x32; the Host's load start 0x73; the intermission map (the
+# game's c2 00); the Host's start list 0x51 when the timer ends = phase I's load; the game's 0x47 00000000 = phase I
+# begun (it reports it is at the phase start; the Host answers 0x47 01000000)
+step join   after 'Dusk host: game -> Host type=0x32 size='  timeout 120
+step mload  after 'Dusk host: Host -> game type=0x73 size='  timeout 120
+step inter  after 'Dusk host: game -> Host type=0xc2 size=1 data=00 '  timeout 300
+step pload  after 'Dusk host: Host -> game type=0x51 size='  timeout 120
+step go     after 'Dusk host: game -> Host type=0x47 size=4 data=00000000 '  timeout 120

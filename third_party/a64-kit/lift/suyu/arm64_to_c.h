@@ -892,10 +892,12 @@ inline std::string EmitFPSqrtTail(bool dbl) {
 inline std::string FpxExactC() {
     std::string s = R"RT(
 /* FPX1: the exact bodies, out of line. The native fast path stays inline at
-   each site; these run only when its gate is closed or its result is not
-   provably exact, so they are kept out of the hot code. */
+   each site; these run whenever its gate is closed or its result is not
+   provably exact, which is often enough that they are not marked cold (a cold
+   function is moved out of the caller's hot region and given a poor block
+   layout; this path must stay a plain call). */
 #if defined(__GNUC__) || defined(__clang__)
-#define RECOMP_FPE_COLD __attribute__((noinline, cold))
+#define RECOMP_FPE_COLD __attribute__((noinline))
 #elif defined(_MSC_VER)
 #define RECOMP_FPE_COLD __declspec(noinline)
 #else
@@ -1106,15 +1108,18 @@ inline bool Translate(u32 i, u64 pc, std::string& out, bool* unhandled = nullptr
         if (estimate_vector && dbl && !q) { put_unhandled(); return true; }
         const unsigned rn = (i >> 5) & 31, rd = i & 31;
         const unsigned width = dbl ? 64 : 32;
+        const bool rsqrt = ((i >> 29) & 1) != 0;
         const unsigned bytes = estimate_scalar ? width / 8 : q ? 16 : 8;
         const unsigned lanes = bytes / (width / 8);
         const std::string ty = dbl ? "uint64_t" : "uint32_t";
+        // (the four specialised entries: the site knows the width and mode, so the hot path has no test for either)
+        const char* est = dbl ? (rsqrt ? "recomp_fp_estimate_rsqrt64" : "recomp_fp_estimate_recip64")
+                              : (rsqrt ? "recomp_fp_estimate_rsqrt32" : "recomp_fp_estimate_recip32");
         std::string s = "{ " + ty + " _a[" + std::to_string(lanes) + "],_r[" +
                         std::to_string(lanes) + "]; memcpy(_a,c->vreg[" +
                         std::to_string(rn) + "]," + std::to_string(bytes) + "); ";
         s += "for(unsigned _i=0;_i<" + std::to_string(lanes) + ";++_i) _r[_i]=(" + ty +
-             ")recomp_fp_estimate(c,_a[_i]," + std::to_string(width) + "," +
-             std::to_string((i >> 29) & 1) + "); ";
+             ")" + est + "(c,_a[_i]); ";
         s += "memset(c->vreg[" + std::to_string(rd) + "],0,16); memcpy(c->vreg[" +
              std::to_string(rd) + "],_r," + std::to_string(bytes) + "); }";
         put(s);
@@ -6605,6 +6610,9 @@ inline const char* FpxH() {
 #elif ((defined(__x86_64__) || defined(_M_X64)) && !defined(_M_ARM64EC)) || (defined(__wasm__) && defined(__SSE2__))
 #define RECOMP_FPX_HOST 2 /* SSE2 (wasm: Emscripten's SSE2 on wasm SIMD; its float ops are IEEE round-to-nearest too) */
 #include <emmintrin.h>
+#if defined(__FMA__) || defined(__SSE4_1__)
+#include <immintrin.h>   /* (W19: the same-register FMA/FDIV and integer vector helpers are emitted above the by-element block) */
+#endif
 #else
 #define RECOMP_FPX_HOST 0
 #endif
@@ -6617,7 +6625,22 @@ inline const char* FpxH() {
 #ifndef RECOMP_FPX_PROBE
 #define RECOMP_FPX_PROBE(k) ((void)0) /* test and shadow builds count here */
 #endif
+/* AFTERGLOW_FPX_PROBE (build_speed.py: -DRECOMP_FPX_PROBE_STATS) counts why an op took its exact body: the two
+   gate causes on every RECOMP_FPX_OPEN, and the native helper's own rejection. rt/a64_rt.c owns the counters and
+   writes one line every few seconds; without the define this is the plain macro and no call. */
+#if defined(RECOMP_FPX_PROBE_STATS)
+void recomp_fpx_probe(int reason);   /* 0 FPSR.IXC, 1 FPCR bit, 2 NaN, 3 subnormal, 4 tiny, 5 rounding, 6 zero, 7 other */
+#define RECOMP_FPX_PNOTE(r) recomp_fpx_probe(r)
+static RECOMP_INLINE int recomp_fpx_open_probe(GuestContext* c) {
+    if (!(c->fpsr & 16u)) { recomp_fpx_probe(0); return 0; }
+    if (c->fpcr & RECOMP_FPX_FPCR_MASK) { recomp_fpx_probe(1); return 0; }
+    return 1;
+}
+#define RECOMP_FPX_OPEN(c) recomp_fpx_open_probe(c)
+#else
+#define RECOMP_FPX_PNOTE(r) ((void)0)
 #define RECOMP_FPX_OPEN(c) (((c)->fpsr & 16u) && !((c)->fpcr & RECOMP_FPX_FPCR_MASK))
+#endif
 #define RECOMP_FPX_FIN32(t) (((t) & 0x7f800000u) != 0x7f800000u)
 #define RECOMP_FPX_BIG32(t) ((uint32_t)(((t) & 0x7fffffffu) - 0x00800001u) < 0x7effffffu)
 #define RECOMP_FPX_ZERO32(x) (((x) & 0x7fffffffu) == 0)
@@ -6658,6 +6681,7 @@ static RECOMP_INLINE int recomp_fpx_add32(uint64_t a, uint64_t b, uint32_t fz, u
 #if RECOMP_FPX_HOST
     const uint64_t t = recomp_fpx_fb(recomp_fpx_f(a) + recomp_fpx_f(b));
     if (RECOMP_FPX_FIN32(t) && (!fz || RECOMP_FPX_FZSUM32(t, a, b))) { *v = t; return 1; }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_FIN32(t) ? 2 : (!RECOMP_FPX_FZOK32(a, b) ? 3 : 4));
 #endif
     (void)a; (void)b; (void)fz; (void)v; return 0;
 }
@@ -6665,6 +6689,7 @@ static RECOMP_INLINE int recomp_fpx_sub32(uint64_t a, uint64_t b, uint32_t fz, u
 #if RECOMP_FPX_HOST
     const uint64_t t = recomp_fpx_fb(recomp_fpx_f(a) - recomp_fpx_f(b));
     if (RECOMP_FPX_FIN32(t) && (!fz || RECOMP_FPX_FZSUM32(t, a, b))) { *v = t; return 1; }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_FIN32(t) ? 2 : (!RECOMP_FPX_FZOK32(a, b) ? 3 : 4));
 #endif
     (void)a; (void)b; (void)fz; (void)v; return 0;
 }
@@ -6672,6 +6697,7 @@ static RECOMP_INLINE int recomp_fpx_mul32(uint64_t a, uint64_t b, uint32_t fz, u
 #if RECOMP_FPX_HOST
     const uint64_t t = recomp_fpx_fb(recomp_fpx_f(a) * recomp_fpx_f(b));
     if (RECOMP_FPX_KEEP32(t, a, b) && (!fz || RECOMP_FPX_FZOK32(a, b))) { *v = t; return 1; }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_KEEP32(t, a, b) ? 2 : 3);
 #endif
     (void)a; (void)b; (void)fz; (void)v; return 0;
 }
@@ -6679,6 +6705,7 @@ static RECOMP_INLINE int recomp_fpx_div32(uint64_t a, uint64_t b, uint32_t fz, u
 #if RECOMP_FPX_HOST
     const uint64_t t = recomp_fpx_fb(recomp_fpx_f(a) / recomp_fpx_f(b));
     if (RECOMP_FPX_KEEPDIV32(t, a) && (!fz || RECOMP_FPX_FZOK32(a, b))) { *v = t; return 1; }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_KEEPDIV32(t, a) ? 2 : 3);
 #endif
     (void)a; (void)b; (void)fz; (void)v; return 0;
 }
@@ -6688,7 +6715,7 @@ static RECOMP_INLINE int recomp_fpx_fma32(uint64_t a, uint64_t b, uint64_t z, ui
 #elif RECOMP_FPX_HOST == 2
     const double s = (double)recomp_fpx_f(a) * (double)recomp_fpx_f(b) + (double)recomp_fpx_f(z);
     uint64_t t;
-    if (RECOMP_FPX_MIDPOINT(s)) return 0;
+    if (RECOMP_FPX_MIDPOINT(s)) { RECOMP_FPX_PNOTE(5); return 0; }
     t = recomp_fpx_fb((float)s);
 #endif
 #if RECOMP_FPX_HOST
@@ -6696,6 +6723,7 @@ static RECOMP_INLINE int recomp_fpx_fma32(uint64_t a, uint64_t b, uint64_t z, ui
         *v = t;
         return 1;
     }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_KEEP32(t, a, b) ? 2 : 3);
 #endif
     (void)a; (void)b; (void)z; (void)fz; (void)v; return 0;
 }
@@ -6707,11 +6735,12 @@ static RECOMP_INLINE int recomp_fpx_recps32(uint64_t a, uint64_t b, uint32_t fz,
 #elif RECOMP_FPX_HOST == 2
     const double s = 2.0 - (double)recomp_fpx_f(a) * (double)recomp_fpx_f(b);
     uint64_t t;
-    if (RECOMP_FPX_MIDPOINT(s)) return 0;
+    if (RECOMP_FPX_MIDPOINT(s)) { RECOMP_FPX_PNOTE(5); return 0; }
     t = recomp_fpx_fb((float)s);
 #endif
 #if RECOMP_FPX_HOST
     if (RECOMP_FPX_BIG32(t) && (!fz || RECOMP_FPX_FZOK32(a, b))) { *v = t; return 1; }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_FIN32(t) ? 2 : (!RECOMP_FPX_BIG32(t) ? 5 : 3));
 #endif
     (void)a; (void)b; (void)fz; (void)v; return 0;
 }
@@ -6722,11 +6751,12 @@ static RECOMP_INLINE int recomp_fpx_rsqrts32(uint64_t a, uint64_t b, uint32_t fz
 #elif RECOMP_FPX_HOST == 2
     const double s = (3.0 - (double)recomp_fpx_f(a) * (double)recomp_fpx_f(b)) * 0.5;
     uint64_t t;
-    if (RECOMP_FPX_MIDPOINT(s)) return 0;
+    if (RECOMP_FPX_MIDPOINT(s)) { RECOMP_FPX_PNOTE(5); return 0; }
     t = recomp_fpx_fb((float)s);
 #endif
 #if RECOMP_FPX_HOST
     if (RECOMP_FPX_BIG32(t) && (!fz || RECOMP_FPX_FZOK32(a, b))) { *v = t; return 1; }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_FIN32(t) ? 2 : (!RECOMP_FPX_BIG32(t) ? 5 : 3));
 #endif
     (void)a; (void)b; (void)fz; (void)v; return 0;
 }
@@ -6736,7 +6766,9 @@ static RECOMP_INLINE int recomp_fpx_rsqrts32(uint64_t a, uint64_t b, uint32_t fz
 static RECOMP_INLINE int recomp_fpx_sqrt32(uint64_t a, uint32_t fz, uint64_t* v) {
 #if RECOMP_FPX_HOST
     if (RECOMP_FPX_ZERO32(a)) { *v = a; return 1; }
-    if ((uint32_t)a - 1u >= 0x7f7fffffu || (fz && RECOMP_FPX_SUBN32(a))) return 0;
+    if ((uint32_t)a - 1u >= 0x7f7fffffu || (fz && RECOMP_FPX_SUBN32(a))) {
+        RECOMP_FPX_PNOTE(fz && RECOMP_FPX_SUBN32(a) ? 3 : 2); return 0;
+    }
 #if RECOMP_FPX_HOST == 1
     *v = recomp_fpx_fb(__builtin_sqrtf(recomp_fpx_f(a)));
 #else
@@ -6756,6 +6788,7 @@ static RECOMP_INLINE int recomp_fpx_add64(uint64_t a, uint64_t b, uint32_t fz, u
 #if RECOMP_FPX_HOST
     const uint64_t t = recomp_fpx_db(recomp_fpx_d(a) + recomp_fpx_d(b));
     if (RECOMP_FPX_FIN64(t) && (!fz || RECOMP_FPX_FZSUM64(t, a, b))) { *v = t; return 1; }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_FIN64(t) ? 2 : (!RECOMP_FPX_FZOK64(a, b) ? 3 : 4));
 #endif
     (void)a; (void)b; (void)fz; (void)v; return 0;
 }
@@ -6763,6 +6796,7 @@ static RECOMP_INLINE int recomp_fpx_sub64(uint64_t a, uint64_t b, uint32_t fz, u
 #if RECOMP_FPX_HOST
     const uint64_t t = recomp_fpx_db(recomp_fpx_d(a) - recomp_fpx_d(b));
     if (RECOMP_FPX_FIN64(t) && (!fz || RECOMP_FPX_FZSUM64(t, a, b))) { *v = t; return 1; }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_FIN64(t) ? 2 : (!RECOMP_FPX_FZOK64(a, b) ? 3 : 4));
 #endif
     (void)a; (void)b; (void)fz; (void)v; return 0;
 }
@@ -6770,6 +6804,7 @@ static RECOMP_INLINE int recomp_fpx_mul64(uint64_t a, uint64_t b, uint32_t fz, u
 #if RECOMP_FPX_HOST
     const uint64_t t = recomp_fpx_db(recomp_fpx_d(a) * recomp_fpx_d(b));
     if (RECOMP_FPX_KEEP64(t, a, b) && (!fz || RECOMP_FPX_FZOK64(a, b))) { *v = t; return 1; }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_KEEP64(t, a, b) ? 2 : 3);
 #endif
     (void)a; (void)b; (void)fz; (void)v; return 0;
 }
@@ -6777,6 +6812,7 @@ static RECOMP_INLINE int recomp_fpx_div64(uint64_t a, uint64_t b, uint32_t fz, u
 #if RECOMP_FPX_HOST
     const uint64_t t = recomp_fpx_db(recomp_fpx_d(a) / recomp_fpx_d(b));
     if (RECOMP_FPX_KEEPDIV64(t, a) && (!fz || RECOMP_FPX_FZOK64(a, b))) { *v = t; return 1; }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_KEEPDIV64(t, a) ? 2 : 3);
 #endif
     (void)a; (void)b; (void)fz; (void)v; return 0;
 }
@@ -6787,6 +6823,7 @@ static RECOMP_INLINE int recomp_fpx_fma64(uint64_t a, uint64_t b, uint64_t z, ui
         *v = t;
         return 1;
     }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_KEEP64(t, a, b) ? 2 : 3);
 #endif
     (void)a; (void)b; (void)z; (void)fz; (void)v; return 0;
 }
@@ -6794,6 +6831,7 @@ static RECOMP_INLINE int recomp_fpx_recps64(uint64_t a, uint64_t b, uint32_t fz,
 #if RECOMP_FPX_FMA64
     const uint64_t t = recomp_fpx_db(__builtin_fma(-recomp_fpx_d(a), recomp_fpx_d(b), 2.0));
     if (RECOMP_FPX_BIG64(t) && (!fz || RECOMP_FPX_FZOK64(a, b))) { *v = t; return 1; }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_FIN64(t) ? 2 : (!RECOMP_FPX_BIG64(t) ? 5 : 3));
 #endif
     (void)a; (void)b; (void)fz; (void)v; return 0;
 }
@@ -6801,13 +6839,16 @@ static RECOMP_INLINE int recomp_fpx_rsqrts64(uint64_t a, uint64_t b, uint32_t fz
 #if RECOMP_FPX_FMA64
     const uint64_t t = recomp_fpx_db(__builtin_fma(-recomp_fpx_d(a), recomp_fpx_d(b), 3.0) * 0.5);
     if (RECOMP_FPX_BIG64(t) && (!fz || RECOMP_FPX_FZOK64(a, b))) { *v = t; return 1; }
+    RECOMP_FPX_PNOTE(!RECOMP_FPX_FIN64(t) ? 2 : (!RECOMP_FPX_BIG64(t) ? 5 : 3));
 #endif
     (void)a; (void)b; (void)fz; (void)v; return 0;
 }
 static RECOMP_INLINE int recomp_fpx_sqrt64(uint64_t a, uint32_t fz, uint64_t* v) {
 #if RECOMP_FPX_HOST
     if (RECOMP_FPX_ZERO64(a)) { *v = a; return 1; }
-    if (a - 1u >= UINT64_C(0x7fefffffffffffff) || (fz && RECOMP_FPX_SUBN64(a))) return 0;
+    if (a - 1u >= UINT64_C(0x7fefffffffffffff) || (fz && RECOMP_FPX_SUBN64(a))) {
+        RECOMP_FPX_PNOTE(fz && RECOMP_FPX_SUBN64(a) ? 3 : 2); return 0;
+    }
 #if RECOMP_FPX_HOST == 1
     *v = recomp_fpx_db(__builtin_sqrt(recomp_fpx_d(a)));
 #else
@@ -7097,6 +7138,12 @@ void recomp_set_flags(GuestContext*,int,uint64_t,uint64_t,uint64_t,int);
 uint64_t recomp_smulh(uint64_t,uint64_t);
 uint64_t recomp_umulh(uint64_t,uint64_t);
 uint64_t recomp_fp_estimate(GuestContext*,uint64_t,unsigned,int);
+/* The four specialised entries generated sites call: width and mode are fixed, so the compiled lane core does not
+   test either. The generic above dispatches to them. */
+uint64_t recomp_fp_estimate_recip32(GuestContext*,uint64_t);
+uint64_t recomp_fp_estimate_rsqrt32(GuestContext*,uint64_t);
+uint64_t recomp_fp_estimate_recip64(GuestContext*,uint64_t);
+uint64_t recomp_fp_estimate_rsqrt64(GuestContext*,uint64_t);
 int  recomp_cond(GuestContext*,unsigned);
 /* Guest memory access.
 
@@ -7197,15 +7244,21 @@ inline const char* EstimateRuntimeC() {
 /* the 8-bit estimates by their table index (recip: the 9-bit scaled significand, rsqrt: the 10-bit a below), each
    computed once by the formula and kept as estimate+1 (0: not yet; threads racing write the same value) */
 static uint16_t recomp_est_tab[2][1024];
-uint64_t recomp_fp_estimate(GuestContext* c,uint64_t bits,unsigned width,int rsqrt){
+#if defined(__GNUC__) || defined(__clang__)
+#define RECOMP_EST_INLINE static inline __attribute__((always_inline))
+#else
+#define RECOMP_EST_INLINE static inline
+#endif
+/* One lane core, always inlined into the four entries below: width and mode arrive as constants there, so the
+   compiled hot path has neither test. The generic entry is a dispatcher for callers that only know them at run time. */
+RECOMP_EST_INLINE uint64_t recomp_fp_estimate_core(GuestContext* c,uint64_t bits,unsigned fracbits,unsigned expbits,
+                                                  int bias,int rsqrt){
  uint32_t fpcr=(uint32_t)c->fpcr;
  uint64_t *fpsr=&c->fpsr;
- const unsigned fracbits=width==32?23:52;
- const unsigned expbits=width==32?8:11;
- const int bias=width==32?127:1023,emin=1-bias;
+ const int emin=1-bias;
  const uint64_t hidden=UINT64_C(1)<<fracbits;
  const uint64_t fracmask=hidden-1,expmask=((UINT64_C(1)<<expbits)-1)<<fracbits;
- const uint64_t sign=bits&(UINT64_C(1)<<(width-1));
+ const uint64_t sign=bits&(UINT64_C(1)<<(fracbits+expbits));
  const uint64_t quiet=hidden>>1,defnan=expmask|quiet;
  uint64_t frac=bits&fracmask;
  unsigned rawexp=(unsigned)((bits&expmask)>>fracbits);
@@ -7249,6 +7302,22 @@ uint64_t recomp_fp_estimate(GuestContext* c,uint64_t bits,unsigned width,int rsq
  int neg=-exponent-1;
  int out_exp=neg>=0?neg/2:-((-neg+1)/2);
  return ((uint64_t)(out_exp+bias)<<fracbits)|(estimate<<(fracbits-8));
+}
+uint64_t recomp_fp_estimate_recip32(GuestContext* c,uint64_t bits){
+ return recomp_fp_estimate_core(c,bits,23,8,127,0);
+}
+uint64_t recomp_fp_estimate_rsqrt32(GuestContext* c,uint64_t bits){
+ return recomp_fp_estimate_core(c,bits,23,8,127,1);
+}
+uint64_t recomp_fp_estimate_recip64(GuestContext* c,uint64_t bits){
+ return recomp_fp_estimate_core(c,bits,52,11,1023,0);
+}
+uint64_t recomp_fp_estimate_rsqrt64(GuestContext* c,uint64_t bits){
+ return recomp_fp_estimate_core(c,bits,52,11,1023,1);
+}
+uint64_t recomp_fp_estimate(GuestContext* c,uint64_t bits,unsigned width,int rsqrt){
+ if(width==64)return rsqrt?recomp_fp_estimate_rsqrt64(c,bits):recomp_fp_estimate_recip64(c,bits);
+ return rsqrt?recomp_fp_estimate_rsqrt32(c,bits):recomp_fp_estimate_recip32(c,bits);
 }
 
 )EST";

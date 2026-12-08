@@ -55,6 +55,15 @@ MARK_NATIVE_64 = r"""extern uint8_t a64_dirty[A64_DIRTY_PAGES];
 #define A64_MARK(a, n) (__atomic_store_n(&a64_dirty[A64_DIRTY_AT(a)], 1, __ATOMIC_RELEASE), \
                         __atomic_store_n(&a64_dirty[A64_DIRTY_AT((a) + (n) - 1)], 1, __ATOMIC_RELEASE))"""
 
+# AG_LIFT_DIRTYSUM=1 (lift time, default off): A64_MARK also marks the group of 64 pages its store's last page is in
+# (a64_dirty_sum), so host/rx_backend.c collect_in skips 256 KB of unmarked pages with one byte where it read 64. A
+# store whose first page ends the group before is found there: collect_in checks the page before a marked group.
+MARK_SUM_64 = MARK_NATIVE_64.replace("#define A64_DIRTY_AT(a)", r"""#define A64_DIRTY_SUM 1   /* (nx2/rtgen.py AG_LIFT_DIRTYSUM) */
+extern uint8_t a64_dirty_sum[A64_DIRTY_PAGES >> 6];
+#define A64_DIRTY_AT(a)""").replace("1, __ATOMIC_RELEASE))", r"""1, __ATOMIC_RELEASE), \
+                        __atomic_store_n(&a64_dirty_sum[A64_DIRTY_AT((a) + (n) - 1) >> 6], 1, __ATOMIC_RELEASE))""")
+DIRTY_64 = "uint8_t a64_dirty[A64_DIRTY_PAGES];"
+
 SUBST = {
     "a64.h": [
         (THREAD, THREAD.replace("\n} GuestContext;", "\n    uint32_t poll;              "
@@ -66,14 +75,21 @@ SUBST = {
     "a64_rt.c": [
         (LOOKUP, "#if A64_ADDR64\n    if (addr >> 32) return NULL;   /* (code lies below 4 GB: never a truncated match) */\n"
                  "#endif\n" + LOOKUP),
-        ("uint8_t a64_dirty[1u << 20];", "uint8_t a64_dirty[A64_DIRTY_PAGES];"),
+        ("uint8_t a64_dirty[1u << 20];", DIRTY_64),
     ],
 }
 
 
+def dirtysum():
+    return os.environ.get("AG_LIFT_DIRTYSUM", "").strip().lower() not in ("", "0", "off", "no")
+
+
 def write(out_dir):
     os.makedirs(out_dir, exist_ok=True)
+    extra = {"a64.h": [(MARK_NATIVE_64, MARK_SUM_64)],
+             "a64_rt.c": [(DIRTY_64, DIRTY_64 + "\nuint8_t a64_dirty_sum[A64_DIRTY_PAGES >> 6];")]} if dirtysum() else {}
     for name, subs in SUBST.items():
+        subs = subs + extra.get(name, [])
         text = open(os.path.join(kit.KIT, "rt", name), encoding="utf-8").read()
         for old, new in subs:
             n = text.count(old)

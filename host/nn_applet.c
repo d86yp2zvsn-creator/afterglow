@@ -101,18 +101,41 @@ static int handheld(void) {
     if (v < 0) v = getenv("HOS_HANDHELD") ? atoi(getenv("HOS_HANDHELD")) != 0 : ini_option("handheld_profile", 0) != 0;
     return v;
 }
-static int output_mode(void) {
-    static int v = -1;
-    if (v < 0) {
-        v = getenv("HOS_OUTPUT_RES") ? atoi(getenv("HOS_OUTPUT_RES")) : ini_option("output_res", 0);
-        if (v < 0 || v > 2 || handheld()) v = 0;
-        hos_log("oe: output resolution %s", v == 2 ? "3840x2160" : v == 1 ? "2560x1440" : "2048x1152 (the game's)");
-    }
-    return v;
-}
-uint32_t hos_output_size(int height) { return output_mode() == 2 ? (height ? 2160 : 3840) : (height ? 1440 : 2560); }
+/* The game's picture: it makes its window textures 1920 x 1080 itself, asking the host for no display size (the log of every
+   run so far, docked: "nvn: window of 3 textures (3 active), 1920x1080"). HOS_OUTPUT_RES / output_res reached nothing since 96b3239. */
+uint32_t hos_output_size(int height) { return height ? 1080 : 1920; }
 HLE(_ZN2nn2oe16GetOperationModeEv) { RET(handheld() ? 0 : 1); }     /* OperationMode_Handheld / _Console (docked) */
 HLE(_ZN2nn2oe18GetPerformanceModeEv) { RET(handheld() ? 0 : 1); }   /* PerformanceMode_Normal / _Boost (docked) */
+/* The performance configuration per mode (0 Normal, 1 Boost), as Lichii's apm keeps it (src/core/hle/service/apm/
+   apm_controller.cpp): Config7 0x00020003 for both until set; Set keeps only Config1-16. The console's own: no source here. */
+static uint32_t perf_config[2] = {0x00020003, 0x00020003};
+static void perf_config_set(uint64_t mode, uint32_t v) {
+    const int known = (v >= 0x00010000 && v <= 0x00010002) || (v >= 0x00020000 && v <= 0x00020006) ||
+                      (v >= 0x92220007 && v <= 0x9222000C);   /* (apm_controller.h Config1-16) */
+    static int logged;
+    if (mode < 2 && known) __atomic_store_n(&perf_config[mode], v, __ATOMIC_RELAXED);
+    else if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED))   /* (the first one only) */
+        hos_log("oe: performance configuration %#x for mode %llu refused", v, (unsigned long long)mode);
+}
+static uint32_t perf_config_get(uint64_t mode) {
+    static int logged;
+    const uint32_t v = mode < 2 ? __atomic_load_n(&perf_config[mode], __ATOMIC_RELAXED) : 0x00020003;
+    if (!__atomic_exchange_n(&logged, 1, __ATOMIC_RELAXED)) hos_log("oe: performance configuration of mode %llu: %#x", (unsigned long long)mode, v);
+    return v;
+}
+HLE(_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi) { perf_config_set(ARG(0), (uint32_t)ARG(1)); }
+/* SetCpuBoostMode Normal / FastLoad / Partial = Boost's Config7 / 13 / 15 (Lichii apm SetFromCpuBoostMode) */
+HLE(_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE) {
+    static const uint32_t map[3] = {0x00020003, 0x92220009, 0x9222000B};
+    if (ARG(0) < 3) perf_config_set(1, map[ARG(0)]);
+}
+/* Not imported by this game. The SDK's signature is not on this PC (the old whitelist name said 25 letters for 27): both forms */
+HLE(_ZN2nn2oe27GetPerformanceConfigurationEPiNS0_15PerformanceModeE) {
+    const uint32_t v = perf_config_get(ARG(1));
+    memcpy(GP(ARG(0)), &v, 4);
+    RET(0);
+}
+HLE(_ZN2nn2oe27GetPerformanceConfigurationENS0_15PerformanceModeE) { RET(perf_config_get(ARG(0))); }
 HLE(_ZN2nn2oe20GetCurrentFocusStateEv) { RET(1); }    /* FocusState_InFocus */
 HLE(_ZN2nn2oe25GetProgramTotalActiveTimeEv) { RET(hos_now_ns() - boot_ns); }
 HLE(_ZN2nn2oe24GetExpectedVolumeBalanceEPfS1_) {
@@ -121,9 +144,7 @@ HLE(_ZN2nn2oe24GetExpectedVolumeBalanceEPfS1_) {
     memcpy(GP(ARG(1)), &one, 4);
 }
 HLE(_ZN2nn2oe24SetExpectedVolumeBalanceEff) {}
-HLE(_ZN2nn2oe15SetCpuBoostModeENS0_12CpuBoostModeE) {}
 HLE(_ZN2nn2oe20SetFocusHandlingModeENS0_17FocusHandlingModeE) {}
-HLE(_ZN2nn2oe27SetPerformanceConfigurationENS0_15PerformanceModeEi) {}
 static volatile int oe_notif_opmode_enabled;
 HLE(_ZN2nn2oe42SetOperationModeChangedNotificationEnabledEb) { oe_notif_opmode_enabled = ARG(0) != 0; }
 HLE(_ZN2nn2oe44SetPerformanceModeChangedNotificationEnabledEb) {}
@@ -498,8 +519,23 @@ HLE(_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE) {
     if (hos_force_online()) HLE_RETURN(0);
     RET(0x7C7C);   /* (an account error) */
 }
+/* HOS_NSA_ID=<hex, 1..16 digits, not 0> (two games on one PC: a test id per game; unset = 0x0100000000000001). The NPLN
+   identity itself is HOS_NPLN_CODE / HOS_NPLN_SECRET (the id token, above); the user id (Uid) stays: the save is its. */
+static uint64_t nsa_id(void) {
+    static uint64_t v;
+    if (!v) {
+        const char *e = getenv("HOS_NSA_ID");
+        char *end = NULL;
+        const unsigned long long n = e && *e ? strtoull(e, &end, 16) : 0;
+        const int ok = end && end != e && !*end && n && strlen(e) <= 18;
+        v = ok ? (uint64_t)n : 0x0100000000000001ULL;
+        if (e && *e && ok) hos_log("account: network service account id %#llx (HOS_NSA_ID)", (unsigned long long)n);
+        else if (e && *e) hos_log("account: HOS_NSA_ID=%s is not a hex id 1..16 digits: ignored", e);
+    }
+    return v;
+}
 HLE(_ZN2nn7account26GetNetworkServiceAccountIdEPNS0_23NetworkServiceAccountIdERKNS0_10UserHandleE) {
-    if (hos_force_online()) { G64(ARG(0)) = 0x0100000000000001ULL; HLE_RETURN(0); }
+    if (hos_force_online()) { G64(ARG(0)) = nsa_id(); HLE_RETURN(0); }
     G64(ARG(0)) = 0;
     RET(0x7C7C);
 }

@@ -1,0 +1,39 @@
+# casual_match.route's solo match, played on to its end at phase I: the stand-in's `--finish-exit=12` (TEMPORARY
+# STAND-IN, stand-in only, not retail timing; scripts/online_standin.py) hands the tally's match result 0xbd 12 s after
+# the decided phase I result, and the game leaves the match for the hub. Without it a one-player match decided at
+# phase I waits on PHASE END I for good (H1's run 20261205_172313Z; notes/afterglow/OWNER_MORNING.md item 16).
+#
+# It needs H3's relay-pair build (dusk-relay 582fec2 + core b4cc7a1 + `virtue finish exit`, tools/bridge/relaypair):
+# online_standin.py refuses --finish-exit with a relay that does not know the line. And the rules must have a
+# `virtue cull` line (the live rules copy has `virtue cull exit 12`): without one the tally decides nothing early.
+#
+# The run also needs what casual_match.route needs (ab_run options; machine-specific):
+#   --standin <a new dir> --standin-arg=--src=<the folder with npln_server/ and dusk_server/>
+#   --standin-arg=--relay=<the relay-pair dusk-relay.exe> --standin-arg=--host=<rules with a `virtue cull` line>
+#   --env EDEN_NX2_PLUGIN=<dusk_plugin.dll> (+ --env AG_PLUGIN_SWITCHES=<the channel's nx2_switches.txt>)
+#   --runner-arg=--user-from=<a test user whose Terms of Service are accepted>   (never press the Terms screen)
+# and a --budget for the whole match: boot and hub ~3 min, match load ~1 min, phase I ~6 min (the go to the result
+# was 365 s in 172313Z), then the 0xbd, the result pages and the hub (1500 s as H1's runs).
+#
+# The route presses nothing after the hub's Y. Whether the result pages after the 0xbd wait for a press is not known
+# (INFERRED: e1011, the owner's live v4.6 log, sent its 0xd5 2-42 s after the 0xbd); the frames show it.
+
+standin --solo --finish-exit=12
+
+# title -> CONTINUE -> hub -> Casual Match -> the solo match's phase I: as casual_match.route
+step title  after 'codec: queued decode'  settle 8  timeout 400  press '0:A'
+step cont   after 'ssl: handshake with-cert-buffer host=phx-'  quiet 5  settle 3  timeout 240  press '0:A'
+step hub    after 'nvn: SetDepthBounds'  settle 15  timeout 600  press '0:MINUS,8:Y'
+step join   after 'Dusk host: game -> Host type=0x32 size='  timeout 120
+step mload  after 'Dusk host: Host -> game type=0x73 size='  timeout 120
+step inter  after 'Dusk host: game -> Host type=0xc2 size=1 data=00 '  timeout 300
+step pload  after 'Dusk host: Host -> game type=0x51 size='  timeout 120
+step go     after 'Dusk host: game -> Host type=0x47 size=4 data=00000000 '  timeout 120
+# phase I runs out: the Host's phase end 0x76 23, then the phase I result 0x50 (decided: one player, so the tally's
+# finish pass closes the match; its header flag says so)
+step p1end  after 'Dusk host: Host -> game type=0x76 size=1 \(max 4\) data=23 '  timeout 480
+step p1res  after 'Dusk host: Host -> game type=0x50 size='  timeout 60
+# the match result 0xbd, 12 s after that 0x50 (`virtue finish exit 12`)
+step bd     after 'Dusk host: Host -> game type=0xbd size='  timeout 60
+# the game leaves the match: its 0xd5 ("I am leaving the session"), then the hub (the frames)
+step leave  after 'Dusk host: game -> Host type=0xd5 size='  timeout 180

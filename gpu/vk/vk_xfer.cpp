@@ -192,6 +192,13 @@ void copy_b2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_bt& p, bool to
     if (to_image && p.tex && (!b2t_gpu || astc)) {
         uint64_t avail = 0;
         const uint8_t* src = host->gpu_ptr(p.buf, &avail);
+        if (src && memory_device_only(p.buf, 1)) {   // (RX_VK_NOCPU_DEVICE: its guest memory holds nothing: on the GPU, or skipped)
+            static std::atomic<int> told{0};
+            if (told.fetch_add(1, std::memory_order_relaxed) < 8)
+                logf("vk: copy into a texture from a pool held in VRAM (%#llx): not read on the CPU%s", (unsigned long long)p.buf,
+                     astc ? " (ASTC: skipped)" : "");
+            src = nullptr;
+        }
         if (src) {
             const nvn_view* v = p.has_view ? &p.view : nullptr;
             texture_read_texels(p.tex, view_level(v), view_layer(v), &p.r, const_cast<uint8_t*>(src),
@@ -217,6 +224,9 @@ void copy_b2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_bt& p, bool to
     end_pass(cmd);
     GprofSpan gp(cmd, to_image ? "xfer copy buffer->texture (with its barriers)" : "xfer copy texture->buffer (with its barriers)");
     gp.bytes = size;
+    if (gp.on)   // (RX_VK_GPU_PASSES: its format and size)
+        gp.set("xfer copy %s %s %ux%u (with its barriers)", to_image ? "buffer->texture" : "texture->buffer",
+               gprof_format(s.tex->format), c.imageExtent.width, c.imageExtent.height);
     full_barrier(cmd);
     if (to_image) {
         vkCmdCopyBufferToImage(cmd, span.buffer, s.tex->image, VK_IMAGE_LAYOUT_GENERAL, 1, &c);
@@ -245,6 +255,18 @@ void copy_t2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_tt& p) {
                  d.w, d.h, p.flags);
     }
     log_big_copy("texture", d.tex, d.level, d.layer, d.x, d.y, d.w, d.h, s.tex->gpu);
+    // (afterglow) the DLSS stand-in's upscale (HOS_DLSS_STANDIN=1, host/nvn_dlss_standin.h): nvnCommandBufferEvaluateDlss
+    // recorded as this copy, the input colour's region scaled into the output's with linear filtering. Its first ones are
+    // logged; below, its formats are checked before the blit (a format without blit support skips it, one without linear
+    // filtering takes nearest)
+    const bool standin = (p.flags & NVN_COPY_FLAGS_AG_DLSS_STANDIN) != 0;
+    if (standin) {
+        static std::atomic<int> logged{0};
+        if (logged.fetch_add(1, std::memory_order_relaxed) < 4)
+            logf("vk: DLSS stand-in: upscale #%u %ux%u NVN %#x (%d,%d %ux%u) -> #%u %ux%u NVN %#x (%d,%d %ux%u)", s.tex->id,
+                 s.tex->width, s.tex->height, s.nvn_format, s.x, s.y, s.w, s.h, d.tex->id, d.tex->width, d.tex->height,
+                 d.nvn_format, d.x, d.y, d.w, d.h);
+    }
     if (s.tex == d.tex && s.level == d.level && s.layer == d.layer) {
         warn(6, "texture copy within one subresource: skipped");
         return;
@@ -259,6 +281,16 @@ void copy_t2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_tt& p) {
     GprofSpan gp(cmd, "xfer copy texture->texture (with its barriers)");
     full_barrier(cmd);
     const bool same_size = s.w == d.w && s.h == d.h && s.d == d.d;
+    if (gp.on) {   // (RX_VK_GPU_PASSES: how it is made below, its formats and sizes)
+        const char* how = standin                                               ? "DLSS stand-in upscale"
+                          : s.tex->bc != d.tex->bc || (s.tex->bc && !same_size) ? "bc copy or decode"
+                          : s.tex->samples != VK_SAMPLE_COUNT_1_BIT && d.tex->samples == VK_SAMPLE_COUNT_1_BIT && same_size ? "resolve"
+                          : same_size && size_compatible(s, d) && s.tex->samples == d.tex->samples ? "copy"
+                          : ((p.flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) || d.down > s.down) && color ? "blit linear"
+                                                                                                   : "blit nearest";
+        gp.set("xfer %s texture->texture %s %ux%u -> %s %ux%u (with its barriers)", how, gprof_format(s.tex->format), s.w, s.h,
+               gprof_format(d.tex->format), d.w, d.h);
+    }
     if (s.tex->bc != d.tex->bc || (s.tex->bc && !same_size)) {   // (big ASTC kept as BC3 on one side: vk_texture.cpp)
         bool done = false;
         if (d.tex->bc && same_size) {
@@ -303,7 +335,22 @@ void copy_t2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_tt& p) {
         bl.srcOffsets[1] = {s.x + (int32_t)s.w, s.y + (int32_t)s.h, s.z + (int32_t)s.d};
         bl.dstOffsets[0] = offset(d);
         bl.dstOffsets[1] = {d.x + (int32_t)d.w, d.y + (int32_t)d.h, d.z + (int32_t)d.d};
-        const bool linear = ((p.flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) || d.down > s.down) && color;
+        bool linear = ((p.flags & NVN_COPY_FLAGS_LINEAR_FILTER_BIT) || d.down > s.down) && color;
+        if (standin) {   // (the stand-in's formats: R11G11B10F both sides, or RGBA8 sRGB into RGBA16F, as in the emulator)
+            VkFormatProperties fs{}, fd{};
+            vkGetPhysicalDeviceFormatProperties(dev.physical, s.tex->format, &fs);
+            vkGetPhysicalDeviceFormatProperties(dev.physical, d.tex->format, &fd);
+            if (!(fs.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_SRC_BIT) ||
+                !(fd.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) {
+                warn(11, "DLSS stand-in upscale between formats this GPU cannot blit: skipped");
+                full_barrier(cmd);
+                return;
+            }
+            if (linear && !(fs.optimalTilingFeatures & VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT)) {
+                warn(12, "DLSS stand-in upscale: its input format has no linear filtering here: nearest");
+                linear = false;
+            }
+        }
         vkCmdBlitImage(cmd, s.tex->image, VK_IMAGE_LAYOUT_GENERAL, d.tex->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
                        linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
@@ -319,6 +366,8 @@ void clear_tex(VkCommandBuffer cmd, NvnState& st, const nvn_p_clear_tex& p) {
     if ((p.mask & 0xf) != 0xf && (s.tex->aspect & VK_IMAGE_ASPECT_COLOR_BIT)) warn(8, "texture clear with a channel mask: cleared whole");
     end_pass(cmd);
     GprofSpan gp(cmd, "xfer clear texture (with its barriers)");
+    if (gp.on)   // (RX_VK_GPU_PASSES: its format and size, whole or a part)
+        gp.set("xfer clear texture %s %ux%u%s (with its barriers)", gprof_format(s.tex->format), s.w, s.h, whole ? "" : " part");
     full_barrier(cmd);
     // Clear all depth slices of a whole 3D image with vkCmdClearColorImage.
     const uint32_t ld = s.tex->type == VK_IMAGE_TYPE_3D ? std::max(1u, s.tex->depth >> s.level) : 1;

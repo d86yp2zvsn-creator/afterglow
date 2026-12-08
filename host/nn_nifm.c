@@ -1,4 +1,5 @@
 #include "hos.h"
+#include "hos_plugin.h"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -22,7 +23,12 @@ HLE(_ZN2nn4nifm31HandleNetworkRequestErrorResultEv) { HLE_RETURN(0); }
 HLE(_ZN2nn4nifm26GetCurrentPrimaryIpAddressEPNS_6socket6InAddrE) {
     if (hos_force_online()) {
         uint64_t out = ARG(0);
-        if (out) *(uint32_t *)GP(out) = htonl(INADDR_LOOPBACK);
+        uint32_t ip = hos_loopback_ip();   /* (127.0.0.1, or this game's HOS_LOOPBACK_IP) */
+        if (hos_plugin_socket_on()) {   /* (EDEN_NX2_PLUGIN: the console's own address as the plugin reports it) */
+            uint16_t port = 0;
+            hos_plugin_socket(LICHII_SOCKET_OWN_ADDRESS, 0, 0, (uint8_t *)&ip, &port, NULL, NULL);
+        }
+        if (out) *(uint32_t *)GP(out) = ip;
         HLE_RETURN(0);
     }
     HLE_RETURN(0x2307c);

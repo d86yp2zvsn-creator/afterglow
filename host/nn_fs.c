@@ -7,6 +7,7 @@
    of guest threads can read one file at once. Results: switchbrew "Error codes" (module 2 = fs). */
 #include "hos.h"
 #include "gparam_fx.h"
+#include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
 #define WIN32_LEAN_AND_MEAN
@@ -19,6 +20,8 @@ const char *hos_romfs_dir, *hos_user_dir;
 #define R_NOT_MOUNTED 0xCA02            /* fs::ResultInvalidMountName-ish: no such mount */
 #define R_TARGET_NOT_FOUND 0x7D402      /* fs::ResultTargetNotFound (save data) */
 
+/* writable: 0 read-only, MOUNT_RW, or MOUNT_SCRATCH (temp storage: written, never kept for the game) */
+enum { MOUNT_RW = 1, MOUNT_SCRATCH = 2 };
 typedef struct { char name[32]; char root[MAX_PATH]; int writable; } Mount;
 static Mount mounts[16];
 static int nmounts;
@@ -40,25 +43,36 @@ static void mount(const char *name, const char *root, int writable) {
 int hos_mods_romfs(const char *rel, char *out, size_t cap);   /* mods.c */
 int hos_mods_dir_extras(const char *rel, const char *base_dir, void (*fn)(void *, const char *, int, uint64_t), void *arg);
 
+/* a path longer than the buffers is refused, never cut short: a cut save name is another file */
+static int path_fits(int n, size_t cap, const char *guest) {
+    if (n >= 0 && (size_t)n < cap) return 1;
+    static volatile LONG logged;
+    if (InterlockedIncrement(&logged) <= 5)
+        hos_log("fs: %s: its path on this PC is longer than %u characters, so it is not found: move the game, or its user "
+                "folder, to a shorter folder", guest, (unsigned)cap - 1);
+    return 0;
+}
+
 /* "mount:/a/b" -> host path (a mod's file instead of the RomFS one, when a mod has it: mods.c). Returns 0 if the mount
-   is unknown. */
+   is unknown or the path does not fit. */
 static int host_path(const char *guest, char *out, size_t cap, int *writable) {
     const char *colon = strchr(guest, ':');
     if (!colon) return 0;
     size_t n = (size_t)(colon - guest);
-    int ok = 0;
+    int ok = 0, len = 0;
     AcquireSRWLockShared(&mount_lock);
     for (int i = 0; i < nmounts; i++) {
         if (strlen(mounts[i].name) == n && !strncmp(mounts[i].name, guest, n)) {
             const char *rest = colon + 1;
             while (*rest == '/') rest++;
-            if (mounts[i].writable || !hos_mods_romfs(rest, out, cap)) snprintf(out, cap, "%s/%s", mounts[i].root, rest);
+            if (mounts[i].writable || !hos_mods_romfs(rest, out, cap)) len = snprintf(out, cap, "%s/%s", mounts[i].root, rest);
             if (writable) *writable = mounts[i].writable;
             ok = 1;
             break;
         }
     }
     ReleaseSRWLockShared(&mount_lock);
+    if (ok && !path_fits(len, cap, guest)) ok = 0;
     for (char *p = out; ok && *p; p++) if (*p == '/') *p = '\\';
     return ok;
 }
@@ -80,6 +94,7 @@ typedef struct { char name[MAX_PATH]; int is_dir; uint64_t size; } ExtraEntry;  
 typedef struct {
     HANDLE h; int writable; HANDLE find; WIN32_FIND_DATAA fd; int find_done, is_dir; char path[MAX_PATH];
     ExtraEntry *extras; int nextras, extra_pos;
+    char host[MAX_PATH], temp[MAX_PATH];   /* (HOS_SAVE_ATOMIC: the file, and the copy this handle reads and writes) */
 } Handle;
 static Handle *handles[4096];
 static SRWLOCK handle_lock = SRWLOCK_INIT;
@@ -103,6 +118,196 @@ static void free_handle(uint64_t id) {
     ReleaseSRWLockExclusive(&handle_lock);
 }
 
+/* ---- HOS_SAVE_ATOMIC=1 (windows): a file opened for writing in a save or cache mount is written in a copy under
+   <user>\atomic, and the copy as it stands replaces the file in one rename at CloseFile and at Commit: a crash or a
+   full disk leaves the last whole file, never half of one. Off (default): the file itself, as before. ---- */
+static int fs_trace(void);
+#ifdef _WIN32
+static SRWLOCK atomic_lock = SRWLOCK_INIT;   /* (copies are made, published and removed one at a time) */
+static int atomic_on;
+static BOOL CALLBACK atomic_init(PINIT_ONCE once, PVOID arg, PVOID *ctx) {
+    (void)once, (void)arg, (void)ctx;
+    const char *e = getenv("HOS_SAVE_ATOMIC");
+    if (!e || !atoi(e)) return TRUE;
+    char dir[MAX_PATH], pat[MAX_PATH];
+    snprintf(pat, sizeof pat, "%s\\afterglow.lock", hos_user_dir);   /* (held until the process ends) */
+    if (CreateFileA(pat, GENERIC_WRITE | DELETE, 0, NULL, OPEN_ALWAYS, FILE_ATTRIBUTE_HIDDEN | FILE_FLAG_DELETE_ON_CLOSE, NULL) == INVALID_HANDLE_VALUE)
+        hos_log("fs: %s is in use by another Afterglow (error %lu): the two may overwrite each other's saves", hos_user_dir, GetLastError());
+    snprintf(dir, sizeof dir, "%s\\atomic", hos_user_dir);
+    CreateDirectoryA(dir, NULL);
+    snprintf(pat, sizeof pat, "%s\\*", dir);
+    WIN32_FIND_DATAA fd;
+    HANDLE f = FindFirstFileA(pat, &fd);
+    int stale = 0;
+    if (f != INVALID_HANDLE_VALUE) {   /* (copies of a run that ended without publishing them: its saves stay as they were) */
+        do {
+            const unsigned long pid = strtoul(fd.cFileName, NULL, 10);
+            if (!pid || (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+            HANDLE p = OpenProcess(SYNCHRONIZE, FALSE, pid);
+            const int live = p && WaitForSingleObject(p, 0) == WAIT_TIMEOUT;
+            if (p) CloseHandle(p);
+            char old[MAX_PATH];
+            snprintf(old, sizeof old, "%s\\%s", dir, fd.cFileName);
+            if (!live && DeleteFileA(old)) stale++;
+        } while (FindNextFileA(f, &fd));
+        FindClose(f);
+    }
+    hos_log("fs: files written through copies in %s, each replaced whole at close and commit (HOS_SAVE_ATOMIC; %d old copies removed)",
+            dir, stale);
+    atomic_on = 1;
+    return TRUE;
+}
+static int save_atomic(void) {
+    static INIT_ONCE once = INIT_ONCE_STATIC_INIT;
+    InitOnceExecuteOnce(&once, atomic_init, NULL, NULL);
+    return atomic_on;
+}
+static int atomic_name(char *out, size_t cap, const char *ext) {   /* 0: the name does not fit (a long user folder) */
+    static volatile LONG n;
+    const int len = snprintf(out, cap, "%s\\atomic\\%lu-%ld.%s", hos_user_dir, (unsigned long)GetCurrentProcessId(),
+                             (long)InterlockedIncrement(&n), ext);
+    return len >= 0 && (size_t)len < cap;
+}
+/* the copy another open handle of the same file reads and writes, or 0 */
+static int atomic_temp_of(const char *host, char *temp, size_t cap) {
+    int found = 0;
+    AcquireSRWLockShared(&handle_lock);
+    for (int i = 0; i < 4096 && !found; i++)
+        if (handles[i] && handles[i]->temp[0] && !_stricmp(handles[i]->host, host))
+            snprintf(temp, cap, "%s", handles[i]->temp), found = 1;
+    ReleaseSRWLockShared(&handle_lock);
+    return found;
+}
+/* (under atomic_lock) the file's live copy, made from the file for a writer: INVALID_HANDLE_VALUE = open the file */
+static HANDLE atomic_open_file(const char *host, int want_write, char *temp, size_t cap) {
+    if (!atomic_temp_of(host, temp, cap)) {
+        temp[0] = 0;
+        if (!want_write) return INVALID_HANDLE_VALUE;
+        if (!atomic_name(temp, cap, "tmp")) {
+            hos_log("fs: %s: no room for its copy's name (the user folder's path is too long): written in place", host);
+            temp[0] = 0;
+            return INVALID_HANDLE_VALUE;
+        }
+        if (!CopyFileA(host, temp, TRUE)) { temp[0] = 0; return INVALID_HANDLE_VALUE; }   /* (no such file: as before) */
+    }
+    HANDLE h = CreateFileA(temp, GENERIC_READ | (want_write ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        hos_log("fs: %s: its copy %s could not be opened (error %lu): written in place", host, temp, GetLastError());
+        temp[0] = 0;
+    }
+    return h;
+}
+/* the handle's copy as it stands now replaces the file: copied out, flushed, renamed over it in one step */
+static void atomic_publish(Handle *fh) {
+    char pub[MAX_PATH];
+    HANDLE out = atomic_name(pub, sizeof pub, "pub")
+                     ? CreateFileA(pub, GENERIC_WRITE | DELETE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL)
+                     : (SetLastError(ERROR_FILENAME_EXCED_RANGE), INVALID_HANDLE_VALUE);
+    if (out == INVALID_HANDLE_VALUE) {
+        hos_log("fs: %s not saved: no copy could be made (error %lu)", fh->host, GetLastError());
+        return;
+    }
+    enum { CHUNK = 1 << 16 };
+    char *buf = (char *)malloc(CHUNK);
+    int ok = buf != NULL;
+    uint64_t off = 0;
+    while (ok) {
+        OVERLAPPED ov = {0};
+        ov.Offset = (DWORD)off, ov.OffsetHigh = (DWORD)(off >> 32);
+        DWORD got = 0, put = 0;
+        if (!ReadFile(fh->h, buf, CHUNK, &got, &ov)) { ok = GetLastError() == ERROR_HANDLE_EOF; break; }
+        if (!got) break;
+        ok = WriteFile(out, buf, got, &put, NULL) && put == got;
+        off += got;
+    }
+    free(buf);
+    ok = ok && FlushFileBuffers(out);
+    int done = 0;
+    if (ok) {   /* (POSIX rename: replaces the file even while another handle has it open) */
+        char abs[MAX_PATH];
+        const DWORD n = GetFullPathNameA(fh->host, MAX_PATH, abs, NULL);
+        struct { DWORD flags; HANDLE root; DWORD len; WCHAR name[MAX_PATH]; } ri = {0x1 | 0x2, NULL, 0, {0}};
+        const int wn = n && n < MAX_PATH ? MultiByteToWideChar(CP_ACP, 0, abs, -1, ri.name, MAX_PATH) : 0;
+        if (wn > 1) {
+            ri.len = (DWORD)(wn - 1) * sizeof(WCHAR);
+            done = SetFileInformationByHandle(out, (FILE_INFO_BY_HANDLE_CLASS)22 /* FileRenameInfoEx */, &ri, sizeof ri);
+        }
+    }
+    CloseHandle(out);
+    for (int i = 0; ok && !done && i < 50; i++) {   /* (older Windows, or a file system without it) */
+        done = MoveFileExA(pub, fh->host, MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH);
+        if (!done) Sleep(10);
+    }
+    if (ok && !done && (done = CopyFileA(pub, fh->host, FALSE)) != 0)
+        hos_log("fs: %s could not be replaced in one step: written over in place", fh->host);
+    if (!done) hos_log("fs: %s not saved (error %lu): the file stays as it was", fh->host, GetLastError());
+    else if (hos_trace || fs_trace()) hos_log("fs: %s saved whole (%llu bytes)", fh->host, (unsigned long long)off);
+    DeleteFileA(pub);
+}
+/* CloseFile of a handle with a copy: a writer publishes it; the last handle of the copy removes it */
+static void atomic_close(Handle *fh, uint64_t id) {
+    const int away = hos_vcore_away();
+    AcquireSRWLockExclusive(&atomic_lock);
+    if (fh->writable) atomic_publish(fh);
+    CloseHandle(fh->h);
+    free_handle(id);
+    char other[MAX_PATH];
+    if (!atomic_temp_of(fh->host, other, sizeof other)) DeleteFileA(fh->temp);
+    ReleaseSRWLockExclusive(&atomic_lock);
+    if (away) hos_vcore_back();
+}
+/* Commit(mount): every copy still open for writing under the mount's folder replaces its file */
+static void atomic_commit(const char *mount_name) {
+    char root[MAX_PATH] = "";
+    AcquireSRWLockShared(&mount_lock);
+    for (int i = 0; i < nmounts; i++)
+        if (!strcmp(mounts[i].name, mount_name) && mounts[i].writable) snprintf(root, sizeof root, "%s\\", mounts[i].root);
+    ReleaseSRWLockShared(&mount_lock);
+    for (char *p = root; *p; p++) if (*p == '/') *p = '\\';
+    const size_t n = strlen(root);
+    if (!n) return;
+    const int away = hos_vcore_away();
+    AcquireSRWLockExclusive(&atomic_lock);
+    Handle *pub[64];
+    int npub = 0;
+    AcquireSRWLockShared(&handle_lock);
+    for (int i = 0; i < 4096 && npub < 64; i++) {
+        Handle *fh = handles[i];
+        if (!fh || !fh->temp[0] || !fh->writable || _strnicmp(fh->host, root, n)) continue;
+        int first = 1;   /* (one rename per copy, however many handles write it) */
+        for (int k = 0; k < npub && first; k++) first = strcmp(pub[k]->temp, fh->temp) != 0;
+        if (first) pub[npub++] = fh;
+    }
+    ReleaseSRWLockShared(&handle_lock);
+    for (int k = 0; k < npub; k++) atomic_publish(pub[k]);   /* (a handle with a copy is closed only under atomic_lock) */
+    ReleaseSRWLockExclusive(&atomic_lock);
+    if (away) hos_vcore_back();
+}
+static int same_file(const char *a, const char *b) {   /* (case and repeated backslashes ignored: "save:/" ends in one) */
+    for (;; a++, b++) {
+        while (a[0] == '\\' && a[1] == '\\') a++;
+        while (b[0] == '\\' && b[1] == '\\') b++;
+        if (tolower((unsigned char)*a) != tolower((unsigned char)*b)) return 0;
+        if (!*a) return 1;
+    }
+}
+/* a file open through a handle is not deleted or renamed: its copy would bring it back at close. Without the knob the
+   file's handles share no delete, so Windows refuses it the same way. */
+static int atomic_refused(const char *host, const char *what) {
+    if (!save_atomic()) return 0;
+    int open = 0;
+    AcquireSRWLockShared(&handle_lock);
+    for (int i = 0; i < 4096 && !open; i++) open = handles[i] && handles[i]->host[0] && same_file(handles[i]->host, host);
+    ReleaseSRWLockShared(&handle_lock);
+    if (open) hos_log("fs: %s %s refused: it is open (as without HOS_SAVE_ATOMIC)", what, host);
+    return open;
+}
+#else
+static int save_atomic(void) { return 0; }
+static int atomic_refused(const char *host, const char *what) { (void)host, (void)what; return 0; }
+#endif
+
 /* ---- mounts --------------------------------------------------------------------------------------------------- */
 HLE(_ZN2nn2fs22QueryMountRomCacheSizeEPm) { G64(ARG(0)) = 0x10000; RET(0); }
 HLE(_ZN2nn2fs8MountRomEPKcPvm) {
@@ -118,12 +323,12 @@ HLE(_ZN2nn2fs8MountRomEPKc) {
     RET(0);
 }
 
-static void user_mount(const char *name, const char *sub) {
+static void user_mount(const char *name, const char *sub, int kind) {
     char root[MAX_PATH];
     snprintf(root, sizeof root, "%s\\%s", hos_user_dir, sub);
     make_dirs(root);
     CreateDirectoryA(root, NULL);
-    mount(name, root, 1);
+    mount(name, root, kind);
 }
 
 /* nn::fs::IsSaveDataExisting(ApplicationId, account::Uid const&) -> bool */
@@ -153,22 +358,22 @@ HLE(_ZN2nn2fs14EnsureSaveDataERKNS_7account3UidE) {
 HLE(_ZN2nn2fs13MountSaveDataEPKcRKNS_7account3UidE) {
     char sub[64];
     snprintf(sub, sizeof sub, "save\\%016llx%016llx", (unsigned long long)G64(ARG(1) + 8), (unsigned long long)G64(ARG(1)));
-    user_mount(gstr(ARG(0)), sub);
+    user_mount(gstr(ARG(0)), sub, MOUNT_RW);
     RET(0);
 }
 /* MountSaveDataReadOnly(char const*, ApplicationId, account::Uid const&) */
 HLE(_ZN2nn2fs21MountSaveDataReadOnlyEPKcNS_13ApplicationIdERKNS_7account3UidE) {
     char sub[64];
     snprintf(sub, sizeof sub, "save\\%016llx%016llx", (unsigned long long)G64(ARG(2) + 8), (unsigned long long)G64(ARG(2)));
-    user_mount(gstr(ARG(0)), sub);
+    user_mount(gstr(ARG(0)), sub, MOUNT_RW);
     RET(0);
 }
-HLE(_ZN2nn2fs21MountTemporaryStorageEPKc) { user_mount(gstr(ARG(0)), "temp"); RET(0); }
+HLE(_ZN2nn2fs21MountTemporaryStorageEPKc) { user_mount(gstr(ARG(0)), "temp", MOUNT_SCRATCH); RET(0); }
 /* MountCacheStorage(char const*, int index) */
 HLE(_ZN2nn2fs17MountCacheStorageEPKci) {
     char sub[32];
     snprintf(sub, sizeof sub, "cache\\%d", (int)ARG(1));
-    user_mount(gstr(ARG(0)), sub);
+    user_mount(gstr(ARG(0)), sub, MOUNT_RW);
     RET(0);
 }
 /* CreateCacheStorage(int index, long size, long journal) */
@@ -203,7 +408,17 @@ HLE(_ZN2nn2fs7UnmountEPKc) {
         if (!strcmp(mounts[i].name, gstr(ARG(0)))) { mounts[i] = mounts[--nmounts]; break; }
     ReleaseSRWLockExclusive(&mount_lock);
 }
-HLE(_ZN2nn2fs6CommitEPKc) { RET(0); }
+HLE(_ZN2nn2fs6CommitEPKc) {
+    if (hos_trace || fs_trace()) hos_log("fs: Commit(%s)", gstr(ARG(0)));   /* (HOS_FS_TRACE: does the game commit after a save) */
+#ifdef _WIN32
+    if (save_atomic()) {
+        char name[32];
+        snprintf(name, sizeof name, "%s", gstr(ARG(0)));
+        atomic_commit(name);
+    }
+#endif
+    RET(0);
+}
 HLE(_ZN2nn2fs26SetPriorityOnCurrentThreadENS0_8PriorityE) {}
 
 /* ---- files ---------------------------------------------------------------------------------------------------- */
@@ -219,7 +434,7 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
     char path[MAX_PATH];
     int writable = 0;
     const char *g = gstr(ARG(1));
-    if (!host_path(g, path, sizeof path, &writable)) { hos_log("fs: OpenFile(%s): unknown mount", g); RET(R_PATH_NOT_FOUND); return; }
+    if (!host_path(g, path, sizeof path, &writable)) { hos_log("fs: OpenFile(%s): unknown mount, or too long", g); RET(R_PATH_NOT_FOUND); return; }
     int want_write = (ARG(2) & 6) != 0;
     if (want_write && !writable) { RET(R_PATH_NOT_FOUND); return; }
     /* (mkw-recomp) HOS_NO_MOVIES=1: MKW's WebM movies (cup openings, billboards, emblems) are not found, and the
@@ -259,19 +474,40 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
     /* (afterglow: the host's file calls block, so the virtual core goes to another thread meanwhile, as
        Horizon would run another while this one waits for the file system. OoT's ARes loaders held it up to 250 ms) */
     const int away = hos_vcore_away();
-    HANDLE h = CreateFileA(path, GENERIC_READ | (want_write ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE,
-                           NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    const int atomic = writable == MOUNT_RW && save_atomic();
+    if (writable == MOUNT_SCRATCH && want_write && save_atomic()) {   /* (temp storage is scratch: no copy, no disk flush) */
+        static volatile LONG told;
+        if (!InterlockedExchange(&told, 1)) hos_log("fs: temp storage is written in place, not through copies (scratch; %s)", g);
+    }
+    char temp[MAX_PATH] = "";
+    HANDLE h = INVALID_HANDLE_VALUE;
+#ifdef _WIN32
+    if (atomic) AcquireSRWLockExclusive(&atomic_lock), h = atomic_open_file(path, want_write, temp, sizeof temp);
+#endif
+    if (h == INVALID_HANDLE_VALUE)
+        h = CreateFileA(path, GENERIC_READ | (want_write ? GENERIC_WRITE : 0), FILE_SHARE_READ | FILE_SHARE_WRITE | (atomic ? FILE_SHARE_DELETE : 0),
+                        NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    Handle *fh = NULL;
+    uint64_t id = 0;
+    if (h != INVALID_HANDLE_VALUE) {   /* (listed before atomic_lock is let go: a second opener finds its copy) */
+        fh = (Handle *)calloc(1, sizeof *fh);
+        fh->h = h;
+        fh->writable = want_write;
+        snprintf(fh->path, sizeof fh->path, "%s", g);
+        if (atomic) snprintf(fh->host, sizeof fh->host, "%s", path);   /* (every handle: atomic_refused) */
+        if (temp[0]) snprintf(fh->temp, sizeof fh->temp, "%s", temp);
+        id = new_handle(fh);
+    }
+#ifdef _WIN32
+    if (atomic) ReleaseSRWLockExclusive(&atomic_lock);
+#endif
     if (away) hos_vcore_back();
-    if (h == INVALID_HANDLE_VALUE) {
+    if (!fh) {
         if (hos_trace || fs_trace()) hos_log("fs: OpenFile(%s, mode=%d): not found res=%#x", g, (int)ARG(2), R_PATH_NOT_FOUND);
         RET(R_PATH_NOT_FOUND);
         return;
     }
-    Handle *fh = (Handle *)calloc(1, sizeof *fh);
-    fh->h = h;
-    fh->writable = want_write;
-    snprintf(fh->path, sizeof fh->path, "%s", g);
-    G64(ARG(0)) = new_handle(fh);
+    G64(ARG(0)) = id;
     if (hos_trace || fs_trace()) hos_log("fs: OpenFile(%s, mode=%d) -> handle=%llu, res=0", g, (int)ARG(2), (unsigned long long)G64(ARG(0)));
     RET(0);
 }
@@ -299,6 +535,7 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
         hos_sleep_ns(delay_ns);
     }
     const int away = hos_vcore_away();   /* (as OpenFile: no core held through the read) */
+    hos_commit(buf, size);   /* (the kernel writes it: a page only reserved fails the read, it does not fault) */
     while (done < size) {
         OVERLAPPED ov = {0};
         int64_t o = off + (int64_t)done;
@@ -354,6 +591,7 @@ HLE(_ZN2nn2fs9WriteFileENS0_10FileHandleElPKvmRKNS0_11WriteOptionE) {
     ov.Offset = (DWORD)ARG(1);
     ov.OffsetHigh = (DWORD)(ARG(1) >> 32);
     DWORD put = 0;
+    hos_commit(ARG(2), ARG(3));   /* (the kernel reads it: see read_at) */
     WriteFile(fh->h, GP(ARG(2)), (DWORD)ARG(3), &put, &ov);
     RET(put == ARG(3) ? 0 : 0x2EE202);
 }
@@ -365,11 +603,30 @@ HLE(_ZN2nn2fs11SetFileSizeENS0_10FileHandleEl) {
     SetEndOfFile(fh->h);
     RET(0);
 }
-HLE(_ZN2nn2fs9FlushFileENS0_10FileHandleE) { FlushFileBuffers(get_handle(c, ARG(0))->h); RET(0); }
+/* HOS_FS_FLUSH=0: FlushFile leaves the written data to the OS cache instead of a disk flush on the game thread; the
+   write order is the same, and HOS_SAVE_ATOMIC still flushes each copy before it replaces the file. Default: flush. */
+static int fs_flush(void) {
+    static volatile LONG on = -1;
+    if (on < 0) {
+        const char *e = getenv("HOS_FS_FLUSH");
+        const LONG want = !e || atoi(e) != 0;
+        if (InterlockedCompareExchange(&on, want, -1) == -1 && !want)
+            hos_log("fs: FlushFile leaves the data to the OS cache, no disk flush (HOS_FS_FLUSH=0)");
+    }
+    return on;
+}
+HLE(_ZN2nn2fs9FlushFileENS0_10FileHandleE) {
+    Handle *fh = get_handle(c, ARG(0));
+    if (fs_flush()) FlushFileBuffers(fh->h);
+    RET(0);
+}
 HLE(_ZN2nn2fs9CloseFileENS0_10FileHandleE) {
     Handle *fh = get_handle(c, ARG(0));
     if (movie_path(fh->path)) movie_read_ns = 0;   /* (U7) the movie file is closed: no movie, whatever the window says */
     if (hos_trace || fs_trace()) hos_log("fs: CloseFile(handle=%llu, path=%s)", (unsigned long long)ARG(0), fh->path);
+#ifdef _WIN32
+    if (fh->temp[0]) { atomic_close(fh, ARG(0)); free(fh); return; }
+#endif
     CloseHandle(fh->h);
     free_handle(ARG(0));
     free(fh);
@@ -393,7 +650,8 @@ HLE(_ZN2nn2fs10CreateFileEPKcl) {
 HLE(_ZN2nn2fs10DeleteFileEPKc) {
     char path[MAX_PATH];
     int writable = 0;
-    if (!host_path(gstr(ARG(0)), path, sizeof path, &writable) || !writable || !DeleteFileA(path)) { RET(R_PATH_NOT_FOUND); return; }
+    if (!host_path(gstr(ARG(0)), path, sizeof path, &writable) || !writable || atomic_refused(path, "DeleteFile") ||
+        !DeleteFileA(path)) { RET(R_PATH_NOT_FOUND); return; }
     RET(0);
 }
 HLE(_ZN2nn2fs15CreateDirectoryEPKc) {
@@ -414,7 +672,7 @@ static void delete_tree(const char *dir) {
             char sub[MAX_PATH];
             snprintf(sub, sizeof sub, "%s\\%s", dir, fd.cFileName);
             if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) delete_tree(sub);
-            else DeleteFileA(sub);
+            else if (!atomic_refused(sub, "DeleteDirectoryRecursively: file")) DeleteFileA(sub);
         } while (FindNextFileA(f, &fd));
         FindClose(f);
     }
@@ -431,6 +689,7 @@ HLE(_ZN2nn2fs10RenameFileEPKcS2_) {
     char a[MAX_PATH], b[MAX_PATH];
     int w1 = 0, w2 = 0;
     if (!host_path(gstr(ARG(0)), a, sizeof a, &w1) || !host_path(gstr(ARG(1)), b, sizeof b, &w2) || !w1 || !w2) { RET(R_PATH_NOT_FOUND); return; }
+    if (atomic_refused(a, "RenameFile") || atomic_refused(b, "RenameFile onto")) { RET(R_PATH_NOT_FOUND); return; }
     RET(MoveFileExA(a, b, MOVEFILE_REPLACE_EXISTING) ? 0 : R_PATH_NOT_FOUND);
 }
 /* a RomFS folder that only mods have: rom:/x -> some mod entry lies under x */

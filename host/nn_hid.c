@@ -34,6 +34,7 @@
 #include <windows.h>
 #include <xinput.h>
 #include "../gpu/vk/vk_api.h"   /* (the controls' names: HOS_SW_*, HOS_PAD_*) */
+#include "hid_map.h"   /* (the controls' tables and readings, shared with the launcher's "Test my controller") */
 
 enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN };
 #define STATE_SIZE 0x28
@@ -46,8 +47,8 @@ static XInputGetStateFn xinput_get;
 static int64_t sampling;
 
 int rx_option(int id, int otherwise);
-/* (the Insert menu takes the keyboard while it is open) */
-static int key(int vk) { return !rx_option(1, 0) && (GetAsyncKeyState(vk) & 0x8000) != 0; }
+/* (the Insert menu takes the keyboard while it is open; HOS_KEYS_BY_POSITION: hid_key_at_position) */
+static int key(int vk) { return !rx_option(1, 0) && (GetAsyncKeyState(hid_key_at_position(vk)) & 0x8000) != 0; }
 
 int hos_mouse_take(int32_t *dx, int32_t *dy);   /* display.c */
 
@@ -200,10 +201,6 @@ static int mouse_stick(int32_t *rx, int32_t *ry, int pointing) {
     *ry = shown[1];
     return 1;
 }
-
-/* A bound key is down: Enter held with Alt is no button (Alt+Enter is fullscreen, host/display.c and
-   host/posix/display_sdl.c). tests/test_alt_enter.py */
-static int kmap_down(int vk, int (*down)(int)) { return down(vk) && !(vk == VK_RETURN && down(VK_MENU)); }
 
 static int game_in_front(void) {
     DWORD pid = 0;
@@ -375,33 +372,14 @@ static void stick_max(int32_t stick[4], const int32_t v[4]) {
 
 /* ---- (afterglow) the controls: the gamepad input (by position) and the keys that press each Switch button, from
    afterglow_options.ini beside the executable when it has them: pad_<button>=<HOS_PAD_* position, -1 none> and
-   key_<button>=<key code>,<key code> (Windows key codes, 0 none), <button> one of bind_names. Read once, at the
-   first use; what the file leaves out keeps its default. Keys only, after the Switch's buttons (HOS_KEY_*): the left
-   stick's and the camera's directions. A key can be a mouse button (1 2 4 5 6: left, right, middle, 4, 5), which counts
-   only while the mouse is captured ---- */
-static const char *const bind_names[HOS_KEY_N] = {"a", "b", "x", "y", "ls", "rs", "l", "r", "zl", "zr", "plus",
-                                                  "minus", "left", "up", "right", "down", "move_up", "move_down",
-                                                  "move_left", "move_right", "cam_up", "cam_down", "cam_left",
-                                                  "cam_right"};
-static const signed char pad_default[HOS_SW_N] = {
-    HOS_PAD_EAST, HOS_PAD_SOUTH, HOS_PAD_NORTH, HOS_PAD_WEST, HOS_PAD_LSTICK, HOS_PAD_RSTICK, HOS_PAD_LSHOULDER,
-    HOS_PAD_RSHOULDER, HOS_PAD_LTRIGGER, HOS_PAD_RTRIGGER, HOS_PAD_START, HOS_PAD_BACK, HOS_PAD_LEFT, HOS_PAD_UP,
-    HOS_PAD_RIGHT, HOS_PAD_DOWN};
-/* (the keys of totk-pc-recomp's docs/controls.md, github.com/valentderah/totk-pc-recomp, MIT; plus Enter for Plus; the
-   mouse's left button Y, attack, and right button ZL, shield and lock-on, as before; WASD the left stick, the arrows or
-   IJKL the camera) */
-static const unsigned char key_default[HOS_KEY_N][2] = {
-    {'E'}, {VK_SHIFT}, {VK_SPACE}, {VK_LBUTTON}, {VK_CONTROL}, {'C'}, {'Q'}, {'R'}, {'Z', VK_RBUTTON}, {'X', 'F'},
-    {VK_TAB, VK_RETURN}, {'M'}, {'1'}, {'2'}, {'3'}, {'4'}, {'W'}, {'S'}, {'A'}, {'D'}, {VK_UP, 'I'}, {VK_DOWN, 'K'},
-    {VK_LEFT, 'J'}, {VK_RIGHT, 'L'}};
+   key_<button>=<key code>,<key code> (Windows key codes, 0 none), <button> one of hid_bind_names (hid_map.h). Read
+   once, at the first use; what the file leaves out keeps its default. Keys only, after the Switch's buttons
+   (HOS_KEY_*): the left stick's and the camera's directions. A key can be a mouse button (1 2 4 5 6: left, right,
+   middle, 4, 5), which counts only while the mouse is captured ---- */
+/* (the tables, the defaults and the file's reading: hid_map.h) */
 static volatile LONG pad_bind[HOS_SW_N], key_bind[HOS_KEY_N][2];   /* (the menu changes them as the game reads them) */
 
-static void binds_default(void) {
-    for (int i = 0; i < HOS_KEY_N; i++) {
-        if (i < HOS_SW_N) InterlockedExchange(&pad_bind[i], pad_default[i]);
-        for (int k = 0; k < 2; k++) InterlockedExchange(&key_bind[i][k], key_default[i][k]);
-    }
-}
+static void binds_default(void) { hid_binds_default(pad_bind, key_bind); }
 
 static void binds_load(void) {
     static volatile LONG state;   /* 0 not read, 1 being read, 2 read */
@@ -421,41 +399,8 @@ static void binds_load(void) {
     }
     int changed = 0;
     if (f) {
-        char line[80];
-        int version = 0, had_keys = 0;   /* (options_version: 3 since the mouse's buttons are bindings) */
-        while (fgets(line, sizeof line, f)) {
-            char *eq = strchr(line, '=');
-            if (!eq) continue;
-            *eq = 0;
-            if (!strcmp(line, "options_version")) version = atoi(eq + 1);
-            const int pad = !strncmp(line, "pad_", 4), keys = !strncmp(line, "key_", 4);
-            had_keys |= keys;
-            for (int i = 0; (pad || keys) && i < HOS_KEY_N; i++) {
-                if (strcmp(line + 4, bind_names[i]) || (pad && i >= HOS_SW_N)) continue;
-                changed++;
-                if (pad) {
-                    const int v = atoi(eq + 1);
-                    pad_bind[i] = v >= 0 && v < HOS_PAD_N ? v : -1;
-                } else {
-                    const char *comma = strchr(eq + 1, ',');
-                    const int a = atoi(eq + 1), b = comma ? atoi(comma + 1) : 0;
-                    key_bind[i][0] = a > 0 && a < 256 ? a : 0;
-                    key_bind[i][1] = b > 0 && b < 256 ? b : 0;
-                }
-            }
-        }
+        changed = hid_binds_read(f, pad_bind, key_bind);
         fclose(f);
-        /* An options file from before version 3 wrote key_y and key_zl without the mouse's buttons, which pressed Y and ZL
-           by themselves then: they go into the second slot when it is empty and no other control has them */
-        if (version < 3 && had_keys) {
-            static const int mouse_to[2][2] = {{HOS_SW_Y, VK_LBUTTON}, {HOS_SW_ZL, VK_RBUTTON}};
-            for (int m = 0; m < 2; m++) {
-                int taken = 0;
-                for (int i = 0; i < HOS_KEY_N; i++)
-                    for (int k = 0; k < 2; k++) taken |= key_bind[i][k] == mouse_to[m][1];
-                if (!taken && !key_bind[mouse_to[m][0]][1]) key_bind[mouse_to[m][0]][1] = mouse_to[m][1];
-            }
-        }
     }
     if (changed) hos_log("hid: %d controls from afterglow_options.ini", changed);
     InterlockedExchange(&state, 2);
@@ -574,14 +519,6 @@ static void pads_read(uint64_t *buttons, int32_t stick[4]) {
             if (x) xinput_get = (XInputGetStateFn)GetProcAddress(x, "XInputGetState");
         }
     }
-    static const struct { WORD x; int b; } map[] = {
-        {XINPUT_GAMEPAD_A, HOS_PAD_SOUTH}, {XINPUT_GAMEPAD_B, HOS_PAD_EAST}, {XINPUT_GAMEPAD_X, HOS_PAD_WEST},
-        {XINPUT_GAMEPAD_Y, HOS_PAD_NORTH}, {XINPUT_GAMEPAD_LEFT_THUMB, HOS_PAD_LSTICK},
-        {XINPUT_GAMEPAD_RIGHT_THUMB, HOS_PAD_RSTICK}, {XINPUT_GAMEPAD_LEFT_SHOULDER, HOS_PAD_LSHOULDER},
-        {XINPUT_GAMEPAD_RIGHT_SHOULDER, HOS_PAD_RSHOULDER}, {XINPUT_GAMEPAD_START, HOS_PAD_START},
-        {XINPUT_GAMEPAD_BACK, HOS_PAD_BACK}, {XINPUT_GAMEPAD_DPAD_LEFT, HOS_PAD_LEFT},
-        {XINPUT_GAMEPAD_DPAD_UP, HOS_PAD_UP}, {XINPUT_GAMEPAD_DPAD_RIGHT, HOS_PAD_RIGHT},
-        {XINPUT_GAMEPAD_DPAD_DOWN, HOS_PAD_DOWN}};
     for (int p = 0; p < XUSER_MAX_COUNT && xinput_get; p++) {
         if (now < retry[p]) continue;
         XINPUT_STATE xs;
@@ -593,20 +530,8 @@ static void pads_read(uint64_t *buttons, int32_t stick[4]) {
         }
         if (!was_connected[p]) hos_log("hid: controller %d connected", p);
         was_connected[p] = 1;
-        const WORD w = xs.Gamepad.wButtons;
-        for (unsigned i = 0; i < sizeof map / sizeof *map; i++)
-            if (w & map[i].x) raw |= 1ULL << map[i].b;
-        if (xs.Gamepad.bLeftTrigger > 64) raw |= 1ULL << HOS_PAD_LTRIGGER;
-        if (xs.Gamepad.bRightTrigger > 64) raw |= 1ULL << HOS_PAD_RTRIGGER;
-        const int16_t thumb[4] = {xs.Gamepad.sThumbLX, xs.Gamepad.sThumbLY, xs.Gamepad.sThumbRX, xs.Gamepad.sThumbRY};
-        int32_t v[4];
-        for (int i = 0; i < 4; i++) {
-            const int a = thumb[i] < -32767 ? -32767 : thumb[i];
-            v[i] = (a > 7849 || a < -7849) ? a : 0;
-        }
-        int rx_option(int id, int otherwise);
-        if (rx_option(16, 0)) v[2] = -v[2];
-        if (rx_option(17, 0)) v[3] = -v[3];
+        int32_t v[4];   /* (buttons by position, sticks with the dead zone and the menu's Invert camera: hid_map.h) */
+        hid_xinput_read(&xs.Gamepad, rx_option(16, 0), rx_option(17, 0), &raw, v);
         stick_max(s, v);
     }
     InterlockedExchange(&pad_raw_now, (LONG)((uint32_t)raw | stick_menu_bits(s)));
@@ -614,9 +539,7 @@ static void pads_read(uint64_t *buttons, int32_t stick[4]) {
     static int pad_chord_sup;
     chord_filter(&raw, now, &pad_solo_since, &pad_chord_sup);
     binds_load();
-    uint64_t b = 0;
-    for (int i = 0; i < HOS_SW_N; i++)
-        if (pad_bind[i] >= 0 && (raw >> pad_bind[i] & 1)) b |= 1ULL << i;
+    const uint64_t b = hid_pad_buttons(raw, pad_bind);   /* (Back and Start together are the Insert menu's: hid_map.h) */
     cached_buttons = b;
     memcpy(cached_stick, s, sizeof s);
     *buttons |= b;
@@ -643,14 +566,14 @@ static void mouse_buttons_arm(int captured) {   /* (once a read) */
     static const int vks[5] = {VK_LBUTTON, VK_RBUTTON, VK_MBUTTON, VK_XBUTTON1, VK_XBUTTON2};
     for (int i = 0; i < 5; i++) mouse_armed[i] = captured && (mouse_armed[i] || !key(vks[i]));
 }
-/* whether a control's key is down: a key always (kmap_down: not Enter with Alt), a mouse button only with mouse (captured
-   and armed) */
+/* whether a control's key is down: a key always (hid_kmap_down: not Enter with Alt), a mouse button only with mouse
+   (captured and armed) */
 static int bound_down(int i, int mouse) {
     for (int k = 0; k < 2; k++) {
         const int vk = (int)key_bind[i][k];
         if (vk <= 0) continue;
         const int m = mouse_vk_slot(vk);
-        if (m >= 0 ? mouse && mouse_armed[m] && key(vk) : kmap_down(key_bind[i][k], key)) return 1;
+        if (m >= 0 ? mouse && mouse_armed[m] && key(vk) : hid_kmap_down(key_bind[i][k], key)) return 1;
     }
     return 0;
 }
@@ -712,7 +635,7 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
             stick_max(stick, ps);
         }
     }
-    binds_load();   /* (the keys: key_default's, or afterglow_options.ini's; the mouse's buttons once its capture is known) */
+    binds_load();   /* (the keys: hid_key_default's, or afterglow_options.ini's; the mouse's buttons once its capture is known) */
     for (int i = 0; i < HOS_SW_N; i++)
         if (bound_down(i, 0)) *buttons |= 1ULL << i;
     int32_t mouse[4] = {0};

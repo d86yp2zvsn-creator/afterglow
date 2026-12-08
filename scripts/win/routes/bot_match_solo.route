@@ -1,0 +1,31 @@
+# Title -> CONTINUE -> hub -> Battle Remembrance > Tutorials > Bot Match (Solo) -> OK -> the match, up to the start of
+# phase I's load. For scripts/win/ab_run.py (`run ... --route`, or `route FILE --folder RUN` beside a hand-started
+# headless_run.py). Each press goes to <run>/live_input.txt once its marker line is in game.log (+ quiet + settle).
+# Presses: "<s>:<button>,..." relative to when the game reads the line (host/nn_hid.c, HOS_INPUT_LIVE).
+#
+# The run also needs (machine-specific, give them as --runner-arg / on the headless_run.py line):
+#   --launcher=<work>\launcher\ag_launcher.exe   (Bot Match on: HOS_DUSK_FULLMAP=2, the Tutorials entries; the game
+#                                                 then runs as duskbloods_game_gui.exe)
+#   --standin=<H3's stand-in servers dir>        (sign-in after the title press)
+#   --user-from=<a test user whose Terms of Service are accepted>   (never press the Terms screen)
+#
+# Markers come from runs 20261205_143314Z / 150045Z (H1). The steps after `play` only check and time; nothing
+# is pressed there. The intermission's 20 s timer goes on by itself.
+
+env HOS_FS_TRACE=1    # (the save and map lines below)
+env HOS_V8_TRACE=1    # (the GamefaceUI view line of `phase`)
+
+# the title screen: its music file opens ("PRESS ANY BUTTON" is up 1.4 s later in 143314Z; 8 s is spare)
+step title  after 'fs: OpenFile\(rom:/sound/media/'  settle 8  timeout 400  press '0:A'
+# the sign-in after the title press: a burst of handshakes (redirect, pings, redirect, redirect); CONTINUE shows
+# 3 s after the last one in 143314Z (wait 5 s of quiet + 3)
+step cont   after 'ssl: handshake with-cert-buffer host=phx-'  quiet 5  settle 3  timeout 240  press '0:A'
+# the hub: the game saves on arrival (the first save written after CONTINUE); the hub showed 4.6 s after it in
+# 143314Z; the menu opens within 3 s of MINUS
+step hub    after 'fs: OpenFile\(save:/S______0000_userdata0000, mode=6\)'  settle 10  timeout 600  press '0:MINUS,5:R,9:R,13:UP,17:UP,25:A'
+# the Bot Match (Solo) dialog: OK
+step play   settle 35  press '0:A'
+# checks: the full map loads (m10), the intermission saves, the next GamefaceUI view = phase I's load starts
+step match  after 'fs: OpenFile\(rom:/map/m10_00_00_00/m10_00_00_00_0000\.btl'  timeout 300
+step inter  after 'fs: OpenFile\(save:/S______0000_userdata0000, mode=6\)'  timeout 300
+step phase  after 'g_feView_Obsolete'  timeout 300

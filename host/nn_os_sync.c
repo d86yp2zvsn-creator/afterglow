@@ -4,15 +4,77 @@
    Every guest object is a host monitor (SRW lock + condition variable + state) found by the guest address of its
    nn::os struct; the guest struct itself is left alone. An object the game never initialized (nn::os has static
    initializers) is created on first use. Mutexes are always recursive: relocking a non-recursive nn::os mutex
-   would be a game bug on hardware anyway. */
+   would be a game bug on hardware anyway. (HOS_MUTEX_FAST=1, off by default: mutexes and condition variables run the
+   sdk's own user-mode code on the guest's structures instead, the kernel side only on contention: see there.) */
 #include "hos.h"
+#include "cv_fast.h"
 #include <stdlib.h>
 #include <stddef.h>
 #include <string.h>
+#include <stdio.h>
+#include <intrin.h>
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#ifdef _WIN32
+#include <malloc.h>
+#endif
 
 enum { K_MUTEX = 1, K_COND, K_EVENT, K_SEMA, K_QUEUE, K_RWLOCK, K_MULTIWAIT, K_HOLDER, K_TIMER };
+
+static const char *const hs_name[HSS_COUNT] = {
+    "AcquireReadLock", "TryAcquireReadLock", "ReleaseReadLock", "AcquireWriteLock", "TryAcquireWriteLock",
+    "ReleaseWriteLock", "LockMutex", "TryLockMutex", "UnlockMutex", "WaitConditionVariable",
+    "TimedWaitConditionVariable", "SignalConditionVariable", "BroadcastConditionVariable", "YieldThread",
+    "svcArbitrateLock", "svcArbitrateUnlock", "svcWaitProcessWideKey", "svcSignalProcessWideKey",
+    "svcWaitForAddress", "svcSignalToAddress"};
+static uint64_t hs_n[HSS_COUNT], hs_cyc[HSS_COUNT];
+static int hs_on = -1;
+
+uint64_t hos_sync_rdtsc(void) { return __rdtsc(); }
+
+int hos_sync_stats_on(void) {
+    int on = __atomic_load_n(&hs_on, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char *v = getenv("HOS_SYNC_STATS");
+        const int want = v && *v && strcmp(v, "0") != 0;
+        int was = -1;
+        if (__atomic_compare_exchange_n(&hs_on, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want) {
+            const char *p = getenv("HOS_PROFILE");
+            if (!(p && atoi(p) > 0)) hos_log("HOS_SYNC_STATS: printed every HOS_PROFILE=<seconds>, which is not set");
+            hos_log("sync: per-HLE counts and inclusive __rdtsc deltas (HOS_SYNC_STATS=1)");
+        }
+        on = __atomic_load_n(&hs_on, __ATOMIC_RELAXED);
+    }
+    return on;
+}
+
+void hos_sync_stat(int which, uint64_t cycles) {
+    if (which < 0 || which >= HSS_COUNT) return;
+    __atomic_fetch_add(&hs_n[which], 1, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&hs_cyc[which], cycles, __ATOMIC_RELAXED);
+}
+
+#define HS0() const uint64_t _hs0 = hos_sync_stats_on() ? hos_sync_rdtsc() : 0
+#define HSE(idx) do { if (_hs0) hos_sync_stat((idx), hos_sync_rdtsc() - _hs0); } while (0)
+#define HS_RET(idx, v) do { if (_hs0) hos_sync_stat((idx), hos_sync_rdtsc() - _hs0); RET(v); } while (0)
+
+void hos_sync_stats_report(void) {
+    if (!hos_sync_stats_on()) return;
+    static uint64_t was_n[HSS_COUNT], was_cyc[HSS_COUNT];
+    char line[2048];
+    int len = snprintf(line, sizeof line, "sync:");
+    for (int i = 0; i < HSS_COUNT; i++) {
+        const uint64_t n = __atomic_load_n(&hs_n[i], __ATOMIC_RELAXED);
+        const uint64_t c = __atomic_load_n(&hs_cyc[i], __ATOMIC_RELAXED);
+        const uint64_t dn = n - was_n[i], dc = c - was_cyc[i];
+        was_n[i] = n, was_cyc[i] = c;
+        if (!dn) continue;
+        len += snprintf(line + len, sizeof line - len, " %s %llu/%llu cyc (%.0f)", hs_name[i],
+                        (unsigned long long)dn, (unsigned long long)dc, (double)dc / dn);
+        if (len >= (int)sizeof line - 96) break;
+    }
+    hos_log("%s", len > 5 ? line : "sync: no HLE time in the interval");
+}
 
 typedef struct Obj {
     uint64_t key;
@@ -22,12 +84,17 @@ typedef struct Obj {
     /* mutex / rwlock */
     HosThread *owner;
     int count, readers;
+    /* rwlock with HOS_RWLOCK_FAST=1 (Horizon's rule, see rwf_read): the word the read path takes without the lock */
+    uint64_t rw;
+    int rw_wcount, rw_orc, rw_rwait;   /* the owner's write relocks and its own read locks; readers asleep on cv */
+    CONDITION_VARIABLE rw_wcv;   /* writers asleep */
     int mwait;   /* mutex: threads asleep on it (or about to be): unlock wakes only then */
     /* event / timer */
     int signaled, autoclear;
     int64_t due_ns, period_ns;
     /* semaphore */
     int sem, sem_max;
+    int swait;   /* (HOS_SEM_EVENT_FAST) threads asleep on it: a fast take is only when zero */
     /* queue */
     uint64_t *q;
     int qcap, qhead, qlen;
@@ -43,10 +110,18 @@ typedef struct Obj {
     struct Obj **links;
     int nlinks, caplinks;
     struct Obj *mw;    /* holder -> the multi-wait it is linked to */
+    /* (HOS_WAITANY_TARGETED=1, Horizon's object lists) an object: the holders now in a WaitAny on it (wl_first);
+       a holder: its place in that list and the WaitAny's multi-wait (wl_obj, wl_mw); a multi-wait: the holder
+       notified first and whether a notify came since its WaitAny last looked (mw_notified, mw_poked) */
+    struct Obj *wl_first, *wl_next, *wl_prev, *wl_obj, *wl_mw, *mw_notified;
+    int mw_poked;
     int spin_misses, spin_waits;
     int64_t sig_ns;      /* (HOS_WAKE_LAT: when it was last signaled / sent to) */
+    const char *sig_thread;   /* (HOS_LONG_WAITS: the thread that signaled it last, and its guest caller) */
+    uint64_t sig_lr;
+    int64_t res_ns, cvres_ns;   /* (HOS_HANDOFF_STATS: when an unlock / a signal reserved this mutex) */
     struct Obj *spare;   /* (on the spare list: see spares) */
-} Obj;
+} __attribute__((aligned(64))) Obj;
 
 static int wake_lat_on(void);   /* (HOS_WAKE_LAT, below) */
 
@@ -94,6 +169,7 @@ static size_t grave_head, grave_count, grave_cap;
    global count of frees that invalidated every cache missed nearly always: the game's ~25 short-lived objects a frame
    are freed 30 s later, each its own invalidation.) */
 static Obj *spares;
+static CvFast cv_fast;
 
 static void bury_locked(Obj *o) {
     static int keep = -1;
@@ -104,7 +180,7 @@ static void bury_locked(Obj *o) {
         Obj *d = graves[grave_head];
         grave_head = (grave_head + 1) % grave_cap;
         grave_count--;
-        if (!d->kind && !d->mw && !d->nlinks) {
+        if (!d->kind && !d->mw && !d->nlinks && !d->wl_first && !d->wl_obj) {
             free(d->q);
             free(d->links);
             d->q = NULL;
@@ -199,7 +275,7 @@ static Obj *obj_lookup(uint64_t key, int kind);
    direct-mapped cache per thread answers those. An entry holds while its object is still that address's and of the
    kind asked for (objects are reused, never freed: spares). HOS_NO_OBJ_CACHE=1: off. */
 static Obj *obj(uint64_t key, int kind) {
-    hos_vcore_checkpoint();   /* (virtual cores: every nn::os call, where a better waiter takes the core) */
+    hos_vcore_checkpoint_fast();   /* (virtual cores: every nn::os call, where a better waiter takes the core) */
     /* (afterglow: 128 still missed: obj_lookup was the busiest leaf in dense Kokiri, 3.2% of all samples, 4.3% of the instants when one
        thread alone ran; each actor has its own mutexes) */
     static _Thread_local struct { uint64_t key; Obj *o; } cache[1024];
@@ -247,7 +323,13 @@ static Obj *obj_lookup(uint64_t key, int kind) {
             memset(&o->owner, 0, sizeof *o - offsetof(Obj, owner));
             __atomic_store_n(&o->kind, 0, __ATOMIC_RELAXED);
         } else {
-            o = (Obj *)calloc(1, sizeof *o);
+#ifdef _WIN32
+            o = (Obj *)_aligned_malloc(sizeof *o, 64);
+#else
+            o = (Obj *)aligned_alloc(64, (sizeof *o + 63) & ~(size_t)63);
+#endif
+            if (!o) hos_fatal(NULL, "nn::os sync: no memory for an object");
+            memset(o, 0, sizeof *o);
         }
         InitializeSRWLock(&o->lk);
         InitializeConditionVariable(&o->cv);
@@ -287,11 +369,83 @@ static int wait_until(Obj *o, int64_t deadline) {
 static SRWLOCK mw_lock = SRWLOCK_INIT;
 static CONDITION_VARIABLE mw_cv = CONDITION_VARIABLE_INIT;
 static volatile LONG mw_waiting;
+static void mw_lock_take(void) {   /* (HOS_HANDOFF_STATS: the time waited for mw_lock) */
+    if (!hos_ws_on()) { AcquireSRWLockExclusive(&mw_lock); return; }
+    const int64_t t0 = hos_now_ns();
+    AcquireSRWLockExclusive(&mw_lock);
+    hos_ws_count(HWS_MWLOCK_WAIT, hos_now_ns() - t0);
+}
 static void poke_multiwait(void) {
     if (!InterlockedCompareExchange(&mw_waiting, 0, 0)) return;
-    AcquireSRWLockExclusive(&mw_lock);
+    mw_lock_take();
     ReleaseSRWLockExclusive(&mw_lock);
     WakeAllConditionVariable(&mw_cv);
+    if (hos_ws_on()) hos_ws_count(HWS_MW_POKE, 0);
+}
+
+/* (afterglow) HOS_WAITANY_TARGETED=1: Horizon's rule for who a change wakes (default off: the poke above, which wakes
+   every waiting WaitAny in the process on any event / semaphore / queue change; the network threads woke 12-33k times
+   a second with nothing ready, THREADS.md 20). From the sdk: WaitAny (detail::MultiWaitImpl::WaitAnyImpl 0x8a22a920)
+   adds each holder to its object's list (the holder's AddToObjectList, e.g. MultiWaitHolderOfEvent 0x8a22b2e4, under
+   the object's lock; it returns whether the object is signaled now), takes the first signaled one, else waits; it
+   removes them all again at the end. SignalEvent (0x8a223f00) returns at once if the event is already signaled; else,
+   still under the event's lock, it calls NotifyAndWakeupThread (0x8a22afe0) for each holder in its list: under the
+   multi-wait's lock, the first notified holder is kept and the waiting thread's wait is cancelled once.
+   ReleaseSemaphore (0x8a227ea0) does the same after every count it adds. So a change wakes only the WaitAny calls
+   that wait on that object, and WaitAny returns the holder notified first.
+   Here: an object's list is wl_first (under the object's lock); a notify sets the multi-wait's mw_notified (first
+   only) and mw_poked under its lock and wakes its condition variable; WaitAny clears mw_poked before it looks and
+   sleeps only while it is clear (no lost wake between look and sleep). Lock order: object, then multi-wait.
+   Kept from the old code: the re-check every <= 5 ms (holders no notify covers: threads, native handles; a missed
+   notify shows as "found only by a re-poll"). HOS_HANDOFF_STATS "pokes" are targeted wakes then (one multi-wait).
+   tests/win/waitany_targeted.cmd. */
+static int mw_targeted = -1;
+static int mw_targeted_on(void) {
+    int on = __atomic_load_n(&mw_targeted, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char *v = getenv("HOS_WAITANY_TARGETED");
+        int want = v && *v && strcmp(v, "0") != 0, was = -1;
+        if (__atomic_compare_exchange_n(&mw_targeted, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
+            hos_log("sync: a change wakes only the WaitAny calls waiting on that object (Horizon's object lists, "
+                    "HOS_WAITANY_TARGETED=1)");
+        on = want;
+    }
+    return on;
+}
+/* (afterglow) HOS_WAITANY_NOCLEAR=1: WaitAny leaves an auto-clear event's signal set, as Horizon's holder does
+   (MultiWaitHolderOfEvent::IsSignaled 0x8a22b2a0 and AddToObjectList read the flag, nothing clears it; callers clear
+   it themselves, e.g. nvidia's event loop at 0x8a6586b4: WaitAny, GetMultiWaitHolderUserData, ClearSystemEvent).
+   Default off: the old rule, WaitAny takes an auto-clear event's signal (a following TryWaitEvent then fails). */
+static int mw_noclear = -1;
+static int mw_noclear_on(void) {
+    int on = __atomic_load_n(&mw_noclear, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char *v = getenv("HOS_WAITANY_NOCLEAR");
+        int want = v && *v && strcmp(v, "0") != 0, was = -1;
+        if (__atomic_compare_exchange_n(&mw_noclear, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
+            hos_log("sync: WaitAny leaves an auto-clear event's signal set, as Horizon's holder does "
+                    "(HOS_WAITANY_NOCLEAR=1)");
+        on = want;
+    }
+    return on;
+}
+/* the kind of object a holder watches (in its sem_max) */
+enum { H_EVENT, H_TIMER, H_THREAD, H_SEMA, H_QUEUE_NOT_EMPTY, H_QUEUE_NOT_FULL, H_NATIVE };
+/* (HOS_WAITANY_TARGETED) o changed so that its holders of kind `what` (-1: any) may be ready; o->lk is held */
+static void mw_notify_locked(Obj *o, int what) {
+    for (Obj *h = o->wl_first; h; h = h->wl_next) {
+        if (what >= 0 && h->sem_max != what) continue;
+        Obj *mw = h->wl_mw;
+        AcquireSRWLockExclusive(&mw->lk);
+        if (!mw->mw_notified) mw->mw_notified = h;
+        const int wake = !mw->mw_poked;   /* (Horizon cancels the wait once) */
+        mw->mw_poked = 1;
+        ReleaseSRWLockExclusive(&mw->lk);
+        if (wake) {
+            WakeAllConditionVariable(&mw->cv);
+            if (hos_ws_on()) hos_ws_count(HWS_MW_POKE, 0);
+        }
+    }
 }
 
 #if (defined(__x86_64__) || defined(_M_X64)) && !defined(__EMSCRIPTEN__)
@@ -304,8 +458,21 @@ static int64_t spin_ns(void) {
     }
     return ns;
 }
+/* (afterglow) HOS_SPIN_SEMA_US: the spin before a semaphore sleep alone, in us (default: HOS_SPIN_US). The title's
+   semaphore spins are the worker pools' (Havok_Worker_* in f_839fa380, GXWorker:* under f_8417c7c0): a worker's wait
+   for the next frame's work spins the whole length and misses, and a hit earlier in the frame keeps the adaptive rule
+   (4 misses in a row) from backing off (THREADS.md section 16) */
+static int64_t obj_spin_ns(const Obj *o) {
+    static int64_t sema = -2;
+    if (o->kind != K_SEMA) return spin_ns();
+    if (sema == -2) {
+        const char *e = getenv("HOS_SPIN_SEMA_US");
+        sema = !e ? -1 : atoll(e) > 0 ? atoll(e) * 1000 : 0;   /* (0 or less: no spin) */
+    }
+    return sema >= 0 ? sema : spin_ns();
+}
 static int spin_begin(Obj *o, int *misses) {
-    if (spin_ns() <= 0) return 0;
+    if (obj_spin_ns(o) <= 0) return 0;
     static int adaptive = -1;
     if (adaptive < 0) adaptive = getenv("HOS_SPIN_ALWAYS") == NULL;
     *misses = __atomic_load_n(&o->spin_misses, __ATOMIC_RELAXED);
@@ -315,44 +482,73 @@ static void spin_end(Obj *o, int misses, int ok) {
     if (ok) __atomic_store_n(&o->spin_misses, 0, __ATOMIC_RELAXED);
     else if (misses < 4) __atomic_store_n(&o->spin_misses, misses + 1, __ATOMIC_RELAXED);
 }
-static void spin_until_set(Obj *o, volatile int *flag) {
+static const char *spin_name(const Obj *o) {   /* (HOS_HANDOFF_STATS) */
+    switch (o->kind) {
+    case K_MUTEX: return "spin: mutex";
+    case K_EVENT: return "spin: event";
+    case K_SEMA: return "spin: semaphore";
+    case K_QUEUE: return "spin: message queue";
+    default: return "spin: other";
+    }
+}
+static void spin_note(Obj *o, int64_t start, int ok, int64_t loops) {
+    if (hos_ws_on()) hos_ws_spin(spin_name(o), hos_now_ns() - start, ok, loops);
+}
+/* Returns 1 when the spin saw the flag set (0: it was set already, the spin was skipped or ran out) */
+static int spin_until_set(Obj *o, volatile int *flag) {
     int misses;
-    if (*flag > 0 || !spin_begin(o, &misses)) return;
-    const int64_t end = hos_now_ns() + spin_ns();
-    for (;;) {
+    if (*flag > 0 || !spin_begin(o, &misses)) return 0;
+    const int64_t start = hos_now_ns(), end = start + obj_spin_ns(o);
+    for (int64_t loops = 1;; loops++) {
         for (int i = 0; i < 16; i++) {
             if (*flag > 0) {
                 spin_end(o, misses, 1);
-                return;
+                spin_note(o, start, 1, loops);
+                return 1;
             }
             _mm_pause();
         }
         if (hos_now_ns() >= end) {
             spin_end(o, misses, 0);
-            return;
+            spin_note(o, start, 0, loops);
+            return 0;
         }
     }
+}
+/* A semaphore spin that saw a count and then slept anyway: another thread took the count (a semaphore with several
+   waiters; the Havok pool's are one per worker). HOS_HANDOFF_STATS counts it ("lost"). HOS_SPIN_LOST_MISS=1 also
+   counts it as a miss for the adaptive rule, which otherwise takes it for a hit and keeps every waiter spinning. */
+static void spin_lost(Obj *o) {
+    static int miss = -1;
+    if (miss < 0) miss = getenv("HOS_SPIN_LOST_MISS") != NULL;
+    if (hos_ws_on()) hos_ws_spin_lost(spin_name(o));
+    if (!miss) return;
+    const int m = __atomic_load_n(&o->spin_misses, __ATOMIC_RELAXED);
+    if (m < 4) __atomic_store_n(&o->spin_misses, m + 1, __ATOMIC_RELAXED);
 }
 static void spin_until_free(Obj *o) {
     int misses;
     if (!__atomic_load_n(&o->owner, __ATOMIC_RELAXED) || !spin_begin(o, &misses)) return;
-    const int64_t end = hos_now_ns() + spin_ns();
-    for (;;) {
+    const int64_t start = hos_now_ns(), end = start + spin_ns();
+    for (int64_t loops = 1;; loops++) {
         for (int i = 0; i < 16; i++) {
             if (!__atomic_load_n(&o->owner, __ATOMIC_RELAXED)) {
                 spin_end(o, misses, 1);
+                spin_note(o, start, 1, loops);
                 return;
             }
             _mm_pause();
         }
         if (hos_now_ns() >= end) {
             spin_end(o, misses, 0);
+            spin_note(o, start, 0, loops);
             return;
         }
     }
 }
 #else
-static void spin_until_set(Obj *o, volatile int *flag) { (void)o; (void)flag; }
+static int spin_until_set(Obj *o, volatile int *flag) { (void)o; (void)flag; return 0; }
+static void spin_lost(Obj *o) { (void)o; }
 static void spin_until_free(Obj *o) { (void)o; }
 #endif
 
@@ -373,15 +569,34 @@ static int handoff_on(void) {   /* HOS_NO_HANDOFF=1: the old way (any thread may
     if (v < 0) v = getenv("HOS_NO_HANDOFF") ? 0 : 1;
     return v;
 }
+static int mutex_refused(Obj *m) {   /* (HOS_HANDOFF_STATS: a take refused while the mutex is free) */
+    if (hos_ws_on() && !__atomic_load_n(&m->owner, __ATOMIC_RELAXED)) hos_ws_count(HWS_MUTEX_BARRED, 0);
+    return 0;
+}
+/* (HOS_HANDOFF_STATS, HOS_MUTEX_TRACE) a waiter's take just failed and the mutex is free: it is owed to a woken waiter
+   (the hand-off rule barred this thread). A wait with such a refusal is the rule's cost to this thread (the time it
+   would not have waited without the rule, at most): "mutex wait: refused while free (hand-off rule)", a part of the
+   thread's mutex waits, and the global count / time. (Read right after the failed take: a state change in between
+   can miss one or count one; counters only.) */
+static int mutex_barred(Obj *m) {
+    return !__atomic_load_n(&m->owner, __ATOMIC_RELAXED) &&
+           (__atomic_load_n(&m->m_reserved, __ATOMIC_RELAXED) > 0 || __atomic_load_n(&m->cv_reserved, __ATOMIC_RELAXED) > 0);
+}
+static void mutex_barred_note(int barred, int64_t t0) {
+    if (!barred || !t0 || !hos_ws_on()) return;
+    const int64_t waited = hos_now_ns() - t0;
+    hos_ws_part("mutex wait: refused while free (hand-off rule)", waited);
+    hos_ws_count(HWS_MUTEX_BARRED_WAIT, waited);
+}
 static int mutex_take(Obj *m, HosThread *self) {
     if (__atomic_load_n(&m->m_reserved, __ATOMIC_SEQ_CST) > 0) {
         if (__atomic_load_n(&m->mwait, __ATOMIC_SEQ_CST) == 0)
             __atomic_store_n(&m->m_reserved, 0, __ATOMIC_SEQ_CST);
         else
-            return 0;
+            return mutex_refused(m);
     }
     if (__atomic_load_n(&m->cv_reserved, __ATOMIC_SEQ_CST) > 0)
-        return 0;   /* (owed to a woken waiter) */
+        return mutex_refused(m);   /* (owed to a woken waiter) */
     HosThread *none = NULL;
     return __atomic_compare_exchange_n(&m->owner, &none, self, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED);
 }
@@ -391,10 +606,13 @@ static int mutex_take_owed(Obj *m, HosThread *self) {   /* (the woken waiter the
         return 0;
     HosThread *none = NULL;
     if (!__atomic_compare_exchange_n(&m->owner, &none, self, 0, __ATOMIC_SEQ_CST, __ATOMIC_RELAXED)) return 0;
-    if (__atomic_load_n(&m->m_reserved, __ATOMIC_SEQ_CST) > 0)
+    if (__atomic_load_n(&m->m_reserved, __ATOMIC_SEQ_CST) > 0) {
         __atomic_sub_fetch(&m->m_reserved, 1, __ATOMIC_SEQ_CST);
-    else if (__atomic_load_n(&m->cv_reserved, __ATOMIC_SEQ_CST) > 0)
+        if (hos_ws_on() && m->res_ns) hos_ws_wake("mutex hand-off (unlock to woken waiter)", hos_now_ns() - m->res_ns);
+    } else if (__atomic_load_n(&m->cv_reserved, __ATOMIC_SEQ_CST) > 0) {
         __atomic_sub_fetch(&m->cv_reserved, 1, __ATOMIC_SEQ_CST);
+        if (hos_ws_on() && m->cvres_ns) hos_ws_wake("mutex hand-off (signal to woken waiter)", hos_now_ns() - m->cvres_ns);
+    }
     return 1;
 }
 static void mutex_give(Obj *m) {   /* (the owner's count already 0) */
@@ -402,10 +620,17 @@ static void mutex_give(Obj *m) {   /* (the owner's count already 0) */
         AcquireSRWLockExclusive(&m->lk);
         if (__atomic_load_n(&m->mwait, __ATOMIC_SEQ_CST) &&
             !__atomic_load_n(&m->m_reserved, __ATOMIC_SEQ_CST) &&
-            !__atomic_load_n(&m->cv_reserved, __ATOMIC_SEQ_CST))
+            !__atomic_load_n(&m->cv_reserved, __ATOMIC_SEQ_CST)) {
+            if (hos_ws_on()) m->res_ns = hos_now_ns();
             __atomic_store_n(&m->m_reserved, 1, __ATOMIC_SEQ_CST);
+        }
         __atomic_exchange_n(&m->owner, (HosThread *)NULL, __ATOMIC_SEQ_CST);
-        WakeAllConditionVariable(&m->cv);
+        /* (HOS_PARALLEL: one, as only one can take it; it takes it or, timed out, passes the wake on) */
+        if (hos_parallel_on()) WakeConditionVariable(&m->cv);
+        else {
+            WakeAllConditionVariable(&m->cv);
+            if (hos_ws_on()) hos_ws_count(HWS_MUTEX_WAKEALL, 0);
+        }
         ReleaseSRWLockExclusive(&m->lk);
     } else {
         __atomic_exchange_n(&m->owner, (HosThread *)NULL, __ATOMIC_SEQ_CST);
@@ -423,26 +648,35 @@ static void mutex_lock_owed(Obj *m, uint64_t guest, int owed) {
     if (!owed) { mutex_lock(m, guest, NULL); return; }
     HosThread *self = hos_self();
     if (mutex_take_owed(m, self) || mutex_take(m, self)) { m->count = 1; return; }
+    const int64_t t0 = hos_ws_on() ? hos_now_ns() : 0;
+    int barred = 0;
     hos_thread_set_wait(self, "mutex wait (owed)", guest);
     AcquireSRWLockExclusive(&m->lk);
     __atomic_add_fetch(&m->mwait, 1, __ATOMIC_SEQ_CST);
-    while (!mutex_take_owed(m, self) && !mutex_take(m, self)) hos_cv_sleep(&m->cv, &m->lk, 2000);
+    while (!mutex_take_owed(m, self) && !mutex_take(m, self)) {
+        if (t0 && !barred) barred = mutex_barred(m);
+        hos_cv_sleep(&m->cv, &m->lk, 2000);
+    }
     __atomic_sub_fetch(&m->mwait, 1, __ATOMIC_SEQ_CST);
     ReleaseSRWLockExclusive(&m->lk);
     hos_thread_clear_wait(self);
     m->count = 1;
+    mutex_barred_note(barred, t0);
 }
+static int condvar_fast_on(void);
 /* a waiter in: (cv->lk held) */
 static void cv_enter(Obj *cv, Obj *m) {
     if (cv->cv_waiting && cv->cv_mutex != m) cv->cv_mixed = 1;
     if (!cv->cv_waiting) cv->cv_mixed = 0;
     cv->cv_mutex = m;
     cv->cv_waiting++;
+    if (condvar_fast_on()) cvf_add(&cv_fast, cv->key);
 }
 /* a waiter out (cv->lk held): whether a signal reserved its mutex m for it. A reservation made on another mutex (a
    waiter with a different one came in after the signal) is given back: never left owed to nobody */
 static int cv_leave(Obj *cv, Obj *m) {
     cv->cv_waiting--;
+    if (condvar_fast_on()) cvf_remove(&cv_fast, cv->key);
     if (cv->cv_waiting == 0) {
         int had_m = 0;
         while (cv->cv_owed > 0) {
@@ -462,6 +696,7 @@ static int cv_leave(Obj *cv, Obj *m) {
 static void cv_reserve(Obj *cv) {
     if (!handoff_on() || cv->cv_mixed || !cv->cv_mutex || cv->cv_waiting <= cv->cv_owed || cv->cv_owed >= 8) return;
     cv->cv_owed_mutex[cv->cv_owed++] = cv->cv_mutex;
+    if (hos_ws_on()) cv->cv_mutex->cvres_ns = hos_now_ns();
     __atomic_add_fetch(&cv->cv_mutex->cv_reserved, 1, __ATOMIC_SEQ_CST);
 }
 static void mutex_lock(Obj *m, uint64_t guest, Ctx *c) {
@@ -470,11 +705,13 @@ static void mutex_lock(Obj *m, uint64_t guest, Ctx *c) {
     if (mutex_take(m, self)) { m->count = 1; return; }
     spin_until_free(m);
     if (mutex_take(m, self)) { m->count = 1; return; }
-    /* HOS_MUTEX_TRACE=<ms> (diagnostic): waits longer than that are logged with the thread that held the mutex */
+    /* HOS_MUTEX_TRACE=<ms> (diagnostic): waits longer than that are logged with the thread that held the mutex when the
+       wait began ("nobody": it was free, owed to a woken waiter) and whether the hand-off rule refused this thread */
     static int trace_ms = -1;
     if (trace_ms < 0) { const char *e = getenv("HOS_MUTEX_TRACE"); trace_ms = e ? atoi(e) : 0; }
-    HosThread *holder = __atomic_load_n(&m->owner, __ATOMIC_RELAXED);
-    const int64_t t0 = trace_ms && holder ? hos_now_ns() : 0;
+    HosThread *holder = __atomic_load_n(&m->owner, __ATOMIC_RELAXED);   /* (NULL: free, owed to a woken waiter) */
+    const int64_t t0 = trace_ms || hos_ws_on() ? hos_now_ns() : 0;
+    int barred = 0;
     hos_thread_set_wait(self, "mutex wait", guest);
     AcquireSRWLockExclusive(&m->lk);
     __atomic_add_fetch(&m->mwait, 1, __ATOMIC_SEQ_CST);
@@ -484,6 +721,7 @@ static void mutex_lock(Obj *m, uint64_t guest, Ctx *c) {
         int64_t told_at = hos_now_ns() + (int64_t)wait_ms * 1000000ll;
         int slept = 0;
         while (!((slept && mutex_take_owed(m, self)) || mutex_take(m, self))) {
+            if (t0 && !barred) barred = mutex_barred(m);
             hos_cv_sleep(&m->cv, &m->lk, 2000);
             slept = 1;
             if (told_at && hos_now_ns() > told_at) {
@@ -514,12 +752,15 @@ static void mutex_lock(Obj *m, uint64_t guest, Ctx *c) {
     ReleaseSRWLockExclusive(&m->lk);
     hos_thread_clear_wait(self);
     m->count = 1;
-    if (t0) {
+    mutex_barred_note(barred, t0);
+    if (t0 && trace_ms) {
         const int64_t waited = hos_now_ns() - t0;
         static volatile LONG logged;
         if (waited > (int64_t)trace_ms * 1000000 && InterlockedIncrement(&logged) <= 60)
-            hos_log("mutex %#llx: waited %.1f ms (lr %#llx); held by %s", (unsigned long long)guest, waited / 1e6,
-                    (unsigned long long)(c ? c->x[30] : 0), hos_thread_name(holder));
+            hos_log("mutex %#llx: waited %.1f ms (lr %#llx); held by %s%s", (unsigned long long)guest, waited / 1e6,
+                    (unsigned long long)(c ? c->x[30] : 0),
+                    holder ? hos_thread_name(holder) : "nobody (free, owed to a woken waiter)",
+                    barred ? "; refused while free (hand-off rule)" : "");
     }
 }
 
@@ -533,12 +774,15 @@ static int mutex_timed_lock(Obj *m, uint64_t guest, int64_t timeout_ns, Ctx *c) 
     if (mutex_take(m, self)) { m->count = 1; return 1; }
 
     const int64_t deadline = hos_now_ns() + timeout_ns;
+    const int64_t t0 = hos_ws_on() ? hos_now_ns() : 0;
+    int barred = 0;
     hos_thread_set_wait(self, "mutex timed wait", guest);
     AcquireSRWLockExclusive(&m->lk);
     __atomic_add_fetch(&m->mwait, 1, __ATOMIC_SEQ_CST);
     int slept = 0;
     int acquired = 0;
     while (!(acquired = (slept && mutex_take_owed(m, self)) || mutex_take(m, self))) {
+        if (t0 && !barred) barred = mutex_barred(m);
         int64_t left_ns = deadline - hos_now_ns();
         if (left_ns <= 0) break;
         DWORD ms = (DWORD)((left_ns + 999999) / 1000000);
@@ -560,6 +804,7 @@ static int mutex_timed_lock(Obj *m, uint64_t guest, int64_t timeout_ns, Ctx *c) 
     }
     ReleaseSRWLockExclusive(&m->lk);
     hos_thread_clear_wait(self);
+    mutex_barred_note(barred, t0);
     return acquired;
 }
 
@@ -600,63 +845,356 @@ static int watched_cv(uint64_t cv) {
     return 0;
 }
 
+/* ---- HOS_MUTEX_FAST=1: Horizon's user-mode mutex and condition variable in the guest's own structures -------------
+   (Default off.) The sdk's nn::os mutex is user mode (this game's sdk: InternalCriticalSectionImplByHorizon Enter
+   0x8a231ea4, TryEnter 0x8a231f3c, Leave 0x8a231f5c; LockMutex 0x8a227510, UnlockMutex 0x8a2275e0): a lock swaps the
+   word at MutexType+0x18 from 0 to the thread's handle with one compare-and-swap; only when another thread holds it
+   does it set bit 30 (waiters) in the word and call svcArbitrateLock. An unlock swaps the handle back to 0 and calls
+   svcArbitrateUnlock only when bit 30 is set; the kernel then writes the best waiter's handle into the word. A
+   condition variable is the word at ConditionVariableType+4, which the kernel sets while a thread waits: Signal and
+   Broadcast call svcSignalProcessWideKey only when it is nonzero (0x8a2316ec / 0x8a231700); Wait calls
+   svcWaitProcessWideKeyAtomic (0x8a231714), which lets the mutex word go and gives it back to the woken thread.
+   The HLE's own mutexes and condition variables (below) keep a host object per guest address instead and never write
+   the guest's structure: every call looks the object up (a per-thread cache, else the shared table), a broadcast with
+   no waiter still takes the object's lock and wakes its condition variable, and guest code that reads a MutexType
+   sees zeros. With the switch, these HLEs run the sdk's code above field by field on the guest's structure, and on
+   contention the kernel side of hos_svc.c (the one the sdk's own SdkMutex / SdkConditionVariable, never hooked,
+   already use). Layouts (sdk InitializeMutex 0x8a2274b0, InitializeConditionVariable 0x8a223cf0): MutexType +0 state
+   (1: initialized), +1 recursive, +4 lock level, +8 nest count, +0x10 the owner's ThreadType*, +0x18 the word;
+   ConditionVariableType +0 state, +4 the word. The current ThreadType* is at TLR+0x1F8 and its handle at
+   ThreadType+0x1B0 (hos_thread.c writes both). The sdk's checks abort (nn::diag); here they stop the run (hos_fatal).
+   Not with the switch: the host objects' diagnostics for these two kinds (HOS_MUTEX_TRACE, HOS_MUTEX_WATCH, the 10 s
+   line of a mutex wait, HOS_LONG_WAITS on condition variables, the hand-off counters). A thread blocked on one shows
+   in a thread dump as "svcArbitrateLock" / "svcWaitProcessWideKey" with the word's address (MutexType + 0x18,
+   ConditionVariableType + 4). Long waits with the switch: HOS_KERNEL_LONG_WAITS (hos_svc.c) logs them on the kernel
+   side, with the owner and who ended them. The switch is read once, at the first call, so a mutex never changes sides.
+   tests/win/mutex_fast.cmd. */
+#define FM_WAITERS 0x40000000u          /* the word's bit 30: threads wait in the kernel */
+#define FM_TIMED_OUT 0xEA01u            /* svc::ResultTimedOut (module and description bits) */
+#define FM_LONGEST_NS 1000000000000000LL   /* (a longer timed wait: ~11 days; hos_thread_wait takes ms) */
+static int mutex_fast = -1;
+static int mutex_fast_on(void) {
+    int on = __atomic_load_n(&mutex_fast, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char *v = getenv("HOS_MUTEX_FAST");
+        int want = v && *v && strcmp(v, "0") != 0, was = -1;
+        if (__atomic_compare_exchange_n(&mutex_fast, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
+            hos_log("sync: nn::os mutexes and condition variables by Horizon's user-mode code in the guest's own "
+                    "structures, the kernel side only on contention (HOS_MUTEX_FAST=1)");
+        on = __atomic_load_n(&mutex_fast, __ATOMIC_RELAXED);
+    }
+    return on;
+}
+static int condvar_fast = -1;
+static int condvar_fast_on(void) {
+    int on = __atomic_load_n(&condvar_fast, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char *v = getenv("HOS_CONDVAR_FAST");
+        int want = v && *v && strcmp(v, "0") != 0;
+        if (want && mutex_fast_on()) want = 0;   /* (mutex fast has its own guest-word waiter check) */
+        int was = -1;
+        if (__atomic_compare_exchange_n(&condvar_fast, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
+            hos_log("sync: zero-waiter condition-variable signals skip the HLE object and wake (HOS_CONDVAR_FAST=1)");
+        on = __atomic_load_n(&condvar_fast, __ATOMIC_RELAXED);
+    }
+    return on;
+}
+/* the calling thread's ThreadType* (TLR+0x1F8, as the sdk reads it) and its handle (ThreadType+0x1B0). Every HLE call
+   comes from lifted code with the thread's own context, and hos_thread.c gives every guest thread both (the main
+   thread's before nnosInitialize too): a call without them is a host bug, not a game's */
+static uint64_t fm_tt(Ctx *c) {
+    const uint64_t tt = c->tpidrro_el0 ? G64(c->tpidrro_el0 + 0x1F8) : 0;
+    if (!tt) hos_fatal(c, "HOS_MUTEX_FAST: an nn::os mutex call without the thread's ThreadType at TLR+0x1F8");
+    return tt;
+}
+static uint32_t fm_tag(Ctx *c, uint64_t tt) {
+    const uint32_t tag = G32(tt + 0x1B0);
+    if (!tag) hos_fatal(c, "HOS_MUTEX_FAST: ThreadType %#llx has no handle at +0x1B0", (unsigned long long)tt);
+    return tag;
+}
+static int fm_cas(uint64_t word, uint32_t *expect, uint32_t v) {
+    return __atomic_compare_exchange_n((uint32_t *)GP(word), expect, v, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+}
+static uint64_t fm_owner(uint64_t m) { return __atomic_load_n((uint64_t *)GP(m + 0x10), __ATOMIC_RELAXED); }
+static void fm_set_owner(uint64_t m, uint64_t tt) { __atomic_store_n((uint64_t *)GP(m + 0x10), tt, __ATOMIC_RELAXED); }
+/* InternalCriticalSectionImplByHorizon::Enter (0x8a231ea4) */
+static void fm_enter(Ctx *c, uint64_t cs, uint32_t tag) {
+    for (;;) {
+        uint32_t old = 0;
+        if (fm_cas(cs, &old, tag)) return;
+        if ((old & ~FM_WAITERS) == tag) return;   /* (the sdk's: this thread's already, or the kernel handed it over) */
+        if (!(old & FM_WAITERS)) {
+            uint32_t seen = old;
+            if (!fm_cas(cs, &seen, old | FM_WAITERS)) continue;
+        }
+        if (hos_kernel_arbitrate_lock(old & ~FM_WAITERS, cs, tag))
+            hos_fatal(c, "HOS_MUTEX_FAST: svcArbitrateLock failed on %#llx (the sdk aborts)", (unsigned long long)cs);
+    }
+}
+/* ::Leave (0x8a231f5c) */
+static void fm_leave(Ctx *c, uint64_t cs, uint32_t tag) {
+    uint32_t old = tag;
+    if (fm_cas(cs, &old, 0)) return;
+    if (hos_kernel_arbitrate_unlock(cs))
+        hos_fatal(c, "HOS_MUTEX_FAST: svcArbitrateUnlock failed on %#llx (the sdk aborts)", (unsigned long long)cs);
+}
+/* nn::os::InitializeMutex (0x8a2274b0) / FinalizeMutex (0x8a227500) */
+static void fm_init(uint64_t m, int recursive, int lock_level) {
+    __atomic_store_n((uint32_t *)GP(m + 0x18), 0, __ATOMIC_RELAXED);
+    G8(m + 1) = (uint8_t)recursive;
+    G32(m + 4) = (uint32_t)lock_level;
+    G32(m + 8) = 0;
+    fm_set_owner(m, 0);
+    G8(m) = 1;
+}
+/* LockMutex (0x8a227510): a recursive mutex this thread holds is relocked without the word */
+static void fm_lock(Ctx *c, uint64_t m) {
+    const uint64_t tt = fm_tt(c);
+    if (!(G8(m + 1) && fm_owner(m) == tt)) fm_enter(c, m + 0x18, fm_tag(c, tt));
+    fm_set_owner(m, tt);
+    G32(m + 8) += 1;
+}
+/* TryLockMutex (0x8a227570): TryEnter is one compare-and-swap (a non-recursive mutex this thread holds: false) */
+static int fm_trylock(Ctx *c, uint64_t m) {
+    const uint64_t tt = fm_tt(c);
+    if (!(G8(m + 1) && fm_owner(m) == tt)) {
+        uint32_t old = 0;
+        if (!fm_cas(m + 0x18, &old, fm_tag(c, tt))) return 0;
+    }
+    fm_set_owner(m, tt);
+    G32(m + 8) += 1;
+    return 1;
+}
+/* UnlockMutex (0x8a2275e0): no owner check, as in the sdk */
+static void fm_unlock(Ctx *c, uint64_t m) {
+    const int32_t n = (int32_t)G32(m + 8) - 1;
+    G32(m + 8) = (uint32_t)n;
+    if (n != 0) return;
+    fm_set_owner(m, 0);
+    fm_leave(c, m + 0x18, fm_tag(c, fm_tt(c)));
+}
+/* (this game's sdk has no TimedLockMutex and nothing imports it: tries until the deadline, a stand-in) */
+static int fm_timed_lock(Ctx *c, uint64_t m, int64_t timeout_ns) {
+    const int64_t deadline = hos_now_ns() + (timeout_ns > 0 ? timeout_ns : 0);
+    for (;;) {
+        if (fm_trylock(c, m)) return 1;
+        if (hos_now_ns() >= deadline) return 0;
+        hos_sleep_ns(100000);
+    }
+}
+/* the start of WaitConditionVariable / TimedWaitConditionVariable (0x8a223d50 / 0x8a223dc0): the caller must hold
+   the mutex; its nest count down by one (the owner cleared at 0), the word let go whatever the count */
+static uint32_t fm_cv_begin(Ctx *c, uint64_t m, uint64_t tt, const char *what) {
+    if (fm_owner(m) != tt)
+        hos_fatal(c, "HOS_MUTEX_FAST: %s with mutex %#llx not held by this thread (the sdk aborts)", what,
+                  (unsigned long long)m);
+    const int32_t n = (int32_t)G32(m + 8) - 1;
+    G32(m + 8) = (uint32_t)n;
+    if (n == 0) fm_set_owner(m, 0);
+    return fm_tag(c, tt);
+}
+static void fm_cv_end(uint64_t m, uint64_t tt) {
+    G32(m + 8) += 1;
+    fm_set_owner(m, tt);
+}
+/* InternalConditionVariableImplByHorizon::Wait / TimedWait's check (0x8a231714 / 0x8a231784) */
+static void fm_cv_check(Ctx *c, uint64_t m, uint32_t tag) {
+    if ((__atomic_load_n((uint32_t *)GP(m + 0x18), __ATOMIC_SEQ_CST) & ~FM_WAITERS) != tag)
+        hos_fatal(c, "HOS_MUTEX_FAST: condition variable wait on mutex %#llx whose word is not this thread's (the sdk "
+                  "aborts)", (unsigned long long)m);
+}
+static void fm_cv_wait(Ctx *c, uint64_t cv, uint64_t m) {
+    const uint64_t tt = fm_tt(c);
+    const uint32_t tag = fm_cv_begin(c, m, tt, "WaitConditionVariable");
+    fm_cv_check(c, m, tag);
+    if (hos_kernel_wait_key(m + 0x18, cv + 4, tag, -1))
+        hos_fatal(c, "HOS_MUTEX_FAST: svcWaitProcessWideKeyAtomic failed on %#llx (the sdk aborts)",
+                  (unsigned long long)cv);
+    fm_cv_end(m, tt);
+}
+/* -> 1 signaled, 0 timed out (ConditionVariableStatus). A timeout of 0: the mutex let go and taken again; below 0:
+   timed out at once, the mutex kept (both as the sdk does) */
+static int fm_cv_timed_wait(Ctx *c, uint64_t cv, uint64_t m, int64_t timeout_ns) {
+    const uint64_t tt = fm_tt(c);
+    const uint32_t tag = fm_cv_begin(c, m, tt, "TimedWaitConditionVariable");
+    int status = 0;
+    if (timeout_ns == 0) {
+        fm_leave(c, m + 0x18, tag);
+        fm_enter(c, m + 0x18, tag);
+    } else {
+        const int64_t now = hos_now_ns();
+        const int64_t deadline = timeout_ns > INT64_MAX - now ? INT64_MAX : now + timeout_ns;
+        fm_cv_check(c, m, tag);
+        int64_t left = deadline - hos_now_ns();
+        if (left >= 1) {
+            if (left > FM_LONGEST_NS) left = FM_LONGEST_NS;
+            const uint32_t r = hos_kernel_wait_key(m + 0x18, cv + 4, tag, left);
+            if (r == 0) status = 1;
+            else if ((r & 0x3FFFFF) == FM_TIMED_OUT) fm_enter(c, m + 0x18, tag);   /* (the kernel let it go) */
+            else hos_fatal(c, "HOS_MUTEX_FAST: svcWaitProcessWideKeyAtomic failed on %#llx (%#x; the sdk aborts)",
+                           (unsigned long long)cv, r);
+        }
+    }
+    fm_cv_end(m, tt);
+    return status;
+}
+/* Signal / Broadcast (0x8a2316ec / 0x8a231700): the kernel only when a thread waits */
+static void fm_cv_signal(uint64_t cv, int32_t count) {
+    if (__atomic_load_n((uint32_t *)GP(cv + 4), __ATOMIC_SEQ_CST)) hos_kernel_signal_key(cv + 4, count);
+}
+
 HLE(_ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi) {
+    if (mutex_fast_on()) { hos_vcore_checkpoint_fast(); fm_init(ARG(0), (int)(ARG(1) & 0xFF), (int)ARG(2)); return; }
     fresh(ARG(0), K_MUTEX);
     if (watched(ARG(0))) watch_log("init", ARG(0), 0, c, NULL);
 }
 HLE(_ZN2nn2os13FinalizeMutexEPNS0_9MutexTypeE) {
+    if (mutex_fast_on()) { hos_vcore_checkpoint_fast(); G8(ARG(0)) = 0; return; }
     if (watched(ARG(0))) watch_log("finalize", ARG(0), 0, c, NULL);
     drop(ARG(0));
 }
 HLE(_ZN2nn2os9LockMutexEPNS0_9MutexTypeE) {
+    HS0();
+    if (mutex_fast_on()) { hos_vcore_checkpoint_fast(); fm_lock(c, ARG(0)); HSE(HSS_MUTEX_LOCK); return; }
     Obj *m = obj(ARG(0), K_MUTEX);
     if (watched(ARG(0))) watch_log("lock", ARG(0), 0, c, m);
     mutex_lock(m, ARG(0), c);
     if (watched(ARG(0))) watch_log("locked", ARG(0), 0, c, m);
+    HSE(HSS_MUTEX_LOCK);
 }
 HLE(_ZN2nn2os11UnlockMutexEPNS0_9MutexTypeE) {
+    HS0();
+    if (mutex_fast_on()) { hos_vcore_checkpoint_fast(); fm_unlock(c, ARG(0)); HSE(HSS_MUTEX_UNLOCK); return; }
     Obj *m = obj(ARG(0), K_MUTEX);
     if (watched(ARG(0))) watch_log("unlock", ARG(0), 0, c, m);
     mutex_unlock(m);
+    HSE(HSS_MUTEX_UNLOCK);
 }
 HLE(_ZN2nn2os12TryLockMutexEPNS0_9MutexTypeE) {
+    HS0();
+    if (mutex_fast_on()) { hos_vcore_checkpoint_fast(); HS_RET(HSS_MUTEX_TRY, fm_trylock(c, ARG(0))); return; }
     Obj *m = obj(ARG(0), K_MUTEX);
     HosThread *self = hos_self();
-    if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) == self) { m->count++; RET(1); return; }
+    if (__atomic_load_n(&m->owner, __ATOMIC_RELAXED) == self) { m->count++; HS_RET(HSS_MUTEX_TRY, 1); return; }
     const int ok = mutex_take(m, self);
     if (ok) m->count = 1;
     if (watched(ARG(0))) watch_log(ok ? "trylock ok" : "trylock failed", ARG(0), 0, c, m);
-    RET(ok);
+    HS_RET(HSS_MUTEX_TRY, ok);
 }
 HLE(_ZN2nn2os14TimedLockMutexEPNS0_9MutexTypeENS_8TimeSpanE) {
+    if (mutex_fast_on()) { hos_vcore_checkpoint_fast(); RET(fm_timed_lock(c, ARG(0), (int64_t)ARG(1))); return; }
     RET(mutex_timed_lock(obj(ARG(0), K_MUTEX), ARG(0), (int64_t)ARG(1), c));
 }
 HLE(_ZN2nn2os28IsMutexLockedByCurrentThreadEPKNS0_9MutexTypeE) {
+    if (mutex_fast_on()) { hos_vcore_checkpoint_fast(); RET(fm_owner(ARG(0)) == fm_tt(c)); return; }
     RET(__atomic_load_n(&obj(ARG(0), K_MUTEX)->owner, __ATOMIC_RELAXED) == hos_self());
 }
 
+/* ---- long waits (diagnostic) ---------------------------------------------------------------------------------- */
+/* HOS_LONG_WAITS=<ms> (diagnostic, off by default; 1 or not a number = 5000, 0 = off): an untimed event or
+   condition-variable wait still blocked after that long is logged (thread, object, guest caller), then goes on; when it
+   ends a second line says after how long and which thread (and guest caller) signaled the object last: what a stuck
+   thread waited for and who let it go. 64 pairs of lines. */
+static int64_t long_wait_ns(void) {
+    static int64_t v = -1;
+    int64_t l = __atomic_load_n(&v, __ATOMIC_RELAXED);
+    if (l >= 0) return l;
+    const char *e = getenv("HOS_LONG_WAITS");
+    char *end = NULL;
+    const long ms = e ? strtol(e, &end, 10) : 0;
+    l = !e || (end != e && ms == 0) ? 0 : ms > 1 ? (int64_t)ms * 1000000 : 5000000000LL;
+    __atomic_store_n(&v, l, __ATOMIC_RELAXED);
+    return l;
+}
+static int long_lines(void) {   /* a pair of lines may go out */
+    static int n;
+    return __atomic_fetch_add(&n, 1, __ATOMIC_RELAXED) < 64;
+}
+/* (a signal from guest code) who signaled o last, for the line at the end of a long wait */
+static void long_note_signal(Obj *o, Ctx *c) {
+    if (!long_wait_ns()) return;
+    HosThread *t = hos_self();
+    __atomic_store_n(&o->sig_thread, t ? hos_thread_name(t) : "a host thread", __ATOMIC_RELAXED);
+    __atomic_store_n(&o->sig_lr, c ? c->x[30] : 0, __ATOMIC_RELAXED);
+}
+static const char *long_signaler(Obj *o, uint64_t *lr) {
+    const char *t = __atomic_load_n(&o->sig_thread, __ATOMIC_RELAXED);
+    *lr = __atomic_load_n(&o->sig_lr, __ATOMIC_RELAXED);
+    return t ? t : "nobody seen (signaled before the switch was read, or by host code)";
+}
+
 /* ---- condition variable ---------------------------------------------------------------------------------- */
-HLE(_ZN2nn2os27InitializeConditionVariableEPNS0_21ConditionVariableTypeE) { fresh(ARG(0), K_COND); }
-HLE(_ZN2nn2os25FinalizeConditionVariableEPNS0_21ConditionVariableTypeE) { drop(ARG(0)); }
+HLE(_ZN2nn2os27InitializeConditionVariableEPNS0_21ConditionVariableTypeE) {
+    if (mutex_fast_on()) {   /* (sdk 0x8a223cf0) */
+        hos_vcore_checkpoint_fast();
+        __atomic_store_n((uint32_t *)GP(ARG(0) + 4), 0, __ATOMIC_RELAXED);
+        G8(ARG(0)) = 1;
+        return;
+    }
+    fresh(ARG(0), K_COND);
+    if (condvar_fast_on()) cvf_register(&cv_fast, ARG(0));
+}
+HLE(_ZN2nn2os25FinalizeConditionVariableEPNS0_21ConditionVariableTypeE) {
+    if (mutex_fast_on()) { hos_vcore_checkpoint_fast(); G8(ARG(0)) = 0; return; }   /* (sdk 0x8a223d20) */
+    drop(ARG(0));
+}
 HLE(_ZN2nn2os23SignalConditionVariableEPNS0_21ConditionVariableTypeE) {
+    HS0();
+    if (mutex_fast_on()) { hos_vcore_checkpoint_fast(); fm_cv_signal(ARG(0), 1); HSE(HSS_CV_SIGNAL); return; }
+    if (condvar_fast_on() && cvf_zero(&cv_fast, ARG(0))) { HSE(HSS_CV_SIGNAL); return; }
     Obj *cv = obj(ARG(0), K_COND);
     if (watched_cv(ARG(0))) watch_log("signal", watch_mutex(), ARG(0), c, NULL);
     AcquireSRWLockExclusive(&cv->lk);
     cv_reserve(cv);
     cv->gen++;
+    if (hos_ws_on()) cv->sig_ns = hos_now_ns();
+    long_note_signal(cv, c);
     ReleaseSRWLockExclusive(&cv->lk);
     WakeConditionVariable(&cv->cv);
+    HSE(HSS_CV_SIGNAL);
 }
 HLE(_ZN2nn2os26BroadcastConditionVariableEPNS0_21ConditionVariableTypeE) {
+    HS0();
+    if (mutex_fast_on()) { hos_vcore_checkpoint_fast(); fm_cv_signal(ARG(0), -1); HSE(HSS_CV_BROADCAST); return; }
+    if (condvar_fast_on() && cvf_zero(&cv_fast, ARG(0))) { HSE(HSS_CV_BROADCAST); return; }
     Obj *cv = obj(ARG(0), K_COND);
     if (watched_cv(ARG(0))) watch_log("broadcast", watch_mutex(), ARG(0), c, NULL);
     AcquireSRWLockExclusive(&cv->lk);
     cv_reserve(cv);
     cv->gen++;
+    if (hos_ws_on()) cv->sig_ns = hos_now_ns();
+    long_note_signal(cv, c);
     ReleaseSRWLockExclusive(&cv->lk);
     WakeAllConditionVariable(&cv->cv);
+    HSE(HSS_CV_BROADCAST);
+}
+/* (HOS_LONG_WAITS) a condition-variable wait in slices: a line once it passes the limit, another when it ends
+   (cv->lk held, as in the plain loop) */
+static void cv_wait_long(Ctx *c, Obj *cv, uint64_t gen, uint64_t mutex, int64_t limit) {
+    const int64_t t0 = hos_now_ns();
+    int told = 0;
+    while (cv->gen == gen) {
+        const int64_t left = t0 + limit - hos_now_ns();
+        if (!told && left <= 0) {
+            told = long_lines() ? 1 : 2;
+            if (told == 1)
+                hos_log("wait: %s blocked %.0f ms on condition variable %#llx (mutex %#llx, lr %#llx)",
+                        hos_thread_name(hos_self()), limit / 1e6, (unsigned long long)cv->key, (unsigned long long)mutex,
+                        (unsigned long long)c->x[30]);
+        }
+        hos_cv_sleep(&cv->cv, &cv->lk, told ? INFINITE : (unsigned)((left + 999999) / 1000000));
+    }
+    if (told == 1) {
+        uint64_t lr;
+        const char *by = long_signaler(cv, &lr);
+        hos_log("wait: %s's condition variable %#llx came after %.0f ms, signaled by %s (lr %#llx)",
+                hos_thread_name(hos_self()), (unsigned long long)cv->key, (hos_now_ns() - t0) / 1e6, by,
+                (unsigned long long)lr);
+    }
 }
 HLE(_ZN2nn2os21WaitConditionVariableEPNS0_21ConditionVariableTypeEPNS0_9MutexTypeE) {
+    HS0();
+    if (mutex_fast_on()) { hos_vcore_checkpoint_fast(); fm_cv_wait(c, ARG(0), ARG(1)); HSE(HSS_CV_WAIT); return; }
     Obj *cv = obj(ARG(0), K_COND), *m = obj(ARG(1), K_MUTEX);
     const int w = watched(ARG(1));
     if (w) {
@@ -671,14 +1209,19 @@ HLE(_ZN2nn2os21WaitConditionVariableEPNS0_21ConditionVariableTypeEPNS0_9MutexTyp
     /* release the guest mutex fully while holding the condvar's lock: a signal cannot slip in between */
     const int count = mutex_release_all(m);
     hos_thread_set_wait(hos_self(), "WaitConditionVariable", ARG(0));
-    while (cv->gen == gen) hos_cv_sleep(&cv->cv, &cv->lk, INFINITE);
+    const int64_t long_limit = long_wait_ns();
+    if (long_limit) cv_wait_long(c, cv, gen, ARG(1), long_limit);
+    else
+        while (cv->gen == gen) hos_cv_sleep(&cv->cv, &cv->lk, INFINITE);
     hos_thread_clear_wait(hos_self());
+    if (hos_ws_on()) hos_ws_wake("WaitConditionVariable", hos_now_ns() - cv->sig_ns);
     const int owed = cv_leave(cv, m);
     ReleaseSRWLockExclusive(&cv->lk);
     if (w) watch_log(owed ? "cv woken, owed the mutex" : "cv woken", ARG(1), ARG(0), c, m);
     mutex_lock_owed(m, ARG(1), owed);
     m->count = count;
     if (w) watch_log("cv relocked", ARG(1), ARG(0), c, m);
+    HSE(HSS_CV_WAIT);
 }
 
 /* ---- events (EventType, LightEventType, SystemEventType share this) ------------------------------------------ */
@@ -689,10 +1232,14 @@ static void event_init(uint64_t key, int signaled, int clear_mode) {
 }
 static void event_signal(Obj *e) {
     AcquireSRWLockExclusive(&e->lk);
+    const int was = e->signaled;
     e->signaled = 1;
-    if (wake_lat_on()) e->sig_ns = hos_now_ns();
+    if (wake_lat_on() || hos_ws_on()) e->sig_ns = hos_now_ns();
+    const int one = e->autoclear && hos_parallel_on();   /* (HOS_PARALLEL: only one sleeper can clear it) */
+    if (!was && mw_targeted_on()) mw_notify_locked(e, -1);   /* (Horizon: none if it was signaled already) */
     ReleaseSRWLockExclusive(&e->lk);
-    WakeAllConditionVariable(&e->cv);
+    if (one) WakeConditionVariable(&e->cv);
+    else WakeAllConditionVariable(&e->cv);
     poke_multiwait();
 }
 static void event_clear(Obj *e) {
@@ -754,35 +1301,50 @@ static int event_wait(Obj *e, int64_t timeout_ns, int try_only) {
     if (!try_only) hos_thread_clear_wait(hos_self());
     int got = e->signaled;
     if (got && !try_only && wake_lat_on()) wake_lat_note(slept ? 2 : spun ? 1 : 0, slept ? hos_now_ns() - e->sig_ns : 0);
+    if (got && slept && hos_ws_on()) hos_ws_wake(e->autoclear ? "WaitEvent (autoclear)" : "WaitEvent (manual)", hos_now_ns() - e->sig_ns);
     if (got && e->autoclear) e->signaled = 0;
     ReleaseSRWLockExclusive(&e->lk);
     return got;
 }
 
 /* SignalEvent from host code (any host thread): devices the OS layer emulates, the video decoder for one. */
-void hos_event_signal(uint64_t guest_event) { event_signal(obj(guest_event, K_EVENT)); }
+void hos_event_signal(uint64_t guest_event) {
+    Obj *e = obj(guest_event, K_EVENT);
+    long_note_signal(e, NULL);
+    event_signal(e);
+}
 
 HLE(_ZN2nn2os15InitializeEventEPNS0_9EventTypeEbNS0_14EventClearModeE) { event_init(ARG(0), (int)(ARG(1) & 1), (int)ARG(2)); }
 HLE(_ZN2nn2os13FinalizeEventEPNS0_9EventTypeE) { drop(ARG(0)); }
-HLE(_ZN2nn2os11SignalEventEPNS0_9EventTypeE) { event_signal(obj(ARG(0), K_EVENT)); }
+HLE(_ZN2nn2os11SignalEventEPNS0_9EventTypeE) {
+    Obj *e = obj(ARG(0), K_EVENT);
+    long_note_signal(e, c);
+    event_signal(e);
+}
 HLE(_ZN2nn2os10ClearEventEPNS0_9EventTypeE) { event_clear(obj(ARG(0), K_EVENT)); }
 
 /* HOS_WAIT_LOG=1 (diagnostic): event waits by guest caller and thread every 5 s (count, total, longest), the
    longest first: what a thread blocks on */
 static int logged_wait(Ctx *c, Obj *e, int64_t timeout_ns, int try_only, const char *what) {
-    static int on = -1, long_waits = -1;
+    static int on = -1;
     if (on < 0) on = getenv("HOS_WAIT_LOG") != NULL;
-    /* HOS_LONG_WAITS=1 (diagnostic): an untimed wait still blocked after 5 s is logged (thread, caller), then goes on:
-       what a stuck game waits for */
-    if (long_waits < 0) long_waits = getenv("HOS_LONG_WAITS") != NULL;
-    if (long_waits && !try_only && timeout_ns == 0) {
-        static int logged;
-        if (event_wait(e, 5000000000LL, 0)) return 1;
-        if (logged++ < 64) hos_log("wait: %s blocked 5 s on a %s event %#llx (lr %#llx)", hos_thread_name(hos_self()), what,
-                (unsigned long long)e->key, (unsigned long long)c->x[30]);
+    /* HOS_LONG_WAITS=<ms> (diagnostic; long_wait_ns above): an untimed wait still blocked after that long is logged
+       (thread, caller), then goes on, and its end with the last signaler: what a stuck game waits for */
+    const int64_t long_limit = long_wait_ns();
+    if (long_limit && !try_only && timeout_ns == 0) {
+        const int64_t t0 = hos_now_ns();
+        if (event_wait(e, long_limit, 0)) return 1;
+        const int tell = long_lines();
+        if (tell) hos_log("wait: %s blocked %.0f ms on a %s event %#llx (lr %#llx)", hos_thread_name(hos_self()),
+                          long_limit / 1e6, what, (unsigned long long)e->key, (unsigned long long)c->x[30]);
         const int r = event_wait(e, 0, 0);
-        if (logged < 64) hos_log("wait: %s's %s event %#llx came (lr %#llx)", hos_thread_name(hos_self()), what,
-                (unsigned long long)e->key, (unsigned long long)c->x[30]);
+        if (tell) {
+            uint64_t lr;
+            const char *by = long_signaler(e, &lr);
+            hos_log("wait: %s's %s event %#llx came after %.0f ms (lr %#llx), signaled by %s (lr %#llx)",
+                    hos_thread_name(hos_self()), what, (unsigned long long)e->key, (hos_now_ns() - t0) / 1e6,
+                    (unsigned long long)c->x[30], by, (unsigned long long)lr);
+        }
         return r;
     }
     if (!on || try_only) return event_wait(e, timeout_ns, try_only);
@@ -874,7 +1436,9 @@ static void who_note_signal(Ctx *c, uint64_t key) {
 }
 HLE(_ZN2nn2os16SignalLightEventEPNS0_14LightEventTypeE) {
     who_note_signal(c, ARG(0));
-    event_signal(obj(ARG(0), K_EVENT));
+    Obj *e = obj(ARG(0), K_EVENT);
+    long_note_signal(e, c);
+    event_signal(e);
 }
 HLE(_ZN2nn2os15ClearLightEventEPNS0_14LightEventTypeE) { event_clear(obj(ARG(0), K_EVENT)); }
 /* HOS_PROFILE_GATE=<thread name part>:<lr hex> (diagnostic, with HOS_PROFILE): the profiler samples only while that
@@ -928,6 +1492,7 @@ HLE(_ZN2nn2os23StartPeriodicTimerEventEPNS0_14TimerEventTypeENS_8TimeSpanES3_) {
     t->due_ns = hos_now_ns() + (int64_t)ARG(1);
     t->period_ns = (int64_t)ARG(2);
     t->signaled = 0;
+    if (mw_targeted_on()) mw_notify_locked(t, -1);   /* (a WaitAny on it takes its new due time) */
     ReleaseSRWLockExclusive(&t->lk);
     WakeAllConditionVariable(&t->cv);   /* (a first wait that beat this start sleeps on the cv) */
     poke_multiwait();
@@ -951,26 +1516,72 @@ HLE(_ZN2nn2os14WaitTimerEventEPNS0_14TimerEventTypeE) {
 }
 
 /* ---- semaphores (normal and light) ------------------------------------------------------------------------ */
+/* HOS_SEM_EVENT_FAST=1 (off): an uncontended Acquire takes the count with one compare-and-swap, and Release adds
+   its counts atomically. The object lock and its wake are still used when a thread is asleep on the semaphore, so
+   a release cannot miss a waiter. The count is atomic in both modes. */
+static int sem_event_fast = -1;
+static int sem_event_fast_on(void) {
+    int on = __atomic_load_n(&sem_event_fast, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char *v = getenv("HOS_SEM_EVENT_FAST");
+        int want = v && *v && strcmp(v, "0") != 0, was = -1;
+        if (__atomic_compare_exchange_n(&sem_event_fast, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
+            hos_log("sync: uncontended semaphores take/release with one atomic (HOS_SEM_EVENT_FAST=1)");
+        on = __atomic_load_n(&sem_event_fast, __ATOMIC_RELAXED);
+    }
+    return on;
+}
+static int sem_take(int *p) {
+    int c = __atomic_load_n(p, __ATOMIC_RELAXED);
+    while (c > 0) {
+        if (__atomic_compare_exchange_n(p, &c, c - 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 1;
+    }
+    return 0;
+}
+static void sem_add(int *p, int max, int n) {
+    int c = __atomic_load_n(p, __ATOMIC_RELAXED);
+    for (;;) {
+        int want = c + n;
+        if (max && want > max) want = max;
+        if (__atomic_compare_exchange_n(p, &c, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+    }
+}
 static void sema_init(uint64_t key, int initial, int max) {
     Obj *s = fresh(key, K_SEMA);
-    s->sem = initial;
+    __atomic_store_n(&s->sem, initial, __ATOMIC_RELAXED);
     s->sem_max = max;
 }
 static void sema_acquire(Obj *s) {
-    spin_until_set(s, &s->sem);
+    if (sem_event_fast_on()) {
+        if (__atomic_load_n(&s->swait, __ATOMIC_RELAXED) == 0 && sem_take(&s->sem)) return;
+        __atomic_add_fetch(&s->swait, 1, __ATOMIC_RELAXED);
+    }
+    const int found = spin_until_set(s, &s->sem);
     hos_thread_set_wait(hos_self(), "AcquireSemaphore", s->key);
     AcquireSRWLockExclusive(&s->lk);
-    while (s->sem <= 0) hos_cv_sleep(&s->cv, &s->lk, INFINITE);
-    s->sem--;
+    int slept = 0;
+    while (!sem_take(&s->sem)) hos_cv_sleep(&s->cv, &s->lk, INFINITE), slept = 1;
+    if (slept && hos_ws_on()) hos_ws_wake("AcquireSemaphore", hos_now_ns() - s->sig_ns);
     ReleaseSRWLockExclusive(&s->lk);
+    if (found && slept) spin_lost(s);
     hos_thread_clear_wait(hos_self());
+    if (sem_event_fast_on()) __atomic_sub_fetch(&s->swait, 1, __ATOMIC_RELAXED);
 }
 static void sema_release(Obj *s, int n) {
+    if (sem_event_fast_on() && !mw_targeted_on() && __atomic_load_n(&s->swait, __ATOMIC_RELAXED) == 0) {
+        sem_add(&s->sem, s->sem_max, n);
+        if (n > 0) poke_multiwait();
+        return;
+    }
     AcquireSRWLockExclusive(&s->lk);
-    s->sem += n;
-    if (s->sem_max && s->sem > s->sem_max) s->sem = s->sem_max;
+    sem_add(&s->sem, s->sem_max, n);
+    if (hos_ws_on()) s->sig_ns = hos_now_ns();
+    if (n > 0 && mw_targeted_on()) mw_notify_locked(s, -1);   /* (Horizon: after every count added) */
     ReleaseSRWLockExclusive(&s->lk);
-    WakeAllConditionVariable(&s->cv);
+    if (hos_parallel_on() && n > 0)   /* (HOS_PARALLEL: n sleepers, the ones that can take a count) */
+        for (int i = 0; i < n && i < 64; i++) WakeConditionVariable(&s->cv);
+    else
+        WakeAllConditionVariable(&s->cv);
     poke_multiwait();
 }
 HLE(_ZN2nn2os19InitializeSemaphoreEPNS0_13SemaphoreTypeEii) { sema_init(ARG(0), (int)ARG(1), (int)ARG(2)); }
@@ -991,6 +1602,58 @@ HLE(_ZN2nn2os21ReleaseLightSemaphoreEPNS0_18LightSemaphoreTypeE) {
 }
 /* (afterglow) the count overload, which OoT imports: left to the guest SDK it would bypass the host's state */
 HLE(_ZN2nn2os21ReleaseLightSemaphoreEPNS0_18LightSemaphoreTypeEi) { sema_release(obj(ARG(0), K_SEMA), (int)ARG(1)); }
+
+/* (afterglow) HOS_SEMA_TIMED=1: TimedAcquireSemaphore and GetCurrentSemaphoreCount answer on the host's semaphore.
+   Neither has an HLE: their lifted SDK bodies wait on / read the guest SemaphoreType, which the HLE'd Initialize never
+   fills and the HLE'd Release never signals. So a release never wakes a timed waiter: it sleeps to its timeout, then
+   sem_timedwait's caller takes the count with TryAcquire (HLE). Wwise's job workers (moodycamel LightweightSemaphore:
+   sem_timedwait 33 ms) lose every wake-up that way, and AK::EventManager waits for them inside its perform while it
+   holds the sound engine's lock (g_csMain), which the bank loader needs (THREADS.md 18). Callers in the sdk: sem_timedwait,
+   nnosTimedAcquireSemaphore, nlib's semaphore_trywait_for; sem_getvalue for the count. Address hooks in
+   scripts/hooks/speed.txt (BEFORE: off = the lifted body, as before). tests/win/sema_timed.cmd. */
+static int sema_timed = -1;
+static int sema_timed_on(void) {
+    int on = __atomic_load_n(&sema_timed, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char *v = getenv("HOS_SEMA_TIMED");
+        int want = v && strcmp(v, "1") == 0, was = -1;
+        if (__atomic_compare_exchange_n(&sema_timed, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
+            hos_log(want ? "sync: TimedAcquireSemaphore and GetCurrentSemaphoreCount answer on the host (HOS_SEMA_TIMED=1)"
+                         : "sync: TimedAcquireSemaphore runs the SDK's body, which a ReleaseSemaphore does not wake "
+                           "(HOS_SEMA_TIMED=1 answers it on the host)");
+        on = want;
+    }
+    return on;
+}
+static int sema_timed_acquire(Obj *s, int64_t timeout_ns) {
+    const int wait = timeout_ns > 0;
+    const int64_t deadline = wait ? hos_now_ns() + timeout_ns : 0;
+    const int found = wait ? spin_until_set(s, &s->sem) : 0;
+    if (wait) hos_thread_set_wait(hos_self(), "TimedAcquireSemaphore", s->key);
+    if (wait && sem_event_fast_on()) __atomic_add_fetch(&s->swait, 1, __ATOMIC_RELAXED);
+    AcquireSRWLockExclusive(&s->lk);
+    int slept = 0, ok = sem_take(&s->sem);
+    while (!ok && wait && wait_until(s, deadline)) slept = 1, ok = sem_take(&s->sem);
+    if (ok && slept && hos_ws_on()) hos_ws_wake("TimedAcquireSemaphore", hos_now_ns() - s->sig_ns);
+    ReleaseSRWLockExclusive(&s->lk);
+    if (found && slept) spin_lost(s);
+    if (wait) hos_thread_clear_wait(hos_self());
+    if (wait && sem_event_fast_on()) __atomic_sub_fetch(&s->swait, 1, __ATOMIC_RELAXED);
+    return ok;
+}
+/* TimedAcquireSemaphore(SemaphoreType*, TimeSpan): bool */
+int hos_sema_timed_acquire(Ctx *A64_NOESC c) {
+    if (!sema_timed_on()) return 0;
+    c->x[0] = (uint64_t)sema_timed_acquire(obj(c->x[0], K_SEMA), (int64_t)c->x[1]);
+    return 1;
+}
+/* GetCurrentSemaphoreCount(const SemaphoreType*): int */
+int hos_sema_count(Ctx *A64_NOESC c) {
+    if (!sema_timed_on()) return 0;
+    Obj *s = obj(c->x[0], K_SEMA);
+    c->x[0] = (uint32_t)__atomic_load_n(&s->sem, __ATOMIC_RELAXED);   /* (w0: zero-extended) */
+    return 1;
+}
 
 /* ---- message queues (normal and light): the guest's buffer size is the capacity ------------------------------ */
 static void queue_init(uint64_t key, int capacity) {
@@ -1023,7 +1686,8 @@ static int queue_put(Obj *q, uint64_t v, int jam, int try_only) {
         q->q[(q->qhead + q->qlen) % q->qcap] = v;
     }
     q->qlen++;
-    if (wake_lat_on()) q->sig_ns = hos_now_ns();
+    if (wake_lat_on() || hos_ws_on()) q->sig_ns = hos_now_ns();
+    if (mw_targeted_on()) mw_notify_locked(q, H_QUEUE_NOT_EMPTY);
     ReleaseSRWLockExclusive(&q->lk);
     hos_thread_clear_wait(hos_self());
     WakeAllConditionVariable(&q->cv);
@@ -1050,10 +1714,12 @@ static int queue_get(Obj *q, uint64_t *out, int take, int64_t timeout_ns) {
     }
     if (timeout_ns != 0) hos_thread_clear_wait(hos_self());
     if (timeout_ns != 0 && wake_lat_on()) wake_lat_note(slept ? 2 : spun ? 1 : 0, slept ? hos_now_ns() - q->sig_ns : 0);
+    if (slept && hos_ws_on()) hos_ws_wake("ReceiveMessageQueue", hos_now_ns() - q->sig_ns);
     *out = q->q[q->qhead];
     if (take) {
         q->qhead = (q->qhead + 1) % q->qcap;
         q->qlen--;
+        if (mw_targeted_on()) mw_notify_locked(q, H_QUEUE_NOT_FULL);
     }
     ReleaseSRWLockExclusive(&q->lk);
     if (take) {
@@ -1156,30 +1822,398 @@ static void rw_unwrite(Obj *l) {
     ReleaseSRWLockExclusive(&l->lk);
     if (wake) WakeAllConditionVariable(&l->cv);
 }
-HLE(_ZN2nn2os26InitializeReaderWriterLockEPNS0_20ReaderWriterLockTypeE) { fresh(ARG(0), K_RWLOCK); }
-HLE(_ZN2nn2os24FinalizeReaderWriterLockEPNS0_20ReaderWriterLockTypeE) { drop(ARG(0)); }
-HLE(_ZN2nn2os15AcquireReadLockEPNS0_20ReaderWriterLockTypeE) { rw_read(obj(ARG(0), K_RWLOCK)); }
-HLE(_ZN2nn2os18TryAcquireReadLockEPNS0_20ReaderWriterLockTypeE) { RET(rw_try_read(obj(ARG(0), K_RWLOCK))); }
-HLE(_ZN2nn2os15ReleaseReadLockEPNS0_20ReaderWriterLockTypeE) { rw_unread(obj(ARG(0), K_RWLOCK)); }
-HLE(_ZN2nn2os16AcquireWriteLockEPNS0_20ReaderWriterLockTypeE) { rw_write(obj(ARG(0), K_RWLOCK), 0); }
-HLE(_ZN2nn2os19TryAcquireWriteLockEPNS0_20ReaderWriterLockTypeE) { RET(rw_write(obj(ARG(0), K_RWLOCK), 1)); }
-HLE(_ZN2nn2os16ReleaseWriteLockEPNS0_20ReaderWriterLockTypeE) { rw_unwrite(obj(ARG(0), K_RWLOCK)); }
-HLE(_ZN2nn2os30IsWriteLockHeldByCurrentThreadEPKNS0_20ReaderWriterLockTypeE) { RET(obj(ARG(0), K_RWLOCK)->owner == hos_self()); }
+/* (afterglow) HOS_RWLOCK_FAST=1: Horizon's own rule (default off: the code above, whose readers pass a waiting writer).
+   MainThread makes 193k-259k of these calls a second in menus (THREADS.md 20); each took the object's lock exclusively,
+   so readers on two threads queued on each other. This keeps the state in one word, rw: readers (bits 0-19), writers
+   waiting (20-39), write-locked (bit 40). A read lock or unlock that no writer holds or waits for is one compare-and-swap
+   on it: no object lock, no wait marker; only a thread that must sleep takes the lock (and sets the marker).
+   The rule, from the sdk's detail::ReaderWriterLockImplByHorizon (AcquireReadLock 0x8a2321a0, TryAcquireReadLock
+   0x8a2323c0, ReleaseReadLock 0x8a2325e0, AcquireWriteLock 0x8a232780, TryAcquireWriteLock 0x8a232920,
+   ReleaseWriteLock 0x8a2329a0; the HLEs replace the public nn::os calls 0x8a227710-0x8a2277c0, which call those):
+   - a reader enters only while no writer holds the lock or waits for it (writer preference); else it sleeps until
+     none does (Horizon: its readers' condition variable, until the writer-waiting count is 0). TryAcquireReadLock fails
+     in the same case.
+   - a writer enters when there are no readers and no writer; else it counts itself as waiting and sleeps. The last
+     reader out wakes one waiting writer; a writer's release wakes one waiting writer if any wait, else all readers.
+   - the owner relocks for write (count) and takes read locks of its own (a count beside the readers, Horizon's +12);
+     the lock is released when both counts are 0 (a Write, Read, ReleaseWrite stays write-locked until ReleaseRead).
+   - TryAcquireWriteLock succeeds with no readers and no writer, even when writers wait (Horizon checks only those).
+   Horizon also lets a new writer in before a waiting one in the moment between its wake and its run; here the same. Its
+   writers queue on a kernel lock by thread priority; here on a host condition variable (about first come, first served).
+   IsWriteLockHeldByCurrentThread: the owner with a write count (its body is hooked away, not read here; Atmosphere's
+   open copy checks both). tests/win/rwlock_fast.cmd. */
+#define RW_READ 1ULL
+#define RW_READERS 0xfffffULL
+#define RW_WWAIT (1ULL << 20)
+#define RW_WWAITERS (0xfffffULL << 20)
+#define RW_WLOCKED (1ULL << 40)
+static int rw_fast = -1;
+static int rw_fast_on(void) {
+    int on = __atomic_load_n(&rw_fast, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char *v = getenv("HOS_RWLOCK_FAST");
+        int want = v && *v && strcmp(v, "0") != 0, was = -1;
+        if (__atomic_compare_exchange_n(&rw_fast, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
+            hos_log("sync: reader/writer locks by Horizon's rule, reads without the object lock (HOS_RWLOCK_FAST=1)");
+        on = want;
+    }
+    return on;
+}
+/* only the owner sets owner to itself or clears it, so the test is exact for the calling thread */
+static int rw_mine(Obj *l, HosThread *self) { return self && __atomic_load_n(&l->owner, __ATOMIC_RELAXED) == self; }
+static int rwf_try_read(Obj *l) {
+    if (rw_mine(l, hos_self())) return l->rw_orc++, 1;
+    uint64_t w = __atomic_load_n(&l->rw, __ATOMIC_RELAXED);
+    while (!(w & (RW_WWAITERS | RW_WLOCKED)))
+        if (__atomic_compare_exchange_n(&l->rw, &w, w + RW_READ, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) return 1;
+    return 0;
+}
+static void rwf_read(Obj *l) {
+    if (rwf_try_read(l)) return;
+    HosThread *self = hos_self();
+    hos_thread_set_wait(self, "AcquireReadLock", l->key);
+    AcquireSRWLockExclusive(&l->lk);   /* (writers change the waiting count and the write bit under it) */
+    l->rw_rwait++;
+    for (uint64_t w = __atomic_load_n(&l->rw, __ATOMIC_RELAXED);;) {
+        if (!(w & (RW_WWAITERS | RW_WLOCKED))) {
+            if (__atomic_compare_exchange_n(&l->rw, &w, w + RW_READ, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) break;
+            continue;
+        }
+        hos_cv_sleep(&l->cv, &l->lk, INFINITE);
+        w = __atomic_load_n(&l->rw, __ATOMIC_RELAXED);
+    }
+    l->rw_rwait--;
+    ReleaseSRWLockExclusive(&l->lk);
+    hos_thread_clear_wait(self);
+}
+/* the write lock's end: no owner, the bit cleared; one writer woken if any wait, else every reader */
+static void rwf_release(Obj *l) {
+    AcquireSRWLockExclusive(&l->lk);
+    __atomic_store_n(&l->owner, NULL, __ATOMIC_RELAXED);
+    const uint64_t w = __atomic_fetch_and(&l->rw, ~RW_WLOCKED, __ATOMIC_RELEASE);
+    const int writer = (w & RW_WWAITERS) != 0, readers = !writer && l->rw_rwait > 0;
+    ReleaseSRWLockExclusive(&l->lk);
+    if (writer) WakeConditionVariable(&l->rw_wcv);
+    else if (readers) WakeAllConditionVariable(&l->cv);
+}
+static void rwf_unread(Obj *l) {
+    if (rw_mine(l, hos_self())) {
+        if (l->rw_orc > 0 && --l->rw_orc == 0 && l->rw_wcount == 0) rwf_release(l);
+        return;
+    }
+    uint64_t w = __atomic_load_n(&l->rw, __ATOMIC_RELAXED);
+    do {
+        if (!(w & RW_READERS)) return;   /* (no read lock held: a game bug; ignored, as before) */
+    } while (!__atomic_compare_exchange_n(&l->rw, &w, w - RW_READ, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED));
+    if ((w & RW_READERS) == 1 && (w & RW_WWAITERS)) {   /* the last reader out while a writer waits: wake one */
+        AcquireSRWLockExclusive(&l->lk);   /* (the writer looks under the lock: now it sleeps, or it saw no readers) */
+        ReleaseSRWLockExclusive(&l->lk);
+        WakeConditionVariable(&l->rw_wcv);
+    }
+}
+static int rwf_write(Obj *l, int try_only) {
+    HosThread *self = hos_self();
+    if (rw_mine(l, self)) return l->rw_wcount++, 1;
+    uint64_t w = 0;
+    if (!__atomic_compare_exchange_n(&l->rw, &w, RW_WLOCKED, 0, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED)) {
+        if (try_only) {
+            while (!(w & (RW_READERS | RW_WLOCKED)))   /* (Horizon: no readers, no writer; writers waiting or not) */
+                if (__atomic_compare_exchange_n(&l->rw, &w, w | RW_WLOCKED, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                    goto got;
+            return 0;
+        }
+        hos_thread_set_wait(self, "AcquireWriteLock", l->key);
+        AcquireSRWLockExclusive(&l->lk);
+        int counted = 0;
+        for (w = __atomic_load_n(&l->rw, __ATOMIC_RELAXED);;) {
+            if (!(w & (RW_READERS | RW_WLOCKED))) {
+                if (__atomic_compare_exchange_n(&l->rw, &w, (w - (counted ? RW_WWAIT : 0)) | RW_WLOCKED, 1,
+                                                __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                    break;
+            } else if (!counted) {   /* (from now on no new reader enters) */
+                if (__atomic_compare_exchange_n(&l->rw, &w, w + RW_WWAIT, 1, __ATOMIC_ACQ_REL, __ATOMIC_RELAXED))
+                    counted = 1, w += RW_WWAIT;
+            } else {
+                hos_cv_sleep(&l->rw_wcv, &l->lk, INFINITE);
+                w = __atomic_load_n(&l->rw, __ATOMIC_RELAXED);
+            }
+        }
+        ReleaseSRWLockExclusive(&l->lk);
+        hos_thread_clear_wait(self);
+    }
+got:
+    l->rw_wcount = 1;
+    __atomic_store_n(&l->owner, self, __ATOMIC_RELAXED);
+    return 1;
+}
+static void rwf_unwrite(Obj *l) {
+    if (!rw_mine(l, hos_self()) || l->rw_wcount <= 0) return;   /* (not the writer: Horizon asserts; ignored, as before) */
+    if (--l->rw_wcount == 0 && l->rw_orc == 0) rwf_release(l);
+}
+
+/* ---- HOS_RWLOCK_WORD=1: Horizon's ReaderWriterLockType in the guest's own structure --------------------------
+   The lock count is the guest's aligned 64-bit word: the low 32 bits are its critical-section handle word, the
+   high 32 the bitpacked counter (readers 0-14, write-locked 15, read waiters 16-23, writer waiters 24-31).  The
+   owner is the guest ThreadType pointer at +24 and write_lock_count the u32 at +8.  An uncontended read lock or its
+   release is one CAS on that word; only contention creates the host object and sleeps on its condition variables. */
+#define RWW_WLOCKED       ((uint64_t)1u << 47)
+#define RWW_READER        ((uint64_t)1u << 32)
+#define RWW_RWAIT_ONE     ((uint64_t)1u << 48)
+#define RWW_WWAIT_ONE     ((uint64_t)1u << 56)
+static int rw_word = -1;
+static int rw_word_on(void) {
+    int on = __atomic_load_n(&rw_word, __ATOMIC_RELAXED);
+    if (__builtin_expect(on < 0, 0)) {
+        const char *v = getenv("HOS_RWLOCK_WORD");
+        const int want = v && *v && strcmp(v, "0") != 0, verify = v && strcmp(v, "verify") == 0;
+        int was = -1;
+        if (__atomic_compare_exchange_n(&rw_word, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want) {
+            hos_log("sync: reader/writer locks in the guest's own word (HOS_RWLOCK_WORD=%s)", verify ? "verify" : "1");
+        }
+        on = __atomic_load_n(&rw_word, __ATOMIC_RELAXED);
+    }
+    return on;
+}
+static int rww_use(uint64_t a) { return rw_word_on() && !(a & 7); }
+static uint64_t rww_load(uint64_t a) { return __atomic_load_n((uint64_t *)GP(a), __ATOMIC_ACQUIRE); }
+static int rww_cas(uint64_t a, uint64_t *exp, uint64_t val, int mo) {
+    return __atomic_compare_exchange_n((uint64_t *)GP(a), exp, val, 0, mo, __ATOMIC_RELAXED);
+}
+static uint64_t rww_owner(uint64_t a) { return __atomic_load_n((uint64_t *)GP(a + 24), __ATOMIC_ACQUIRE); }
+static void rww_set_owner(uint64_t a, uint64_t tt) { __atomic_store_n((uint64_t *)GP(a + 24), tt, __ATOMIC_RELEASE); }
+static uint32_t rww_hi(uint64_t lc) { return (uint32_t)(lc >> 32); }
+static uint32_t rww_wcount(uint64_t a) { return __atomic_load_n((uint32_t *)GP(a + 8), __ATOMIC_RELAXED); }
+static void rww_set_wcount(uint64_t a, uint32_t v) { __atomic_store_n((uint32_t *)GP(a + 8), v, __ATOMIC_RELAXED); }
+static void rww_check(uint64_t a) { (void)a; }
+static void rww_init(uint64_t a) {
+    drop(a);
+    memset(GP(a), 0, 0x30);
+    G8(a + 16) = 1;
+}
+static void rww_finalize(uint64_t a) {
+    drop(a);
+    memset(GP(a), 0, 0x30);
+}
+static Obj *rww_host(uint64_t a) { return obj(a, K_RWLOCK); }
+static int rww_try_read(Ctx *c, uint64_t a) {
+    const uint64_t tt = fm_tt(c);
+    uint64_t lc = rww_load(a);
+    for (;;) {
+        const uint32_t cnt = rww_hi(lc);
+        if (rww_owner(a) == tt) {
+            if (!(cnt & 0x8000u)) return 0;
+            if (rww_cas(a, &lc, lc + RWW_READER, __ATOMIC_ACQ_REL)) return 1;
+        } else if (!(cnt & (0x8000u | 0xFF000000u))) {
+            if (rww_cas(a, &lc, lc + RWW_READER, __ATOMIC_ACQ_REL)) return 1;
+        } else return 0;
+    }
+}
+static void rww_read(Ctx *c, uint64_t a) {
+    if (rww_try_read(c, a)) return;
+    HosThread *self = hos_self();
+    hos_thread_set_wait(self, "AcquireReadLock", a);
+    Obj *l = rww_host(a);
+    AcquireSRWLockExclusive(&l->lk);
+    int counted = 0;
+    uint64_t lc = rww_load(a);
+    for (;;) {
+        const uint32_t cnt = rww_hi(lc);
+        if (!(cnt & (0x8000u | 0xFF000000u))) {
+            uint64_t nv = lc + RWW_READER;
+            if (counted) nv -= RWW_RWAIT_ONE;
+            if (rww_cas(a, &lc, nv, __ATOMIC_ACQ_REL)) break;
+            continue;
+        }
+        if (!counted) {
+            if (rww_cas(a, &lc, lc + RWW_RWAIT_ONE, __ATOMIC_ACQ_REL)) counted = 1;
+            continue;
+        }
+        hos_cv_sleep(&l->cv, &l->lk, INFINITE);
+        lc = rww_load(a);
+    }
+    ReleaseSRWLockExclusive(&l->lk);
+    hos_thread_clear_wait(self);
+    rww_check(a);
+}
+static void rww_release_write(uint64_t a) {
+    Obj *l = rww_host(a);
+    AcquireSRWLockExclusive(&l->lk);
+    rww_set_owner(a, 0);
+    uint64_t lc;
+    for (;;) {
+        lc = rww_load(a);
+        if (rww_cas(a, &lc, lc & ~RWW_WLOCKED, __ATOMIC_RELEASE)) break;
+    }
+    const uint32_t cnt = rww_hi(lc);
+    if (cnt & 0xFF000000u) WakeConditionVariable(&l->rw_wcv);
+    else if (cnt & 0xFF0000u) WakeAllConditionVariable(&l->cv);
+    ReleaseSRWLockExclusive(&l->lk);
+}
+static void rww_unread(Ctx *c, uint64_t a) {
+    const uint64_t tt = fm_tt(c);
+    uint64_t lc;
+    uint32_t cnt;
+    if (rww_owner(a) == tt) {
+        for (;;) {
+            lc = rww_load(a), cnt = rww_hi(lc);
+            if (!(cnt & 0x7FFFu)) return;
+            if (rww_cas(a, &lc, lc - RWW_READER, __ATOMIC_ACQ_REL)) break;
+        }
+        if ((cnt & 0x7FFFu) == 1 && rww_wcount(a) == 0) rww_release_write(a);
+        return;
+    }
+    for (;;) {
+        lc = rww_load(a), cnt = rww_hi(lc);
+        if (!(cnt & 0x7FFFu)) return;
+        if (rww_cas(a, &lc, lc - RWW_READER, __ATOMIC_ACQ_REL)) break;
+    }
+    if ((cnt & 0x7FFFu) == 1 && (cnt & 0xFF000000u)) {
+        Obj *l = rww_host(a);
+        AcquireSRWLockExclusive(&l->lk);
+        ReleaseSRWLockExclusive(&l->lk);
+        WakeConditionVariable(&l->rw_wcv);
+    }
+    rww_check(a);
+}
+static int rww_write(Ctx *c, uint64_t a, int try_only) {
+    const uint64_t tt = fm_tt(c);
+    if (rww_owner(a) == tt) { rww_set_wcount(a, rww_wcount(a) + 1); return 1; }
+    uint64_t lc = rww_load(a);
+    for (;;) {
+        const uint32_t cnt = rww_hi(lc);
+        if (!(cnt & 0x7FFFu) && !(cnt & 0x8000u)) {
+            if (rww_cas(a, &lc, lc | RWW_WLOCKED, __ATOMIC_ACQ_REL)) {
+                rww_set_owner(a, tt), rww_set_wcount(a, 1);
+                return 1;
+            }
+            continue;
+        }
+        break;
+    }
+    if (try_only) return 0;
+    HosThread *self = hos_self();
+    hos_thread_set_wait(self, "AcquireWriteLock", a);
+    Obj *l = rww_host(a);
+    AcquireSRWLockExclusive(&l->lk);
+    int counted = 0;
+    for (;;) {
+        const uint32_t cnt = rww_hi(lc);
+        if (!(cnt & 0x7FFFu) && !(cnt & 0x8000u)) {
+            uint64_t nv = lc | RWW_WLOCKED;
+            if (counted) nv -= RWW_WWAIT_ONE;
+            if (rww_cas(a, &lc, nv, __ATOMIC_ACQ_REL)) break;
+            continue;
+        }
+        if (!counted) {
+            if (rww_cas(a, &lc, lc + RWW_WWAIT_ONE, __ATOMIC_ACQ_REL)) counted = 1;
+            continue;
+        }
+        hos_cv_sleep(&l->rw_wcv, &l->lk, INFINITE);
+        lc = rww_load(a);
+    }
+    rww_set_owner(a, tt), rww_set_wcount(a, 1);
+    ReleaseSRWLockExclusive(&l->lk);
+    hos_thread_clear_wait(self);
+    rww_check(a);
+    return 1;
+}
+static void rww_unwrite(Ctx *c, uint64_t a) {
+    const uint64_t tt = fm_tt(c);
+    if (rww_owner(a) != tt) return;
+    const uint32_t wc = rww_wcount(a);
+    if (!wc) return;
+    rww_set_wcount(a, wc - 1);
+    if (wc == 1 && !(rww_hi(rww_load(a)) & 0x7FFFu)) rww_release_write(a);
+    rww_check(a);
+}
+static int rww_held(Ctx *c, uint64_t a) { return rww_owner(a) == fm_tt(c) && rww_wcount(a) > 0; }
+
+HLE(_ZN2nn2os26InitializeReaderWriterLockEPNS0_20ReaderWriterLockTypeE) {
+    if (rww_use(ARG(0))) { rww_init(ARG(0)); return; }
+    fresh(ARG(0), K_RWLOCK);
+}
+HLE(_ZN2nn2os24FinalizeReaderWriterLockEPNS0_20ReaderWriterLockTypeE) {
+    if (rww_use(ARG(0))) { rww_finalize(ARG(0)); return; }
+    drop(ARG(0));
+}
+HLE(_ZN2nn2os15AcquireReadLockEPNS0_20ReaderWriterLockTypeE) {
+    HS0();
+    if (rww_use(ARG(0))) rww_read(c, ARG(0));
+    else {
+        Obj *l = obj(ARG(0), K_RWLOCK);
+        if (rw_fast_on()) rwf_read(l); else rw_read(l);
+    }
+    HSE(HSS_RD_ACQUIRE);
+}
+HLE(_ZN2nn2os18TryAcquireReadLockEPNS0_20ReaderWriterLockTypeE) {
+    HS0();
+    int ok;
+    if (rww_use(ARG(0))) ok = rww_try_read(c, ARG(0));
+    else {
+        Obj *l = obj(ARG(0), K_RWLOCK);
+        ok = rw_fast_on() ? rwf_try_read(l) : rw_try_read(l);
+    }
+    HS_RET(HSS_RD_TRY, ok);
+}
+HLE(_ZN2nn2os15ReleaseReadLockEPNS0_20ReaderWriterLockTypeE) {
+    HS0();
+    if (rww_use(ARG(0))) rww_unread(c, ARG(0));
+    else {
+        Obj *l = obj(ARG(0), K_RWLOCK);
+        if (rw_fast_on()) rwf_unread(l); else rw_unread(l);
+    }
+    HSE(HSS_RD_RELEASE);
+}
+HLE(_ZN2nn2os16AcquireWriteLockEPNS0_20ReaderWriterLockTypeE) {
+    HS0();
+    if (rww_use(ARG(0))) rww_write(c, ARG(0), 0);
+    else {
+        Obj *l = obj(ARG(0), K_RWLOCK);
+        if (rw_fast_on()) rwf_write(l, 0); else rw_write(l, 0);
+    }
+    HSE(HSS_WR_ACQUIRE);
+}
+HLE(_ZN2nn2os19TryAcquireWriteLockEPNS0_20ReaderWriterLockTypeE) {
+    HS0();
+    int ok;
+    if (rww_use(ARG(0))) ok = rww_write(c, ARG(0), 1);
+    else {
+        Obj *l = obj(ARG(0), K_RWLOCK);
+        ok = rw_fast_on() ? rwf_write(l, 1) : rw_write(l, 1);
+    }
+    HS_RET(HSS_WR_TRY, ok);
+}
+HLE(_ZN2nn2os16ReleaseWriteLockEPNS0_20ReaderWriterLockTypeE) {
+    HS0();
+    if (rww_use(ARG(0))) rww_unwrite(c, ARG(0));
+    else {
+        Obj *l = obj(ARG(0), K_RWLOCK);
+        if (rw_fast_on()) rwf_unwrite(l); else rw_unwrite(l);
+    }
+    HSE(HSS_WR_RELEASE);
+}
+HLE(_ZN2nn2os30IsWriteLockHeldByCurrentThreadEPKNS0_20ReaderWriterLockTypeE) {
+    if (rww_use(ARG(0))) { RET(rww_held(c, ARG(0))); return; }
+    Obj *l = obj(ARG(0), K_RWLOCK);
+    RET(rw_fast_on() ? rw_mine(l, hos_self()) && l->rw_wcount > 0 : l->owner == hos_self());
+}
 
 /* ---- multi-wait: holders over events, timers, threads, semaphores, queues; WaitAny returns the first ready one -- */
-enum { H_EVENT, H_TIMER, H_THREAD, H_SEMA, H_QUEUE_NOT_EMPTY, H_QUEUE_NOT_FULL, H_NATIVE };
 static void holder(Ctx *c, int what) {
     Obj *h = fresh(ARG(0), K_HOLDER);
     h->event = ARG(1);
     h->sem_max = what;   /* the kind of object watched (Obj fields reused: a holder has no semaphore) */
 }
-/* Ready now? Consumes an auto-clear event's signal, as the kernel does when a wait is satisfied by it. */
+/* Ready now? Consumes an auto-clear event's signal (the old rule; HOS_WAITANY_NOCLEAR=1: Horizon's holder only reads
+   it). */
 static int holder_ready(Obj *h) {
     switch (h->sem_max) {
-    case H_EVENT: return event_wait(obj(h->event, K_EVENT), 0, 1);
+    case H_EVENT:
+        if (mw_noclear_on()) return __atomic_load_n(&obj(h->event, K_EVENT)->signaled, __ATOMIC_ACQUIRE) != 0;
+        return event_wait(obj(h->event, K_EVENT), 0, 1);
     case H_TIMER: { Obj *t = obj(h->event, K_TIMER); return t->due_ns && hos_now_ns() >= t->due_ns; }
     case H_THREAD: return 0;   /* thread exit is not tracked as an object yet */
-    case H_SEMA: { Obj *s = obj(h->event, K_SEMA); return s->sem > 0; }
+    case H_SEMA: { Obj *s = obj(h->event, K_SEMA); return __atomic_load_n(&s->sem, __ATOMIC_RELAXED) > 0; }
     case H_QUEUE_NOT_EMPTY: { Obj *q = obj(h->event, K_QUEUE); return q->qlen > 0; }
     case H_QUEUE_NOT_FULL: { Obj *q = obj(h->event, K_QUEUE); return q->qlen < q->qcap; }
     default: return 0;         /* native handles: never, without a kernel behind them */
@@ -1219,15 +2253,145 @@ HLE(_ZN2nn2os21UnlinkMultiWaitHolderEPNS0_19MultiWaitHolderTypeE) {
     h->mw = NULL;
     ReleaseSRWLockExclusive(&mw_lock);
 }
+/* ---- (HOS_WAITANY_TARGETED) WaitAny by Horizon's object lists: see mw_notify_locked ---- */
+/* the object a holder watches (NULL: threads, native handles: nothing notifies them) */
+static Obj *holder_obj(Obj *h) {
+    switch (h->sem_max) {
+    case H_EVENT: return obj(h->event, K_EVENT);
+    case H_TIMER: return obj(h->event, K_TIMER);
+    case H_SEMA: return obj(h->event, K_SEMA);
+    case H_QUEUE_NOT_EMPTY:
+    case H_QUEUE_NOT_FULL: return obj(h->event, K_QUEUE);
+    default: return NULL;
+    }
+}
+/* holder_ready with its object's lock held (o = holder_obj(h)) */
+static int holder_ready_locked(Obj *h, Obj *o) {
+    switch (h->sem_max) {
+    case H_EVENT:
+        if (!o->signaled) return 0;
+        if (o->autoclear && !mw_noclear_on()) o->signaled = 0;   /* (the old rule: WaitAny takes the signal) */
+        return 1;
+    case H_TIMER: return o->due_ns && hos_now_ns() >= o->due_ns;
+    case H_SEMA: return __atomic_load_n(&o->sem, __ATOMIC_RELAXED) > 0;
+    case H_QUEUE_NOT_EMPTY: return o->qlen > 0;
+    case H_QUEUE_NOT_FULL: return o->qlen < o->qcap;
+    default: return 0;
+    }
+}
+/* holder i into its object's list (Horizon's AddToObjectList), and whether it is ready (only while `look`) */
+static int wl_link(Obj *mw, Obj *h, Obj *o, int look) {
+    AcquireSRWLockExclusive(&o->lk);
+    if (!h->wl_obj) {   /* (a holder twice in the links, or in another thread's WaitAny: linked once) */
+        h->wl_obj = o, h->wl_mw = mw, h->wl_prev = NULL, h->wl_next = o->wl_first;
+        if (o->wl_first) o->wl_first->wl_prev = h;
+        o->wl_first = h;
+    }
+    const int ready = look && holder_ready_locked(h, o);
+    ReleaseSRWLockExclusive(&o->lk);
+    return ready;
+}
+static void wl_unlink(Obj *mw, Obj *h, Obj *o) {
+    AcquireSRWLockExclusive(&o->lk);
+    if (h->wl_obj == o && h->wl_mw == mw) {
+        if (h->wl_prev) h->wl_prev->wl_next = h->wl_next;
+        else o->wl_first = h->wl_next;
+        if (h->wl_next) h->wl_next->wl_prev = h->wl_prev;
+        h->wl_obj = h->wl_mw = h->wl_next = h->wl_prev = NULL;
+    }
+    ReleaseSRWLockExclusive(&o->lk);
+}
+/* look at the holders: `first` (the one notified first, if any) before the rest in link order, as Horizon returns the
+   notified holder; the earliest timer due among the rest lowers *wake */
+static uint64_t wl_look(Obj **hs, Obj **os, int n, Obj *first, int64_t *wake) {
+    if (first)
+        for (int i = 0; i < n; i++)
+            if (hs[i] == first && os[i]) {
+                AcquireSRWLockExclusive(&os[i]->lk);
+                const int ready = holder_ready_locked(hs[i], os[i]);
+                ReleaseSRWLockExclusive(&os[i]->lk);
+                if (ready) return hs[i]->key;
+                break;
+            }
+    for (int i = 0; i < n; i++) {
+        if (!os[i]) continue;
+        AcquireSRWLockExclusive(&os[i]->lk);
+        const int ready = holder_ready_locked(hs[i], os[i]);
+        const int64_t due = hs[i]->sem_max == H_TIMER ? os[i]->due_ns : 0;
+        ReleaseSRWLockExclusive(&os[i]->lk);
+        if (ready) return hs[i]->key;
+        if (due && due < *wake) *wake = due;
+    }
+    return 0;
+}
+/* 0 if it could not run (no memory for a long holder list: the caller takes the old path, whose pokes stay on) */
+static int wait_any_targeted(Obj *mw, uint64_t multiwait, int64_t timeout_ns, uint64_t *out) {
+    /* the holders as linked now (Horizon also builds its array once per wait) and their objects */
+    Obj *hs_stack[32], *os_stack[32], **hs = hs_stack, **os = os_stack;
+    mw_lock_take();
+    const int n = mw->nlinks;
+    if (n > 32) {
+        hs = (Obj **)malloc(2 * (size_t)n * sizeof *hs);
+        if (!hs) { ReleaseSRWLockExclusive(&mw_lock); return 0; }
+        os = hs + n;
+    }
+    if (n) memcpy(hs, mw->links, (size_t)n * sizeof *hs);
+    ReleaseSRWLockExclusive(&mw_lock);
+    int64_t deadline = timeout_ns > 0 ? hos_now_ns() + timeout_ns : 0;
+    if (timeout_ns != 0) hos_thread_set_wait(hos_self(), "WaitAny", multiwait);
+    for (int i = 0; i < n; i++) os[i] = holder_obj(hs[i]);
+    uint64_t found = 0;
+    if (timeout_ns == 0) {   /* TryWaitAny: a look, nothing to link */
+        int64_t wake = INT64_MAX;
+        found = wl_look(hs, os, n, NULL, &wake);
+    } else {
+        AcquireSRWLockExclusive(&mw->lk);
+        mw->mw_notified = NULL, mw->mw_poked = 0;
+        ReleaseSRWLockExclusive(&mw->lk);
+        int64_t wake = deadline ? deadline : INT64_MAX;
+        for (int i = 0; i < n; i++)   /* (link all; take the first ready one, as Horizon) */
+            if (os[i] && wl_link(mw, hs[i], os[i], !found)) found = hs[i]->key;
+            else if (os[i] && !found && hs[i]->sem_max == H_TIMER && os[i]->due_ns && os[i]->due_ns < wake)
+                wake = os[i]->due_ns;
+        while (!found) {
+            const int64_t now = hos_now_ns();
+            if (timeout_ns > 0 && now >= deadline) break;
+            const int64_t left = wake - now;
+            AcquireSRWLockExclusive(&mw->lk);
+            int woke = 1;   /* (HOS_HANDOFF_STATS: a notify ended it (or came before it), else the re-check time) */
+            if (!mw->mw_poked)
+                woke = hos_cv_sleep(&mw->cv, &mw->lk,
+                                    left < 1000000 ? 1 : left < 5000000 ? (DWORD)((left + 999999) / 1000000) : 5) != 0;
+            Obj *first = mw->mw_notified;
+            woke = woke || mw->mw_poked;   /* (a timed-out sleep that a notify raced still counts as woken) */
+            mw->mw_notified = NULL, mw->mw_poked = 0;   /* (cleared before the look: a later notify is seen) */
+            ReleaseSRWLockExclusive(&mw->lk);
+            wake = deadline ? deadline : INT64_MAX;
+            found = wl_look(hs, os, n, first, &wake);
+            if (hos_ws_on())
+                hos_ws_count(found ? (woke ? -1 : HWS_MW_FOUND_BY_REPOLL) : woke ? HWS_MW_EMPTY_WAKE : HWS_MW_REPOLL, 0);
+        }
+        for (int i = 0; i < n; i++)
+            if (os[i]) wl_unlink(mw, hs[i], os[i]);
+    }
+    if (hs != hs_stack) free(hs);
+    if (timeout_ns != 0) hos_thread_clear_wait(hos_self());
+    *out = found;
+    return 1;
+}
+
 /* WaitAny / TimedWaitAny / TryWaitAny -> the first ready holder, or 0. timeout_ns: < 0 forever, 0 try.
    Events signaled through event_signal poke mw_cv; everything else is re-checked every 5 ms. */
 static uint64_t wait_any(uint64_t multiwait, int64_t timeout_ns) {
     Obj *mw = obj(multiwait, K_MULTIWAIT);
+    uint64_t got;
+    if (mw_targeted_on() && wait_any_targeted(mw, multiwait, timeout_ns, &got)) return got;
     int64_t deadline = timeout_ns > 0 ? hos_now_ns() + timeout_ns : 0;
     if (timeout_ns != 0) hos_thread_set_wait(hos_self(), "WaitAny", multiwait);
-    AcquireSRWLockExclusive(&mw_lock);
+    mw_lock_take();
     InterlockedIncrement(&mw_waiting);
     uint64_t found = 0;
+    int woke = -1;   /* (HOS_HANDOFF_STATS: how the last sleep ended: 1 woken, 0 timed out; -1 none yet) */
     for (;;) {
         int64_t wake = deadline ? deadline : INT64_MAX;
         for (int i = 0; i < mw->nlinks && !found; i++) {
@@ -1237,11 +2401,13 @@ static uint64_t wait_any(uint64_t multiwait, int64_t timeout_ns) {
                 if (due && due < wake) wake = due;
             }
         }
+        if (woke >= 0 && hos_ws_on())
+            hos_ws_count(found ? (woke ? -1 : HWS_MW_FOUND_BY_REPOLL) : woke ? HWS_MW_EMPTY_WAKE : HWS_MW_REPOLL, 0);
         if (found) break;
         const int64_t now = hos_now_ns();
         if (timeout_ns == 0 || (timeout_ns > 0 && now >= deadline)) break;
         const int64_t left = wake - now;
-        hos_cv_sleep(&mw_cv, &mw_lock, left < 1000000 ? 1 : left < 5000000 ? (DWORD)((left + 999999) / 1000000) : 5);
+        woke = hos_cv_sleep(&mw_cv, &mw_lock, left < 1000000 ? 1 : left < 5000000 ? (DWORD)((left + 999999) / 1000000) : 5) != 0;
     }
     InterlockedDecrement(&mw_waiting);
     ReleaseSRWLockExclusive(&mw_lock);
@@ -1276,7 +2442,11 @@ HLE(_ZN2nn2os22MoveAllMultiWaitHolderEPNS0_13MultiWaitTypeES2_) {
 /* ---- system events made by the SDK itself (the game's come from other HLE APIs) ------------------------------- */
 /* CreateSystemEvent(SystemEventType*, EventClearMode, bool interProcess) -> Result */
 HLE(_ZN2nn2os17CreateSystemEventEPNS0_15SystemEventTypeENS0_14EventClearModeEb) { event_init(ARG(0), 0, (int)ARG(1)); RET(0); }
-HLE(_ZN2nn2os17SignalSystemEventEPNS0_15SystemEventTypeE) { event_signal(obj(ARG(0), K_EVENT)); }
+HLE(_ZN2nn2os17SignalSystemEventEPNS0_15SystemEventTypeE) {
+    Obj *e = obj(ARG(0), K_EVENT);
+    long_note_signal(e, c);
+    event_signal(e);
+}
 HLE(_ZN2nn2os20TimedWaitSystemEventEPNS0_15SystemEventTypeENS_8TimeSpanE) {
     RET(logged_wait(c, obj(ARG(0), K_EVENT), (int64_t)ARG(1) > 0 ? (int64_t)ARG(1) : 1, (int64_t)ARG(1) <= 0, "system timed"));
 }
@@ -1293,7 +2463,7 @@ HLE(_ZN2nn2os11SystemEventC2ENS0_14EventClearModeEb) { event_init(ARG(0), 0, (in
 HLE(_ZN2nn2os11SystemEventD2Ev) { drop(ARG(0)); }
 
 /* ---- the remaining waits on the HLE's objects ----------------------------------------------------------------- */
-HLE(_ZN2nn2os9WaitEventEPNS0_9EventTypeE) { event_wait(obj(ARG(0), K_EVENT), 0, 0); }
+HLE(_ZN2nn2os9WaitEventEPNS0_9EventTypeE) { logged_wait(c, obj(ARG(0), K_EVENT), 0, 0, "plain"); }
 HLE(_ZN2nn2os12TryWaitEventEPNS0_9EventTypeE) { RET(event_wait(obj(ARG(0), K_EVENT), 0, 1)); }
 HLE(_ZN2nn2os14TimedWaitEventEPNS0_9EventTypeENS_8TimeSpanE) {
     RET(event_wait(obj(ARG(0), K_EVENT), (int64_t)ARG(1) > 0 ? (int64_t)ARG(1) : 1, (int64_t)ARG(1) <= 0));
@@ -1310,6 +2480,8 @@ HLE(_ZN2nn2os17TryWaitTimerEventEPNS0_14TimerEventTypeE) {
 }
 /* TimedWaitConditionVariable(cv, mutex, TimeSpan) -> ConditionVariableStatus (0 timeout, 1 no timeout) */
 HLE(_ZN2nn2os26TimedWaitConditionVariableEPNS0_21ConditionVariableTypeEPNS0_9MutexTypeENS_8TimeSpanE) {
+    HS0();
+    if (mutex_fast_on()) { hos_vcore_checkpoint_fast(); HS_RET(HSS_CV_TIMED_WAIT, fm_cv_timed_wait(c, ARG(0), ARG(1), (int64_t)ARG(2))); return; }
     Obj *cv = obj(ARG(0), K_COND), *m = obj(ARG(1), K_MUTEX);
     int64_t deadline = hos_now_ns() + ((int64_t)ARG(2) > 0 ? (int64_t)ARG(2) : 0);
     AcquireSRWLockExclusive(&cv->lk);
@@ -1326,7 +2498,7 @@ HLE(_ZN2nn2os26TimedWaitConditionVariableEPNS0_21ConditionVariableTypeEPNS0_9Mut
     ReleaseSRWLockExclusive(&cv->lk);
     mutex_lock_owed(m, ARG(1), owed);
     m->count = count;
-    RET(signaled);
+    HS_RET(HSS_CV_TIMED_WAIT, signaled);
 }
 
 /* ---- (mkw-recomp) MKW's SDK: the variants TOTK never called. Every call on an object the HLE made must reach the
@@ -1348,8 +2520,7 @@ HLE(_ZN2nn2os16ReleaseSemaphoreEPNS0_13SemaphoreTypeE) {
 HLE(_ZN2nn2os19TryAcquireSemaphoreEPNS0_13SemaphoreTypeE) {
     Obj *s = obj(ARG(0), K_SEMA);
     AcquireSRWLockExclusive(&s->lk);
-    const int ok = s->sem > 0;
-    if (ok) s->sem--;
+    const int ok = sem_take(&s->sem);
     ReleaseSRWLockExclusive(&s->lk);
     RET(ok);
 }
@@ -1360,6 +2531,7 @@ HLE(_ZN2nn2os22StartOneShotTimerEventEPNS0_14TimerEventTypeENS_8TimeSpanE) {
     t->due_ns = hos_now_ns() + (int64_t)ARG(1);
     t->period_ns = 0;
     t->signaled = 0;
+    if (mw_targeted_on()) mw_notify_locked(t, -1);
     ReleaseSRWLockExclusive(&t->lk);
     WakeAllConditionVariable(&t->cv);
     poke_multiwait();

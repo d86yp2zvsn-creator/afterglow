@@ -7,6 +7,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "vi_pace.h"   /* (afterglow) the rate's source and the fps10 line, pure (tests/win/vi_pace_test.c) */
 
 void hos_system_event_init(uint64_t key, int autoclear);   /* nn_os_sync.c */
 void hos_system_event_signal(uint64_t key);
@@ -17,18 +18,19 @@ static volatile LONG nvsync;
 static HANDLE vsync_thread;
 
 /* HOS_VSYNC_HZ: vsync and present pacing rate, 30-240 (default 60) */
-/* (afterglow) HOS_VSYNC_HZ wins if set (tests); else the Insert menu's limit is read every call, so a change applies live
-   (M7: by default, as the setter has it; HOS_FPS_LIMIT_OPT=0 turns both off); else 60. Env cached, the menu's not. */
+/* (afterglow) HOS_VSYNC_HZ wins if set (tests); else EDEN_NX2_VSYNC_HZ, Lichii's switch (v4600: 240; vi_pace.h);
+   else the Insert menu's limit is read every call (M7: on by default, HOS_FPS_LIMIT_OPT=0 turns off); else 60. */
 extern volatile int hos_fps_limit;
 int hos_fps_limit_opt_on(void);   /* (M7) rx_backend.c: the setter's HOS_FPS_LIMIT_OPT decision */
 static int vsync_hz(void) {
     static int src = -2;   /* -2 unread, >0 the env's rate, 0 the menu's, -1 neither (60) */
     if (src == -2) {
-        if (getenv("HOS_VSYNC_HZ")) {
-            src = atoi(getenv("HOS_VSYNC_HZ"));
-            if (src < 30) src = 30;
-            if (src > 240) src = 240;
-        } else src = hos_fps_limit_opt_on() ? 0 : -1;
+        const ViRate r = vi_rate_env(getenv("HOS_VSYNC_HZ"), getenv("EDEN_NX2_VSYNC_HZ"), hos_fps_limit_opt_on());
+        if (r.from == VI_RATE_NX2)   /* (once: the testers' client sets it, so a cross-play log says it) */
+            hos_log("vi: EDEN_NX2_VSYNC_HZ=%ld (Lichii's switch): frames paced at %d Hz%s%s", r.asked, r.hz,
+                    r.clamped ? " (held to 30-240)" : "",
+                    hos_fps_limit_opt_on() ? "; the Insert menu's FPS limit does not set the rate while it is set" : "");
+        src = r.from > 0 ? r.hz : r.from;
     }
     if (src > 0) return src;
     if (src == 0) {
@@ -40,6 +42,7 @@ static int vsync_hz(void) {
 }
 
 static DWORD WINAPI vsync_main(void *p) {
+    SetThreadDescription(GetCurrentThread(), L"hos vsync");
     (void)p;
     int64_t period = 1000000000LL / vsync_hz();
     int64_t next = hos_now_ns() + period;
@@ -133,6 +136,7 @@ HLE(_ZN2nn2vi15GetNativeWindowEPPvPNS0_5LayerE) {
 static volatile int present_interval = 1;
 static int64_t next_frame_at, window_start, frames_in_window;
 static volatile LONG64 presents;
+int64_t hos_vi_presents(void) { return __atomic_load_n(&presents, __ATOMIC_RELAXED); }   /* (log stamps) */
 int hos_vi_native_interval(Ctx *c, int requested) {
     (void)c;
     /* (afterglow) OoT's frame-rate controller asks for 2, 3 or 4 vsyncs a frame whenever one runs long (480 changes a minute
@@ -300,6 +304,13 @@ static void present_trace(int64_t frame, int64_t now) {
     }
 }
 void hos_vi_native_presented(void) {
+    /* (afterglow) the per-frame host tick, out of the repo: a weak symbol so a build without it links, and
+       hle_native/spawn_tour.c (AFTERGLOW_EXTRA_HOST_DIR) provides it when the tour is built in. Called once
+       per presented frame, after this frame's submit; the caller passes no context (the hook reads guest memory). */
+    {
+        extern void hos_spawn_tour_frame(void *c) __attribute__((weak));
+        if (hos_spawn_tour_frame) hos_spawn_tour_frame(0);
+    }
     static long long scan_n;
     scan_dt(++scan_n);
     {   /* HOS_FRAME_SLEEP_MS (diagnostic): slower frames, for game speed against frame rate */
@@ -335,5 +346,16 @@ void hos_vi_native_presented(void) {
                 hist[1], hist[2], hist[3], hist[4], hist[5]);
         memset(hist, 0, sizeof hist);
         window_start = now, frames_in_window = 0;
+    }
+    {   /* (afterglow) EDEN_NX2_DUSK_FPS_LOG=1 or DUSK_FPS_LOG=1: Lichii's "Dusk fps10:" line every 10 s (vi_pace.h), so a
+           cross-play match's logs read the same from the port and the testers' client. Off: the static stays untouched */
+        static int on = -1;
+        static ViFps10 fps10;
+        if (on < 0) {
+            on = vi_fps10_on(getenv("DUSK_FPS_LOG"), getenv("EDEN_NX2_DUSK_FPS_LOG"));
+            if (on) hos_log("vi: Dusk fps10 log on (EDEN_NX2_DUSK_FPS_LOG / DUSK_FPS_LOG): a line every 10 s");
+        }
+        char line[256];
+        if (on && vi_fps10_add(&fps10, now, line, sizeof line)) hos_log("vi: %s", line);
     }
 }

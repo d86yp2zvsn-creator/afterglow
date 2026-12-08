@@ -1,7 +1,10 @@
 #include "hos.h"
+#include "dusk_fullmap.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
 
 extern const char *hos_romfs_dir;
 
@@ -18,6 +21,35 @@ static int force_online(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("HOS_FORCE_ONLINE"); v = e && *e == '1'; }
     return v;
+}
+
+/* (afterglow) HOS_DUSK_FULLMAP=2 (Bot Match, the form players know): the regulation served with the full-map missions
+   in Battle Remembrance > Tutorials (dusk_fullmap.c), 8000 and 8020 each with 7 CPU players, as the tester launcher;
+   =1: 8000 with its CPU slots emptied, as the emulator's EDEN_NX2_DUSK_FULLMAP. The key is read from the game here. */
+#define FULLMAP_BUILD "14925e87e1acd4d5e9d071afeed230a1d4569f98"
+#define FULLMAP_KEY_AT 0x49dc509ull   /* (main + this: the regulation key, in main's .rodata) */
+static void fullmap(uint8_t **data, size_t *size) {
+    const char *e = getenv("HOS_DUSK_FULLMAP");
+    const int mode = e ? atoi(e) : 0;
+    if (mode != 1 && mode != 2) return;
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static uint8_t *src, *out;   /* (the last file edited and its result: the edit is made once) */
+    static size_t src_n, out_n;
+    AcquireSRWLockExclusive(&lock);
+    if (!src || src_n != *size || memcmp(src, *data, *size)) {
+        free(src), free(out), src = out = NULL, out_n = 0;
+        const char *err = strcmp(hos_main_build_id, FULLMAP_BUILD) ? "another build of the game: where its key is is not known" : NULL;
+        if (!err) err = dusk_fullmap_build((const uint8_t *)GP(hos_image_base + FULLMAP_KEY_AT), *data, *size, mode == 2, &out, &out_n);
+        if ((src = (uint8_t *)malloc(*size)) != NULL) memcpy(src, *data, *size), src_n = *size;
+        if (err) hos_log("bcat: full map: the regulation is left as it is (%s)", err);
+        else hos_log("bcat: full map: Battle Remembrance > Tutorials lists the full-map missions (Bot Match, last two: 8000 %s, 8020 with 7 CPU players)",
+                     mode == 2 ? "with 7 CPU players" : "with its CPU slots emptied (HOS_DUSK_FULLMAP=1)");
+    }
+    if (out) {
+        uint8_t *copy = (uint8_t *)malloc(out_n);
+        if (copy) memcpy(copy, out, out_n), free(*data), *data = copy, *size = out_n;
+    }
+    ReleaseSRWLockExclusive(&lock);
 }
 
 HLE(_ZN2nn4bcat10InitializeEv) {
@@ -94,6 +126,9 @@ HLE(_ZN2nn4bcat17DeliveryCacheFile4OpenEPKc) {
         HLE_RETURN(0x7A8C);
     }
     fclose(f);
+    size_t data_n = (size_t)sz;
+    fullmap(&data, &data_n);
+    sz = (long)data_n;
 
     int slot = -1;
     for (int i = 0; i < 8; i++) {

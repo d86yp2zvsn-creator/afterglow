@@ -20,6 +20,7 @@
 #include "shader_recompiler/backend/spirv/emit_spirv.h"
 #include "shader_recompiler/backend/spirv/mma_layout.h"
 #include "shader_recompiler/backend/spirv/spirv_emit_context.h"
+#include "guest_page_windows.h"   // (afterglow: gpu/vk, the page table's windows)
 
 namespace Shader::Optimization {
 extern thread_local bool g_nvn2_page_first_this;
@@ -1064,16 +1065,11 @@ void EmitContext::DefineWriteStorageCasLoopFunction(const Info& info) {
     write_storage_cas_loop_func = func;
 }
 
-// (hookshot) The page table of guest memory for pointers no bound buffer holds: 4 KB pages from this base, a device address each
-constexpr unsigned long long kGuestPagesBase = 0x1000000000ull;
-constexpr unsigned long long kGuestPagesBytes = 8ull << 30;
+// (hookshot) The page table of guest memory for pointers no bound buffer holds: 4 KB pages from this base, a device address each.
 // (a second window, its entries after the first's: the pools the game's GPU allocator puts at 0x7fxxxxxxxx, where its storage
-// buffers are. Pointers there read 0 with the first alone)
-constexpr unsigned long long kGuestPagesBase2 = 0x7f00000000ull;
-constexpr unsigned long long kGuestPagesBytes2 = 4ull << 30;
-// Third window: NVN virtual pools at 0x10000000000 (1 TB).
-constexpr unsigned long long kGuestPagesBase3 = 0x10000000000ull;
-constexpr unsigned long long kGuestPagesBytes3 = 4ull << 30;
+// buffers are. Pointers there read 0 with the first alone. Third window: NVN virtual pools at 0x10000000000 (1 TB).)
+// (afterglow) The windows are gpu/vk/guest_page_windows.h's, which the table (vk_memory.cpp) is written from: the first is
+// 16 GB unless RX_VK_GP_WINDOW_GB says otherwise
 
 void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
     if (!info.uses_global_memory || !profile.support_int64) {
@@ -1155,14 +1151,15 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info) {
                            ? OpLoad(U64, OpAccessChain(TypePointer(spv::StorageClass::PushConstant, U64), rescaling_push_constants,
                                                        Const(guest_pages_member_index)))
                            : Constant(U64, u64{0})};   // (pushed: the table's device address, 0 for none)
-        const Id offset_a{OpISub(U64, addr, Constant(U64, u64{kGuestPagesBase}))};
-        const Id offset_b{OpISub(U64, addr, Constant(U64, u64{kGuestPagesBase2}))};
-        const Id offset_c{OpISub(U64, addr, Constant(U64, u64{kGuestPagesBase3}))};
-        const Id in_a{OpULessThan(U1, offset_a, Constant(U64, u64{kGuestPagesBytes}))};
-        const Id in_b{OpULessThan(U1, offset_b, Constant(U64, u64{kGuestPagesBytes2}))};
-        const Id in_c{OpULessThan(U1, offset_c, Constant(U64, u64{kGuestPagesBytes3}))};
-        const Id page_idx_b{OpIAdd(U64, OpShiftRightLogical(U64, offset_b, Const(12U)), Constant(U64, u64{kGuestPagesBytes >> 12}))};
-        const Id page_idx_c{OpIAdd(U64, OpShiftRightLogical(U64, offset_c, Const(12U)), Constant(U64, u64{(kGuestPagesBytes + kGuestPagesBytes2) >> 12}))};
+        const agvk_gp::Layout& gl{agvk_gp::layout()};   // (the table's own layout: entry = window's first + page in it)
+        const Id offset_a{OpISub(U64, addr, Constant(U64, u64{gl.w[0].base}))};
+        const Id offset_b{OpISub(U64, addr, Constant(U64, u64{gl.w[1].base}))};
+        const Id offset_c{OpISub(U64, addr, Constant(U64, u64{gl.w[2].base}))};
+        const Id in_a{OpULessThan(U1, offset_a, Constant(U64, u64{gl.w[0].bytes}))};
+        const Id in_b{OpULessThan(U1, offset_b, Constant(U64, u64{gl.w[1].bytes}))};
+        const Id in_c{OpULessThan(U1, offset_c, Constant(U64, u64{gl.w[2].bytes}))};
+        const Id page_idx_b{OpIAdd(U64, OpShiftRightLogical(U64, offset_b, Const(12U)), Constant(U64, u64{gl.w[1].first}))};
+        const Id page_idx_c{OpIAdd(U64, OpShiftRightLogical(U64, offset_c, Const(12U)), Constant(U64, u64{gl.w[2].first}))};
         const Id page_index{OpSelect(U64, in_a, OpShiftRightLogical(U64, offset_a, Const(12U)),
                                      OpSelect(U64, in_b, page_idx_b, page_idx_c))};
         const Id fits{OpULessThanEqual(U1, OpBitwiseAnd(U64, addr, Constant(U64, u64{0xfff})), Constant(U64, u64{0x1000 - size}))};

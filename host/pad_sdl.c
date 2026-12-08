@@ -145,6 +145,7 @@ static void pads_poll(void) {
 }
 
 static DWORD WINAPI pad_main(void *arg) {
+    SetThreadDescription(GetCurrentThread(), L"hos pad");
     (void)arg;
     hos_host_thread_register_self("gamepads (SDL)");
     if (!pads_start()) return 0;
@@ -154,7 +155,7 @@ static DWORD WINAPI pad_main(void *arg) {
     }
 }
 int hos_display_owns_sdl(void);   /* host/posix/display_sdl.c */
-/* SDL also runs the window (host/posix/display_sdl.c), and its event queue is not for two threads. Polled
+/* (linux, and windows since it has the same SDL window) SDL also runs the window (host/posix/display_sdl.c), and its event queue is not for two threads. Polled
    from the window's thread, between its events. Two threads pumping it corrupted the heap once a controller was
    attached. */
 static volatile LONG pads_loaded;

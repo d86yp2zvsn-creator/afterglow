@@ -349,8 +349,14 @@ void coopmat_init() {
     // has it: the neon plants were reported on NVIDIA cards too, and one NaN texel spreads through bloom and blur
     Shader::Backend::SPIRV::frag_nan_guard = !std::getenv("RX_VK_NO_NAN_GUARD");
     if (Shader::Backend::SPIRV::frag_nan_guard) logf("vk: colour outputs NaN-guarded");
-    Shader::Backend::SPIRV::position_invariant = dev.props.vendorID != 0x10DE && !std::getenv("RX_VK_NO_INVARIANT");
-    if (Shader::Backend::SPIRV::position_invariant) logf("vk: positions invariant (not an NVIDIA card)");
+    // (afterglow) RX_VK_INVARIANT=1: on for an NVIDIA card too. Phase I's distant rock and towers came out, with a still camera,
+    // textured in one frame, as a flat dark silhouette in the next and in bands along each triangle in another (RTX 5070, run
+    // 170250Z presents 14040 / 14160 / 14400): the colour pass rejected against the pre-pass's depth, all of it, none of it or in
+    // stripes, which is what Invariant cured on AMD. Off by default; RX_VK_NO_INVARIANT=1 still turns it off on every card
+    Shader::Backend::SPIRV::position_invariant = Shader::Backend::SPIRV::position_invariant_wanted(
+        dev.props.vendorID, std::getenv("RX_VK_INVARIANT"), std::getenv("RX_VK_NO_INVARIANT"));
+    if (Shader::Backend::SPIRV::position_invariant)
+        logf("vk: positions invariant (%s)", dev.props.vendorID == 0x10DE ? "RX_VK_INVARIANT on an NVIDIA card" : "not an NVIDIA card");
     // (afterglow) RX_VK_MMA_SOFTWARE=1: HMMA_nx2 in a shader function on subgroup shuffles, no cooperative matrices
     // (emit_spirv_warp.cpp, from Lichii): the lowering still gives HMMA_nx2 (dev.native_mma)
     if (const char* sw = std::getenv("RX_VK_MMA_SOFTWARE"); sw && std::atoi(sw)) {

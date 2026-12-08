@@ -20,6 +20,8 @@
    same functions as the proc table (nvn2_dispatch, from gen/nvn2_exports.c). */
 #include "hos.h"
 #include "../gpu/render/rx_nvn.h"
+#include "nvn_devinfo.h"
+#include "nvn_storage_class.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,6 +53,35 @@ static void die(const char *fmt, ...) {
     va_end(a);
     hos_fatal(NULL, "native NVN: %s", b);
 }
+/* (afterglow, H4) An Initialize this layer answers 0 (not created), with the reason and who asked: the first 8 of each kind
+   (`left` starts at 8), then one note that the rest are not logged. The game handles a 0 as its own creation failure, and
+   without this line a failed init left no trace in the log. */
+static void init_failed(const Ctx *c, volatile LONG *left, const char *fmt, ...) {
+    const LONG n = InterlockedDecrement(left);
+    if (n < 0) return;
+    char b[384];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(b, sizeof b, fmt, a);
+    va_end(a);
+    hos_log("nvn: %s (lr %#llx): answered 0 (not created)%s", b, (unsigned long long)c->x[30],
+            n == 0 ? "; the next of this kind are not logged" : "");
+}
+/* (afterglow) a value the game passes to a proc the replay does without, logged the first time it is seen (8 values a
+   proc): whether the empty body is exact depends on them (notes/afterglow/NVN_GAPS.md, "Implemented but empty") */
+static void note_value(const char *what, volatile LONG64 *seen, uint32_t v, const Ctx *c) {
+    const LONG64 key = (LONG64)v + 1;   /* (0 = a free slot) */
+    for (int i = 0; i < 8; i++) {
+        const LONG64 s = seen[i];
+        if (s == key) return;
+        if (!s && InterlockedCompareExchange64(&seen[i], key, 0) == 0) {
+            hos_log("nvn: %s %#x (lr %#llx): first time", what, v, (unsigned long long)c->x[30]);
+            return;
+        }
+        if (seen[i] == key) return;
+    }
+}
+#define NOTE_VALUE(what, v) do { static volatile LONG64 seen_[8]; note_value(what, seen_, (v), c); } while (0)
 
 /* ---- serials, GPU addresses, virtual pools ---- */
 static volatile LONG64 serials;
@@ -171,41 +202,21 @@ NV(nvnDeviceGetProcAddress) {
     hos_log("nvnDeviceGetProcAddress('%s') -> %#llx", name ? name : "NULL", (unsigned long long)fn);
     RET(fn);
 }
-/* The Switch 2 NVN2 driver device limits: Duskbloods requires minor version 30 (0x1e). */
-static const int devinfo[] = {
-    [0x00] = 231, [0x01] = 30, [0x02] = 14, [0x03] = 65536, [0x04] = 256, [0x05] = 8, [0x06] = 32, [0x07] = 4,
-    [0x08] = 16, [0x09] = 32, [0x0A] = 16, [0x0B] = 4, [0x0C] = 4, [0x0D] = 4, [0x0E] = 32, [0x0F] = 32,
-    [0x10] = 32, [0x11] = 256, [0x12] = 256, [0x13] = 4, [0x14] = 8, [0x15] = 512, [0x16] = 256, [0x17] = 2,
-    [0x18] = 256, [0x19] = 4096, [0x1A] = 16384, [0x1B] = 16, [0x1C] = 1024, [0x1D] = 1024, [0x1E] = 64,
-    [0x1F] = 1024, [0x20] = 2147483647, [0x21] = 65535, [0x22] = 65535, [0x23] = 8, [0x24] = 1048576,
-    [0x25] = 4096, [0x26] = 16, [0x27] = 4096, [0x28] = 1, [0x29] = 1, [0x2A] = 1, [0x2B] = 262144, [0x2C] = 16,
-    [0x2D] = 2048, [0x2E] = 201, [0x2F] = 201, [0x30] = 20, [0x31] = 5, [0x32] = 1, [0x33] = 8, [0x34] = 8,
-    [0x35] = 4, [0x36] = 32, [0x37] = 128, [0x38] = 32, [0x39] = 128, [0x3A] = 65536, [0x3B] = 1, [0x3C] = 4,
-    [0x3D] = 16384, [0x3E] = 134217728, [0x3F] = 2048, [0x40] = 16384, [0x41] = 16384, [0x42] = 1, [0x43] = 1,
-    [0x44] = 1, [0x45] = 1, [0x46] = 5, [0x47] = 1, [0x48] = 1, [0x49] = 1, [0x4A] = 1, [0x4B] = 1, [0x4C] = 1,
-    [0x4D] = 16, [0x4E] = 2048, [0x4F] = 32, [0x50] = 4096, [0x51] = 65536, [0x52] = 65536, [0x53] = 256,
-    [0x54] = 16384, [0x55] = 262144, [0x56] = 4096, [0x57] = 1, [0x58] = 4, [0x59] = 2, [0x5A] = 0, [0x5B] = 4096,
-    [0x5C] = 16384, [0x5D] = 4096, [0x5E] = 128, [0x5F] = 32, [0x60] = 65535, [0x61] = 1, [0x62] = 0, [0x63] = 256,
-    [0x64] = 16, [0x65] = 65535, [0x66] = 65535, [0x67] = 256, [0x68] = 1, [0x69] = 16, [0x6A] = 16, [0x6B] = 16,
-    [0x6C] = 1, [0x6D] = 1, [0x6E] = 1, [0x6F] = 256, [0x70] = 0, [0x71] = 16, [0x72] = 8, [0x73] = 16,
-    [0x74] = 32, [0x75] = 31, [0x76] = 536870912, [0x77] = 16777216, [0x78] = 16777216, [0x79] = 1073741824,
-    [0x7A] = 32, [0x7B] = 1, [0x7C] = 64, [0x7D] = 0, [0x7E] = 1, [0x7F] = 2147483647, [0x80] = 32, [0x81] = 32,
-    [0x82] = 4194303, [0x83] = 512, [0x84] = 256, [0x85] = 32, [0x86] = 16383, [0x87] = 0, [0x88] = 8, [0x89] = 0,
-    [0x8A] = 0, [0x8B] = 4, [0x8C] = 256, [0x8D] = 16, [0x8E] = 0, [0x8F] = 1, [0x90] = 31, [0x91] = 0,
-    [0x92] = 64, [0x93] = 1, [0x94] = 58368, [0x95] = 24576, [0x96] = 0, [0x97] = 256, [0x98] = 262144, [0x99] = 0,
-    [0x9A] = 0, [0x9B] = 0, [0x9C] = 201, [0x9D] = 14, [0x9E] = 201, [0x9F] = 20, [0xA0] = 163840, [0xA1] = 8,
-    [0xA2] = 4, [0xA3] = 256, [0xA4] = 256, [0xA5] = 4, [0xA6] = 65536, [0xA7] = 201, [0xA8] = 5, [0xA9] = 1,
-    [0xAA] = 0, [0xAB] = 63, [0xAC] = 1, [0xAD] = 0, [0xAE] = 1, [0xAF] = 0, [0xB0] = 4096, [0xB1] = 32768,
-    [0xB2] = 0, [0xB3] = 0, [0xB4] = 0, [0xB5] = 0, [0xB6] = 0, [0xB7] = 0, [0xB8] = 0, [0xB9] = 0, [0xBA] = 0,
-    [0xBB] = 0, [0xBC] = 0, [0xBD] = 0, [0xBE] = 0, [0xBF] = 0,
-};
+/* nvnDeviceGetInteger: the Switch 2 driver's own answers (host/nvn_devinfo.h, with the source per id). Duskbloods
+   requires minor version 30 (0x1e). An id past the driver's tables answers 0, as the driver does. */
 NV(nvnDeviceGetInteger) {
     const unsigned w = U32(1);
-    if (w >= sizeof devinfo / sizeof *devinfo) die("device property %#x", w);
+    const int v = nvn_devinfo_get(w);
     static int devinfo_log = -1;
+    static NvnDevinfoLog devinfo_seen;   /* HOS_NVN_DEVINFO_LOG: each id once, at most NVN_DEVINFO_LOG_CAP lines */
     if (devinfo_log < 0) devinfo_log = getenv("HOS_NVN_DEVINFO_LOG") != NULL;
-    if (devinfo_log) hos_log("nvn: nvnDeviceGetInteger(%u) -> %d", w, devinfo[w]);
-    *(int *)P(2) = devinfo[w];
+    if (devinfo_log) {
+        const int pick = nvn_devinfo_log_pick(&devinfo_seen, w);
+        if (pick)
+            hos_log("nvn: nvnDeviceGetInteger(%u) -> %d (first call of this id)%s", w, v,
+                    pick == 2 ? "; HOS_NVN_DEVINFO_LOG: line cap reached, no more lines" : "");
+    }
+    *(int *)P(2) = v;
 }
 NV(nvnDeviceRegisterFastClearColor) { RET(0); }   /* "not registered": the game keeps its normal clears */
 NV(nvnDeviceRegisterFastClearColori) { RET(0); }
@@ -254,6 +265,38 @@ NV(nvnDeviceIsExternalDebuggerAttached) { RET(0); }
 NV(nvnDeviceSetIntermediateShaderCache) {}
 
 /* ---- memory pools ---- */
+/* The pools with storage in guest memory: guest address (= the GPU address rx_nvn_pool_created is given), size and NVN
+   flags, kept as they are initialized (before rx_nvn_pool_created is called, so the renderer can read the new pool's
+   flags inside that call) and finalized (no renderer call). Readers: HOS_MEM_REPORT (host/win/mem_report.c: the guest
+   window split by pool kind) and the renderer, which finds hos_nvn_pool_list in the exe's exports
+   (GetProcAddress(GetModuleHandleW(NULL), "hos_nvn_pool_list")): any thread may call it; it copies the list under a shared
+   lock that writers hold only to edit it (never across a call out). At most POOL_LIST_MAX live pools are listed (the game
+   has about 13); a pool not in the list is unknown. */
+#define POOL_LIST_MAX 256
+static struct { uint64_t addr, size; uint32_t flags; } pool_list[POOL_LIST_MAX];
+static int pool_list_n;
+static SRWLOCK pool_list_lock = SRWLOCK_INIT;
+static void pool_list_set(uint64_t addr, uint64_t size, uint32_t flags, int add) {
+    AcquireSRWLockExclusive(&pool_list_lock);
+    for (int i = 0; i < pool_list_n; i++)
+        if (pool_list[i].addr == addr) {
+            pool_list[i] = pool_list[--pool_list_n];
+            break;
+        }
+    if (add && pool_list_n < POOL_LIST_MAX) {
+        pool_list[pool_list_n].addr = addr, pool_list[pool_list_n].size = size, pool_list[pool_list_n].flags = flags;
+        pool_list_n++;
+    }
+    ReleaseSRWLockExclusive(&pool_list_lock);
+}
+__declspec(dllexport) int hos_nvn_pool_list(uint64_t *addr, uint64_t *size, uint32_t *flags, int max) {
+    AcquireSRWLockShared(&pool_list_lock);
+    int n = 0;
+    for (; n < pool_list_n && n < max; n++)
+        addr[n] = pool_list[n].addr, size[n] = pool_list[n].size, flags[n] = pool_list[n].flags;
+    ReleaseSRWLockShared(&pool_list_lock);
+    return n;
+}
 NV(nvnMemoryPoolBuilderSetDefaults) { memset(P(0), 0, sizeof(nvn_pool_builder)); }
 NV(nvnMemoryPoolBuilderSetDevice) { ((nvn_pool_builder *)P(0))->dev = P(1); }
 NV(nvnMemoryPoolBuilderSetStorage) { ((nvn_pool_builder *)P(0))->mem = U64(1); ((nvn_pool_builder *)P(0))->size = U64(2); }
@@ -299,6 +342,7 @@ NV(nvnMemoryPoolInitialize) {
     o->mem = (uint8_t *)GP(b->mem);
     o->gpu = b->mem;
     hos_gpu_track(o->gpu, o->size, 1);   /* (the CPU's writes to it reach the renderer through write watch) */
+    pool_list_set(o->gpu, o->size, o->flags, 1);
     rx_nvn_pool_created(o->gpu, o->size);
     OLOG("pool %#llx size %#llx flags %#x", (unsigned long long)o->gpu, (unsigned long long)o->size, o->flags);
     RET(1);
@@ -332,6 +376,7 @@ NV(nvnMemoryPoolFinalize) {
         ReleaseSRWLockExclusive(&vmap_lock);
     } else if (o->mem) {
         hos_gpu_track(o->gpu, o->size, 0);
+        pool_list_set(o->gpu, 0, 0, 0);
     }
     o->magic = 0;
 }
@@ -436,7 +481,19 @@ NV(nvnBufferBuilderSetStorage) {
 NV(nvnBufferInitialize) {
     const nvn_buffer_builder *b = (const nvn_buffer_builder *)P(1);
     if (!b->pool || b->pool->magic != NVN_MAGIC('P', 'O', 'O', 'L') || b->off < 0 || (uint64_t)b->off > b->pool->size ||
-        b->size > b->pool->size - (uint64_t)b->off) { RET(0); return; }
+        b->size > b->pool->size - (uint64_t)b->off) {
+        static volatile LONG left = 8;
+        if (!b->pool) init_failed(c, &left, "nvnBufferInitialize: no memory pool (offset %#llx, size %#llx)",
+                                  (unsigned long long)b->off, (unsigned long long)b->size);
+        else if (b->pool->magic != NVN_MAGIC('P', 'O', 'O', 'L'))
+            init_failed(c, &left, "nvnBufferInitialize: pool %#llx is no memory pool (magic %08x)",
+                        (unsigned long long)h2g(b->pool), (unsigned)b->pool->magic);
+        else init_failed(c, &left, "nvnBufferInitialize: offset %#llx size %#llx outside pool %#llx of %#llx bytes",
+                         (unsigned long long)b->off, (unsigned long long)b->size, (unsigned long long)h2g(b->pool),
+                         (unsigned long long)b->pool->size);
+        RET(0);
+        return;
+    }
     nvn_buffer *o = (nvn_buffer *)P(0);
     o->magic = NVN_MAGIC('B', 'U', 'F', 0);
     o->pool = b->pool;
@@ -579,10 +636,13 @@ NV(nvnTextureBuilderSetPackagedTextureLayout) {
 }
 NV(nvnTextureBuilderSetPackagedTextureData) { TB(P(0))->pkg_data = U64(1); }
 NV(nvnTextureBuilderGetPackagedTextureData) { RET(CTB(P(0))->pkg_data); }
-/* storage classes are opaque identifiers here: 0 buffer textures, 1 the rest (not a Tegra memory kind) */
-static int storage_class(const nvn_texdesc *d) { return d->target == NVN_TEXTURE_TARGET_BUFFER ? 0 : 1; }
+/* storage classes: the Switch 2 driver's own classes (host/nvn_storage_class.h; HOS_NVN_STORAGE_CLASS=old: the answers
+   before, 0 for buffer textures and 1 for the rest) */
+static int storage_class(const nvn_texdesc *d) { return (int)nvn_sc_class(d->target, d->format, d->flags); }
 NV(nvnTextureBuilderGetStorageClass) { RET(storage_class(&CTB(P(0))->d)); }
 NV(nvnTextureBuilderGetFlags) { RET((uint32_t)CTB(P(0))->d.flags); }
+/* (no prototype) the builder's raw class, the same answer as nvnTextureGetRawStorageClass gives for the texture it makes */
+NV(nvnTextureBuilderGetRawStorageClass) { RET(nvn_sc_raw_class(CTB(P(0))->d.format, CTB(P(0))->d.flags)); }
 /* (afterglow, issues 284 and 287) A size or alignment asked of no builder: the game passed 0 here while a scene loaded (thread
    OptimizeChangeBanc, entering Castle Town), and the format read at +4 of it crashed the game. Size 0 then, and who asked, once */
 static int no_builder(Ctx *c, const char *what) {
@@ -774,7 +834,8 @@ NV(nvnTextureCompare) {
     const nvn_tex *x = CTX(P(0)), *y = CTX(P(1));
     RET(!memcmp(&x->d, &y->d, sizeof x->d) && x->gpu == y->gpu);
 }
-NV(nvnTextureGetRawStorageClass) { RET(1); }   /* (no prototype; callers compare it with 1) */
+/* (no prototype; callers compare it with 1 = linear) the driver's raw class (HOS_NVN_STORAGE_CLASS=old: always 1) */
+NV(nvnTextureGetRawStorageClass) { RET(nvn_sc_raw_class(CTX(P(0))->d.format, CTX(P(0))->d.flags)); }
 #define VW(p) ((nvn_view *)(p))
 #define CVW(p) ((const nvn_view *)(p))
 NV(nvnTextureViewSetDefaults) { memset(P(0), 0, sizeof(nvn_view)); }
@@ -847,6 +908,7 @@ static LONG CALLBACK wts_handler(EXCEPTION_POINTERS *e) {
     return EXCEPTION_CONTINUE_SEARCH;
 }
 static DWORD WINAPI wts_rearm(void *p) {   /* (every 2 ms: the pages a write made writable are watched again) */
+    SetThreadDescription(GetCurrentThread(), L"hos write watch");
     (void)p;
     for (int k = 0; k < 300000 && wts_reports < 12; k++) {
         Sleep(2);
@@ -1108,7 +1170,9 @@ NV(nvnSyncWait) {
     if (block < 0) block = getenv("HOS_NVN_SYNC_BLOCK") != NULL;
     const int away = hos_vcore_away();
     const int64_t t0 = hos_now_ns();
+    hos_ws_begin("nvnSyncWait (GPU)", 0);
     const int ok = rx_nvn_wait(s->fence, block ? ~0ull >> 1 : U64(1));
+    hos_ws_end();
     wait_note(ok ? 0 : 1, t0);
     if (away) hos_vcore_back();
     RET(ok ? NVN_SYNC_WAIT_RESULT_CONDITION_SATISFIED : NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
@@ -1117,7 +1181,12 @@ NV(nvnEventBuilderSetDefaults) { memset(P(0), 0, sizeof(nvn_event_builder)); }
 NV(nvnEventBuilderSetStorage) { nvn_event_builder *b = (nvn_event_builder *)P(0); b->pool = (const nvn_pool *)P(1); b->off = (int64_t)U64(2); }
 NV(nvnEventInitialize) {
     const nvn_event_builder *b = (const nvn_event_builder *)P(1);
-    if (!b->pool) { RET(0); return; }
+    if (!b->pool) {
+        static volatile LONG left = 8;
+        init_failed(c, &left, "nvnEventInitialize: no memory pool (offset %#llx)", (unsigned long long)b->off);
+        RET(0);
+        return;
+    }
     nvn_event *e = (nvn_event *)P(0);
     e->magic = NVN_MAGIC('E', 'V', 'N', 'T');
     e->gpu = b->pool->gpu + (uint64_t)b->off;
@@ -1185,7 +1254,9 @@ NV(nvnQueueFinish) {
     held_flush();
     const int away = hos_vcore_away();
     const int64_t t0 = hos_now_ns();
+    hos_ws_begin("nvnQueueFinish (GPU)", 0);
     rx_nvn_finish();
+    hos_ws_end();
     wait_note(2, t0);
     if (away) hos_vcore_back();
 }
@@ -1198,10 +1269,13 @@ NV(nvnQueueSetDebugLabel) {}
 /* Recording copies and command buffer segments come from power-of-two free lists and go back to them. Through the
    process heap (~13k copies a frame, segments freed at Finalize and made again), the frees decommitted pages that the
    next allocations faulted in again: NtFreeVirtualMemory ~0.6% of the recording thread (ModuleSystemWorker1), more in
-   page faults. A class keeps at most POOL_KEEP bytes; the rest goes back to the heap. NVN_NO_POOL=1: the heap. */
+   page faults. A class keeps at most POOL_KEEP bytes; the rest goes back to the heap. NVN_NO_POOL=1: the heap.
+   (HOS_MEM_REPORT: blocks of 1 MB or more are tagged "nvn-cmd-pool" while they are made or kept, the heap's beyond
+   POOL_MAX "nvn-cmd-big"; with NVN_NO_POOL none) */
 #define POOL_MIN 6       /* 64 bytes */
 #define POOL_MAX 26      /* 64 MiB: bigger blocks use the heap */
 #define POOL_KEEP (64ull << 20)
+#define POOL_TAGGED 20   /* (1 MiB: the heap gives such blocks their own allocation) */
 static SRWLOCK pool_lock = SRWLOCK_INIT;
 static void *pool_head[POOL_MAX + 1];
 static uint64_t pool_bytes[POOL_MAX + 1];
@@ -1219,7 +1293,11 @@ static unsigned pool_class(size_t n) {
 static void *pool_get(size_t n, unsigned *cls) {
     const unsigned c = pool_off() ? POOL_MAX + 1 : pool_class(n);
     *cls = c;
-    if (c > POOL_MAX) return malloc(n);
+    if (c > POOL_MAX) {
+        void *b = malloc(n);
+        if (b && !pool_off()) hos_mem_tag(b, n, "nvn-cmd-big");
+        return b;
+    }
     AcquireSRWLockExclusive(&pool_lock);
     void *b = pool_head[c];
     if (b) {
@@ -1227,11 +1305,15 @@ static void *pool_get(size_t n, unsigned *cls) {
         pool_bytes[c] -= (uint64_t)1 << c;
     }
     ReleaseSRWLockExclusive(&pool_lock);
-    return b ? b : malloc((size_t)1 << c);
+    if (b) return b;
+    b = malloc((size_t)1 << c);
+    if (b && c >= POOL_TAGGED) hos_mem_tag(b, (uint64_t)1 << c, "nvn-cmd-pool");
+    return b;
 }
 static void pool_put(void *b, unsigned cls) {
     if (!b) return;
     if (cls > POOL_MAX) {
+        if (!pool_off()) hos_mem_untag(b);
         free(b);
         return;
     }
@@ -1243,7 +1325,9 @@ static void pool_put(void *b, unsigned cls) {
         pool_bytes[cls] += (uint64_t)1 << cls;
     }
     ReleaseSRWLockExclusive(&pool_lock);
-    if (!keep) free(b);
+    if (keep) return;
+    if (cls >= POOL_TAGGED) hos_mem_untag(b);
+    free(b);
 }
 
 NV(nvnCommandBufferInitialize) {
@@ -2020,7 +2104,11 @@ NV(nvnCommandBufferDispatchCompute) {
     nvn_p_dispatch *r = REC(CB(P(0)), NOP_DISPATCH, nvn_p_dispatch);
     r->x = I(1), r->y = I(2), r->z = I(3);
 }
-NV(nvnCommandBufferBarrier) { *(int32_t *)rec(CB(P(0)), NOP_BARRIER, 8) = I(1); }
+NV(nvnCommandBufferBarrier) {
+    nvn_p_barrier *b = REC(CB(P(0)), NOP_BARRIER, nvn_p_barrier);
+    b->bits = I(1);
+    b->rec_mode = CB(P(0))->rec_mode;   /* (the replay keys RX_VK_GAME_BARRIER_NARROW on it) */
+}
 NV(nvnCommandBufferSetTexturePool) { REC(CB(P(0)), NOP_SET_TEX_POOL, nvn_p_set_pool)->pool = (const nvn_dpool *)P(1); }
 NV(nvnCommandBufferSetSamplerPool) { REC(CB(P(0)), NOP_SET_SAMP_POOL, nvn_p_set_pool)->pool = (const nvn_dpool *)P(1); }
 NV(nvnCommandBufferSetShaderScratchMemory) {}
@@ -2157,7 +2245,7 @@ NV(nvnCommandBufferDiscardDepthStencil) {}
 NV(nvnCommandBufferSaveZCullData) {}
 NV(nvnCommandBufferRestoreZCullData) {}
 NV(nvnCommandBufferSetAlphaRef) {}
-NV(nvnCommandBufferSetSampleMask) {}
+NV(nvnCommandBufferSetSampleMask) { NOTE_VALUE("CommandBufferSetSampleMask (the replay keeps all samples)", U32(1)); }
 NV(nvnCommandBufferSetConservativeRasterEnable) {}
 NV(nvnCommandBufferSetConservativeRasterDilate) {}
 NV(nvnCommandBufferSetPatchSize) {
@@ -2318,7 +2406,9 @@ NV(nvnQueueSubmitCommands) {
            core is given up for it, as Present and AcquireTexture do, so the game's other threads run on it meanwhile.
            Nothing in the replay runs guest code or needs the core) */
         const int away = hos_vcore_away();
+        hos_ws_begin("submit: Vulkan replay on this thread", 1);
         rx_nvn_submit_q(h, n, (uint64_t)(uintptr_t)q);
+        hos_ws_end();
         if (away) hos_vcore_back();
         return;
     }
@@ -2365,7 +2455,12 @@ NV(nvnWindowInitialize) {
     o->ntex = b->ntex;
     o->interval = b->interval;
     o->active = b->active ? b->active : b->ntex;
-    if (o->ntex < 2 || o->ntex > 4 || o->active < 2 || o->active > o->ntex) { RET(0); return; }
+    if (o->ntex < 2 || o->ntex > 4 || o->active < 2 || o->active > o->ntex) {
+        static volatile LONG left = 8;
+        init_failed(c, &left, "nvnWindowInitialize: %d textures, %d active (2-4 asked)", o->ntex, o->active);
+        RET(0);
+        return;
+    }
     for (int i = 0; i < o->ntex; i++) {
         o->tex[i] = (nvn_tex *)g2h(b->tex[i]);
         if (o->tex[i] && o->tex[i]->gpu && o->tex[i]->L.size) {
@@ -2419,7 +2514,9 @@ NV(nvnWindowAcquireTexture) {
     *(int *)P(2) = o->active ? o->next++ % o->active : 0;
     {
         const int away = hos_vcore_away();
+        hos_ws_begin("AcquireTexture (frame pacing)", 0);
         hos_vi_native_acquire(o->active ? o->active : o->ntex);
+        hos_ws_end();
         if (away) hos_vcore_back();
     }
     /* the acquire sync: this texture is no longer read by the display path (presents copy it in GPU order) */
@@ -2459,7 +2556,9 @@ NV(nvnQueuePresentTexture) {
     }
     {
         const int away = hos_vcore_away();
+        hos_ws_begin("present (renderer)", 0);
         rx_nvn_present(o->tex[i], o->crop);
+        hos_ws_end();
         if (away) hos_vcore_back();
     }
     o->presents++;
@@ -2484,9 +2583,12 @@ NV(nvnProgramInitializeFromBuilder) {
     RET(b->data ? set_shaders(o, b->n, (const uint8_t *)GP(b->data), 16) : 1);
 }
 
-/* command buffer modes the replay has no use for */
-NV(nvnCommandBufferSetRecordingMode) {}
-NV(nvnCommandBufferSetComputeOverlapMode) {}
+/* command buffer modes (the recording mode decides what a barrier is; the overlap mode the replay has no use for) */
+NV(nvnCommandBufferSetRecordingMode) {
+    NOTE_VALUE("CommandBufferSetRecordingMode", U32(1));
+    CB(P(0))->rec_mode = U32(1);   /* (as the driver keeps it at +0x18: its barriers differ by mode) */
+}
+NV(nvnCommandBufferSetComputeOverlapMode) { NOTE_VALUE("CommandBufferSetComputeOverlapMode", U32(1)); }
 
 /* Native images: the graphics system's display buffers (nn::gs), which the game's window textures are made from.
    The graphics system is not emulated (nn_gs.c: no handles), so a native image is a linear texture of the display's
@@ -2641,10 +2743,48 @@ static void draw_mesh(Ctx *c, int kind) {
 NV(nvnCommandBufferDrawMeshTasks) { draw_mesh(c, 0); }
 NV(nvnCommandBufferDrawMeshTasksIndirect) { draw_mesh(c, 1); }
 NV(nvnCommandBufferMultiDrawMeshTasksIndirectCount) { draw_mesh(c, 2); }
+/* (afterglow) NVN2's 3D mesh draws: the only mesh draws the game makes, all from the engine's mesh draw function
+   0x841c05c0 (after its GPU culling dispatch), in-world only (notes/afterglow/NVN_GAPS.md). Recorded as the 3D kinds
+   of the mesh record (gpu/render/rx_nvn.h):
+   - DrawMeshTasks3D(cmd, x, y, z): x * y * z task workgroups from 0 (the game's two sites pass (n, 1, 1)).
+   - MultiDrawMeshTasks3DIndirect(cmd, address, count, stride): `count` records of {x, y, z} at `stride` (16 at the
+     game's site), written by the culling pass on the GPU, drawn as they are. A count of 0 draws nothing (not
+     recorded: the replay draws at least one); a stride Vulkan cannot read is logged once, loudly, and not drawn. */
+static void mesh3d_note(Ctx *c, const char *what) {
+    static volatile LONG64 n;
+    const LONG64 k = InterlockedIncrement64(&n);
+    if (k <= 3 || k % 20000 == 0)
+        hos_log("nvn: %s: %lld 3D mesh draws so far (x1 %#llx x2 %#llx x3 %#llx, lr %#llx)", what, (long long)k,
+                (unsigned long long)c->x[1], (unsigned long long)c->x[2], (unsigned long long)c->x[3],
+                (unsigned long long)c->x[30]);
+}
+NV(nvnCommandBufferDrawMeshTasks3D) {
+    const uint32_t x = U32(1), y = U32(2), z = U32(3);
+    if (!x || !y || !z) return;   /* (no workgroups: nothing drawn) */
+    nvn_p_draw_mesh *r = REC(CB(P(0)), NOP_DRAW_MESH, nvn_p_draw_mesh);
+    r->kind = NVN_MESH_3D, r->x = (int32_t)x, r->y = (int32_t)y, r->z = (int32_t)z;
+    mesh3d_note(c, "DrawMeshTasks3D");
+}
+NV(nvnCommandBufferMultiDrawMeshTasks3DIndirect) {
+    const uint64_t addr = U64(1);
+    const int32_t count = I(2), stride = I(3);
+    if (count <= 0) return;
+    if (stride < 12 || (stride & 3)) {   /* (Vulkan's records are 12 bytes, a stride a multiple of 4) */
+        static volatile LONG told;
+        if (!InterlockedExchange(&told, 1))
+            hos_log("nvn: WARNING: MultiDrawMeshTasks3DIndirect(%#llx, %d, stride %d) (lr %#llx): NOT drawn, a stride "
+                    "Vulkan cannot read; the game's code was read with stride 16", (unsigned long long)addr, count,
+                    stride, (unsigned long long)c->x[30]);
+        return;
+    }
+    nvn_p_draw_mesh *r = REC(CB(P(0)), NOP_DRAW_MESH, nvn_p_draw_mesh);
+    r->kind = NVN_MESH_3D_INDIRECT, r->indirect = addr, r->count_addr = 0, r->max = count, r->stride = stride;
+    mesh3d_note(c, "MultiDrawMeshTasks3DIndirect");
+}
 /* state the replay does without: variable rate shading, the geometry pipeline's mode, stencil culling */
 NV(nvnCommandBufferBindShadingRateImage) {}
 NV(nvnCommandBufferShadingRateImagePalette) {}
-NV(nvnCommandBufferSetGeometryProcessingMode) {}
+NV(nvnCommandBufferSetGeometryProcessingMode) { NOTE_VALUE("CommandBufferSetGeometryProcessingMode", U32(1)); }
 NV(nvnCommandBufferSetStencilCullCriteria) {}
 
 
@@ -2737,6 +2877,7 @@ static const nvn_impl impls[] = {
     {"nvnTextureBuilderGetPackagedTextureData", n_nvnTextureBuilderGetPackagedTextureData},
     {"nvnTextureBuilderGetStorageClass", n_nvnTextureBuilderGetStorageClass},
     {"nvnTextureBuilderGetFlags", n_nvnTextureBuilderGetFlags},
+    {"nvnTextureBuilderGetRawStorageClass", n_nvnTextureBuilderGetRawStorageClass},
     {"nvnTextureBuilderGetStorageSize", n_nvnTextureBuilderGetStorageSize},
     {"nvnTextureBuilderGetStorageAlignment", n_nvnTextureBuilderGetStorageAlignment},
     {"nvnTextureBuilderGetZCullStorageSize", n_nvnTextureBuilderGetZCullStorageSize},
@@ -3080,6 +3221,8 @@ static const nvn_impl impls[] = {
     {"nvnCommandBufferDrawMeshTasks", n_nvnCommandBufferDrawMeshTasks},
     {"nvnCommandBufferDrawMeshTasksIndirect", n_nvnCommandBufferDrawMeshTasksIndirect},
     {"nvnCommandBufferMultiDrawMeshTasksIndirectCount", n_nvnCommandBufferMultiDrawMeshTasksIndirectCount},
+    {"nvnCommandBufferDrawMeshTasks3D", n_nvnCommandBufferDrawMeshTasks3D},
+    {"nvnCommandBufferMultiDrawMeshTasks3DIndirect", n_nvnCommandBufferMultiDrawMeshTasks3DIndirect},
     {"nvnCommandBufferBindShadingRateImage", n_nvnCommandBufferBindShadingRateImage},
     {"nvnCommandBufferShadingRateImagePalette", n_nvnCommandBufferShadingRateImagePalette},
     {"nvnCommandBufferSetGeometryProcessingMode", n_nvnCommandBufferSetGeometryProcessingMode},
@@ -3111,9 +3254,328 @@ static void unimplemented(Ctx *c, void *name) {
     ReleaseSRWLockExclusive(&lock);
     RET(strstr((const char *)name, "Initialize") ? 1 : 0);
 }
+/* (afterglow) DLSS (the 57 nvnDlss* procs and nvnCommandBufferEvaluateDlss; with HOS_DLSS_STANDIN=1 the stand-in below
+   instead): there is no DLSS here. On the console all
+   of them exist and the game runs DLSS from the loading screen on. The game never null-checks its proc variables
+   (0x86b2f468..0x86b2f630), so each one gets this stub, which answers what the game's own failure path expects
+   (code reading, main addresses): its network setup 0x849185f0 zeroes the outputs and calls
+   nvnDlssNetworkBuilderGetOptimalSettings; an optimal size of 0 sends it to NetworkFinalize and result 8, and the
+   upscaler manager 0x841f25d8 keeps its previous (non-DLSS) upscaler and does not retry. So: GetOptimalSettings
+   writes 0 to its six int outputs, NetworkInitialize answers false, GetStorageSize 0, every other one 0 and nothing
+   else. Logged: "DLSS not available" once, then each distinct call site (proc and return address) once with its
+   first four arguments, at most DLSS_SITES of them. Those lines show whether a later load (a match phase) runs the
+   network setup again, and with which output size (SetOutputResolution: x1, x2); without them only the hub load's
+   first call was visible. (Before: the procs resolved to 0 and each call was a "skipped an indirect call to 0"; the
+   failure path was the same, but a skipped call leaves x0 = its first argument: true for NetworkInitialize, a
+   pointer as GetStorageSize's size.) */
+static int is_dlss(const char *name) {
+    return strncmp(name, "nvnDlss", 7) == 0 || strcmp(name, "nvnCommandBufferEvaluateDlss") == 0;
+}
+enum { DLSS_SITES = 128 };
+/* 1 when (name, lr) is a call site not seen before (and the table had room), 2 when the table is full the first time,
+   else 0. The name pointers are the stub's own user pointers, one per proc, so pointer equality is enough. */
+static int dlss_new_site(const char *name, uint64_t lr) {
+    static SRWLOCK lock = SRWLOCK_INIT;
+    static struct { const char *name; uint64_t lr; } site[DLSS_SITES];
+    static int nsite, full;
+    int r = 0, i;
+    AcquireSRWLockExclusive(&lock);
+    for (i = 0; i < nsite && (site[i].name != name || site[i].lr != lr); i++) {}
+    if (i == nsite) {
+        if (nsite < DLSS_SITES) site[nsite].name = name, site[nsite].lr = lr, nsite++, r = 1;
+        else if (!full) full = 1, r = 2;
+    }
+    ReleaseSRWLockExclusive(&lock);
+    return r;
+}
+static void dlss_unavailable(Ctx *c, void *name) {
+    static volatile LONG logged;
+    if (!InterlockedExchange(&logged, 1))
+        hos_log("nvn: DLSS not available (first call: %s, lr %#llx): the game keeps its own upscaler", (const char *)name,
+                (unsigned long long)c->x[30]);
+    const int site = dlss_new_site((const char *)name, c->x[30]);
+    if (site == 1)
+        hos_log("nvn: DLSS call site: %s from lr %#llx (x0 %#llx x1 %#llx x2 %#llx x3 %#llx): answered 0%s", (const char *)name,
+                (unsigned long long)c->x[30], (unsigned long long)c->x[0], (unsigned long long)c->x[1],
+                (unsigned long long)c->x[2], (unsigned long long)c->x[3],
+                strcmp((const char *)name, "nvnDlssNetworkBuilderGetOptimalSettings") == 0 ? ", its six int outputs 0" : "");
+    else if (site == 2)
+        hos_log("nvn: DLSS call sites: more than %d, the rest not logged", DLSS_SITES);
+    if (strcmp((const char *)name, "nvnDlssNetworkBuilderGetOptimalSettings") == 0)
+        for (int i = 1; i <= 6; i++)
+            if (c->x[i]) *(int32_t *)GP(c->x[i]) = 0;
+    RET(0);
+}
+
+/* (afterglow, H4) HOS_DLSS_STANDIN=1 (host/nvn_dlss_standin.h: the knob and the render sizes, read when the procs resolve
+   at boot): a DLSS stand-in in place of the "not available" stub above. A STAND-IN: on the console the game's DLSS
+   network runs on the GPU and is temporal (jitter, motion vectors, depth, history). Here an evaluation is a linear-filtered
+   scale of the input colour rectangle to the output rectangle: a NOP_COPY_T2T record with the linear-filter bit, which
+   the replay blits. The point is that the game takes its own DLSS path (the console's) and renders its views at the size
+   the console renders them. GetOptimalSettings answers the method's render size with min = max = that size, and the
+   game's evaluate wrapper 0x849122f4 calls Evaluate only for an input within [min, max]. Jitter, motion vectors, depth,
+   exposure, the bias mask and history are taken and not used. The objects live in the game's memory, in its sizes:
+   builder <= 0x100 bytes (0x849185f0's stack), network 0x800 (the game allocates it), parameters <= 0x100 (0x849122f4's
+   stack). The order of the calls, from the game (code reading): network setup 0x849185f0 = builder SetDefaults,
+   SetDevice, SetOutputResolution, SetMethod, SetPreset, GetOptimalSettings (out: optimal, min, max sizes; a 0 size is its
+   failure exit), DeviceGetInteger(0x85) texture ids, SetTextureIDs, SetMaxEvaluationEntries, SetFlags, GetStorageSize
+   (allocated from the game's heap, 0x1000-aligned), SetStorage, NetworkInitialize (true = set up). Per frame 0x849122f4
+   = ParametersSetDefaults, the setters, EvaluateDlss(command buffer, network, parameters). */
+#include "nvn_dlss_standin.h"
+#define DLSS_BUILDER_MAGIC NVN_MAGIC('D', 'L', 'B', 0)
+#define DLSS_NETWORK_MAGIC NVN_MAGIC('D', 'L', 'N', 0)
+#define DLSS_PARAMS_MAGIC NVN_MAGIC('D', 'L', 'P', 0)
+typedef struct {
+    uint32_t magic;
+    int32_t out_w, out_h, method, preset, max_entries, ntex;
+    uint32_t flags;
+    uint64_t dev, tex_ids, storage, storage_size;
+} dlss_builder;
+typedef struct {
+    uint32_t magic;
+    int32_t out_w, out_h, method, preset, opt_w, opt_h;
+    volatile LONG evaluations;   /* (counts the Evaluate calls; only the first is logged) */
+} dlss_network;
+typedef struct {
+    uint32_t magic;
+    int32_t in_x, in_y, in_w, in_h, out_x, out_y;
+    uint64_t in_tex, in_view, out_tex, out_view;
+} dlss_params;
+_Static_assert(sizeof(dlss_builder) <= 0x100, "the game's builder is 0x100 bytes");
+_Static_assert(sizeof(dlss_network) <= 0x800, "the game's network object is 0x800 bytes");
+_Static_assert(sizeof(dlss_params) <= 0x100, "the game's parameters are 0x100 bytes");
+enum { DLSS_STORAGE = 0x1000 };   /* the network's storage: nothing is kept there */
+static void ds_log(volatile LONG *left, const char *fmt, ...) {
+    const LONG n = InterlockedDecrement(left);
+    if (n < 0) return;
+    char b[480];
+    va_list a;
+    va_start(a, fmt);
+    vsnprintf(b, sizeof b, fmt, a);
+    va_end(a);
+    hos_log("nvn: DLSS stand-in: %s%s", b, n == 0 ? " (the next of this kind are not logged)" : "");
+}
+#define DS(name) static void ds_##name(Ctx *c, void *u_)
+static dlss_builder *ds_builder(Ctx *c, const char *what) {
+    dlss_builder *b = (dlss_builder *)P(0);
+    if (b && b->magic == DLSS_BUILDER_MAGIC) return b;
+    static volatile LONG left = 8;
+    ds_log(&left, "%s on %#llx, no builder set to defaults (lr %#llx): ignored", what, (unsigned long long)c->x[0],
+           (unsigned long long)c->x[30]);
+    return NULL;
+}
+static dlss_params *ds_params(Ctx *c, const char *what) {
+    dlss_params *p = (dlss_params *)P(0);
+    if (p && p->magic == DLSS_PARAMS_MAGIC) return p;
+    static volatile LONG left = 8;
+    ds_log(&left, "%s on %#llx, no parameters set to defaults (lr %#llx): ignored", what, (unsigned long long)c->x[0],
+           (unsigned long long)c->x[30]);
+    return NULL;
+}
+DS(BuilderSetDefaults) {
+    (void)u_;
+    dlss_builder *b = (dlss_builder *)P(0);
+    if (b) memset(b, 0, sizeof *b), b->magic = DLSS_BUILDER_MAGIC;
+    RET(0);
+}
+DS(BuilderSetDevice) { (void)u_; dlss_builder *b = ds_builder(c, "SetDevice"); if (b) b->dev = U64(1); RET(0); }
+DS(BuilderSetOutputResolution) {
+    (void)u_;
+    dlss_builder *b = ds_builder(c, "SetOutputResolution");
+    if (b) b->out_w = I(1), b->out_h = I(2);
+    RET(0);
+}
+DS(BuilderSetMethod) { (void)u_; dlss_builder *b = ds_builder(c, "SetMethod"); if (b) b->method = I(1); RET(0); }
+DS(BuilderSetPreset) { (void)u_; dlss_builder *b = ds_builder(c, "SetPreset"); if (b) b->preset = I(1); RET(0); }
+/* the builder's sizes in the game's order (optimal w, h, min w, h, max w, h; dlss_standin_optimal), all 0 without an
+   output size */
+static void ds_sizes(const dlss_builder *b, int v[6]) {
+    v[0] = v[1] = v[2] = v[3] = v[4] = v[5] = 0;
+    if (b->out_w > 0 && b->out_h > 0) dlss_standin_optimal(b->out_w, b->out_h, b->method, &v[0], &v[1], &v[2], &v[3], &v[4], &v[5]);
+}
+/* out: x1, x2 optimal w, h (the game's render size), x3, x4 minimum, x5, x6 maximum (its Evaluate wrapper refuses an
+   input outside them); x7 (the game passes null) is not written. Logged when output, method or preset change. */
+DS(BuilderGetOptimalSettings) {
+    (void)u_;
+    static volatile LONG left = 8;
+    static volatile LONG64 last = -1;
+    const dlss_builder *b = ds_builder(c, "GetOptimalSettings");
+    int v[6] = {0};
+    if (b) ds_sizes(b, v);
+    for (int i = 1; i <= 6; i++)
+        if (c->x[i]) *(int32_t *)GP(c->x[i]) = v[i - 1];
+    if (b) {
+        const LONG64 key = (LONG64)((uint64_t)(b->out_w & 0xffff) << 48 | (uint64_t)(b->out_h & 0xffff) << 32 |
+                                    (uint64_t)(b->method & 0xffff) << 16 | (uint64_t)(b->preset & 0xffff));
+        if (InterlockedExchange64(&last, key) != key)
+            ds_log(&left, "GetOptimalSettings for output %dx%d (SetOutputResolution), method %d, preset %d: render %dx%d "
+                   "(min %dx%d, max %dx%d; lr %#llx)", b->out_w, b->out_h, b->method, b->preset, v[0], v[1], v[2], v[3],
+                   v[4], v[5], (unsigned long long)c->x[30]);
+    }
+    RET(0);
+}
+DS(BuilderSetTextureIDs) {
+    (void)u_;
+    dlss_builder *b = ds_builder(c, "SetTextureIDs");
+    if (b) b->tex_ids = U64(2), b->ntex = I(3);
+    RET(0);
+}
+DS(BuilderSetMaxEvaluationEntries) {
+    (void)u_;
+    dlss_builder *b = ds_builder(c, "SetMaxEvaluationEntries");
+    if (b) b->max_entries = I(1);
+    RET(0);
+}
+DS(BuilderSetFlags) { (void)u_; dlss_builder *b = ds_builder(c, "SetFlags"); if (b) b->flags = U32(1); RET(0); }
+DS(BuilderGetStorageSize) { (void)u_; RET(ds_builder(c, "GetStorageSize") ? DLSS_STORAGE : 0); }
+DS(BuilderSetStorage) {
+    (void)u_;
+    dlss_builder *b = ds_builder(c, "SetStorage");
+    if (b) b->storage = U64(1), b->storage_size = U64(2);
+    RET(0);
+}
+DS(NetworkInitialize) {
+    (void)u_;
+    static volatile LONG left = 8;
+    dlss_network *n = (dlss_network *)P(0);
+    const dlss_builder *b = (const dlss_builder *)P(1);
+    int v[6] = {0};
+    if (!n || !b || b->magic != DLSS_BUILDER_MAGIC || (ds_sizes(b, v), v[0] <= 0 || v[1] <= 0)) {
+        ds_log(&left, "NetworkInitialize(%#llx, builder %#llx): %s (lr %#llx): answered false", (unsigned long long)c->x[0],
+               (unsigned long long)c->x[1], !n ? "no network object" : !b || b->magic != DLSS_BUILDER_MAGIC
+               ? "no builder set to defaults" : "no render size for this output", (unsigned long long)c->x[30]);
+        RET(0);
+        return;
+    }
+    memset(n, 0, sizeof *n);
+    n->magic = DLSS_NETWORK_MAGIC;
+    n->out_w = b->out_w, n->out_h = b->out_h, n->method = b->method, n->preset = b->preset, n->opt_w = v[0], n->opt_h = v[1];
+    ds_log(&left, "network %#llx set up: output %dx%d, render %dx%d, method %d, preset %d, %d texture ids, %d evaluation "
+           "entries, flags %#x, storage %#llx bytes (lr %#llx)", (unsigned long long)c->x[0], n->out_w, n->out_h, v[0], v[1],
+           n->method, n->preset, b->ntex, b->max_entries, b->flags, (unsigned long long)b->storage_size,
+           (unsigned long long)c->x[30]);
+    RET(1);
+}
+DS(NetworkFinalize) {
+    (void)u_;
+    dlss_network *n = (dlss_network *)P(0);
+    if (n && n->magic == DLSS_NETWORK_MAGIC) n->magic = 0;
+    RET(0);
+}
+DS(ParametersSetDefaults) {
+    (void)u_;
+    dlss_params *p = (dlss_params *)P(0);
+    if (p) memset(p, 0, sizeof *p), p->magic = DLSS_PARAMS_MAGIC;
+    RET(0);
+}
+DS(ParametersSetInputColor) {
+    (void)u_;
+    dlss_params *p = ds_params(c, "SetInputColor");
+    if (p) p->in_tex = U64(1), p->in_view = U64(2);
+    RET(0);
+}
+DS(ParametersSetInputSubrectangleSize) {
+    (void)u_;
+    dlss_params *p = ds_params(c, "SetInputSubrectangleSize");
+    if (p) p->in_w = I(1), p->in_h = I(2);
+    RET(0);
+}
+DS(ParametersSetInputColorSubrectangleBase) {
+    (void)u_;
+    dlss_params *p = ds_params(c, "SetInputColorSubrectangleBase");
+    if (p) p->in_x = I(1), p->in_y = I(2);
+    RET(0);
+}
+DS(ParametersSetOutputColor) {
+    (void)u_;
+    dlss_params *p = ds_params(c, "SetOutputColor");
+    if (p) p->out_tex = U64(1), p->out_view = U64(2);
+    RET(0);
+}
+DS(ParametersSetOutputSubrectangleBase) {
+    (void)u_;
+    dlss_params *p = ds_params(c, "SetOutputSubrectangleBase");
+    if (p) p->out_x = I(1), p->out_y = I(2);
+    RET(0);
+}
+static int ds_tex(uint64_t t) {
+    const nvn_tex *o = t ? (const nvn_tex *)GP(t) : NULL;
+    return o && o->magic == NVN_MAGIC('T', 'E', 'X', 0) && o->serial;
+}
+static int ds_inside(const nvn_tex *t, int x, int y, int w, int h) {
+    return x >= 0 && y >= 0 && w > 0 && h > 0 && (uint32_t)x + (uint32_t)w <= t->d.width && (uint32_t)y + (uint32_t)h <= t->d.height;
+}
+DS(CommandBufferEvaluateDlss) {
+    (void)u_;
+    static volatile LONG left = 8, bad = 8;
+    dlss_network *n = (dlss_network *)P(1);
+    const dlss_params *p = (const dlss_params *)P(2);
+    const char *why = !P(0) ? "no command buffer" : !n || n->magic != DLSS_NETWORK_MAGIC ? "no network set up"
+                    : !p || p->magic != DLSS_PARAMS_MAGIC ? "no parameters set to defaults"
+                    : !ds_tex(p->in_tex) ? "the input colour is no texture" : !ds_tex(p->out_tex) ? "the output colour is no texture"
+                    : NULL;
+    const nvn_tex *in = why ? NULL : (const nvn_tex *)GP(p->in_tex), *out = why ? NULL : (const nvn_tex *)GP(p->out_tex);
+    if (!why && !ds_inside(in, p->in_x, p->in_y, p->in_w, p->in_h)) why = "the input rectangle is outside its texture";
+    if (!why && !ds_inside(out, p->out_x, p->out_y, n->out_w, n->out_h)) why = "the output rectangle is outside its texture";
+    if (why) {
+        ds_log(&bad, "EvaluateDlss(%#llx, %#llx, %#llx): %s (lr %#llx): nothing recorded", (unsigned long long)c->x[0],
+               (unsigned long long)c->x[1], (unsigned long long)c->x[2], why, (unsigned long long)c->x[30]);
+        RET(0);
+        return;
+    }
+    nvn_p_copy_tt *r = REC(CB(P(0)), NOP_COPY_T2T, nvn_p_copy_tt);
+    tex_copy(&r->src, p->in_tex);
+    set_view(&r->sv, &r->has_sv, p->in_view);
+    r->sr = (NVNcopyRegion){p->in_x, p->in_y, 0, p->in_w, p->in_h, 1};
+    tex_copy(&r->dst, p->out_tex);
+    set_view(&r->dv, &r->has_dv, p->out_view);
+    r->dr = (NVNcopyRegion){p->out_x, p->out_y, 0, n->out_w, n->out_h, 1};
+    r->flags = NVN_COPY_FLAGS_LINEAR_FILTER_BIT | NVN_COPY_FLAGS_AG_DLSS_STANDIN;   /* (the bit: afterglow_vk's checks + log) */
+    const LONG k = InterlockedIncrement(&n->evaluations);
+    if (k == 1)
+        ds_log(&left, "EvaluateDlss on network %#llx: %dx%d at %d,%d of %ux%u format %#x -> %dx%d at %d,%d of %ux%u format "
+               "%#x, recorded as a linear-filtered copy (lr %#llx)", (unsigned long long)c->x[1], p->in_w, p->in_h,
+               p->in_x, p->in_y, in->d.width, in->d.height, in->d.format, n->out_w, n->out_h, p->out_x, p->out_y,
+               out->d.width, out->d.height, out->d.format, (unsigned long long)c->x[30]);
+    RET(0);
+}
+/* any other DLSS proc with the stand-in on: answers 0, its name logged at its first call */
+static void ds_other(Ctx *c, void *name) {
+    if (dlss_new_site((const char *)name, 0) == 1)
+        hos_log("nvn: DLSS stand-in: %s called (lr %#llx; x1 %#llx): taken, not used, answered 0", (const char *)name,
+                (unsigned long long)c->x[30], (unsigned long long)c->x[1]);
+    RET(0);
+}
+static void (*dlss_standin_fn(const char *name))(Ctx *, void *) {
+    static const struct { const char *name; void (*fn)(Ctx *, void *); } t[] = {
+        {"nvnDlssNetworkBuilderSetDefaults", ds_BuilderSetDefaults},
+        {"nvnDlssNetworkBuilderSetDevice", ds_BuilderSetDevice},
+        {"nvnDlssNetworkBuilderSetOutputResolution", ds_BuilderSetOutputResolution},
+        {"nvnDlssNetworkBuilderSetMethod", ds_BuilderSetMethod},
+        {"nvnDlssNetworkBuilderSetPreset", ds_BuilderSetPreset},
+        {"nvnDlssNetworkBuilderGetOptimalSettings", ds_BuilderGetOptimalSettings},
+        {"nvnDlssNetworkBuilderSetTextureIDs", ds_BuilderSetTextureIDs},
+        {"nvnDlssNetworkBuilderSetMaxEvaluationEntries", ds_BuilderSetMaxEvaluationEntries},
+        {"nvnDlssNetworkBuilderSetFlags", ds_BuilderSetFlags},
+        {"nvnDlssNetworkBuilderGetStorageSize", ds_BuilderGetStorageSize},
+        {"nvnDlssNetworkBuilderSetStorage", ds_BuilderSetStorage},
+        {"nvnDlssNetworkInitialize", ds_NetworkInitialize},
+        {"nvnDlssNetworkFinalize", ds_NetworkFinalize},
+        {"nvnDlssParametersSetDefaults", ds_ParametersSetDefaults},
+        {"nvnDlssParametersSetInputColor", ds_ParametersSetInputColor},
+        {"nvnDlssParametersSetInputSubrectangleSize", ds_ParametersSetInputSubrectangleSize},
+        {"nvnDlssParametersSetInputColorSubrectangleBase", ds_ParametersSetInputColorSubrectangleBase},
+        {"nvnDlssParametersSetOutputColor", ds_ParametersSetOutputColor},
+        {"nvnDlssParametersSetOutputSubrectangleBase", ds_ParametersSetOutputSubrectangleBase},
+        {"nvnCommandBufferEvaluateDlss", ds_CommandBufferEvaluateDlss},
+    };
+    for (size_t i = 0; i < sizeof t / sizeof *t; i++)
+        if (!strcmp(t[i].name, name)) return t[i].fn;
+    return ds_other;
+}
 static int cmp_impl(const void *a, const void *b) { return strcmp(((const nvn_impl *)a)->name, ((const nvn_impl *)b)->name); }
 uint64_t nvn_native_proc(const char *name) {
-    if (name && (strncmp(name, "nvnDlss", 7) == 0 || strcmp(name, "nvnCommandBufferEvaluateDlss") == 0)) return 0;
+    if (!name) return 0;
     static nvn_impl *sorted;
     static uint64_t *addr;
     static SRWLOCK lock = SRWLOCK_INIT;
@@ -3133,7 +3595,7 @@ uint64_t nvn_native_proc(const char *name) {
         const size_t i = (size_t)(f - sorted);
         if (!addr[i]) addr[i] = hos_hostcall(f->name, f->fn, NULL);
         a = addr[i];
-    } else {   /* asked for, maybe never called: it stops the game only when called */
+    } else {   /* asked for, maybe never called: logged (HOS_NVN_STRICT: fatal) only when called; DLSS: the stub above */
         static struct { char *name; uint64_t a; } *un;
         static size_t nun;
         size_t k;
@@ -3141,7 +3603,8 @@ uint64_t nvn_native_proc(const char *name) {
         if (k == nun) {
             un = realloc(un, (nun + 1) * sizeof *un);
             un[nun].name = _strdup(name);
-            un[nun].a = hos_hostcall(un[nun].name, unimplemented, un[nun].name);
+            un[nun].a = hos_hostcall(un[nun].name, !is_dlss(name) ? unimplemented : dlss_standin_on() ? dlss_standin_fn(name)
+                                     : dlss_unavailable, un[nun].name);
             nun++;
         }
         a = un[k].a;

@@ -1,0 +1,10 @@
+# Speed hooks (host/hos_speed.c, host/nn_os_sync.c, host/hos_decomp.c): each runs the lifted body unchanged until its knob is on. In every lift by default
+# (with dusk_plugin.txt; lifter/addr_hooks.py files()), or by name in lift.py --hooks / AG_LIFT_HOOKS (several files
+# joined with ';'); set the knob for the run.
+sdk towlower BEFORE hos_towlower_ascii   # HOS_FAST_TOWLOWER=1: ASCII on the host (Wwise name lookups at boot)
+sdk _ZN2nn2os21TimedAcquireSemaphoreEPNS0_13SemaphoreTypeENS_8TimeSpanE BEFORE hos_sema_timed_acquire   # HOS_SEMA_TIMED=1: on the host's semaphore (host/nn_os_sync.c; Wwise's job workers, AK::EventManager under g_csMain)
+sdk _ZN2nn2os24GetCurrentSemaphoreCountEPKNS0_13SemaphoreTypeE BEFORE hos_sema_count   # HOS_SEMA_TIMED=1: the host's count (sem_getvalue)
+sdk __memcpy_aarch64 BEFORE hos_fast_memcpy   # HOS_FAST_MEMOPS=1: copies on the host (memcpy is a 4-byte veneer to it through the sdk's PLT; memmove calls it for ranges apart)
+sdk memset BEFORE hos_fast_memset   # HOS_FAST_MEMOPS=1: fills on the host
+main 0x30ad90 BEFORE hos_oodle_before   # HOS_NATIVE_DECOMP=1: OodleLZ_Decompress (main f_8030ad90, CR2.Decomp_0's DCX KRAK files) as ooz's Kraken decoder on the host; =verify: ooz beside the lifted body
+main 0x30ad90 AFTER hos_oodle_after   # HOS_NATIVE_DECOMP=verify: the lifted result compared with ooz's (log lines)

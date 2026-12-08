@@ -1,0 +1,18 @@
+# The instruction hooks dusk_plugin (the Lichii thin-client plugin, lichii_plugin.h ABI 1.0) may ask for: its
+# DuskHost::HookCandidates(), as main offsets. In every lift by default (with speed.txt; lifter/addr_hooks.py files()),
+# or by name in lift.py --hooks / AG_LIFT_HOOKS. Run with
+# EDEN_NX2_PLUGIN=<dusk_plugin dll>: host/hos_plugin.c arms each one the plugin registers (it passes the expected
+# word, checked against the guest there). Not here: EDEN_NX2_DUSK_PC_PROBE addresses (refused with a log line).
+main 0x151ba5c PLUGIN   # ReplicaDelay kMovkOffset (movk)
+main 0xdb6158 PLUGIN    # ReplicaDelay kPlayLoads
+main 0xdb6218 PLUGIN    # ReplicaDelay kPlayLoads
+main 0xdb6798 PLUGIN    # ReplicaDelay kPlayLoads
+main 0xdb6080 PLUGIN    # ReplicaDelay kPlayEntry (PACIBSP)
+main 0xdb69c0 PLUGIN    # RtPath kHookOff
+main 0x1cd79d0 PLUGIN   # SendOffset
+main 0x1cd8480 PLUGIN   # RecvOffset
+main 0x1cd8014 PLUGIN   # BroadcastOffset
+main 0x1cd7340 PLUGIN   # MemberSendOffset
+main 0x113ee80 PLUGIN   # FrameOffset
+main 0x179e400 PLUGIN   # EchoRecvOffset
+main 0x179aac0 PLUGIN   # SmoothRecvOffset

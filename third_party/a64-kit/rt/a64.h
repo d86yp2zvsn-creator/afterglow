@@ -29,6 +29,7 @@ typedef struct GuestContext {
 } GuestContext;
 typedef GuestContext Ctx;
 void hos_trace_plt(GuestContext *c, unsigned int idx);
+extern int hos_plt_trace_on;   /* (afterglow) the main PLT stubs call hos_trace_plt only while this is set */
 
 /* A64_NOESC on every context parameter lifted code can call (the lifted functions, A64Fn, the runtime's and the OS
    layer's entry points): none of them keeps the pointer past the call. Without it each call "captures" the context, and
@@ -110,6 +111,19 @@ A64_INLINE void recomp_ldp64(GuestContext *c, uint64_t a, uint64_t *lo, uint64_t
 A64_INLINE void recomp_stp32(GuestContext *c, uint64_t a, uint64_t v0, uint64_t v1) { recomp_store32_sp(c, a, v0); recomp_store32_sp(c, a + 4, v1); A64_MARK(a, 8); }
 A64_INLINE void recomp_stp64(GuestContext *c, uint64_t a, uint64_t v0, uint64_t v1) { recomp_store64_sp(c, a, v0); recomp_store64_sp(c, a + 8, v1); A64_MARK(a, 16); }
 
+/* (afterglow, a64_lift.py AG_LIFT_ORDERED_LOADS) LDAR / STLR: suyu emits the plain recomp_load / recomp_store of the
+   same width for them. These are one host atomic of that width instead, so the acquire a guest spin loop or a lock
+   relies on survives the compiler (a plain load can be hoisted out of the loop) and the release publishes what came
+   before it. Single-threaded they read and write exactly what the plain access did. */
+A64_INLINE uint64_t a64_ldar8(GuestContext *c, uint64_t a) { (void)c; return __atomic_load_n((uint8_t *)A64_PTR(a), __ATOMIC_ACQUIRE); }
+A64_INLINE uint64_t a64_ldar16(GuestContext *c, uint64_t a) { (void)c; return __atomic_load_n((uint16_t *)A64_PTR(a), __ATOMIC_ACQUIRE); }
+A64_INLINE uint64_t a64_ldar32(GuestContext *c, uint64_t a) { (void)c; return __atomic_load_n((uint32_t *)A64_PTR(a), __ATOMIC_ACQUIRE); }
+A64_INLINE uint64_t a64_ldar64(GuestContext *c, uint64_t a) { (void)c; return __atomic_load_n((uint64_t *)A64_PTR(a), __ATOMIC_ACQUIRE); }
+A64_INLINE void a64_stlr8(GuestContext *c, uint64_t a, uint64_t v) { (void)c; __atomic_store_n((uint8_t *)A64_PTR(a), (uint8_t)v, __ATOMIC_RELEASE); A64_MARK(a, 1); }
+A64_INLINE void a64_stlr16(GuestContext *c, uint64_t a, uint64_t v) { (void)c; __atomic_store_n((uint16_t *)A64_PTR(a), (uint16_t)v, __ATOMIC_RELEASE); A64_MARK(a, 2); }
+A64_INLINE void a64_stlr32(GuestContext *c, uint64_t a, uint64_t v) { (void)c; __atomic_store_n((uint32_t *)A64_PTR(a), (uint32_t)v, __ATOMIC_RELEASE); A64_MARK(a, 4); }
+A64_INLINE void a64_stlr64(GuestContext *c, uint64_t a, uint64_t v) { (void)c; __atomic_store_n((uint64_t *)A64_PTR(a), v, __ATOMIC_RELEASE); A64_MARK(a, 8); }
+
 /* Everything is lifted at its final guest address, so the translator's module base is a constant 0. */
 #define g_module_base ((uint64_t)0)
 
@@ -146,6 +160,22 @@ void a64_ijump_site(Ctx *A64_NOESC c, uint64_t target, uint64_t *site);
 #define A64_ICALL(c, t) a64_icall(c, t)
 #define A64_IJUMP(c, t) a64_ijump(c, t)
 #else
+#ifdef A64_ICALL_IC2
+/* AG_LIFT_BLR_IC=1: the site's second target is checked inline too. A bimorphic C++ virtual call (base and
+   derived) then avoids the a64_icall_site call on every second target; the cache still fills through the slow
+   path exactly as before, and both slots are whole-word relaxed reads/writes. */
+#define A64_SITE_CALL(c, t, slow) do { \
+    static uint64_t a64_site_[2]; \
+    const uint64_t a64_site_t_ = (t); \
+    uint64_t a64_site_e_ = __atomic_load_n(&a64_site_[0], __ATOMIC_RELAXED); \
+    if (__builtin_expect(a64_site_e_ >> 32 == a64_site_t_ && a64_site_e_ != 0, 1)) \
+        ((A64Fn)((intptr_t)&a64_lookup + (int32_t)(uint32_t)a64_site_e_))(c); \
+    else if (__builtin_expect((a64_site_e_ = __atomic_load_n(&a64_site_[1], __ATOMIC_RELAXED)) >> 32 == a64_site_t_ && \
+                              a64_site_e_ != 0, 1)) \
+        ((A64Fn)((intptr_t)&a64_lookup + (int32_t)(uint32_t)a64_site_e_))(c); \
+    else slow(c, a64_site_t_, a64_site_); \
+} while (0)
+#else
 #define A64_SITE_CALL(c, t, slow) do { \
     static uint64_t a64_site_[2]; \
     const uint64_t a64_site_t_ = (t), a64_site_e_ = __atomic_load_n(&a64_site_[0], __ATOMIC_RELAXED); \
@@ -153,6 +183,7 @@ void a64_ijump_site(Ctx *A64_NOESC c, uint64_t target, uint64_t *site);
         ((A64Fn)((intptr_t)&a64_lookup + (int32_t)(uint32_t)a64_site_e_))(c); \
     else slow(c, a64_site_t_, a64_site_); \
 } while (0)   /* (its names must not be ones the lifted code passes in, such as _t) */
+#endif
 #define A64_ICALL(c, t) A64_SITE_CALL(c, t, a64_icall_site)
 #define A64_IJUMP(c, t) A64_SITE_CALL(c, t, a64_ijump_site)
 #endif

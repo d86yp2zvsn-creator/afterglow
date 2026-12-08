@@ -1,0 +1,66 @@
+# UNTESTED (written from the game's menu text and one saved title-menu frame; never driven). Title -> LANGUAGE -> another
+# language -> back to the title menu -> CONTINUE -> hub -> the hub menu's first tabs: the ghost-letter check of
+# notes/afterglow/THREADS.md section 31 (README: "overlapping ghost letters after the language is changed while the game
+# runs"). For scripts/win/ab_run.py (`run ... --route`), with an A/B of RX_VK_WRITE_TEXELS_FLUSH=1 (arm B) against none
+# (arm A); both arms log the WriteTexels over GPU texels (RX_VK_LOG_WRITE_TEXELS=1, below).
+#
+# What it relies on (check these in the first run's frames and log; each wrong guess stops the route, it presses nothing
+# after a marker it does not see):
+#   - The title menu is CONTINUE, SYSTEM, INFORMATION, LANGUAGE, cursor on CONTINUE (run 20261205_150045Z
+#     frames\vk_011280, during the sign-in). LANGUAGE is a title-menu item, not behind the Terms screen: with a test
+#     user whose Terms are accepted (--user-from, as every pressing route) no Terms screen comes before it.
+#   - Language Settings lists the 15 languages in the game's text order, Japanese first and English second, the cursor
+#     on the current one (English): UP is Japanese. (Cursor on the top entry instead: UP stays there, or wraps to the
+#     last, Dutch; either is another language.) A switches the language and the list stays open; B goes back to the
+#     title menu with the cursor on LANGUAGE (the screen's key guide has Switch Language / Select / Confirm / Back).
+#   - The switch loads the new language's text bundle (menugf/<lang>.gamefacebnd.dcx; only engus and common are opened
+#     at boot, traced run 20261205_124839Z): HOS_FS_TRACE=1 logs that open, the gate for every press after the switch.
+#     No open within 30 s of the press (a confirmation dialog, a list that did not move): the route stops there.
+#   - Assumption, not checked: a language change does not bring the Terms screen back (its own screen has a language
+#     switch, so acceptance does not look tied to the language). The presses after the switch are one B and UP UP UP A
+#     on the title menu; everything after CONTINUE waits for the hub's first 3D frame. If a frame after `switched` shows
+#     the Terms screen, stop using this route and tell the lead.
+#
+# Shot points (RX_VK_SHOT_EVERY=60 at 1920x1080, below: text needs full size): the frames just BEFORE each step's press
+# (its time from `ab_run.py route <this file> --scan <run>`, or the run's `hid: live input` lines):
+#   S0  `up`       the Language Settings list in English, before the change (reference for this run)
+#   S1  `back`     the list in the new language, 10 s after the switch (the moment the glyphs are rewritten)
+#   S2  `cont`     the title menu in the new language
+#   S3  `tab2`     the hub menu's first tab (the hub menu opens within 3 s of MINUS)
+#   S4  `tab3`     the second tab
+#   S5  `menus`    the third tab
+# What each must show: the new language's letters only, as a run STARTED in that language shows them (HOS_LANGUAGE=ja
+# with a test user whose language option is the system language, the same screens through bot_match_trace_free.route's
+# hub step) and as the emulator shows them: no Latin letters or pieces of them overlapping or around the new ones.
+# Arm A should show the ghosts and `vk: WriteTexels into ... which the GPU only cleared: the texture is uploaded again
+# from its memory` lines after `switched`; arm B `... its texels written into its memory first` lines and clean text.
+# No such line after `switched` in either arm: the cause is elsewhere (THREADS.md section 31, "If no such line").
+#
+# The run also needs (machine-specific; ab_run options): --standin <dir> (the sign-in, as bot_match_trace_free.route)
+# and --runner-arg=--user-from=<a test user whose Terms of Service are accepted> (never press the Terms screen).
+# HOS_FS_TRACE=1 logs every file open and read: slower loads than an untraced run (do not time anything with it).
+
+standin
+env HOS_FS_TRACE=1             # (the gate after the switch: the new language's text bundle opened)
+env RX_VK_LOG_WRITE_TEXELS=1   # (both arms: WriteTexels into a texture the GPU wrote, 40 lines)
+runner --shot-every=60
+runner --shot-size=1920x1080
+
+# the title screen: the title music starts (8 s spare before the press)
+step title     after 'codec: queued decode'  settle 8  timeout 400  press '0:A'
+# the sign-in after the title press (bot_match_trace_free.route's `cont` marker); then LANGUAGE, three below CONTINUE
+step lang      after 'ssl: handshake with-cert-buffer host=phx-'  quiet 5  settle 3  timeout 240  press '0:DOWN,1:DOWN,2:DOWN,3:A'
+# Language Settings (S0): one up, to Japanese
+step up        settle 7  press '0:UP'
+step pick      settle 3  press '0:A'
+# checks, nothing pressed: the new language's text bundle opened (no presses after this without it)
+step switched  after 'OpenFile\([a-z]+:/menugf/(?:jpnjp|nldnl)\.gamefacebnd'  timeout 30
+# S1, then back to the title menu
+step back      settle 10  press '0:B'
+# S2, then CONTINUE (three above LANGUAGE)
+step cont      settle 8  press '0:UP,1:UP,2:UP,4:A'
+# the hub's first 3D frame (logged once, just after the arrival save): the hub menu
+step hub       after 'nvn: SetDepthBounds'  settle 15  timeout 600  press '0:MINUS'
+step tab2      settle 8  press '0:R'
+step tab3      settle 8  press '0:R'
+step menus     settle 8  press '0:B'

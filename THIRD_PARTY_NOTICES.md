@@ -32,6 +32,11 @@ This project is licensed under the GNU General Public License, version 3 or (at 
   - Modified: `lower_to_maxwell.h`. Hookshot additions are marked `(hookshot)`; additions made in this repository are marked `(afterglow)`: the `native_matrix_multiply` flag (HMMA.16816 lowers to one HMMA_nx2 word when the cooperative matrix self-test passed) and a `register_map_words` field that this lowering leaves at 0 (Hookshot's REGMAP_nx2 register renaming is not ported).
   - This includes the lowering of opcode 0x34e ("native program counter load", geometry stage only, d2eaae4 `lower_to_maxwell.h` line 3870) and opcodes 0x845 / 0x906 ("native immediate integer-to-float conversion", 0x906 rounding up, d2eaae4 `lower_to_maxwell.h` line 3220), along with SULD 0x998, SUST 0x99c, ISBERD 0x923 and ALD 0x321.
 
+## Lichii-Dusk (plugin interface)
+- Source: our Lichii fork (Lichii-Dusk contributors), commit `373fb4954e` ("core: optional native plugin interface (EDEN_NX2_PLUGIN)")
+- License: GNU General Public License v3.0 or later (GPL-3.0-or-later)
+- Component copied unchanged (byte-identical, checked with `cmp`): `src/core/plugin/lichii_plugin.h` -> `host/lichii_plugin.h`, the plugin ABI 1.0, so one plugin library loads in the emulator and here (`host/hos_plugin.c`).
+
 ## Suyu (Texture Decoders)
 - Source: https://gitlab.com/suyu-emu/suyu
 - License: GNU General Public License v2.0-or-later / v3.0-or-later

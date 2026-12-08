@@ -1,0 +1,31 @@
+# Render-target set trace (host/hos_rtset_trace.c, logs only with HOS_RTSET_TRACE=1): the +0x138 = 0 crash in 0x8443a97c.
+# Lift with AG_LIFT_HOOKS=default;<this file>. Every hook runs the game's function unchanged.
+main 0x4439b60 BEFORE hos_rtset_resize_before   # Resize (the only writer of a new +0x138)
+main 0x4439b60 AFTER hos_rtset_resize_after
+main 0x443a320 BEFORE hos_rtset_release         # ReleaseResources (+0x138 = 0)
+main 0x4510d80 BEFORE hos_rtset_ctx_release     # ctx ReleaseRenderResources (calls ReleaseResources)
+main 0x450b1c0 BEFORE hos_rtset_init_before     # ctx Init (Resize only with ctx+0x49 bit 3)
+main 0x450b1c0 AFTER hos_rtset_init_after
+main 0x415eec0 BEFORE hos_rtset_tex_before      # the +0x138 holder's create (logged only under Resize)
+main 0x415eec0 AFTER hos_rtset_tex_after
+main 0x41639c0 BEFORE hos_rtset_tex2_before     # the +0x150 create
+main 0x41639c0 AFTER hos_rtset_tex2_after
+main 0x443cb40 BEFORE hos_rtset_part_before     # +0x170 / +0x190 / +0x198 / +0x1b0 / +0x1b8
+main 0x443cb40 AFTER hos_rtset_part_after
+main 0x443a97c BEFORE hos_rtset_draw            # the draw that faulted (logs when +0x138 = 0)
+main 0x48fc2cc BEFORE hos_rtset_tinit_before    # texture init (8 = a bad desc), logged only under Resize
+main 0x48fc2cc AFTER hos_rtset_tinit_after
+main 0x48fc400 BEFORE hos_rtset_tinit2_before   # its inner step (9 = an allocation failed, 5 = no new pool)
+main 0x48fc400 AFTER hos_rtset_tinit2_after
+main 0x46f86a0 BEFORE hos_rtset_alloc_before    # the pool heap allocator, every caller of a GPU pool heap (null: 9)
+main 0x46f86a0 AFTER hos_rtset_alloc_after
+main 0x46f8da0 BEFORE hos_rtset_free            # its free (front blocks), on the tracked heaps
+main 0x490807c BEFORE hos_rtset_pool_before     # pool pick by storage class (null: 0x84920420 returns 5)
+main 0x490807c AFTER hos_rtset_pool_after
+main 0x49111e0 BEFORE hos_rtset_pcreate_before  # pool create (size, class)
+main 0x49111e0 AFTER hos_rtset_pcreate_after
+main 0x4148a60 BEFORE hos_rtset_defer           # deferred-delete queue: add (Release queues the holders here)
+main 0x41487a0 BEFORE hos_rtset_drain_before    # deferred-delete queue: drain (keys <= the completed frame)
+main 0x41487a0 AFTER hos_rtset_drain_after
+main 0x48fc5bc AT hos_rtset_valloc1             # after the allocator call vt+0x58 (0x70, 8) in 0x848fc400 (null: 9)
+main 0x492064c AT hos_rtset_valloc2             # after the allocator call vt+0x58 (0x20, 8) in 0x84920420

@@ -54,10 +54,11 @@ typedef struct { uint32_t magic; uint16_t w, h; uint32_t format, tiling; } Pref;
 typedef struct { uint8_t *rgba, *nv12; int w, h; int64_t pts; int last; } Picture;
 /* a submission waiting to be decoded (pkt NULL: the stream's end) */
 typedef struct Pending { AVPacket *pkt; struct Pending *next; } Pending;
-#ifdef _WIN32
+#if defined(_WIN32) && defined(HOS_MF_AV1)
 /* (afterglow, issue 380) once, when Windows has no AV1 decoder: OoT's movies are AV1, and Windows decodes it only with
    Microsoft's free "AV1 Video Extension" (preinstalled on most PCs, not all). Yes opens its Store page */
 static DWORD WINAPI av1_notice(LPVOID unused) {
+    SetThreadDescription(GetCurrentThread(), L"hos av1 notice");
     (void)unused;
     if (MessageBoxA(NULL, "The game's movies need Microsoft's free \"AV1 Video Extension\", which this PC doesn't have, so they "
                           "show black (the sound plays).\n\nOpen its page in the Microsoft Store now? Install it, then start the game again.",
@@ -118,6 +119,17 @@ HLE(_ZN2nn5codec5video10InitializeEv) {
 HLE(_ZN2nn5codec5video8FinalizeEv) { RET(0); }
 
 /* ---- image pools ---- */
+/* (HOS_MEM_REPORT, host/win/mem_report.c) a host copy of 1 MB or more named in the report (the heap gives it its own block);
+   untagged before its free */
+static void tag_big(const void *p, uint64_t n, const char *name) {
+    if (p && n >= (1u << 20)) hos_mem_tag(p, n, name);
+}
+/* (HOS_MEM_REPORT, host/win/mem_report.c) the bytes of the host copies (RGBA + NV12) the live image pools hold */
+static volatile int64_t pool_bytes;
+uint64_t hos_video_pool_bytes(void) { return (uint64_t)__atomic_load_n(&pool_bytes, __ATOMIC_RELAXED); }
+static int64_t pool_copy_bytes(int count, int w, int h) {
+    return (int64_t)count * w * h * 4 + (int64_t)count * w * h * 3 / 2;
+}
 /* MakeDecodeImagePreference(u16 w, u16 h, OutputFormat, TilingMode) -> the preference (returned through x8) */
 HLE(_ZN2nn5codec25MakeDecodeImagePreferenceEttNS0_24VideoDecoderOutputFormatENS0_15ImageTilingModeE) {
     const uint64_t out = c->x[8];
@@ -157,6 +169,9 @@ HLE(_ZN2nn5codec26InitializeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeEPv
     if (o->rgba)
         for (size_t k = 3; k < (size_t)o->count * o->w * o->h * 4; k += 4) o->rgba[k] = 0xff;
     o->mem = ARG(1), o->mem_size = ARG(2);
+    __atomic_add_fetch(&pool_bytes, pool_copy_bytes(o->count, o->w, o->h), __ATOMIC_RELAXED);
+    tag_big(o->rgba, (uint64_t)o->count * o->w * o->h * 4, "video-pool-rgba");
+    tag_big(o->nv12, (uint64_t)o->count * o->w * o->h * 3 / 2, "video-pool-nv12");
     if (video_log())
         hos_log("video: image pool %#llx: %dx%d format %d, %d images, memory %#llx+%#llx", (unsigned long long)ARG(0),
                 o->w, o->h, o->format, o->count, (unsigned long long)o->mem, (unsigned long long)o->mem_size);
@@ -178,6 +193,8 @@ HLE(_ZN2nn5codec24FinalizeDecoderImagePoolEPNS0_25VideoDecoderImagePoolTypeE) {
     }
     ReleaseSRWLockExclusive(&dec_list_lock);
     if (o->sws) sws_freeContext(o->sws);
+    __atomic_sub_fetch(&pool_bytes, pool_copy_bytes(o->count, o->w, o->h), __ATOMIC_RELAXED);
+    hos_mem_untag(o->rgba), hos_mem_untag(o->nv12);
     free(o->rgba), free(o->nv12), free(o);
 }
 /* (afterglow) the pool's picture as RGBA, from its NV12, if it was not made yet. Each 1080p frame of OoT's movies was
@@ -275,9 +292,13 @@ static void dec_init_sized(Ctx *c, enum AVCodecID id, const char *what, int w, i
     if (!d->ctx && !d->mf && id == AV_CODEC_ID_AV1) {   /* (issue 380: no AV1 decoder in Windows: the movies were black, with sound) */
         static volatile LONG told;
         if (!InterlockedExchange(&told, 1)) {
+#ifdef HOS_MF_AV1
             hos_log("video: no AV1 decoder: install Microsoft's free AV1 Video Extension for the movies");
             if (!getenv("HOS_HEADLESS") && !getenv("AFTERGLOW_NO_AV1_NOTICE"))
                 CreateThread(NULL, 0, av1_notice, NULL, 0, NULL);
+#else   /* (the port links no Media Foundation decoder, posix/linux_stubs.c: the extension would not help) */
+            hos_log("video: no AV1 decoder: this FFmpeg has no dav1d, the movies show black");
+#endif
         }
     }
 #endif
@@ -295,6 +316,7 @@ static void dec_init_sized(Ctx *c, enum AVCodecID id, const char *what, int w, i
     RET(0);
 }
 static void picture_free(Picture *p) {
+    hos_mem_untag(p->rgba), hos_mem_untag(p->nv12);
     free(p->rgba), free(p->nv12);
     memset(p, 0, sizeof *p);
 }
@@ -349,6 +371,8 @@ static void queue_frame(Dec *d, const AVFrame *f) {
         free(p.rgba), free(p.nv12);
         return;
     }
+    tag_big(p.rgba, (uint64_t)w * h * 4, "video-frame-rgba");
+    tag_big(p.nv12, (uint64_t)w * h * 3 / 2, "video-frame-nv12");
     uint8_t *dst[4] = {p.rgba, NULL, NULL, NULL};
     int dst_stride[4] = {w * 4, 0, 0, 0};
     if (d->sws && p.rgba) sws_scale(d->sws, (const uint8_t *const *)f->data, f->linesize, 0, h, dst, dst_stride);

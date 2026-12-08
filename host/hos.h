@@ -17,6 +17,7 @@
 #include <string.h>
 
 extern int hos_trace;
+extern int hos_plt_trace_on;   /* (also in a64.h of a newer lift) the main PLT stubs' trace switch, hos_main.c */
 typedef struct HosThread HosThread;
 HosThread *hos_self(void);
 const char *hos_thread_name(HosThread *t);
@@ -77,6 +78,7 @@ extern const uint64_t hos_program_id;                  /* (gen/hos_image.c: main
 extern const char hos_main_build_id[];                 /* (gen/hos_image.c: main's NSO build id, hex) */
 #define HOS_GAME_TITLE "Afterglow"
 void hos_commit(uint64_t addr, uint64_t size);         /* (host) guest pages made usable by host APIs */
+void hos_commit_mapped(uint64_t addr, uint64_t size);  /* (host) the guest maps them: committed on first touch */
 #if defined(A64_WRITE_TRACK) && !defined(__EMSCRIPTEN__)
 void hos_mark_written(const void *p, size_t n);   /* (hos_mem.c: guest memory written by host code, native soft watch) */
 #define HOS_WRITTEN(p, n) hos_mark_written((p), (n))
@@ -102,6 +104,20 @@ void hos_log_flush(void);
     (unsigned long long)c->x[0], (unsigned long long)c->x[1], (unsigned long long)c->x[2], \
     (unsigned long long)c->x[3], (unsigned long long)c->x[30]); } while (0)
 void hos_fatal(Ctx *c, const char *fmt, ...);
+/* ---- crash report (host/win/crash.c): HOS_CRASH_REPORT=1 (off by default) writes afterglow_crash.txt on a crash */
+extern int hos_crash_on;
+void hos_crash_init(const char *build);
+void hos_crash_line(const char *line);           /* (hos_log, only when hos_crash_on: the last 200 lines) */
+void hos_crash_fatal(Ctx *c, const char *why);   /* (hos_fatal, before it ends the process) */
+/* ---- memory report tags (host/win/mem_report.c, with HOS_MEM_REPORT set): a block of ours of 1 MB or more named in the
+   report (pointer, size, a name of up to 23 characters, copied); untag before the free. Elsewhere: nothing */
+#ifdef _WIN32
+void hos_mem_tag(const void *p, uint64_t size, const char *name);
+void hos_mem_untag(const void *p);
+#else
+static inline void hos_mem_tag(const void *p, uint64_t size, const char *name) { (void)p, (void)size, (void)name; }
+static inline void hos_mem_untag(const void *p) { (void)p; }
+#endif
 
 /* ---- guest memory (hos_mem.c) */
 uint64_t hos_sys_alloc(uint64_t size, uint64_t align);     /* zeroed, from the system region, never freed */
@@ -138,6 +154,11 @@ int hos_vcores_on(void);
 int hos_vcore_away(void);
 void hos_vcore_back(void);
 void hos_vcore_checkpoint(void);
+extern int hos_vcore_active;
+/* (HOS_VCORES off: one relaxed global load, no call. hos_thread.c sets it when the switch is read.) */
+static inline void hos_vcore_checkpoint_fast(void) {
+    if (__builtin_expect(__atomic_load_n(&hos_vcore_active, __ATOMIC_RELAXED), 0)) hos_vcore_checkpoint();
+}
 void hos_vcore_yield(void);
 int hos_cv_sleep(void *cv, void *srw_lock, unsigned ms);   /* SleepConditionVariableSRW (exclusive) for guest threads */
 void hos_thread_boost(int level);
@@ -154,6 +175,35 @@ void hos_thread_wake(HosThread *t);
 void hos_thread_set_wait(HosThread *t, const char *what, uint64_t obj);
 void hos_thread_clear_wait(HosThread *t);
 const char *hos_thread_get_wait(HosThread *t, uint64_t *out_obj);
+/* HOS_HANDOFF_STATS=1 (diagnostic, hos_thread.c, printed with HOS_PROFILE): per thread the time blocked by wait kind,
+   signal-to-running latency, spun sleeps, core numbers; global lock and multi-wait counters (HWS_*) */
+int hos_ws_on(void);
+void hos_ws_begin(const char *what, int work);   /* a region of the calling thread (work: busy, not blocked) */
+void hos_ws_end(void);
+void hos_ws_wake(const char *what, int64_t lat_ns);   /* the calling thread ran lat_ns after its signal / hand-off */
+void hos_ws_spin(const char *what, int64_t ns, int ok, int64_t iters);   /* a spin before a sleep: found it or not */
+void hos_ws_spin_lost(const char *what);   /* a spin that found it, and the thread slept anyway (another took it) */
+void hos_ws_part(const char *what, int64_t ns);   /* a kind of wait inside the one counted already: listed, not added */
+enum { HWS_KLOCK_WAIT, HWS_KLOCK_HOLD, HWS_KERNEL_HANDOFF, HWS_MWLOCK_WAIT, HWS_MW_POKE, HWS_MW_EMPTY_WAKE,
+       HWS_MW_REPOLL, HWS_MW_FOUND_BY_REPOLL, HWS_MUTEX_WAKEALL, HWS_MUTEX_BARRED, HWS_MUTEX_BARRED_WAIT, HWS_COUNT };
+void hos_ws_count(int which, int64_t ns);
+void hos_ws_core(HosThread *t, int core);   /* the calling thread was told this core number */
+void hos_handoff_report(double wall_ns);
+/* HOS_SYNC_STATS=1 (diagnostic, nn_os_sync.c, printed with HOS_PROFILE): per-HLE counts and inclusive __rdtsc deltas */
+enum HosSyncStat {
+    HSS_RD_ACQUIRE, HSS_RD_TRY, HSS_RD_RELEASE, HSS_WR_ACQUIRE, HSS_WR_TRY, HSS_WR_RELEASE,
+    HSS_MUTEX_LOCK, HSS_MUTEX_TRY, HSS_MUTEX_UNLOCK,
+    HSS_CV_WAIT, HSS_CV_TIMED_WAIT, HSS_CV_SIGNAL, HSS_CV_BROADCAST,
+    HSS_YIELD, HSS_KARB_LOCK, HSS_KARB_UNLOCK, HSS_KWAIT_KEY, HSS_KSIGNAL_KEY,
+    HSS_KWAIT_ADDR, HSS_KSIGNAL_ADDR, HSS_COUNT
+};
+int hos_sync_stats_on(void);
+uint64_t hos_sync_rdtsc(void);
+void hos_sync_stat(int which, uint64_t cycles);
+void hos_sync_stats_report(void);
+/* HOS_SETJMP_STATS=1 (diagnostic, hos_setjmp.c, printed with HOS_PROFILE): setjmp owner calls, longjmps, v8 slots */
+void hos_setjmp_report(double wall_ns);
+int hos_parallel_on(void);   /* HOS_PARALLEL=1 (prototype, THREADS.md 12): a release wakes only who can go on */
 Ctx *hos_thread_ctx(HosThread *t);
 void hos_thread_backtrace(HosThread *t, char *buf, size_t cap);
 void hos_threads_dump(void);
@@ -177,7 +227,14 @@ uint32_t movie_reader_codec(MovieReader *r);   /* the stream's FourCC: 'VP90', '
 uint64_t hos_ticks(void);
 void hos_sleep_ns(int64_t ns);
 int64_t hos_now_ns(void);
+int64_t hos_vi_presents(void);   /* (nn_vi.c: frames presented so far, the vi clock of the log's `vi:` lines) */
 
 /* ---- sync model */
 int hos_sync_is_host_object(uint64_t addr);
+/* hos_svc.c: the kernel side of svcArbitrateLock / ArbitrateUnlock / WaitProcessWideKeyAtomic / SignalProcessWideKey
+   on a guest word (Horizon's mutex word: owner handle, bit 30 = waiters), for HOS_MUTEX_FAST (nn_os_sync.c) */
+uint32_t hos_kernel_arbitrate_lock(uint32_t owner, uint64_t mutex, uint32_t tag);
+uint32_t hos_kernel_arbitrate_unlock(uint64_t mutex);
+uint32_t hos_kernel_wait_key(uint64_t mutex, uint64_t key, uint32_t tag, int64_t timeout_ns);   /* < 0: forever */
+void hos_kernel_signal_key(uint64_t key, int32_t count);                                       /* <= 0: all */
 #endif

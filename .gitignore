@@ -28,3 +28,14 @@ romfs/
 scripts/.env
 references/
 *.so.sha1
+
+# Windows build outputs (dusk-win)
+*.exe
+*.dll
+*.lib
+*.obj
+*.pdb
+*.exp
+*.ilk
+*.sha1
+third_party/a64-kit/tools/lld-link*.exe

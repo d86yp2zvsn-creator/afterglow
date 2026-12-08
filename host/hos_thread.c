@@ -18,6 +18,7 @@
 #include <stdatomic.h>
 #include <unistd.h>
 #endif
+#include "hos_kwait.h"   /* (HOS_KERNEL_WAITADDR=1: hos_thread_wait / hos_thread_wake) */
 
 struct HosThread {
     Ctx ctx;
@@ -33,6 +34,7 @@ struct HosThread {
     /* the kernel side (hos_svc.c): this thread's Horizon handle and the event it blocks on */
     uint32_t kernel_handle;
     HANDLE wake;
+    volatile LONG wake_word;   /* (HOS_KERNEL_WAITADDR=1: the word it blocks on instead, host/hos_kwait.h) */
     /* virtual cores (HOS_VCORES): the core held + 1 (0: none), the last one, a better waiter's request, queued */
     int vc_held, vc_last, vc_queued;
     volatile int vc_kick;
@@ -44,6 +46,8 @@ struct HosThread {
     void *host_fiber;
     const char *volatile current_wait;
     uint64_t volatile wait_obj;
+    struct HosWs *ws;   /* (HOS_HANDOFF_STATS: made by the thread itself, never freed) */
+    int64_t wake_at;    /* (HOS_HANDOFF_STATS: when hos_thread_wake set its event) */
 };
 
 /* The SDK's own mutexes (InternalCriticalSection) tag a lock word with the owner's handle, read from
@@ -75,13 +79,16 @@ static volatile LONG64 next_id = 0x50;
 HosThread *hos_self(void) { return cur; }
 Ctx *hos_ctx(void) { return cur ? (cur->run_ctx ? cur->run_ctx : &cur->ctx) : NULL; }
 Ctx *hos_thread_ctx(HosThread *t) { return t ? (t->run_ctx ? t->run_ctx : &t->ctx) : NULL; }
+static void ws_marker(HosThread *t, const char *what);
 void hos_thread_set_wait(HosThread *t, const char *what, uint64_t obj) {
     if (!t) t = cur;
     if (t) { t->current_wait = what; t->wait_obj = obj; }
+    if (t && t == cur && hos_ws_on()) ws_marker(t, what);
 }
 void hos_thread_clear_wait(HosThread *t) {
     if (!t) t = cur;
     if (t) { t->current_wait = NULL; t->wait_obj = 0; }
+    if (t && t == cur && hos_ws_on()) ws_marker(t, NULL);
 }
 const char *hos_thread_get_wait(HosThread *t, uint64_t *out_obj) {
     if (!t) return NULL;
@@ -104,6 +111,361 @@ void hos_threads_dump(void) {
                 w ? w : "RUNNING", (unsigned long long)wobj, bt);
     }
     ReleaseSRWLockShared(&threads_lock);
+}
+
+/* ---- HOS_HANDOFF_STATS=1 (diagnostic): where guest threads block, and how long a hand-off takes ---------------
+   Each thread counts its own waits by kind (the wait markers above, hos_ws_begin regions): entries, sleeps, time,
+   longest, signal-to-running latency; hos_handoff_report prints them each HOS_PROFILE interval. Only the thread
+   writes its counters (relaxed atomics); the reporter keeps the previous values for the deltas. */
+#define WS_LD(x) __atomic_load_n(&(x), __ATOMIC_RELAXED)
+#define WS_ST(x, v) __atomic_store_n(&(x), (v), __ATOMIC_RELAXED)
+#define WS_ADD(x, v) WS_ST(x, WS_LD(x) + (v))
+#define WS_MAX(x, v) do { if ((v) > WS_LD(x)) WS_ST(x, (v)); } while (0)
+enum { WS_KINDS = 24 };
+/* (work 2: a spin; ok = found it, okns = time to find it, okh = found within 2 / 5 / 10 us, lost = found it and slept
+   anyway. work 3: a part of another wait kind's time, hos_ws_part: listed, not added to the time blocked) */
+typedef struct { const char *what; int work; int64_t n, sleeps, ns, max, wn, wns, wmax, ok, iters, okns, okh[3], lost; } WsKind;
+typedef struct HosWs {
+    WsKind k[WS_KINDS];
+    int nk;
+    const char *open;                /* the wait or region in progress: k[open_kind], since t0 */
+    int open_kind, in_sleep, core;   /* (core: the last number the thread was told + 1) */
+    int64_t t0, spun_n, spun_ns, yields, core_q, core_shared;
+    /* the reporter's values at the last report */
+    int64_t was_n[WS_KINDS], was_sleeps[WS_KINDS], was_ns[WS_KINDS], was_wn[WS_KINDS], was_wns[WS_KINDS];
+    int64_t was_ok[WS_KINDS], was_iters[WS_KINDS], was_okns[WS_KINDS], was_okh[WS_KINDS][3], was_lost[WS_KINDS];
+    int64_t was_spun_n, was_spun_ns, was_yields, was_core_q, was_core_shared;
+} HosWs;
+static struct { int64_t n, ns, max; } hws[HWS_COUNT];
+
+int hos_ws_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HOS_HANDOFF_STATS"), *p = getenv("HOS_PROFILE");
+        const int v = e && atoi(e) != 0;
+        if (v && !(p && atoi(p) > 0)) hos_log("HOS_HANDOFF_STATS: printed every HOS_PROFILE=<seconds>, which is not set");
+        on = v;
+    }
+    return on;
+}
+int hos_parallel_on(void) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("HOS_PARALLEL");
+        const int v = e && atoi(e) != 0;
+        if (v) hos_log("threads: HOS_PARALLEL: an unlock wakes one sleeper, a semaphore release n, an autoclear event one");
+        on = v;
+    }
+    return on;
+}
+static HosWs *ws_self(HosThread *t) {   /* (t: the calling thread) */
+    if (!t->ws) __atomic_store_n(&t->ws, (HosWs *)calloc(1, sizeof(HosWs)), __ATOMIC_RELEASE);
+    return t->ws;
+}
+static int ws_kind(HosWs *w, const char *what, int work) {
+    for (int i = 0; i < w->nk; i++)
+        if (w->k[i].what == what) return i;
+    for (int i = 0; i < w->nk; i++)
+        if (!strcmp(w->k[i].what, what)) return i;
+    if (w->nk == WS_KINDS) return WS_KINDS - 1;   /* (full: the last kind takes the rest) */
+    w->k[w->nk].what = what;
+    w->k[w->nk].work = work;
+    __atomic_store_n(&w->nk, w->nk + 1, __ATOMIC_RELEASE);
+    return w->nk - 1;
+}
+static void ws_close(HosWs *w) {
+    if (!w->open) return;
+    WsKind *k = &w->k[w->open_kind];
+    const int64_t d = hos_now_ns() - w->t0;
+    WS_ADD(k->ns, d);
+    WS_MAX(k->max, d);
+    __atomic_store_n(&w->open, (const char *)NULL, __ATOMIC_RELEASE);
+}
+static void ws_open(HosWs *w, const char *what, int work) {
+    if (w->open) ws_close(w);
+    WS_ST(w->open_kind, ws_kind(w, what, work));
+    WS_ADD(w->k[w->open_kind].n, 1);
+    WS_ST(w->t0, hos_now_ns());
+    __atomic_store_n(&w->open, what, __ATOMIC_RELEASE);
+}
+static void ws_marker(HosThread *t, const char *what) {
+    HosWs *w = ws_self(t);
+    if (!w) return;
+    if (!what) ws_close(w);
+    else if (strcmp(what, "SwitchToFiber")) ws_open(w, what, 0);   /* (a fiber switch is not a wait) */
+}
+void hos_ws_begin(const char *what, int work) {
+    HosWs *w = cur && hos_ws_on() ? ws_self(cur) : NULL;
+    if (w) ws_open(w, what, work);
+}
+void hos_ws_end(void) {
+    if (cur && hos_ws_on() && cur->ws) ws_close(cur->ws);
+}
+void hos_ws_wake(const char *what, int64_t lat_ns) {
+    HosWs *w = cur && hos_ws_on() ? ws_self(cur) : NULL;
+    if (!w || lat_ns < 0) return;
+    WsKind *k = &w->k[ws_kind(w, what, 0)];
+    WS_ADD(k->wn, 1);
+    WS_ADD(k->wns, lat_ns);
+    WS_MAX(k->wmax, lat_ns);
+}
+void hos_ws_spin(const char *what, int64_t ns, int ok, int64_t iters) {
+    HosWs *w = cur && hos_ws_on() ? ws_self(cur) : NULL;
+    if (!w) return;
+    WsKind *k = &w->k[ws_kind(w, what, 2)];
+    WS_ADD(k->n, 1);
+    WS_ADD(k->ns, ns);
+    WS_MAX(k->max, ns);
+    WS_ADD(k->ok, ok != 0);
+    WS_ADD(k->iters, iters);
+    if (ok) {
+        static const int64_t within[3] = {2000, 5000, 10000};
+        WS_ADD(k->okns, ns);
+        for (int i = 0; i < 3; i++)
+            if (ns < within[i]) WS_ADD(k->okh[i], 1);
+    }
+}
+void hos_ws_spin_lost(const char *what) {
+    HosWs *w = cur && hos_ws_on() ? ws_self(cur) : NULL;
+    if (w) WS_ADD(w->k[ws_kind(w, what, 2)].lost, 1);
+}
+void hos_ws_part(const char *what, int64_t ns) {
+    HosWs *w = cur && hos_ws_on() ? ws_self(cur) : NULL;
+    if (!w || ns < 0) return;
+    WsKind *k = &w->k[ws_kind(w, what, 3)];
+    WS_ADD(k->n, 1);
+    WS_ADD(k->ns, ns);
+    WS_MAX(k->max, ns);
+}
+void hos_ws_count(int which, int64_t ns) {
+    if (which < 0 || which >= HWS_COUNT || !hos_ws_on()) return;
+    __atomic_add_fetch(&hws[which].n, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&hws[which].ns, ns, __ATOMIC_RELAXED);
+    int64_t m = __atomic_load_n(&hws[which].max, __ATOMIC_RELAXED);
+    while (ns > m && !__atomic_compare_exchange_n(&hws[which].max, &m, ns, 1, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) {}
+}
+/* "shared": the thread told core k before this one, under 2 ms ago, still holds k and is not blocked, so two threads
+   that both believe they are on core k run guest code at once (the console never does that) */
+static HosWs *ws_core_last[8];
+static int64_t ws_core_at[8];
+void hos_ws_core(HosThread *t, int core) {
+    HosWs *w = t && t == cur && hos_ws_on() ? ws_self(t) : NULL;
+    if (!w) return;
+    WS_ADD(w->core_q, 1);
+    WS_ST(w->core, core + 1);
+    const int64_t now = hos_now_ns();
+    HosWs *prev = __atomic_exchange_n(&ws_core_last[core & 7], w, __ATOMIC_ACQ_REL);
+    const int64_t at = __atomic_exchange_n(&ws_core_at[core & 7], now, __ATOMIC_RELAXED);
+    if (prev && prev != w && now - at < 2000000 && !__atomic_load_n(&prev->open, __ATOMIC_ACQUIRE) &&
+        !WS_LD(prev->in_sleep) && WS_LD(prev->core) == core + 1)
+        WS_ADD(w->core_shared, 1);
+}
+/* (hos_cv_sleep / hos_thread_wait: a sleep inside the marked wait, or a wait of its own if none is marked) */
+static HosWs *ws_sleep_begin(HosThread *t, const char *unmarked, int *mine) {
+    HosWs *w = t && t == cur && hos_ws_on() ? ws_self(t) : NULL;
+    *mine = 0;
+    if (!w) return NULL;
+    if (!w->open) ws_open(w, unmarked, 0), *mine = 1;
+    WS_ADD(w->k[w->open_kind].sleeps, 1);
+    WS_ST(w->in_sleep, 1);
+    return w;
+}
+static void ws_sleep_end(HosWs *w, int mine) {
+    if (!w) return;
+    WS_ST(w->in_sleep, 0);
+    if (mine) ws_close(w);
+}
+
+/* (listed every interval however little they are blocked: MainThread and GXRenderThread, the frame's two threads,
+   and any thread whose name starts with an entry of HOS_HANDOFF_THREADS (comma-separated). The other lines are the 32
+   most blocked; in the hub and later the network and UI threads fill them and the frame's two dropped out) */
+static int ws_always_listed(const char *name) {
+    static char extra[256];
+    static int got;
+    if (!got) {
+        const char *v = getenv("HOS_HANDOFF_THREADS");
+        if (v) snprintf(extra, sizeof extra, "%s", v);
+        got = 1;
+    }
+    if (!strcmp(name, "MainThread") || !strcmp(name, "GXRenderThread")) return 1;
+    for (const char *p = extra; *p;) {
+        const char *e = strchr(p, ',');
+        const size_t n = e ? (size_t)(e - p) : strlen(p);
+        if (n && !strncmp(name, p, n)) return 1;
+        p += n + (e != NULL);
+    }
+    return 0;
+}
+
+void hos_handoff_report(double wall_ns) {
+    hos_sync_stats_report();
+    if (!hos_ws_on() || wall_ns <= 0) return;
+    enum { MAXR = 1024, MAXA = 48 };
+    static struct { HosThread *t; HosWs *w; int64_t blocked, key; int quiet; } r[MAXR];
+    static struct { const char *what; int64_t n, ns, max; } agg[MAXA];
+    static int64_t was_n[HWS_COUNT], was_ns[HWS_COUNT];
+    int nagg = 0, nr = 0;
+    const int64_t now = hos_now_ns();
+    char line[1000];
+    AcquireSRWLockShared(&threads_lock);
+    for (int i = 0; i < nthreads && nr < MAXR; i++) {
+        HosWs *w = __atomic_load_n(&threads[i]->ws, __ATOMIC_ACQUIRE);
+        if (!w) continue;
+        const int nk = __atomic_load_n(&w->nk, __ATOMIC_ACQUIRE);
+        int64_t b = 0, act = 0;
+        for (int k = 0; k < nk; k++) {
+            if (!w->k[k].work) b += WS_LD(w->k[k].ns) - w->was_ns[k];
+            act += WS_LD(w->k[k].n) - w->was_n[k];
+            const int64_t wn = WS_LD(w->k[k].wn) - w->was_wn[k];
+            if (!wn) continue;
+            int a = 0;
+            while (a < nagg && strcmp(agg[a].what, w->k[k].what)) a++;
+            if (a == nagg && nagg < MAXA) agg[nagg++] = (__typeof__(agg[0])){w->k[k].what, 0, 0, 0};
+            if (a < nagg) {
+                agg[a].n += wn;
+                agg[a].ns += WS_LD(w->k[k].wns) - w->was_wns[k];
+                if (WS_LD(w->k[k].wmax) > agg[a].max) agg[a].max = WS_LD(w->k[k].wmax);
+            }
+        }
+        const char *o = __atomic_load_n(&w->open, __ATOMIC_ACQUIRE);
+        const int64_t open_ns = o ? now - WS_LD(w->t0) : 0;
+        if (!b && !act && !open_ns && WS_LD(w->core_q) == w->was_core_q) continue;
+        r[nr].t = threads[i], r[nr].w = w, r[nr].blocked = b;
+        r[nr].key = b + (open_ns < (int64_t)wall_ns ? open_ns : (int64_t)wall_ns);
+        /* (quiet: in one wait the whole interval, nothing entered or left. Listed by name only at the end: the game's
+           ~40 idle pool threads would otherwise fill the lines before the workers that do wake up) */
+        r[nr].quiet = !act && open_ns >= (int64_t)wall_ns;
+        nr++;
+    }
+    for (int i = 0; i < nr; i++)   /* (most blocked first, the quiet ones last) */
+        for (int j = i + 1; j < nr; j++)
+            if (r[j].quiet < r[i].quiet || (r[j].quiet == r[i].quiet && r[j].key > r[i].key)) {
+                __typeof__(r[0]) x = r[i]; r[i] = r[j]; r[j] = x;
+            }
+    hos_log("handoff: over %.2f s, by thread: time blocked (share of the interval); waits: ms / entries (slept), "
+            "longest ms, signal-to-running mean / longest us", wall_ns / 1e9);
+    for (int i = 0; i < nr; i++) {
+        HosWs *w = r[i].w;
+        const int nk = __atomic_load_n(&w->nk, __ATOMIC_ACQUIRE);
+        int len = 0;
+        if ((i < 32 || ws_always_listed(r[i].t->name)) && !r[i].quiet) {
+            const int core = WS_LD(w->core);
+            len = snprintf(line, sizeof line, "handoff: %s", r[i].t->name);
+            if (core)
+                len += snprintf(line + len, sizeof line - len, " [core %d: %lld asks, %lld shared]", core - 1,
+                                (long long)(WS_LD(w->core_q) - w->was_core_q),
+                                (long long)(WS_LD(w->core_shared) - w->was_core_shared));
+            len += snprintf(line + len, sizeof line - len, ": blocked %.1f ms (%.0f%%)", r[i].blocked / 1e6,
+                            r[i].blocked * 100.0 / wall_ns);
+            const char *o = __atomic_load_n(&w->open, __ATOMIC_ACQUIRE);
+            if (o) len += snprintf(line + len, sizeof line - len, ", now in %s for %.0f ms", o, (now - WS_LD(w->t0)) / 1e6);
+            int order[WS_KINDS];
+            for (int k = 0; k < nk; k++) order[k] = k;
+            for (int a = 0; a < nk; a++)
+                for (int b = a + 1; b < nk; b++)
+                    if (WS_LD(w->k[order[b]].ns) - w->was_ns[order[b]] > WS_LD(w->k[order[a]].ns) - w->was_ns[order[a]]) {
+                        const int x = order[a]; order[a] = order[b]; order[b] = x;
+                    }
+            for (int j = 0; j < nk && j < 8 && len < (int)sizeof line - 160; j++) {
+                const int k = order[j];
+                WsKind *q = &w->k[k];
+                const int64_t n = WS_LD(q->n) - w->was_n[k], ns = WS_LD(q->ns) - w->was_ns[k];
+                const int64_t sl = WS_LD(q->sleeps) - w->was_sleeps[k], wn = WS_LD(q->wn) - w->was_wn[k];
+                if (!n && !ns && !wn) continue;
+                if (q->work == 2) {   /* (a spin: ms / spins (found it: mean us to find it, how many within 2 / 5 /
+                                         10 us; lost = found it and slept anyway), longest ms, mean pause loops per spin) */
+                    const int64_t ok = WS_LD(q->ok) - w->was_ok[k], it = WS_LD(q->iters) - w->was_iters[k];
+                    const int64_t okns = WS_LD(q->okns) - w->was_okns[k], lost = WS_LD(q->lost) - w->was_lost[k];
+                    len += snprintf(line + len, sizeof line - len, "; %s [busy] %.2f/%lld (found %lld", q->what, ns / 1e6,
+                                    (long long)n, (long long)ok);
+                    if (ok)
+                        len += snprintf(line + len, sizeof line - len, " in %.1f us, %lld/%lld/%lld within 2/5/10 us",
+                                        okns / 1e3 / ok, (long long)(WS_LD(q->okh[0]) - w->was_okh[k][0]),
+                                        (long long)(WS_LD(q->okh[1]) - w->was_okh[k][1]),
+                                        (long long)(WS_LD(q->okh[2]) - w->was_okh[k][2]));
+                    if (lost) len += snprintf(line + len, sizeof line - len, ", lost %lld", (long long)lost);
+                    len += snprintf(line + len, sizeof line - len, ") max %.3f loops %.0f", WS_LD(q->max) / 1e6,
+                                    n ? (double)it / n : 0.0);
+                    continue;
+                }
+                if (q->work == 3) {   /* (a part of another kind's waits: ms / waits, longest ms) */
+                    len += snprintf(line + len, sizeof line - len, "; %s [part] %.1f/%lld max %.1f", q->what, ns / 1e6,
+                                    (long long)n, WS_LD(q->max) / 1e6);
+                    continue;
+                }
+                len += snprintf(line + len, sizeof line - len, "; %s%s %.1f/%lld (%lld) max %.1f", q->what,
+                                q->work ? " [busy]" : "", ns / 1e6, (long long)n, (long long)sl, WS_LD(q->max) / 1e6);
+                if (wn)
+                    len += snprintf(line + len, sizeof line - len, " wake %.0f/%.0f", (WS_LD(q->wns) - w->was_wns[k]) / 1e3 / wn,
+                                    WS_LD(q->wmax) / 1e3);
+            }
+            const int64_t sn = WS_LD(w->spun_n) - w->was_spun_n, y = WS_LD(w->yields) - w->was_yields;
+            if (sn && len < (int)sizeof line - 80)
+                len += snprintf(line + len, sizeof line - len, "; short sleeps spun %.1f ms/%lld",
+                                (WS_LD(w->spun_ns) - w->was_spun_ns) / 1e6, (long long)sn);
+            if (y && len < (int)sizeof line - 40) len += snprintf(line + len, sizeof line - len, "; yields %lld", (long long)y);
+            hos_log("%s", line);
+        }
+        for (int k = 0; k < nk; k++) {
+            WsKind *q = &w->k[k];
+            w->was_n[k] = WS_LD(q->n), w->was_sleeps[k] = WS_LD(q->sleeps), w->was_ns[k] = WS_LD(q->ns);
+            w->was_wn[k] = WS_LD(q->wn), w->was_wns[k] = WS_LD(q->wns);
+            w->was_ok[k] = WS_LD(q->ok), w->was_iters[k] = WS_LD(q->iters);
+            w->was_okns[k] = WS_LD(q->okns), w->was_lost[k] = WS_LD(q->lost);
+            for (int i = 0; i < 3; i++) w->was_okh[k][i] = WS_LD(q->okh[i]);
+            __atomic_store_n(&q->max, 0, __ATOMIC_RELAXED);
+            __atomic_store_n(&q->wmax, 0, __ATOMIC_RELAXED);
+        }
+        w->was_spun_n = WS_LD(w->spun_n), w->was_spun_ns = WS_LD(w->spun_ns), w->was_yields = WS_LD(w->yields);
+        w->was_core_q = WS_LD(w->core_q), w->was_core_shared = WS_LD(w->core_shared);
+    }
+    int len = 0, nquiet = 0;
+    for (int i = 0; i < nr; i++) nquiet += r[i].quiet;
+    if (nquiet) {
+        len = snprintf(line, sizeof line, "handoff: %d threads in one wait the whole interval:", nquiet);
+        for (int i = 0, k = 0; i < nr && len < (int)sizeof line - 64; i++)
+            if (r[i].quiet) {
+                const char *o = __atomic_load_n(&r[i].w->open, __ATOMIC_ACQUIRE);
+                len += snprintf(line + len, sizeof line - len, "%s %s (%s)", k++ ? "," : "", r[i].t->name, o ? o : "?");
+            }
+        hos_log("%s", line);
+    }
+    /* core numbers in use: which threads were told which */
+    len = snprintf(line, sizeof line, "handoff: threads by the core number they were told last:");
+    for (int c = 0, first = 1; c < 8; c++) {
+        int any = 0;
+        for (int i = 0; i < nthreads && len < (int)sizeof line - 64; i++) {
+            HosWs *w = __atomic_load_n(&threads[i]->ws, __ATOMIC_ACQUIRE);
+            if (!w || WS_LD(w->core) != c + 1) continue;
+            if (!any) len += snprintf(line + len, sizeof line - len, "%s core %d:", first ? "" : ";", c);
+            len += snprintf(line + len, sizeof line - len, "%s %s", any ? "," : "", threads[i]->name);
+            any = 1, first = 0;
+        }
+    }
+    ReleaseSRWLockShared(&threads_lock);
+    hos_log("%s", line);
+    int64_t dn[HWS_COUNT], dns[HWS_COUNT], mx[HWS_COUNT];
+    for (int i = 0; i < HWS_COUNT; i++) {
+        const int64_t n = __atomic_load_n(&hws[i].n, __ATOMIC_RELAXED), ns = __atomic_load_n(&hws[i].ns, __ATOMIC_RELAXED);
+        dn[i] = n - was_n[i], dns[i] = ns - was_ns[i], was_n[i] = n, was_ns[i] = ns;
+        mx[i] = __atomic_exchange_n(&hws[i].max, 0, __ATOMIC_RELAXED);
+    }
+    hos_log("handoff: kernel klock %lld takes, waited %.2f ms (longest %.3f), held %.2f ms (longest %.3f); %lld kernel "
+            "mutex hand-offs to a waiter; mw_lock %lld takes, waited %.2f ms (longest %.3f)",
+            (long long)dn[HWS_KLOCK_WAIT], dns[HWS_KLOCK_WAIT] / 1e6, mx[HWS_KLOCK_WAIT] / 1e6, dns[HWS_KLOCK_HOLD] / 1e6,
+            mx[HWS_KLOCK_HOLD] / 1e6, (long long)dn[HWS_KERNEL_HANDOFF], (long long)dn[HWS_MWLOCK_WAIT],
+            dns[HWS_MWLOCK_WAIT] / 1e6, mx[HWS_MWLOCK_WAIT] / 1e6);
+    hos_log("handoff: WaitAny %lld pokes (wake all), %lld wake-ups with nothing ready, %lld re-polls with nothing, %lld "
+            "found only by a re-poll; nn::os mutex %lld unlocks woke every sleeper, %lld takes refused (free but owed), "
+            "%lld waits refused while free (hand-off rule) %.1f ms (longest %.1f)",
+            (long long)dn[HWS_MW_POKE], (long long)dn[HWS_MW_EMPTY_WAKE], (long long)dn[HWS_MW_REPOLL],
+            (long long)dn[HWS_MW_FOUND_BY_REPOLL], (long long)dn[HWS_MUTEX_WAKEALL], (long long)dn[HWS_MUTEX_BARRED],
+            (long long)dn[HWS_MUTEX_BARRED_WAIT], dns[HWS_MUTEX_BARRED_WAIT] / 1e6, mx[HWS_MUTEX_BARRED_WAIT] / 1e6);
+    len = snprintf(line, sizeof line, "handoff: signal to running, all threads (count, mean / longest us):");
+    for (int a = 0; a < nagg && len < (int)sizeof line - 96; a++)
+        len += snprintf(line + len, sizeof line - len, "%s %s %lld, %.0f / %.0f", a ? ";" : "", agg[a].what,
+                        (long long)agg[a].n, agg[a].ns / 1e3 / agg[a].n, agg[a].max / 1e3);
+    hos_log("%s", line);
 }
 uint64_t hos_thread_guest(HosThread *t) { return t->guest_tt; }
 uint64_t hos_thread_id(HosThread *t) { return t->id; }
@@ -168,103 +530,7 @@ int hos_thread_priority(HosThread *t, int set, int value) {
 }
 
 #if defined(_WIN32) && !defined(__EMSCRIPTEN__)
-static SRWLOCK log_lock = SRWLOCK_INIT, log_write_lock = SRWLOCK_INIT;
-static CONDITION_VARIABLE log_cv = CONDITION_VARIABLE_INIT;
-static char *log_q[2048];
-static int log_head, log_count;
-static volatile LONG log_async = -1;
-
-static int log_take_locked(char **out) {
-    int n = 0;
-    while (log_count) {
-        out[n++] = log_q[log_head];
-        log_head = (log_head + 1) % 2048;
-        log_count--;
-    }
-    return n;
-}
-
-static void log_write(char **lines, int n) {
-    for (int i = 0; i < n; i++) {
-        fputs(lines[i], stderr);
-        free(lines[i]);
-    }
-    fflush(stderr);
-}
-
-static DWORD WINAPI log_main(void *p) {
-    (void)p;
-    static char *batch[2048];
-    for (;;) {
-        AcquireSRWLockExclusive(&log_lock);
-        while (!log_count) SleepConditionVariableSRW(&log_cv, &log_lock, INFINITE, 0);
-        const int n = log_take_locked(batch);
-        AcquireSRWLockExclusive(&log_write_lock);
-        ReleaseSRWLockExclusive(&log_lock);
-        log_write(batch, n);
-        ReleaseSRWLockExclusive(&log_write_lock);
-    }
-}
-
-static void log_flush(void) {
-    if (log_async <= 0) return;
-    static char *batch[2048];
-    AcquireSRWLockExclusive(&log_write_lock);
-    AcquireSRWLockExclusive(&log_lock);
-    const int n = log_take_locked(batch);
-    ReleaseSRWLockExclusive(&log_lock);
-    log_write(batch, n);
-    ReleaseSRWLockExclusive(&log_write_lock);
-}
-
-static LPTOP_LEVEL_EXCEPTION_FILTER log_prev_filter;
-
-static LONG WINAPI log_crash_filter(EXCEPTION_POINTERS *e) {
-    if (TryAcquireSRWLockExclusive(&log_write_lock)) {
-        if (TryAcquireSRWLockExclusive(&log_lock)) {
-            HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
-            while (log_count) {
-                const char *line = log_q[log_head];
-                DWORD written;
-                WriteFile(err, line, (DWORD)strlen(line), &written, NULL);
-                log_head = (log_head + 1) % 2048;
-                log_count--;
-            }
-            ReleaseSRWLockExclusive(&log_lock);
-        }
-        ReleaseSRWLockExclusive(&log_write_lock);
-    }
-    return log_prev_filter ? log_prev_filter(e) : EXCEPTION_CONTINUE_SEARCH;
-}
-
-static int log_queue(const char *line) {
-    if (log_async < 0) {
-        AcquireSRWLockExclusive(&log_lock);
-        if (log_async < 0) {
-            DWORD mode;
-            int on = !getenv("HOS_LOG_SYNC") && GetConsoleMode(GetStdHandle(STD_ERROR_HANDLE), &mode);
-            if (on && !CreateThread(NULL, 0, log_main, NULL, 0, NULL)) on = 0;
-            if (on) log_prev_filter = SetUnhandledExceptionFilter(log_crash_filter);
-            log_async = on;
-        }
-        ReleaseSRWLockExclusive(&log_lock);
-    }
-    if (!log_async) return 0;
-    char *s = _strdup(line);
-    if (!s) return 0;
-    AcquireSRWLockExclusive(&log_lock);
-    if (log_count < 2048) {
-        log_q[(log_head + log_count) % 2048] = s;
-        log_count++;
-        ReleaseSRWLockExclusive(&log_lock);
-        WakeConditionVariable(&log_cv);
-        return 1;
-    }
-    ReleaseSRWLockExclusive(&log_lock);
-    free(s);
-    log_flush();
-    return 0;
-}
+#include "win/log_async.h"   /* the async stderr writer: log_queue, log_flush (console or pipe) */
 #else
 static int log_queue(const char *line) { (void)line; return 0; }
 static void log_flush(void) {}
@@ -279,6 +545,7 @@ void hos_log(const char *fmt, ...) {
     vsnprintf(buf, sizeof buf, fmt, ap);
     va_end(ap);
     snprintf(line, sizeof line, "[hos %s] %s\n", cur ? cur->name : "host", buf);
+    if (hos_crash_on) hos_crash_line(line);   /* (HOS_CRASH_REPORT=1: the last 200 lines, host/win/crash.c) */
     if (log_queue(line)) return;
     fputs(line, stderr);
     fflush(stderr);
@@ -299,6 +566,7 @@ void hos_fatal(Ctx *c, const char *fmt, ...) {
     void hos_backtrace(void), hos_hostcall_stats(void);
     hos_backtrace();
     hos_hostcall_stats();
+    hos_crash_fatal(c, buf);   /* (HOS_CRASH_REPORT=1: afterglow_crash.txt) */
     ExitProcess(3);
 }
 
@@ -407,14 +675,38 @@ HosThread *hos_thread_by_handle(uint32_t h) {
     return r;
 }
 
-/* Block on the thread's wake event (the kernel layer's lock must not be held). */
+/* Block on the thread's wake event (the kernel layer's lock must not be held; HOS_KERNEL_WAITADDR=1: on its word). */
 void hos_thread_wait(HosThread *t, int64_t timeout_ns, int *timed_out) {
+    const int kw = hos_kw_on();
+    if (kw && hos_kw_spin(&t->wake_word, timeout_ns)) {   /* (still on its core: a wake-up that came at once) */
+        if (hos_ws_on()) __atomic_store_n(&t->wake_at, 0, __ATOMIC_RELAXED);
+        *timed_out = 0;
+        return;
+    }
     DWORD ms = timeout_ns < 0 ? INFINITE : (DWORD)((timeout_ns + 999999) / 1000000);
+    int mine;
+    HosWs *w = ws_sleep_begin(t, "(kernel wait, no marker)", &mine);
+    const int64_t t0 = w ? hos_now_ns() : 0;
     const int away = hos_vcore_away();
-    *timed_out = WaitForSingleObject(t->wake, ms) == WAIT_TIMEOUT;
+    *timed_out = kw ? hos_kw_sleep(&t->wake_word, timeout_ns) : WaitForSingleObject(t->wake, ms) == WAIT_TIMEOUT;
     if (away) hos_vcore_back();
+    if (w) {   /* (the wake-up's latency: from SetEvent, or from the wait's start if the event was set before it) */
+        const int64_t at = __atomic_exchange_n(&t->wake_at, 0, __ATOMIC_RELAXED);
+        if (!*timed_out && at) {
+            WsKind *k = &w->k[w->open_kind];
+            const int64_t lat = hos_now_ns() - (at > t0 ? at : t0);
+            WS_ADD(k->wn, 1);
+            WS_ADD(k->wns, lat);
+            WS_MAX(k->wmax, lat);
+        }
+    }
+    ws_sleep_end(w, mine);
 }
-void hos_thread_wake(HosThread *t) { SetEvent(t->wake); }
+void hos_thread_wake(HosThread *t) {
+    if (hos_ws_on()) __atomic_store_n(&t->wake_at, hos_now_ns(), __ATOMIC_RELAXED);
+    if (hos_kw_on()) hos_kw_wake(&t->wake_word);
+    else SetEvent(t->wake);
+}
 
 HosThread *hos_thread_of(uint64_t guest_tt) {
     HosThread *r = NULL;
@@ -650,9 +942,38 @@ static int tick_31m(void) {
     return v;
 }
 uint64_t a64_cntpct_host(void);
+/* (afterglow) The guest's counter straight from the host counter, by multiply-shift as a64_rt.c's own CNTPCT does:
+   a host tick that is a whole number of ns (100 on Windows' 10 MHz counter) makes ns = ticks * rate exactly, and the
+   tick conversion below is the same integer either way, so hos_now_ns and its conversion of the absolute count are
+   not on this path. A counter whose tick is not whole ns keeps that path, exact to the ns. */
 uint64_t a64_cntpct_host(void) {
-    static int64_t base;
+    static int64_t base_q;   /* (host ticks at the first read; 0: not set) */
+    static uint64_t ns_tick; /* (ns in one host tick; 0: not read yet, ~0: not a whole number) */
+    uint64_t nt = __atomic_load_n(&ns_tick, __ATOMIC_ACQUIRE);
+    if (__builtin_expect(!nt, 0)) {
+        LARGE_INTEGER f;
+        QueryPerformanceFrequency(&f);
+        const uint64_t freq = (uint64_t)f.QuadPart;
+        nt = freq && 1000000000ULL % freq == 0 ? 1000000000ULL / freq : ~0ULL;
+        __atomic_store_n(&ns_tick, nt, __ATOMIC_RELEASE);
+    }
+    if (__builtin_expect(nt != ~0ULL, 1)) {
+        LARGE_INTEGER now;
+        QueryPerformanceCounter(&now);
+        const uint64_t q = (uint64_t)now.QuadPart;
+        int64_t b = __atomic_load_n(&base_q, __ATOMIC_ACQUIRE), zero = 0;
+        if (__builtin_expect(!b, 0)) {
+            if (!__atomic_compare_exchange_n(&base_q, &zero, (int64_t)q, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                b = zero;
+            else
+                b = (int64_t)q;
+        }
+        /* (a read racing the first one can predate the base: 0, not a wrapped count) */
+        const uint64_t d = b && q > (uint64_t)b ? (q - (uint64_t)b) * nt : 0;
+        return tick_31m() ? d / (1000000000ULL / HOS_TICK_HZ) : d * 192ULL / 10000ULL;
+    }
     const int64_t ns = hos_now_ns();
+    static int64_t base;
     int64_t b = __atomic_load_n(&base, __ATOMIC_ACQUIRE), zero = 0;
     if (!b && !__atomic_compare_exchange_n(&base, &zero, ns, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) b = zero;
     /* (a read racing the first one can predate the base: 0, not a wrapped count) */
@@ -678,14 +999,18 @@ int64_t hos_now_ns(void) {
 static void sleep_ns(int64_t ns);
 /* (virtual cores: a sleep gives the core up, SleepThread(0) offers it to a waiter as good) */
 void hos_sleep_ns(int64_t ns) {
+    HosWs *w = cur && hos_ws_on() ? ws_self(cur) : NULL;
     if (ns <= 0) {
+        if (w) WS_ADD(w->yields, 1);
         hos_vcore_yield();
         SwitchToThread();
         return;
     }
+    if (w) WS_ST(w->in_sleep, 1);
     const int away = hos_vcore_away();
     sleep_ns(ns);
     if (away) hos_vcore_back();
+    if (w) WS_ST(w->in_sleep, 0);
 }
 static void sleep_ns(int64_t ns) {
     /* A high-resolution waitable timer (one per thread) sleeps to within ~0.5 ms without spinning; Sleep() rounds to
@@ -721,6 +1046,10 @@ static void sleep_ns(int64_t ns) {
     if (ns < 1000000 && !short_timer) {
         while (hos_now_ns() < until)
             if (!SwitchToThread()) YieldProcessor();
+        if (cur && cur->ws && hos_ws_on()) {   /* (HOS_HANDOFF_STATS: the time spun) */
+            WS_ADD(cur->ws->spun_n, 1);
+            WS_ADD(cur->ws->spun_ns, hos_now_ns() - (until - ns));
+        }
         return;
     }
     if (!tried) {
@@ -798,7 +1127,11 @@ HLE(_ZN2nn2os17SetThreadCoreMaskEPNS0_10ThreadTypeEim) {
     hos_thread_affinity(t, (int)ARG(1), ARG(2));
 }
 
-HLE(_ZN2nn2os20GetCurrentCoreNumberEv) { RET((uint32_t)hos_thread_core(cur)); }
+HLE(_ZN2nn2os20GetCurrentCoreNumberEv) {
+    const int core = hos_thread_core(cur);
+    hos_ws_core(cur, core);
+    RET((uint32_t)core);
+}
 HLE(_ZN2nn2os26GetThreadAvailableCoreMaskEv) { RET((1u << hos_cores()) - 1); }   /* cores 0-2: what an application gets */
 
 HLE(_ZN2nn2os19GetCurrentStackInfoEPmS1_) {
@@ -807,8 +1140,11 @@ HLE(_ZN2nn2os19GetCurrentStackInfoEPmS1_) {
 }
 
 HLE(_ZN2nn2os11YieldThreadEv) {
+    const uint64_t _hs0 = hos_sync_stats_on() ? hos_sync_rdtsc() : 0;
+    if (cur && hos_ws_on()) { HosWs *w = ws_self(cur); if (w) WS_ADD(w->yields, 1); }
     hos_vcore_yield();
     SwitchToThread();
+    if (_hs0) hos_sync_stat(HSS_YIELD, hos_sync_rdtsc() - _hs0);
 }
 /* HOS_SLEEP_LOG=1 (diagnostic): guest sleeps by caller (LR) every 5 s: count, asked, slept */
 void hos_sleep_logged(int64_t ns, uint64_t lr) {
@@ -1132,6 +1468,7 @@ void hos_thread_log_handles(void) {
    without one (an "escape", logged with the holders): HOS_VCORE_ESCAPE_US for a better waiter (default 1000),
    HOS_VCORE_ESCAPE_EQ_US otherwise (20000). Every 5 s the log has a "vcores:" line. GetCurrentCoreNumber answers the
    core a thread holds. */
+int hos_vcore_active;
 #if !defined(__EMSCRIPTEN__)
 static SRWLOCK vc_lock = SRWLOCK_INIT;
 static HosThread *vc_owner[8];
@@ -1145,6 +1482,7 @@ int hos_vcores_on(void) {
         const char *e = getenv("HOS_VCORES");
         on = e ? atoi(e) != 0 : 0;   /* off unless HOS_VCORES=1: sleeping threads kept their vcore (P26/P27) */
     }
+    __atomic_store_n(&hos_vcore_active, on, __ATOMIC_RELAXED);
     return on;
 }
 static int vc_cores(void) { return hos_cores() > 8 ? 8 : hos_cores(); }
@@ -1327,6 +1665,8 @@ void hos_vcore_yield(void) {
    core is taken again (waiting for a core while holding it could stall the thread that will wake the next waiter),
    so callers see a spurious wake-up and look at their condition again, as they do anyway */
 int hos_cv_sleep(void *cv, void *lk, unsigned ms) {
+    int mine;
+    HosWs *w = ws_sleep_begin(cur, "(condition wait, no marker)", &mine);
     const int away = hos_vcore_away();
     const BOOL r = SleepConditionVariableSRW((PCONDITION_VARIABLE)cv, (PSRWLOCK)lk, ms, 0);
     if (away) {
@@ -1334,6 +1674,7 @@ int hos_cv_sleep(void *cv, void *lk, unsigned ms) {
         hos_vcore_back();
         AcquireSRWLockExclusive((PSRWLOCK)lk);
     }
+    ws_sleep_end(w, mine);
     return r;
 }
 #else

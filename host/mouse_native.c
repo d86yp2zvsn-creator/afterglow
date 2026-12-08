@@ -98,6 +98,7 @@ static int still_there(void) {
 }
 
 static DWORD WINAPI search(void *arg) {
+    SetThreadDescription(GetCurrentThread(), L"hos mouse find");
     (void)arg;
     const int64_t t0 = hos_now_ns();
     uint64_t at[MAX_T];

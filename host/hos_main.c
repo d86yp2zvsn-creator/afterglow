@@ -16,9 +16,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#ifndef AFTERGLOW_VERSION   /* (nx2/build.py gives it: the release and a fingerprint of the sources, nx2/version.py) */
-#define AFTERGLOW_VERSION "unknown"
-#endif
+#include "hos_version.h"   /* (AFTERGLOW_VERSION: branch, commit and gen stamp from scripts/build.py) */
 #if defined(_WIN32) || defined(__EMSCRIPTEN__)
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
@@ -116,7 +114,8 @@ static void *reserve_large(SIZE_T size) {
 extern int hos_guest_memfd;   /* (below) */
 #endif
 /* The guest window lives at the constant A64_HOST_BASE (rt/a64.h), so lifted code never loads its base. */
-static int reserve_guest(void) {
+static int reserve_guest(const char *image) {
+    (void)image;
 #if defined(A64_MEM_ZERO)
     hos_space_end = (uint64_t)(uintptr_t)&__global_base & ~0xFFFFULL;
     return hos_space_end >= (1ULL << 30);
@@ -134,9 +133,18 @@ static int reserve_guest(void) {
     const DWORD watch = MEM_WRITE_WATCH;
 #endif
     /* (afterglow): 512 GB reserved (write-watched: the renderer's change tracking, a 16 MB bitmap), committed as the
-       runtime hands memory out (hos_commit) or on first touch */
+       guest first touches it (hos_standins.c commit_on_touch; host I/O commits first, hos_commit) */
     void hos_commit_init(void);
     hos_commit_init();
+#if defined(A64_WRITE_TRACK)
+    /* HOS_IMAGE_FILEVIEW=1 (host/win/image_view.c, memory diet cut 3): the window reserved around a copy-on-write view of
+       image.bin where the image goes; else (the switch off, or the view could not be made) as below */
+    int hos_image_view_reserve(const char *path, uint8_t *window, uint64_t window_size, uint64_t image_off);
+    if (hos_image_view_reserve(image, A64_MEM, GUEST_SPACE, IMAGE_BASE)) return 1;
+#else
+    if (getenv("HOS_IMAGE_FILEVIEW") && atoi(getenv("HOS_IMAGE_FILEVIEW")))
+        hos_log("mem: HOS_IMAGE_FILEVIEW needs the soft write watch build (A64_WRITE_TRACK): the image is read as before");
+#endif
     return VirtualAlloc((void *)A64_HOST_BASE, GUEST_SPACE, MEM_RESERVE | watch, PAGE_NOACCESS) == (void *)A64_HOST_BASE;
 #else
     /* (linux) the whole window readable and writable at once, its pages made as they are first touched (no commit
@@ -410,20 +418,10 @@ float hos_aspect_ratio = 0;   /* (the window's default shape: host/display.c) */
    PowerXpress): without them a laptop could put the game on its integrated GPU, 5 fps (issue 176) */
 __declspec(dllexport) unsigned long NvOptimusEnablement = 1;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
-
 #endif
-static int game_main(int argc, char **argv) {
-#ifdef _WIN32
-    load_afterglow_env();
-#endif
-#ifdef _WIN32
-    {   // (the whole process, not only the window's thread: the renderer asks the window's size from its own, and on a 4K screen at 150%
-        // Windows answered such a thread 2560 x 1440: the picture was that size, in the corner of the window. Hookshot issues 15, 18, 20)
-        typedef BOOL(WINAPI * SetAware)(void *);
-        SetAware set = (SetAware)(void *)GetProcAddress(GetModuleHandleA("user32.dll"), "SetProcessDpiAwarenessContext");
-        if (set && !getenv("HOS_DPI_UNAWARE")) set((void *)(intptr_t)-4);
-    }
-#endif
+/* (before the window, on the main thread: with no console (duskbloods_game_gui.exe, or started from its icon) the SDL
+   and display lines come first and must reach the file too) */
+static void log_start(void) {
     {   // (started from its icon the game has nowhere to log to: afterglow_log.txt beside it, last run only, for players to send in)
         HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
         if (!err || err == INVALID_HANDLE_VALUE || GetFileType(err) == FILE_TYPE_UNKNOWN) {
@@ -444,6 +442,16 @@ static int game_main(int argc, char **argv) {
         }
     }
     hos_log("afterglow %s", AFTERGLOW_VERSION);   /* (the log's first line: which build a report comes from) */
+}
+static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow.env first) */
+#ifdef _WIN32
+    {   // (the whole process, not only the window's thread: the renderer asks the window's size from its own, and on a 4K screen at 150%
+        // Windows answered such a thread 2560 x 1440: the picture was that size, in the corner of the window. Hookshot issues 15, 18, 20)
+        typedef BOOL(WINAPI * SetAware)(void *);
+        SetAware set = (SetAware)(void *)GetProcAddress(GetModuleHandleA("user32.dll"), "SetProcessDpiAwarenessContext");
+        if (set && !getenv("HOS_DPI_UNAWARE")) set((void *)(intptr_t)-4);
+    }
+#endif
     const char *image = NULL;
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--romfs") && i + 1 < argc) hos_romfs_dir = argv[++i];
@@ -495,10 +503,39 @@ static int game_main(int argc, char **argv) {
         return 2;
     }
     if (getenv("HOS_TRACE")) hos_trace = atoi(getenv("HOS_TRACE"));
+    /* (afterglow) the main PLT stubs reach hos_trace_plt only while this is set (a64_lift.py): set before any guest
+       code runs, from the same knobs hos_trace_plt reads */
+    hos_plt_trace_on = hos_trace >= 1 || getenv("HOS_TRACE_FIRST") != NULL;
     if (!hos_user_dir) hos_user_dir = "user";
+#ifdef _WIN32
+    {   // (--user C:/a/b/new: one kind of separator, as nn_fs.c builds its paths, and every missing parent made)
+        static char user[MAX_PATH];
+        if ((size_t)snprintf(user, sizeof user, "%s", hos_user_dir) >= sizeof user) {   /* (cut short it is another folder) */
+            fprintf(stderr, "the user folder's path is longer than %d characters: give a shorter one\n", MAX_PATH - 1);
+            return 1;
+        }
+        for (char *p = user; *p; p++) if (*p == '/') *p = '\\';
+        size_t n = strlen(user);
+        while (n > 1 && user[n - 1] == '\\' && user[n - 2] != ':') user[--n] = 0;
+        for (char *p = user + 1; *p; p++)
+            if (*p == '\\' && p[-1] != ':' && p[-1] != '\\') *p = 0, CreateDirectoryA(user, NULL), *p = '\\';
+        hos_user_dir = user;
+        char full[MAX_PATH];
+        const DWORD fn = GetFullPathNameA(user, MAX_PATH, full, NULL);
+        if (fn && fn < MAX_PATH) hos_log("hos: user folder %s", full);
+        /* (a save is <user>\save\<32 hex digits>\<name>: about 80 more characters, and paths stop at MAX_PATH - 1) */
+        if (fn + 80 >= MAX_PATH)
+            hos_log("hos: the user folder's path is %lu characters and paths stop at %d here: save files under it may not fit "
+                    "(log `fs: ... longer than`); a shorter folder is safer", (unsigned long)fn, MAX_PATH - 1);
+        /* (the exe's manifest, scripts/win_build.py, sets the UTF-8 code page: argv and the -A calls take any name) */
+        if (GetACP() == CP_UTF8) hos_log("hos: file names in UTF-8 (code page 65001)");
+        else hos_log("hos: code page %u, not UTF-8 (Windows before 10 1903?): a folder named outside it cannot be opened",
+                     GetACP());
+    }
+#endif
     CreateDirectoryA(hos_user_dir, NULL);
     gparam_fx_prepare();   /* HOS_GPARAM_FX: write the effect toggles' gparams into <user>/gparam_fx first */
-    if (!reserve_guest()) {
+    if (!reserve_guest(image)) {
         fprintf(stderr, "cannot reserve the guest window\n");
         return 1;
     }
@@ -512,20 +549,33 @@ static int game_main(int argc, char **argv) {
     }
     size_t n = (size_t)got;
 #else
-    FILE *f = fopen(image, "rb");
-    if (!f) {
-        fprintf(stderr, "cannot open %s\n", image);
-        return 1;
+    size_t n = 0;
+#if defined(_WIN32) && defined(A64_WRITE_TRACK)
+    /* HOS_IMAGE_FILEVIEW=1: the view holds the file's whole 64 KB granules; only its last part is read here (the size
+       check below is the same as for a read) */
+    extern uint64_t hos_image_view_lo, hos_image_view_hi;
+    int hos_image_view_finish(const char *path, uint8_t *window, uint64_t image_off, size_t *n);
+    if (hos_image_view_hi > hos_image_view_lo) {
+        if (!hos_image_view_finish(image, A64_MEM, IMAGE_BASE, &n))
+            hos_log("mem: HOS_IMAGE_FILEVIEW: the image's last part could not be read");
+    } else
+#endif
+    {
+        FILE *f = fopen(image, "rb");
+        if (!f) {
+            fprintf(stderr, "cannot open %s\n", image);
+            return 1;
+        }
+        /* exactly the file's size: a read into "the rest of the guest window" (~4 GB) made Windows commit physical memory
+           for ~2 GB of it before the game ran (the whole heap was resident from the start, ~1.3 GB of it never used) */
+        fseek(f, 0, SEEK_END);
+        const long long file_size = _ftelli64(f);
+        fseek(f, 0, SEEK_SET);
+        if (file_size > 0) hos_commit(IMAGE_BASE, (uint64_t)file_size);
+        n = file_size > 0 && (uint64_t)file_size <= GUEST_SPACE - IMAGE_BASE
+                ? fread(A64_MEM + IMAGE_BASE, 1, (size_t)file_size, f) : 0;
+        fclose(f);
     }
-    /* exactly the file's size: a read into "the rest of the guest window" (~4 GB) made Windows commit physical memory
-       for ~2 GB of it before the game ran (the whole heap was resident from the start, ~1.3 GB of it never used) */
-    fseek(f, 0, SEEK_END);
-    const long long file_size = _ftelli64(f);
-    fseek(f, 0, SEEK_SET);
-    if (file_size > 0) hos_commit(IMAGE_BASE, (uint64_t)file_size);
-    size_t n = file_size > 0 && (uint64_t)file_size <= GUEST_SPACE - IMAGE_BASE
-                   ? fread(A64_MEM + IMAGE_BASE, 1, (size_t)file_size, f) : 0;
-    fclose(f);
 #endif
     if (IMAGE_BASE + n != hos_image_end) {
         fprintf(stderr, "%s: %zu bytes, the lifted code expects %#llx: lift and image do not match\n", image, n,
@@ -543,7 +593,8 @@ static int game_main(int argc, char **argv) {
     {   /* (afterglow) Widescreen and ultrawide: HOS_ASPECT=<ratio> (2.3889 for 3440x1440), else the Insert menu's
            Ultrawide (off unless it says 1) takes the main monitor's shape. The game's picture takes that shape at its own height (Hor+:
            the world wider at the sides), its 16:9 cameras the picture's ratio, the HUD, menus and movies the middle 16:9. Until now the
-           one 16:9 constant in the game's data was changed and the 16:9 picture stretched to the window. */
+           one 16:9 constant in the game's data was changed and the 16:9 picture stretched to the window.
+           (Duskbloods: nothing widens the game's picture yet; the ratio stretches the present, vk_replay.cpp, and shapes the SDL window.) */
         const char *e = getenv("HOS_ASPECT");
         float want = e ? (float)atof(e) : 0.0f;
         if (!e) {
@@ -571,13 +622,12 @@ static int game_main(int argc, char **argv) {
         const double game = 16.0 / 9.0;
         if (want > game * 1.01) {
             double r = want > 32.0 / 9.0 ? 32.0 / 9.0 : want;
-            uint32_t hos_output_size(int height);   /* (host/nn_applet.c: the Output resolution's height, 1440 as shipped) */
+            uint32_t hos_output_size(int height);   /* (host/nn_applet.c: the game's picture height, 1080) */
             const unsigned oh = hos_output_size(1), ow = (unsigned)(oh * r / 8 + 0.5) * 8;   /* (whole multiples of 8 pixels) */
-            const unsigned sh = oh * 3 / 4, sw = (unsigned)(ow * 0.75 / 8 + 0.5) * 8;   /* (the scene, 3/4 of the picture as shipped) */
             const float ratio = (float)ow / (float)oh;
             hos_aspect_ratio = ratio;
-            hos_log("boot: widescreen: picture %ux%u, scene %ux%u, camera ratio %.4f, HUD and movies in the middle %.1f%%", ow, oh, sw, sh,
-                    (double)ratio, (double)(game / ((double)ow / oh)) * 100.0);
+            hos_log("boot: widescreen: ratio %.4f (%ux%u at the game's height), the game's %ux%u picture stretched to it", (double)ratio, ow, oh,
+                    hos_output_size(0), oh);
         } else if (want > 1.0f) {
             hos_log("boot: widescreen: a %.4f screen is not wider than 16:9: the game's own picture", (double)want);
         }
@@ -586,16 +636,17 @@ static int game_main(int argc, char **argv) {
             (unsigned long long)(hos_total_memory >> 20));
     void hos_mods_init(const char *image_path);
     hos_mods_init(image);   /* mods.c: <exe folder>\mods (RomFS files) */
+    void hos_plugin_boot(void);
+    hos_plugin_boot();   /* hos_plugin.c: EDEN_NX2_PLUGIN (Lichii plugin ABI), before any guest code */
 
     Ctx *c = hos_boot_main_thread(hos_main_stack_size);
     uint64_t sp = c->x[31];
-#ifdef _WIN32
-    /* profiler (host/posix/prof.c) is Linux-only */
-#else
     void hos_prof_start(void);
-    hos_prof_start();   /* HOS_PROFILE=<seconds> */
-#endif
+    hos_prof_start();   /* HOS_PROFILE=<seconds> (host/posix/prof.c, host/win/prof.c) */
 #ifdef _WIN32
+    /* HOS_MEM_REPORT=<seconds> / HOS_MEM_TRIM=<seconds> (host/win/mem_report.c): what the memory is made of */
+    void hos_mem_report_start(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t, uint64_t);
+    hos_mem_report_start(A64_HOST_BASE, GUEST_SPACE, HOS_SYSTEM_BASE, HOS_SYSTEM_END, hos_image_base, hos_image_end);
     timeBeginPeriod(1);   /* 1 ms timer resolution: the 60 Hz vsync and the game's frame pacing sleep in short steps */
     no_power_throttling();
 #endif
@@ -634,7 +685,6 @@ static const StubWhitelistEntry g_stub_whitelist[] = {
     { "_ZN2nn4diag13GetSymbolNameEPcmm", 0, "Non-critical symbol name query fallback" },
     { "_ZN2nn4nifm10InitializeEv", 0, "Network interface manager initialization stub" },
     { "_ZN2nn4nifm20CancelNetworkRequestEv", 0, "Cancel network request offline stub" },
-    { "_ZN2nn2oe25GetPerformanceConfigurationEPiNS0_15PerformanceModeE", 0, "Default performance mode query" },
     { "_ZN2nn2oe26IsLanguageSelectionLimitedEv", 0, "Language selection is unlimited on PC" },
     { "_ZN2nn2ro12ProtectRelroEPKvS2_S2_S2_S2_", 0, "RELRO write protection handled by host recompiler" },
     { "_ZN2nn6socket10InitializeERKNS0_6ConfigE", 0, "Socket library initialization stub returning ResultSuccess" },
@@ -658,6 +708,7 @@ static int hos_is_traced_plt_sym(const char *sym) {
 }
 
 static uint32_t s_main_plt_trace_seq = 0;
+int hos_plt_trace_on;   /* (a64.h) set in game_main; a lift older than the flag calls hos_trace_plt on every PLT call */
 void hos_trace_plt(Ctx *c, unsigned int idx) {
     /* HOS_TRACE_FIRST=1: the first call of each import on any thread, to diff against an emulator's */
     static int first = -1;
@@ -736,9 +787,15 @@ int main(int argc, char **argv) {
     int hos_display_init(void);
     void hos_display_loop(void);
     load_afterglow_env();
+    log_start();   /* (after afterglow.env: HOS_LOG_SYNC there decides how the first line is written) */
+    hos_crash_init(AFTERGLOW_VERSION);   /* (HOS_CRASH_REPORT=1: host/win/crash.c) */
     game_argc = argc, game_argv = argv;
     const int window = hos_display_init();
+#ifdef _WIN32
+    HANDLE t = CreateThread(NULL, 64u << 20, game_thread, NULL, STACK_SIZE_PARAM_IS_A_RESERVATION, NULL);
+#else
     HANDLE t = CreateThread(NULL, 64u << 20, game_thread, NULL, 0, NULL);
+#endif
     if (!t) {
         fprintf(stderr, "cannot start the game's thread\n");
         return 1;
