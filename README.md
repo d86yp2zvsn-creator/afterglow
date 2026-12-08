@@ -144,6 +144,8 @@ Both knobs grow into the same 592 MiB tail behind the last pool, and are refused
 
 `HOS_MOVIE_PILLARBOX=1` pillarboxes the game's pre-rendered movies on a screen wider than 16:9: a movie frame goes in a centred 16:9 rectangle, the scene keeps the whole width. The renderer knows a movie by the game's steady reads of a `romfs:/movie/` file (a read within the last 750 ms, cleared when the file closes), so no decoder is needed. Off by default.
 
+`HOS_MOVIE_CATCHUP=<0..2>` lets pre-rendered `.bk2` movies skip up to that many extra decoded frames per present (`2` is the tested value) when frame times fall behind wall-clock time. Because Bink's own drop query returns `0` when a `.bk2` lacks an embedded Bink sound track, slow frames otherwise let video drift behind audio. Off (`0`) by default; `HOS_MOVIE_PROBE=1` logs per-present movie decode timings and drift without changing behaviour.
+
 `RX_VK_MOVIE_BOX=1` puts the film's own draw in the middle 16:9 of a screen wider than 16:9 instead of letting it stretch across the whole picture: the film keeps its aspect and the sides stay black (the present then takes the picture as it comes, so `HOS_MOVIE_PILLARBOX=1` no longer applies while the film is boxed). Off unless set.
 
 `RX_VK_UI_EDGE_FILL=1` gives the UI composite quad the whole target and stretches its u, so the two strips beside the middle 16:9 repeat the layer's edge column through a clamped sampler: a menu's dim then covers the full width, while the corridor and the film keep their edges (measured within 0.5 of 255). Off unless set.
