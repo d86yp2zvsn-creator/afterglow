@@ -159,9 +159,16 @@ int hos_display_owns_sdl(void);   /* host/posix/display_sdl.c */
    from the window's thread, between its events. Two threads pumping it corrupted the heap once a controller was
    attached. */
 static volatile LONG pads_loaded;
+/* (IN104) HOS_NO_SDL is the 0/1 knob the others are: set and non-zero turns SDL off. */
+static int pads_no_sdl(void) { const char *e = getenv("HOS_NO_SDL"); return e && *e && atoi(e) != 0; }
+static volatile LONG pads_state;   /* (IN104) 0 not started, 1 polling, -1 SDL's controller support refused */
 void hos_sdl_pads_pump(void) {
     static int state;   /* 0 not started, 1 polling, -1 not available */
-    if (!state && pads_loaded) state = pads_start() ? 1 : -1;
+    if (!state && pads_loaded) {
+        state = pads_start() ? 1 : -1;
+        if (state < 0) InterlockedExchange(&pads_state, -1);
+        else InterlockedCompareExchange(&pads_state, 1, 0);   /* (never over a -1 an earlier refusal set) */
+    }
     if (state > 0) pads_poll();
 }
 
@@ -170,11 +177,13 @@ void hos_sdl_pads_pump(void) {
 int hos_sdl_pads(uint64_t *buttons, int32_t stick[4]) {
     static volatile LONG started;
     if (!started && !InterlockedExchange(&started, 1)) {
-        if (getenv("HOS_NO_SDL")) return 0;
+        if (pads_no_sdl()) { InterlockedExchange(&pads_state, -1); return 0; }
         if (!hos_sdl_load()) {
             hos_log("hid: no SDL beside the exe or on the system: only XInput controllers (Xbox pads) work");
+            InterlockedExchange(&pads_state, -1);
             return 0;
         }
+        InterlockedExchange(&pads_state, 1);
         if (hos_display_owns_sdl())
             InterlockedExchange(&pads_loaded, 1);   /* (the window's thread polls: hos_sdl_pads_pump) */
         else
@@ -196,6 +205,29 @@ int hos_pad_family(void) {
     AcquireSRWLockShared(&state_lock);
     const int f = state_family;
     ReleaseSRWLockShared(&state_lock);
+    return f;
+}
+
+/* (IN104) start the controllers as soon as the window exists: the guest's first npad read comes after the Insert
+   menu's atlas is built, and a pad opened then is too late for the family's art. */
+void hos_sdl_pads_start_early(void) {
+    if (pads_no_sdl() || !hos_display_owns_sdl()) return;
+    if (!hos_sdl_load()) { InterlockedExchange(&pads_state, -1); return; }
+    InterlockedExchange(&pads_loaded, 1);   /* (the window's thread polls from here on) */
+    hos_sdl_pads_pump();
+}
+
+/* (IN104) the family, waiting up to ms for the window's thread to open a controller: 0 at once when nothing polls. */
+int hos_pad_family_wait(int ms, int *waited) {
+    int f;
+    if (waited) *waited = 0;
+    if (pads_no_sdl() || InterlockedCompareExchange(&pads_state, 0, 0) < 0) return 0;
+    if (!InterlockedCompareExchange(&pads_loaded, 0, 0)) return 0;
+    for (f = hos_pad_family(); !f && ms > 0; ms -= 10) {
+        Sleep(10);
+        if (waited) *waited += 10;
+        f = hos_pad_family();
+    }
     return f;
 }
 

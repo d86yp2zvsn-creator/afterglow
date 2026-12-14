@@ -35,6 +35,7 @@ static int exit_idle_on(void) {   /* (on by default, RX_VK_EXIT_IDLE=0 turns it 
     return on;
 }
 void hos_sdl_pads_pump(void);   /* host/pad_sdl.c: controllers, on this thread, as SDL's queue wants */
+void hos_sdl_pads_start_early(void);   /* (IN104) host/pad_sdl.c: start them with the window, not the first npad read */
 
 volatile LONG64 hos_present_count;   /* (nvn_native.c: the game's presents) */
 __attribute__((visibility("default"))) volatile uint8_t hos_posix_keys[256];
@@ -247,6 +248,7 @@ int hos_display_init(void) {
     }
 #endif
     sdl_ready = 1;
+    hos_sdl_pads_start_early();   /* (IN104: the guest's first npad read is after the Insert menu's atlas) */
     return 1;
 }
 
@@ -286,7 +288,10 @@ void hos_display_loop(void) {
         for (;;) Sleep(1000);
     }
     HosSdlEvent e;
-    while (!__atomic_load_n(&start_asked, __ATOMIC_ACQUIRE)) hos_sdl_wait_event(&e, 10);   /* (nothing to show yet) */
+    while (!__atomic_load_n(&start_asked, __ATOMIC_ACQUIRE)) {   /* (nothing to show yet) */
+        hos_sdl_pads_pump();   /* (IN104: the controllers' scans tick before the renderer asks for them) */
+        hos_sdl_wait_event(&e, 10);
+    }
     extern float hos_aspect_ratio;
     static const int win_sizes[][2] = {{1280, 720}, {1920, 1080}, {2560, 1440}, {3840, 2160}};
     int ws_idx = hos_ini_option("window_size", 0);

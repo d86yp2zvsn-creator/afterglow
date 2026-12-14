@@ -66,8 +66,16 @@ This project is licensed under the GNU General Public License, version 3 or (at 
 - Source: https://github.com/powzix/ooz, the "Kraken decompressor for Windows" by Powzix (0503806)
 - License: GNU General Public License v3.0 (GPL-3.0); compatible with this project's GPL-3.0-or-later
 - Components vendored: `third_party/ooz/kraken.cpp`, `bitknit.cpp` and `lzna.cpp`, unmodified. `third_party/ooz/stdafx.h` is this project's own stand-in for the MSVC precompiled header they expect (Windows types, SSE2 include, the MSVC intrinsics and the timing calls its command-line half mentions).
-- Use: decoding the game's KRAK-compressed `param/drawparam` gparams at startup when `HOS_GPARAM_FX` asks for an effect toggle, then re-wrapping the patched payload as a stored-block Kraken stream (`host/gparam_fx.c`). The decoder's own `main()` is compiled but unused (renamed at build time); `host/gparam_fx_ooz.cpp` is the only C++ in the host.
+- Use: decoding the game's KRAK-compressed `param/drawparam` gparams at startup when `HOS_GPARAM_FX` asks for an effect toggle, then re-wrapping the patched payload as a stored-block Kraken stream (`host/gparam_fx.c`). It also decodes the Controller Settings pad sprite's blocks on the first open when `HOS_PAD_ART=1` (`host/pad_art.c`). The decoder's own `main()` is compiled but unused (renamed at build time); `host/gparam_fx_ooz.cpp` and `host/pad_bc7.cpp` are the C++ in the host.
 - Notice: Linking ooz subjects the resulting binary to GPL-3.0 terms, which this project already is.
+
+## bc7decomp (BC7 block decoder)
+- Source: https://github.com/richgel999/bc7enc_rdo (`bc7decomp.cpp` and `bc7decomp.h` at the repository root)
+- Pinned Commit: `b9438627eef73a1157e84201b6fa6eb2ffd6d9f0`; md5 `ed9b8415299ba41068b55fe267d4b28f` for `bc7decomp.cpp`, `eedd142d7a79da3d3447955aa814bf44` for `bc7decomp.h`
+- License: MIT or public domain, as the header of `bc7decomp.cpp` states
+- Components vendored: `third_party/bc7decomp/bc7decomp.cpp` and `bc7decomp.h`, unmodified
+- Use: `host/pad_bc7.cpp` includes them (a single-source-file library) to decode the Controller Settings pad sprite's 16-byte BC7 blocks when `HOS_PAD_ART=1`; the repainted blocks go back through the port's own encoder (`gpu/render/rx_bc7_block.h`, the block half of `rx_bc7.cpp`)
+- Notice: the MIT/public-domain terms are compatible with this project's GPL-3.0-or-later.
 
 ## playDB-CNT
 - Source: https://github.com/sikoGD/playDB-CNT

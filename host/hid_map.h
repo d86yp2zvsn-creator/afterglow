@@ -51,6 +51,10 @@ static inline int hid_binds_read(FILE *f, volatile LONG *pad, volatile LONG (*ke
         had_keys |= is_key;
         for (int i = 0; (is_pad || is_key) && i < HOS_KEY_N; i++) {
             if (strcmp(line + 4, hid_bind_names[i]) || (is_pad && i >= HOS_SW_N)) continue;
+#ifdef PAD_CTX_H   /* (HOS_PAD_SPLIT owns the four face buttons: only these lines conflict, so pad_ls=, pad_zl=
+                      and the rest stay usable beside the knob; pad_check.cpp has no pad_ctx.h) */
+            if (is_pad && i <= HOS_SW_Y) pad_ctx_ini_pad();
+#endif
             changed++;
             if (is_pad) {
                 const int v = atoi(eq + 1);
@@ -109,8 +113,14 @@ static inline uint64_t hid_pad_buttons(uint64_t raw, const volatile LONG *pad) {
     const uint64_t chord = 1ULL << HOS_PAD_BACK | 1ULL << HOS_PAD_START;
     if ((raw & chord) == chord) raw &= ~chord;
     uint64_t b = 0;
-    for (int i = 0; i < HOS_SW_N; i++)
-        if (pad[i] >= 0 && (raw >> pad[i] & 1)) b |= 1ULL << i;
+    for (int i = 0; i < HOS_SW_N; i++) {
+#ifdef PAD_CTX_H
+        const int pb = pad_ctx_bind(i, (int)pad[i]);   /* (HOS_PAD_SPLIT: menu or gameplay map, else the ini's) */
+#else
+        const int pb = (int)pad[i];
+#endif
+        if (pb >= 0 && (raw >> pb & 1)) b |= 1ULL << i;
+    }
     return b;
 }
 

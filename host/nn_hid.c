@@ -34,6 +34,7 @@
 #include <windows.h>
 #include <xinput.h>
 #include "../gpu/vk/vk_api.h"   /* (the controls' names: HOS_SW_*, HOS_PAD_*) */
+#include "pad_ctx.h"   /* (HOS_PAD_SPLIT: the face buttons by the context; before hid_map.h, which uses it) */
 #include "hid_map.h"   /* (the controls' tables and readings, shared with the launcher's "Test my controller") */
 
 enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN };
@@ -403,6 +404,7 @@ static void binds_load(void) {
         fclose(f);
     }
     if (changed) hos_log("hid: %d controls from afterglow_options.ini", changed);
+    pad_ctx_ini_done();   /* (HOS_PAD_SPLIT: decides on/off here, once the ini's pad_* lines are known) */
     InterlockedExchange(&state, 2);
 }
 int hos_binding(int set, int button, int slot) {

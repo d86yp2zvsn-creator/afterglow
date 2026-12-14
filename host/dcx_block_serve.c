@@ -8,10 +8,17 @@ static unsigned be32(const unsigned char *p) {
     return (unsigned)p[0] << 24 | (unsigned)p[1] << 16 | (unsigned)p[2] << 8 | p[3];
 }
 
+static void put_be32(unsigned char *p, unsigned v) {
+    p[0] = (unsigned char)(v >> 24);
+    p[1] = (unsigned char)(v >> 16);
+    p[2] = (unsigned char)(v >> 8);
+    p[3] = (unsigned char)v;
+}
+
 typedef struct {
     const unsigned char *dcx;
     size_t len;
-    unsigned data, unc;
+    unsigned data, unc, type;
     size_t p;          /* cursor: the next block's stream header */
     unsigned produced; /* payload bytes decoded so far */
 } Walk;
@@ -42,6 +49,7 @@ static int walk_next(Walk *w, size_t *start, size_t *qlen, size_t *block_len, in
     b1 = w->dcx[w->p + 1];
     if ((b0 & 0x0F) != 0x0C || ((b0 >> 4) & 3) != 0) return 0;
     *start = w->p;
+    if (!w->produced) w->type = b1 & 0x7F;   /* the rewritten block goes out as the file's own type */
     *is_raw = (b0 >> 6) & 1;
     left = w->unc - w->produced;
     if (left > DCX_BLOCK) left = DCX_BLOCK;
@@ -88,4 +96,39 @@ int dcx_block_source(const unsigned char *dcx, size_t dcx_len, unsigned idx, con
         *is_raw = raw;
         return 1;
     }
+}
+
+size_t dcx_rewrap_blocks(const unsigned char *dcx, size_t dcx_len, unsigned char *out, size_t out_cap,
+                         DcxBlockRaw raw, void *ud) {
+    Walk w;
+    unsigned char *buf;
+    size_t o, start, qlen, blen;
+    unsigned idx = 0, dcs;
+    int is_raw;
+    if (!walk_open(&w, dcx, dcx_len) || w.data > out_cap) return 0;
+    dcs = be32(dcx + 0x08);
+    if (dcs > out_cap - 12) return 0;         /* the DCS fields written below have to fit */
+    buf = (unsigned char *)malloc(DCX_BLOCK);
+    if (!buf) return 0;
+    memcpy(out, dcx, w.data);
+    o = w.data;
+    while (w.produced < w.unc) {
+        if (!walk_next(&w, &start, &qlen, &blen, &is_raw)) { free(buf); return 0; }
+        if (raw && blen && raw(idx, buf, blen, ud)) {
+            if (o + 2 + blen > out_cap) { free(buf); return 0; }
+            out[o++] = 0xCC;                  /* restart + uncompressed */
+            out[o++] = (unsigned char)w.type;
+            memcpy(out + o, buf, blen);
+            o += blen;
+        } else {
+            if (o + (w.p - start) > out_cap) { free(buf); return 0; }
+            memcpy(out + o, dcx + start, w.p - start);
+            o += w.p - start;
+        }
+        idx++;
+    }
+    free(buf);
+    put_be32(out + dcs + 4, w.unc);                       /* DCS+4: uncompressed size, unchanged */
+    put_be32(out + dcs + 8, (unsigned)(o - w.data));      /* DCS+8: stream length */
+    return o;
 }
