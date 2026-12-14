@@ -9,6 +9,7 @@ import subprocess
 import sys
 import time
 import env
+import progress
 import re
 
 WIN = os.name == "nt"   # (Windows: scripts/win_build.py has the target, the libraries and the link)
@@ -27,6 +28,9 @@ def parse_args():
     p.add_argument("--chunk-opt", choices=["O1", "O2", "o1", "o2"], default=default_chunk_opt,
                    help="Optimization level for lifted chunks: O2 (default, adds -march=x86-64-v3) or O1")
     p.add_argument("--dry-run", "-n", action="store_true", help="Print compilation commands without running them")
+    p.add_argument("--progress-json", metavar="PATH", default=os.environ.get(progress.ENV) or None,
+                   help="also write the compile's progress, ETA included, to PATH as JSON, rewritten per file "
+                        "(also " + progress.ENV + ")")
     p.add_argument("--gui", action="store_true",
                    help="Windows: also link duskbloods_game_gui.exe, without a console window (its log: afterglow_log.txt beside it)")
     return p.parse_args()
@@ -819,28 +823,29 @@ def main():
 
     print(f"Total compilation targets: {len(all_jobs)} ({len(to_compile)} to rebuild, {len(all_jobs) - len(to_compile)} up-to-date)")
 
+    weights = {s: progress.weight(s) for _, s, _, _, _ in to_compile}
+    prog = progress.Compile(len(to_compile), sum(weights.values()), target=exe_path, jobs=args.jobs,
+                            path=args.progress_json)   # (also with nothing due: the JSON must still reach the link)
     if to_compile:
-        t0 = time.time()
-        completed = 0
-        total = len(to_compile)
+        to_compile.sort(key=lambda j: -weights[j[1]])   # (biggest first: the shortest tail; all_objs keeps the link order)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
             futs = {ex.submit(compile_job, cmd, s, o, key, args.force): (s, o, hkey)
                     for cmd, s, o, key, hkey in to_compile}
             for fut in concurrent.futures.as_completed(futs):
                 how, s, err, elap = fut.result()
                 s, o, hkey = futs[fut]      # (T137) the job's object and hook key, for the record written below
-                completed += 1
                 bname = os.path.basename(s)
                 if how == "failed":
                     print(f"\n[FAIL] {bname} failed ({elap:.1f}s):\n{err}", file=sys.stderr)
                     sys.exit(1)
                 if hkey is not None:
                     write_hook_key(o, hkey)     # (T137) only an object that built records its hook set
+                head = prog.add(weights[s], seeded=how == "seeded")
                 if how == "seeded":
-                    print(f"[{completed:3d}/{total:3d}] Seeded   {bname:20s} from cache")
+                    print(f"{head} Seeded   {bname:20s} from cache")
                 else:
-                    print(f"[{completed:3d}/{total:3d}] Compiled {bname:20s} in {elap:.1f}s")
-        print(f"Compilation finished in {time.time() - t0:.1f}s")
+                    print(f"{head} Compiled {bname:20s} in {elap:.1f}s")
+        print(f"Compilation finished in {prog.elapsed():.1f}s")
 
     # Link executable
     print(f"Linking {exe_path} from {len(all_objs)} object files ({args.chunk_opt})...")
@@ -879,6 +884,7 @@ def main():
             "-o", exe_path
         ]
     link_cmd += speed.link_flags(exe_path, os.path.join(build_dir, "lto_cache_" + opt_tag))
+    prog.linking()   # (the LTO link takes minutes: finished stays false until it succeeded)
     t_link = time.time()
     res = subprocess.run(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
@@ -916,6 +922,7 @@ def main():
         print(f"Successfully linked {gui_path} (no console window)")
     if not win_mingw:
         write_icon(os.path.dirname(exe_path), args.work, win_msvc)
+    prog.finish()   # (after the optional --gui link: finished only once the whole build step succeeded)
 
 
 def write_win_icon(out_dir, build_dir, toolchain):

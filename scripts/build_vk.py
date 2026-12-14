@@ -10,6 +10,7 @@ import subprocess
 import sys
 import time
 import env
+import progress
 
 # (windows: clang for the MSVC target and lld-link, under vcvars; scripts/build_vk_win.cmd sets the environment)
 WINDOWS = os.name == "nt"
@@ -67,6 +68,9 @@ def parse_args():
     p.add_argument("--force", action="store_true")
     p.add_argument("--stamp", default=None,
                    help="shader stamp to build with, hex or decimal (default: hashed from the translator's sources)")
+    p.add_argument("--progress-json", metavar="PATH", default=os.environ.get(progress.ENV) or None,
+                   help="also write the compile's progress, ETA included, to PATH as JSON, rewritten per file "
+                        "(also " + progress.ENV + ")")
     return p.parse_args()
 
 def get_win_paths():
@@ -270,21 +274,21 @@ def main():
 
     print(f"Targets: {len(all_jobs)} ({len(to_compile)} to compile, {len(all_jobs) - len(to_compile)} up-to-date)")
 
+    weights = {s: progress.weight(s) for _, s, _ in to_compile}
+    prog = progress.Compile(len(to_compile), sum(weights.values()), target=out_so, jobs=args.jobs,
+                            path=args.progress_json)   # (also with nothing due: the JSON must still reach the link)
     if to_compile:
-        t0 = time.time()
-        completed = 0
-        total = len(to_compile)
+        to_compile.sort(key=lambda j: -weights[j[1]])   # (biggest first: the shortest tail; all_objs keeps the link order)
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
             futs = {ex.submit(compile_file, cmd, s, obj): s for cmd, s, obj in to_compile}
             for fut in concurrent.futures.as_completed(futs):
                 ok, s, err, elap = fut.result()
-                completed += 1
                 bname = os.path.basename(s)
                 if not ok:
                     print(f"\n[FAIL] {bname} failed ({elap:.1f}s):\n{err}", file=sys.stderr)
                     sys.exit(1)
-                print(f"[{completed:3d}/{total:3d}] Compiled {bname:25s} in {elap:.1f}s")
-        print(f"Compilation finished in {time.time() - t0:.1f}s")
+                print(f"{prog.add(weights[s])} Compiled {bname:25s} in {elap:.1f}s")
+        print(f"Compilation finished in {prog.elapsed():.1f}s")
 
     print(f"Linking {out_so} from {len(all_objs)} objects...")
     rsp = os.path.join(args.work, "vk_build", "vk_objs.rsp")
@@ -320,6 +324,7 @@ def main():
             "-ldl", "-lpthread", "-lm",
             "-o", out_so
         ]
+    prog.linking()   # (the LTO link takes minutes: finished stays false until it succeeded)
     t_link = time.time()
     try:
         res = subprocess.run(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
@@ -350,6 +355,7 @@ def main():
 
     mb = os.path.getsize(out_so) / (1024 * 1024)
     print(f"Successfully linked {out_so} ({mb:.1f} MB) in {time.time() - t_link:.2f}s")
+    prog.finish()
 
 if __name__ == "__main__":
     main()

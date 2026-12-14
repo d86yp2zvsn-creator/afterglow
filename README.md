@@ -56,6 +56,14 @@ Optional build knobs in `scripts/build.py` (both off by default):
 - `AFTERGLOW_JOBS_MEMCAP=1`: caps `-j` using `MemAvailable` (~1.8 GB per job) so parallel compiles do not exhaust RAM.
 - `AFTERGLOW_OBJCACHE=<dir>`: caches compiled objects by content SHA-1 across work directories.
 
+Both build scripts print a progress line per compiled file, `[ 12/ 85  14% ETA 4m02s]`, weighted by source bytes (the
+25 MB chunks move it, a 40 KB host file barely does) and with an ETA from a smoothed compile rate. `--progress-json
+PATH` (or `AFTERGLOW_PROGRESS_JSON=PATH`) rewrites the same state to `PATH` after every file, by rename, for a
+launcher's progress bar: `{"step": "compile", "done": 12, "total": 85, "percent": 14, "eta_seconds": 242.0,
+"elapsed": 189.4, "seeded": 0, "jobs": 12, "target": "/work/duskbloods_game", "finished": false}`. The step becomes
+`"link"` (no ETA, still `finished: false`) while the linker runs, and `finished` turns true only once it succeeded; a
+tree with nothing to compile still writes `"step": "link"` and ends at `"percent": 100, "finished": true`.
+
 ### With Nix
 
 `nix build` builds the renderer and packages it with the lifter and scripts. `nix develop` gives a shell with the whole toolchain for the steps above. The packaged `afterglow` command works on your own dump, so no game code enters the Nix store:

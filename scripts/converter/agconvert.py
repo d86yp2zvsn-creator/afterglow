@@ -29,6 +29,7 @@ MODULES = ("main", "subsdk0", "sdk")     # what lift.py loads
 STATE = "converter_state.json"
 BELOW_NORMAL, NO_WINDOW = 0x4000, 0x08000000
 GB = 1 << 30
+COMPILE_LINE = "[%3d/%3d] %3d%%  %s  (compiler memory %.1f GB)"   # (tools/launcher/convert.cpp:157 scans the first 3)
 
 
 class Refused(Exception):
@@ -242,7 +243,15 @@ def lift(b, man, dump, out, st):
 
 # ---- compile -------------------------------------------------------------------------------------------------------
 
-def compile_all(b, man, out, jobs, st, march="v3"):
+def converter_progress(b, out, jobs=0):
+    """converter_progress.json, the JSON build.py's --progress-json writes, when the plan is not known yet"""
+    sys.path[:0] = [os.path.join(b, "src", "scripts")]
+    import progress   # (the bundle's own source, like build_py below: a frozen agconvert.exe carries no copy)
+    return progress.Compile(0, 0, target=os.path.join(out, "duskbloods_game.exe"), jobs=jobs,
+                            path=os.path.join(out, "converter_progress.json"))
+
+
+def compile_all(b, man, out, jobs, st, march="v3", prog=None):
     sys.path[:0] = [os.path.join(b, "src", "scripts")]
     import build as build_py   # (needs_build: the same up-to-date rule as build.py)
     gen = os.path.join(out, "sa", "gen")
@@ -270,6 +279,8 @@ def compile_all(b, man, out, jobs, st, march="v3"):
     st["flags"] = flags_now
     save_state(out, st)
     total_bytes = sum(os.path.getsize(t[1]) for t in todo) or 1
+    prog = converter_progress(b, out, jobs) if prog is None else prog
+    prog.plan(len(todo), total_bytes)   # (also with nothing due: the JSON must still reach the link)
     say("Compile: %d files to compile, %d already done, %d at a time." % (len(todo), len(jobs_list) - len(todo), jobs))
     done_bytes, peak = 0, st.get("compile_peak_ws", 0)
 
@@ -292,12 +303,11 @@ def compile_all(b, man, out, jobs, st, march="v3"):
             if rc != 0:
                 say(text)
                 raise SystemExit("Compile: %s failed. Start again to retry; if it fails again, tell the organiser." % f)
-            done_bytes += os.path.getsize(s)
+            size = os.path.getsize(s)
+            done_bytes += size
             peak = max(peak, ws)
-            say("[%3d/%3d] %3d%%  %s  (compiler memory %.1f GB)" % (n, len(todo), done_bytes * 100 // total_bytes, f,
-                                                                      ws / GB))
-            with open(os.path.join(out, "converter_progress.json"), "w") as pf:
-                json.dump({"step": "compile", "done": n, "total": len(todo), "percent": done_bytes * 100 // total_bytes}, pf)
+            prog.add(size)   # (the bar itself stays on stdout: every say() line is byte-identical)
+            say(COMPILE_LINE % (n, len(todo), done_bytes * 100 // total_bytes, f, ws / GB))
     st["compile_peak_ws"] = peak
     save_state(out, st)
     return obj_dir, [os.path.join(obj_dir, os.path.splitext(f)[0] + ".o") for f, _ in jobs_list]
@@ -311,7 +321,7 @@ def _as_done(ex, fn, items):
 
 # ---- link ----------------------------------------------------------------------------------------------------------
 
-def link(b, man, out, objs):
+def link(b, man, out, objs, prog=None):
     exe = os.path.join(out, "duskbloods_game.exe")
     tmp = os.path.join(out, "duskbloods_game.new.exe")
     pre = [os.path.join(b, "prebuilt", "obj", o) for o in man["prebuilt_objs"]]
@@ -326,6 +336,8 @@ def link(b, man, out, objs):
     log = os.path.join(out, "converter_link.log")
     say("Link: %d objects ..." % (len(objs) + len(pre)))
     env = dict(os.environ, LIB="", LIBPATH="")   # (only the bundle's folders)
+    if prog is not None:
+        prog.linking()   # (the link takes minutes: finished stays false until it succeeded)
     with open(log, "w", errors="replace") as lf:
         rc = subprocess.run(cmd, stdout=lf, stderr=subprocess.STDOUT, creationflags=NO_WINDOW, env=env).returncode
     if rc != 0 or not os.path.isfile(tmp):
@@ -342,6 +354,8 @@ def link(b, man, out, objs):
         if not os.path.exists(d) or os.path.getmtime(d) < os.path.getmtime(s) or os.path.getsize(d) != os.path.getsize(s):
             shutil.copy2(s, d)
     say("Successfully linked %s (%.1f MB)" % (exe, os.path.getsize(exe) / (1 << 20)))
+    if prog is not None:
+        prog.finish()
     return exe
 
 
@@ -429,11 +443,12 @@ def main():
     lift(b, man, dump, out, st)
     t["lift"] = time.time() - t0
     jobs = a.jobs or default_jobs(man.get("gb_per_job", 3.5))
+    prog = converter_progress(b, out, jobs)   # (converter_progress.json: the compile's count, then the link's step)
     t0 = time.time()
-    _, objs = compile_all(b, man, out, jobs, st, a.march)
+    _, objs = compile_all(b, man, out, jobs, st, a.march, prog)
     t["compile"] = time.time() - t0
     t0 = time.time()
-    exe = link(b, man, out, objs)
+    exe = link(b, man, out, objs, prog)
     t["link"] = time.time() - t0
     st["done"] = {"exe": exe, "main": dump["build_ids"]["main"], "converter": man["version"]}
     st["steps_s"] = t

@@ -143,7 +143,7 @@ def parallel_emit(emit, order, texts, counters, jobs, run=2000):
     from concurrent.futures import ProcessPoolExecutor
     from concurrent.futures.process import BrokenProcessPool
     runs = [order[i:i + run] for i in range(0, len(order), run)]
-    done = 0
+    done, emitted = 0, 0
     _job = (emit, texts, counters)
     gc.collect()
     gc.freeze()   # (the lift's objects out of the collector's sight: its passes would write to every page the children share)
@@ -155,6 +155,9 @@ def parallel_emit(emit, order, texts, counters, jobs, run=2000):
                     for k, v in d.items():
                         c[k] = c.get(k, 0) + v
                 done += 1
+                emitted += len(out)
+                print("emit: %d/%d functions (%.0f%%)" % (emitted, len(order), 100.0 * emitted / len(order)),
+                      flush=True)
                 yield from out
     except BrokenProcessPool:
         print("emit: a worker process stopped (out of memory?): the last %d of %d runs are emitted in this process"

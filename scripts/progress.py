@@ -1,0 +1,129 @@
+"""Compile progress for build.py and build_vk.py: a weighted percent, an ETA and a JSON state file.
+
+A target's weight is its source's bytes, so the 25 MB chunks that take a minute move the bar and a 40 KB host
+file barely does. The ETA divides the weight left by the rate over the last WINDOW seconds of completions, so a
+build that speeds up as the biggest chunks finish is followed. A seeded AFTERGLOW_OBJCACHE hit takes no time:
+it counts as done but is never a rate sample, or its 0 s would read as an infinite rate.
+"""
+import collections
+import json
+import os
+import sys
+import time
+
+WINDOW = 150.0               # (seconds of completions the rate averages over: longer than one 60-170 s chunk wave,
+                             #  or the gap between waves swamps it, and still short enough to follow the host tail)
+ENV = "AFTERGLOW_PROGRESS_JSON"   # (the --progress-json flag's default)
+
+
+def weight(path):
+    """A target's weight: its source's bytes (a file that cannot be read still counts once)."""
+    try:
+        return max(1, os.path.getsize(path))
+    except OSError:
+        return 1
+
+
+def fmt_time(seconds):
+    """13s, 2m10s, 1h05m: an ETA read at a glance."""
+    s = int(round(seconds))
+    if s < 60:
+        return "%ds" % s
+    if s < 3600:
+        return "%dm%02ds" % (s // 60, s % 60)
+    return "%dh%02dm" % (s // 3600, s % 3600 // 60)
+
+
+class Compile:
+    """One compile phase: what it has done, how fast, what is left. add() returns the line head to print."""
+
+    def __init__(self, count, weight_total, target=None, jobs=0, path=None, clock=time.monotonic):
+        self.count = count
+        self.weight_total = float(weight_total) or float(count) or 1.0
+        self.weight_done = 0.0
+        self.compiled = 0.0   # (weight compiled, never seeded: what the rate is measured over)
+        self.done = 0
+        self.seeded = 0
+        self.rate = 0.0
+        self.eta = None
+        self.step = "compile"
+        self.finished = False
+        self.target = target
+        self.jobs = jobs
+        self.path = path
+        self.clock = clock
+        self.t0 = clock()
+        self.samples = collections.deque([(self.t0, 0.0)])   # (time, weight compiled): the rate's window
+        self.write()
+
+    def plan(self, count, weight_total):
+        """The size the scan found, when the scan runs after the object was made (t0 stays the phase's start)."""
+        self.count = count
+        self.weight_total = float(weight_total) or float(count) or 1.0
+        self.write()
+        return self
+
+    def elapsed(self):
+        return self.clock() - self.t0
+
+    def percent(self):
+        if self.count == 0:                  # (nothing to build: a launcher's bar is complete once the phase ends)
+            return 100 if self.finished else 0
+        return min(100, int(round(100.0 * self.weight_done / self.weight_total)))
+
+    def add(self, weight, seeded=False):
+        """Record one finished target; returns `[ 12/85  14% ETA 4m02s]` for the caller's own line."""
+        self.done += 1
+        self.weight_done += weight
+        if seeded:
+            self.seeded += 1
+        else:
+            self.compiled += weight
+            self._sample(self.clock())
+        left = max(0.0, self.weight_total - self.weight_done)
+        self.eta = left / self.rate if self.rate > 0 else None
+        self.write()
+        return "[%3d/%3d %3d%% ETA %5s]" % (self.done, self.count, self.percent(),
+                                            "--" if self.eta is None else fmt_time(self.eta))
+
+    def _sample(self, now):
+        """The rate over the completions of the last WINDOW seconds, from one older sample to now."""
+        self.samples.append((now, self.compiled))
+        keep = max(2, self.jobs + 1)     # (a pool's worth: a wave's gap must not shrink the window to the last burst)
+        while len(self.samples) > keep and now - self.samples[1][0] >= WINDOW:
+            self.samples.popleft()
+        t0, w0 = self.samples[0]
+        if now > t0:
+            # (a window spanning an idle gap under-reads a pool that never stopped: never rate below the average)
+            self.rate = max((self.compiled - w0) / (now - t0), self.compiled / (now - self.t0))
+
+    def linking(self):
+        """The link has begun: a launcher's bar stops at the step's end instead of waiting for a compile that is over."""
+        self.step = "link"
+        self.eta = None
+        self.write()
+
+    def finish(self):
+        """The phase is over, even if a target vanished: the last state says so."""
+        self.finished = True
+        self.write()
+
+    def state(self):
+        """The JSON contract, and the same fields converter_progress.json has (step, done, total, percent)."""
+        return {"step": self.step, "done": self.done, "total": self.count, "percent": self.percent(),
+                "eta_seconds": None if self.eta is None else round(self.eta, 1),
+                "elapsed": round(self.elapsed(), 1), "seeded": self.seeded, "jobs": self.jobs,
+                "target": self.target, "finished": self.finished}
+
+    def write(self):
+        """The state as JSON, by rename so a reader never sees half a file. One warning, then nothing more."""
+        if not self.path:
+            return
+        tmp = "%s.tmp%d" % (self.path, os.getpid())
+        try:
+            with open(tmp, "w") as f:
+                json.dump(self.state(), f)
+            os.replace(tmp, self.path)
+        except OSError as e:
+            print("progress: cannot write %s (%s): no more JSON progress" % (self.path, e), file=sys.stderr)
+            self.path = None
