@@ -7,6 +7,7 @@
    of guest threads can read one file at once. Results: switchbrew "Error codes" (module 2 = fs). */
 #include "hos.h"
 #include "gparam_fx.h"
+#include "alt_files.h"
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -468,6 +469,13 @@ HLE(_ZN2nn2fs8OpenFileEPNS0_10FileHandleEPKci) {
         char alt[MAX_PATH];
         if (gparam_fx_override(g, alt, sizeof alt)) {
             hos_log("fs: OpenFile(%s): from the gparam_fx cache", g);
+            snprintf(path, sizeof path, "%s", alt);
+        }
+    }
+    if (!want_write) {   /* the files this port re-wraps for the game (alt_files.c: HOS_PAD_ART, HOS_UW_MODE1) */
+        char alt[MAX_PATH];
+        if (hos_alt_file(g, alt, sizeof alt)) {
+            hos_log("fs: OpenFile(%s): from the port's re-wrapped copy", g);
             snprintf(path, sizeof path, "%s", alt);
         }
     }

@@ -2585,6 +2585,18 @@ uint64_t made_ring[32];
 int64_t made_ring_present = 0;
 void log_frame_stats() {
     log_slow_frame();
+    // RX_VK_UI_EDGE_FILL=2's scene signal: a scene frame draws ~500, the title menu ~43, its film 4-5 (opaque art there);
+    // either state must hold 30 presents (~0.5 s) so a load screen's spike does not flip the widen.
+    {
+        static int64_t last;
+        static int up, down;
+        int64_t d = 0, sk = 0, di = 0, pl = 0;
+        draw_stats(&d, &sk, &di, &pl);
+        if (d - last >= 120) { ++up; down = 0; } else { ++down; up = 0; }
+        if (up >= 30) ui_edge_set_live(true, d - last);
+        else if (down >= 30) ui_edge_set_live(false, d - last);
+        last = d;
+    }
     made_ring[presents % 32] = texture_made();
     made_ring_present = presents;
     if (++fps_n == 120) {

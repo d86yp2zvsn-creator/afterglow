@@ -32,6 +32,30 @@
 // bytes itself); by path, because host/posix is not on the Windows include list (its windows.h is the shim)
 #include "../../host/posix/menu_font_serif.h"
 #endif
+
+#ifdef _WIN32
+#define NOMINMAX
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>   // (GetProcAddress, for the host's exports)
+#elif defined(__linux__)
+#include <dlfcn.h>     // (dlsym, for the same)
+#endif
+/* (UC7) host/uw_defaults.c resolves the ultrawide mode; this module asks the executable for it by name
+   (scripts/build.py exports hos_uw_*): no export, no row value, and the row keeps its parsed value. */
+typedef int (*UwModeFn)(void);
+static UwModeFn uw_exe_fn(const char *name) {
+#ifdef _WIN32
+    return (UwModeFn)(void *)GetProcAddress(GetModuleHandleW(nullptr), name);
+#elif defined(__linux__)
+    return (UwModeFn)dlsym(RTLD_DEFAULT, name);
+#else
+    (void)name;
+    return nullptr;
+#endif
+}
+static int uw_ini_row(int fallback) { static const UwModeFn f = uw_exe_fn("hos_uw_ini_mode"); return f ? f() : fallback; }
+static int uw_effective(void) { static const UwModeFn f = uw_exe_fn("hos_uw_effective_mode"); return f ? f() : -1; }
+
 #ifndef AFTERGLOW_VERSION   // (nx2/build.py gives it to this file: nx2/version.py)
 #define AFTERGLOW_VERSION "unknown"
 #endif
@@ -122,7 +146,13 @@ const char* tx_handheld(int v) {
     return v ? "On (restart)" : "Off (restart)";
 }
 const char* tx_ultrawide(int v) {
-    return v >= 1 ? "On, centred 16:9 HUD (restart)" : "Off (16:9, restart)";   /* (T86) 1 runs as 2 */
+    /* 1 re-anchors the in-game HUD on the wide canvas, 2 keeps it and the menus in a centred 16:9 band, -1 is Auto. */
+    static const char* t[] = {"Off (16:9, restart)", "Wide UI (restart)", "16:9 UI (restart)"};
+    if (v < 0) {
+        const int m = uw_effective();   /* (the host did not export it: say Auto and nothing more) */
+        return m < 0 ? "Auto" : m == 1 ? "Auto (Wide UI)" : m >= 2 ? "Auto (16:9 UI)" : "Auto (Off, restart)";
+    }
+    return (unsigned)v < 3 ? t[v] : t[0];
 }
 int gpu_device_at_start = 0;   // (the row's value the game started with: menu_set_gpu_count)
 const char* tx_gpu(int v) {
@@ -252,8 +282,9 @@ Row rows[] = {
      "Sharpens the picture as it goes to the window, with or without an upscaling filter. Too much shows halos around edges."},
     {TAB_GRAPHICS, "Handheld profile", &opts.handheld, 0, 1, 1, tx_handheld,
      "Runs the game as if the console were undocked: lower resolutions, lighter on the GPU. Applies after a restart."},
-    {TAB_GRAPHICS, "Ultrawide", &opts.ultrawide, 0, 2, 2, tx_ultrawide,
-     "Widens the camera to fill a screen wider than 16:9 (a centred 16:9 HUD and menus). Applies after a restart."},
+    {TAB_GRAPHICS, "Ultrawide", &opts.ultrawide, -1, 2, 1, tx_ultrawide,
+     "Widens the camera to fill a screen wider than 16:9. Wide UI runs the in-game HUD on the wide canvas; "
+     "16:9 UI keeps the HUD and menus in a centred 16:9 band. Auto follows the monitor. Applies after a restart."},
     {TAB_GRAPHICS, "Robust buffers", &opts.robust, 0, 2, 1, tx_robust,
      "Bounds-checked buffer reads: a read past a buffer's end is dropped instead of stopping the GPU. Auto is on, on every card; "
      "Off can be faster on some NVIDIA cards. Applies after restart."},
@@ -500,6 +531,7 @@ void save() {
     if (FILE* f = fopen((options_atomic() ? tmp : path).c_str(), "w")) {
         for (const Row& r : rows) {
             if (r.tab >= TAB_COUNT) continue;   /* (afterglow) a hidden row never writes the ini */
+            if (r.value == &opts.ultrawide && *r.value < 0) continue;   /* Auto writes no key: an absent ultrawide= is Auto */
             if (r.value == &opts.display_mode) {   /* (afterglow) the host parses WxH; written only for a known mode,
                                                       so a menu save never invents one (index 0 is the largest) */
                 const int n = display_mode_count(), i = std::min(std::max(opts.display_mode, 0), n > 0 ? n - 1 : 0);
@@ -508,7 +540,7 @@ void save() {
         }
         // (2: game_speed below 2 was only ever the old default, see menu_init; 3: the mouse's buttons are bindings, see
         // host/nn_hid.c binds_load)
-        fprintf(f, "options_version=4\n");
+        fprintf(f, "options_version=5\n");
         if (!can_bind()) fputs(kept.c_str(), f);
         for (int i = 0; i < HOS_KEY_N && can_bind(); i++) {   // (the keys-only controls, HOS_KEY_*, have no pad_ line)
             if (i < HOS_SW_N) fprintf(f, "pad_%s=%d\n", bind_names[i], host->binding(HOS_BIND_PAD, i, 0));
@@ -1454,21 +1486,21 @@ void menu_init() {
         has_options = true;
         char line[80];
         bool v2 = false, pct_seen = false;
-        int old_rs = -1, opts_ver = 0;
+        int old_rs = -1;
         while (fgets(line, sizeof line, f)) {
             char* eq = strchr(line, '=');
             if (!eq) continue;
             *eq = 0;
             for (Row& r : rows)
                 if (r.value && r.tab < TAB_COUNT && !strcmp(line, ini_key(r))) *r.value = std::min(std::max(atoi(eq + 1), r.lo), r.hi);
-            if (!strcmp(line, "options_version")) { v2 = true; opts_ver = atoi(eq + 1); }
+            if (!strcmp(line, "options_version")) v2 = true;
             pct_seen |= !strcmp(line, "render_pct");
             if (!strcmp(line, "render_scale")) old_rs = atoi(eq + 1);   /* (E23c) the key this row wrote before */
         }
         fclose(f);
         if (!pct_seen && old_rs >= 0) opts.render_pct = old_rs == 1 ? 80 : old_rs == 2 ? 65 : 100;
         if (!v2) opts.realtime = 1;
-        if (opts_ver < 4 && opts.ultrawide == 1) opts.ultrawide = 2;
+        opts.ultrawide = uw_ini_row(opts.ultrawide);   /* Auto/upgraded ini mode when exported, else keep parsed ini row */
     }
     display_mode_from_ini();   /* (M3b) the ini's display_mode=WxH picks the row's index here too, not only on the next save */
     // An opt-in profile for 4 GB cards: keep existing options authoritative, but make a first run usable on

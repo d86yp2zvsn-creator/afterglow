@@ -1808,16 +1808,31 @@ VkSampler sampler_edge_for(int id, bool compare) {
 // to name another) covers the middle 16:9 band only. Give it the whole target as its x and stretch its u into proportion
 // (u' = 0.5 + (u - 0.5) * w / bandw): the middle keeps its scale, and each strip asks for u outside 0..1, which the layer's
 // sampler must clamp, i.e. the strip repeats the layer's edge column - the dim when a popup is up, nothing when not.
-static bool ui_edge_fill_on() {
-    static const bool on = getenv("RX_VK_UI_EDGE_FILL") && atoi(getenv("RX_VK_UI_EDGE_FILL")) != 0;
-    return on;
+static int ui_edge_fill_mode() {
+    static const int mode = getenv("RX_VK_UI_EDGE_FILL") ? atoi(getenv("RX_VK_UI_EDGE_FILL")) : 0;
+    return mode;
 }
+static bool ui_edge_fill_on() { return ui_edge_fill_mode() != 0; }
 static uint64_t ui_edge_key() {
     static const uint64_t k = [] {
         const char* e = getenv("RX_VK_UI_EDGE_KEY");
         return e && *e ? strtoull(e, nullptr, 16) : (uint64_t)0x1c80fbad5154fa06ull;
     }();
     return k;
+}
+// RX_VK_UI_EDGE_FILL=2: widen only while a 3D scene is up (ui_edge_set_live, from vk_replay's per-present draw count).
+// At the title menu the widened quad repeats the OPAQUE backdrop's edge column, not the dim of a page, so it stays boxed.
+static std::atomic<bool> ui_edge_live{false};
+static void ui_edge_set_live_impl(bool live, int64_t draws) {
+    if (ui_edge_live.exchange(live) == live) return;
+    // widening only happens at mode 2; state is still tracked for its first frame
+    if (ui_edge_fill_mode() < 2) return;
+    logf("vk: ui edge %016llx: %s (%lld draws per present)", (unsigned long long)ui_edge_key(),
+         live ? "scene up, widening" : "no scene, held back", (long long)draws);
+}
+static bool ui_edge_widen_now() {
+    const int mode = ui_edge_fill_mode();
+    return mode == 1 || (mode >= 2 && ui_edge_live.load(std::memory_order_relaxed));
 }
 // (the layer's wrap mode decides whether the strips can repeat its edge column at all: this names it once a run)
 static void ui_edge_sampler_note(uint64_t key, uint32_t handle) {
@@ -2719,6 +2734,8 @@ struct Pushed {
 };
 thread_local Pushed pushed[2];   // [graphics, compute]
 } // namespace
+// (file scope: vk_replay.cpp calls it through vk_draw.h; the state it sets stays internal above)
+void ui_edge_set_live(bool live, int64_t draws) { ui_edge_set_live_impl(live, draws); }
 void draw_skip_report(double frames) { skip_report_impl(frames), fine_report(frames); }
 void descriptors_disturbed() {
     pushed[0].cmd = pushed[1].cmd = VK_NULL_HANDLE;
@@ -6326,7 +6343,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (g_fine) fine_ns[FT_VERTEX] += prof_now() - fine_vertex_t0;
     const VkIndexType itype = d.itype == 0 ? VK_INDEX_TYPE_UINT8_EXT : d.itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     if (d.indexed && d.itype == 0 && !dev.index_uint8) SKIP_HERE();
-    if (ui_edge_fill_on() && p.key == ui_edge_key() && ui_edge_rewrite(cmd, s, d, at, p.key)) {
+    if (ui_edge_widen_now() && p.key == ui_edge_key() && ui_edge_rewrite(cmd, s, d, at, p.key)) {
         st_draws++, pass.draws++;
         return;
     }

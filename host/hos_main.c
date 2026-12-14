@@ -11,6 +11,7 @@
 #include "hos.h"
 #include "hos_paths.h"
 #include "gparam_fx.h"
+#include "uw_defaults.h"
 #include "../gpu/vk/vk_api.h"
 #include <math.h>
 #include <stdio.h>
@@ -592,32 +593,15 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
 #endif
     {   /* (afterglow) Widescreen and ultrawide: HOS_ASPECT=<ratio> (2.3889 for 3440x1440), else the Insert menu's
            Ultrawide (off unless it says 1) takes the main monitor's shape. The game's picture takes that shape at its own height (Hor+:
-           the world wider at the sides), its 16:9 cameras the picture's ratio, the HUD, menus and movies the middle 16:9. Until now the
-           one 16:9 constant in the game's data was changed and the 16:9 picture stretched to the window.
-           (Duskbloods: nothing widens the game's picture yet; the ratio stretches the present, vk_replay.cpp, and shapes the SDL window.) */
+           the world wider at the sides), its 16:9 cameras the picture's ratio, the movies the middle 16:9 band; the HUD and menus
+           widen with it in mode 1 and stay in the band in mode 2 (host/uw_mode1.c; the picture itself: HOS_UW_KEEP_RSW=2). */
         const char *e = getenv("HOS_ASPECT");
         float want = e ? (float)atof(e) : 0.0f;
         if (!e) {
-            int on = 0;
-            char path[MAX_PATH];
-            const DWORD len = hos_game_path_a(path, MAX_PATH);
-            char *slash = len ? strrchr(path, SEP) : NULL;
-            if (slash) {
-                snprintf(slash + 1, (size_t)(path + MAX_PATH - slash - 1), "afterglow_options.ini");
-                FILE *o = fopen(path, "r");
-                if (o) {
-                    char line[80];
-                    while (fgets(line, sizeof line, o)) {
-                        if (!strncmp(line, "ultrawide=", 10)) on = atoi(line + 10) != 0;
-                        /* (the game sizes its scene before the menu is up: Resolution 100% read here too) */
-                        /* (resolution=1 no longer raises the scene: #849 makes a fixed Resolution reach the 3D; HOS_SCENE_NATIVE=1 below) */
-                    }
-                    fclose(o);
-                }
-            }
-            if (getenv("HOS_ULTRAWIDE")) on = atoi(getenv("HOS_ULTRAWIDE")) != 0;
+            /* the mode the port will run, Auto included (host/uw_defaults.c); the size below shapes the picture */
+            const int uw_mode = hos_uw_effective_mode();
             const int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-            if (on && sh > 0) want = (float)sw / (float)sh;
+            if (uw_mode && sh > 0) want = (float)sw / (float)sh;
         }
         const double game = 16.0 / 9.0;
         if (want > game * 1.01) {
@@ -632,6 +616,7 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
             hos_log("boot: widescreen: a %.4f screen is not wider than 16:9: the game's own picture", (double)want);
         }
     }
+    hos_uw_defaults_apply();   /* the resolved mode fills in its own knobs, where the environment sets none */
     hos_log("boot: image %zu MB at %#llx, %llu MB of memory for the game", n >> 20, IMAGE_BASE,
             (unsigned long long)(hos_total_memory >> 20));
     void hos_mods_init(const char *image_path);

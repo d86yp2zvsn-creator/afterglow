@@ -872,6 +872,9 @@ def main():
             # win32_posix.c and afterglow_vk.so find these through dlsym: unexported, pool imports failed on RADV and
             # input read the window as never focused and every key as up
             "-Wl,--export-dynamic-symbol=hos_posix_*",
+            # the menu asks host/uw_defaults.c for the ultrawide mode: a module cannot see the exe's symbols
+            # unless they are exported, and an unexported one stops afterglow_vk.so from loading at all
+            "-Wl,--export-dynamic-symbol=hos_uw_*",
         ] + atomic_link + pkg_libs + rpaths + [
             "-o", exe_path
         ]

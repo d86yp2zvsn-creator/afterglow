@@ -1,17 +1,8 @@
-/* (E23) HOS_RENDER_PCT / ini render_pct: render at a percentage of the size the game asks for.
- *
- * The game computes its render size in two places but pushes it to the renderer through one function,
- * f_841552c0(obj, width, height) (guest 0x841552c0, code_050.c:152441; its only callers are code_016.c:49456 and
- * code_016.c:49671). An ENTRY_HOOK there scales the two arguments and lets the guest function run as usual, so
- * every path that resizes the picture goes through it and nothing else changes.
- *
- * Boot: the value is read from the environment (HOS_RENDER_PCT) or the ini on the first call, so a plain start
- * already renders at the percentage. Live: hos_render_pct_poll() re-reads the ini and, on a change, queues the
- * game's graphics-scale-changed notification (id 300); the game re-reads the scale, sees a different value and
- * pushes a new size (see nn_applet.c). 0 or 100 = off, the guest is untouched.
- */
+/* (E23) HOS_RENDER_PCT / ini render_pct: an ENTRY_HOOK on f_841552c0, the one function the game pushes its
+   render size through, scales the arguments; boot reads it once, a live change queues notify 300; 0/100 = off. */
 #include "hos.h"
 #include "hos_paths.h"
+#include "uw_defaults.h"
 #include <stdlib.h>
 #ifndef _WIN32
 #include <unistd.h>   /* access, F_OK: the test-mode marker (HOS_TEST_PCT_STEPS) */
@@ -36,13 +27,8 @@ extern float hos_aspect_ratio;
 
 static int ultrawide_mode(void) {
     static int v = -1;
-    if (v < 0) {
-        const char *e = getenv("HOS_ULTRAWIDE");
-        if (e) v = atoi(e);
-        else v = hos_ini_option("ultrawide", 0);
-        if (v == 1) v = 2;   /* (T86) mode 1 waits: a stored 1 runs as 2, the ini keeps it */
-        if (v < 0 || v > 2) v = 0;
-    }
+    /* one place, host/uw_defaults.c: HOS_ULTRAWIDE=, the ini's ultrawide=, or Auto */
+    if (v < 0) v = hos_uw_effective_mode();
     return v;
 }
 
@@ -147,6 +133,8 @@ static void test_steps_poll(void) {
     }
 }
 
+static int uw_centre_on(void);   /* (U2-5) defined below, echoed once from the poll here */
+
 /* 250 ms is far below a menu step and keeps the ini out of the per-frame path. */
 void hos_render_pct_poll(void) {
     static uint64_t last_ms;
@@ -154,6 +142,7 @@ void hos_render_pct_poll(void) {
     const uint64_t now = GetTickCount64();
     if (now - last_ms < 250) return;
     last_ms = now;
+    uw_centre_on();          /* (U2-5) echo the HOS_UW_CENTRE state at boot, not only at the first marker */
     const int v = pct_read();
     if (v == hos_render_pct_value()) return;
     hos_render_pct = v;
@@ -285,12 +274,119 @@ ENTRY_HOOK(0x841501e0) {
     return 0;
 }
 
+/* (R53) HOS_UW_HUD=1: widen only the in-game HUD canvas (slot 0xca1c6cf8), leave the rest alone. */
+static int ui_hud_only(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("HOS_UW_HUD");
+        v = e ? (atoi(e) != 0) : 0;
+    }
+    return v;
+}
+
+/* (U2-3) the five canvases a widened layout serves: mode 2 bands the picture, so only the HUD's canvas widens; mode 1's
+   one wide screen widens the HUD, the tutorial toast and modal, the item log and 01_061_talk (talk & cutscene skip). */
+static int ui_slot_wide(int mode, uint32_t id) {
+    if (mode >= 2) return id == 0xca1c6cf8u;                 /* 01_000_fe_worlditem, the in-game HUD */
+    if (mode == 1) {
+        return id == 0xca1c6cf8u || id == 0x61bb75e3u       /* 02_131_tutorial_toast */
+            || id == 0x77b88e8cu                            /* 02_130_tutorial_modal */
+            || id == 0x835d8b46u || id == 0xe710a522u;      /* 01_002_logfe, the item log; 01_061_talk, talk & skip */
+    }
+    return id == 0xca1c6cf8u;                               /* no mode: the HUD alone, as R53 shipped */
+}
+
+/* (U2-20) HOS_UW_CENTRE=1: the Hall HUD's sprite projection (f_81242e20) squeezes its X row by 1920/picture_w.
+   Off by default: unset, "" and "0" all mean off. */
+static int uw_centre_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("HOS_UW_CENTRE");
+        v = (e && *e && atoi(e) != 0) ? 1 : 0;
+        hos_log("uw centre: %s (HOS_UW_CENTRE=%s) mode=%d hud_only=%d",
+                v ? "remap on" : "off", e && *e ? e : "(unset)", ultrawide_mode(), ui_hud_only());
+    }
+    return v;
+}
+
+/* (U2-20) HOS_UW_CENTRE_LOG=1: the sprite line again once a second, for a knob set after boot. */
+static int uw_centre_log_on(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("HOS_UW_CENTRE_LOG");
+        v = (e && *e && atoi(e) != 0) ? 1 : 0;
+    }
+    return v;
+}
+
+/* (U2-20) HOS_UW_CENTRE for the HUD sprite projection at f_81242e20: arg3 is the view's +1040 mirror block. */
+void f_81242e20(Ctx *A64_NOESC c);
+static __thread int sprite_proj_busy;
+
+ENTRY_HOOK(0x81242e20) {
+    static int said;
+    if (sprite_proj_busy) return 0;                /* our own call below: run the body unwrapped */
+    const int on = uw_centre_on(), lg = uw_centre_log_on();
+    if (!on && !lg) return 0;
+    const int pw = picture_w_value();               /* #3 fills the pw window even with HOS_UW_HUD=0 (R1-3h) */
+    const float f = (pw > 1920) ? (1920.0f / (float)pw) : 1.0f;
+    const uint64_t mat = c->x[3];
+    /* mat is the view's +1040 block: mapped, 4-byte aligned, 16 floats. */
+    if (mat < 0x1000000ULL || mat >= 0x8000000000ULL || (mat & 3)) return 0;
+    float m[16];
+    memcpy(m, GP(mat), sizeof m);
+    const float r0sq = m[0] * m[0] + m[4] * m[4] + m[8] * m[8];
+    const float r1sq = m[1] * m[1] + m[5] * m[5] + m[9] * m[9];
+    /* 16:9 gives r1sq/r0sq = 3.1605; identity = 1.0 and 21:9 = 5.689 fall outside [2.25, 3.80]. */
+    const int aspect16 = (r0sq > 1e-12f && r1sq > 2.25f * r0sq && r1sq < 3.80f * r0sq);
+    const uint64_t view = G64(c->x[0] + 8);
+    const int vw = (view >= 0x1000000ULL && view < 0x8000000000ULL) ? (int)G32(view + 172) : 0;
+    const float ratio = r0sq > 1e-12f ? r1sq / r0sq : 0.0f;
+    if (!said) {
+        said = 1;
+        hos_log("uw centre: sprite 0x81242e20 entered on=%d pw=%d f=%.5f r1sq/r0sq=%.4f view_w=%d"
+                " m=%.4f,%.4f,%.4f,%.4f", on, pw, (double)f, (double)ratio, vw,
+                (double)m[0], (double)m[4], (double)m[8], (double)m[12]);
+    }
+    if (lg) {
+        static uint64_t last_ms;
+        const uint64_t now = GetTickCount64();
+        if (now - last_ms >= 1000) {
+            last_ms = now;
+            hos_log("uw centre: sprite on=%d pw=%d f=%.5f r1sq/r0sq=%.4f view_w=%d m=%.4f,%.4f,%.4f,%.4f",
+                    on, pw, (double)f, (double)ratio, vw,
+                    (double)m[0], (double)m[4], (double)m[8], (double)m[12]);
+        }
+    }
+    if (!(on && f < 1.0f && aspect16)) return 0;
+    uint32_t orig[4], ours[4];
+    for (int k = 0; k < 4; k++) {
+        memcpy(&orig[k], GP(mat + (uint64_t)k * 16), 4);
+        float v;
+        memcpy(&v, &orig[k], 4);
+        v *= f;
+        memcpy(&ours[k], &v, 4);
+        memcpy(GP(mat + (uint64_t)k * 16), &ours[k], 4);
+    }
+    sprite_proj_busy = 1;                           /* before the call: the body re-enters this entry */
+    f_81242e20(c);                                  /* the body, with the squeezed X row in place */
+    sprite_proj_busy = 0;
+    for (int k = 0; k < 4; k++) {
+        uint32_t cur;
+        memcpy(&cur, GP(mat + (uint64_t)k * 16), 4);
+        if (cur == ours[k]) memcpy(GP(mat + (uint64_t)k * 16), &orig[k], 4);   /* only if still ours */
+    }
+    return 1;
+}
+
 /* (U3e-a) HOS_UI_CANVAS_W=<w>: widen the UI layout canvas width at f_8124676c (*(x0+64)+216, 1920->w). */
 static int ui_canvas_w_value(void) {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("HOS_UI_CANVAS_W");
-        v = e ? atoi(e) : (ultrawide_mode() == 1 ? ultrawide_width() : 0);
+        const int uw = ultrawide_mode();
+        if (e) v = atoi(e);
+        else v = (uw == 1 || (uw >= 1 && ui_hud_only())) ? ultrawide_width() : 0;
         if (v < 64 || v > 8192) v = 0;
     }
     return v;
@@ -302,15 +398,19 @@ ENTRY_HOOK(0x8124676c) {
     const uint64_t obj = G64(c->x[0] + 64);
     if (!obj) return 0;
     const uint32_t w = G32(obj + 216), h = G32(obj + 220);
-    static uint64_t seen[16];
-    static int nseen;
-    int found = 0;
-    for (int i = 0; i < nseen; i++) if (seen[i] == obj) { found = 1; break; }
-    if (!found && nseen < 16) {
-        seen[nseen++] = obj;
-        hos_log("ui canvas: obj=%#llx %ux%u -> %dx%u (lr %#llx)",
-                (unsigned long long)obj, w, h, cw, h, (unsigned long long)c->x[30]);
+    if (w == 1920 && h == 1080 &&
+        (!ui_hud_only() || ui_slot_wide(ultrawide_mode(), G32(c->x[0] + 0x38)))) {
+        G32(obj + 216) = (uint32_t)cw;
+        static uint64_t seen[16];
+        static int nseen;
+        int found = 0;
+        for (int i = 0; i < nseen; i++) if (seen[i] == obj) { found = 1; break; }
+        if (!found && nseen < 16) {
+            seen[nseen++] = obj;
+            hos_log("ui canvas: obj=%#llx id=%#x %ux%u -> %dx%u (lr %#llx)",
+                    (unsigned long long)obj, (unsigned)G32(c->x[0] + 0x38), w, h, cw, h,
+                    (unsigned long long)c->x[30]);
+        }
     }
-    if (w == 1920 && h == 1080) G32(obj + 216) = (uint32_t)cw;
     return 0;
 }

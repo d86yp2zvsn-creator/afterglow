@@ -14,7 +14,7 @@ struct Options {
     int sharpness = 0;    // 0 to 100
     int realtime = 1;     // game time follows the clock (host/nn_vi.c); 0: per frame (slower frames, slower game)
     int handheld = 0;     // the game's handheld profile: this game renders the same size either way, so it changes nothing (host/nn_applet.c)
-    int ultrawide = 0;    // 0: off (16:9), 2: on with centred 16:9 HUD (a stored 1 runs as 2)
+    int ultrawide = -1;   // -1 Auto (host/uw_defaults.c), 0 off, 1 wide UI, 2 centred 16:9 HUD
     int show_fps = 0;
     int display_mode = 0;  // (afterglow) index into the display's own modes, largest first; the ini keeps it as WxH
     int fps_limit = 2;    // (afterglow) index into the FPS limit's steps: 0 Off (uncapped), 2 60 Hz, 3 90 ... 7 240
