@@ -38,11 +38,21 @@
           runHook postBuild
         '';
 
+        # tests/ is not installed: the PAC lowering check runs here instead of shipping 1.6 MB of test sources
+        doCheck = true;
+        checkPhase = ''
+          runHook preCheck
+          python3 -m unittest tests.test_pac
+          runHook postCheck
+        '';
+
         installPhase = ''
           runHook preInstall
           share=$out/share/afterglow
           mkdir -p $share $out/lib/afterglow $out/bin
           cp -r scripts lifter host third_party branding $share/
+          # host sources include these four gpu headers by relative path
+          cp --parents gpu/vk/vk_api.h gpu/render/rx_nvn.h gpu/render/nvn_api.h gpu/render/rx_bc7_block.h $share/
           cp work/afterglow_vk.so $out/lib/afterglow/
           substitute ${./scripts/afterglow.sh} $out/bin/afterglow \
             --subst-var-by share $share --subst-var-by lib $out/lib/afterglow
