@@ -3,6 +3,7 @@
 import argparse
 import concurrent.futures
 import hashlib
+import json
 import os
 import shutil
 import subprocess
@@ -31,6 +32,9 @@ def parse_args():
     p.add_argument("--progress-json", metavar="PATH", default=os.environ.get(progress.ENV) or None,
                    help="also write the compile's progress, ETA included, to PATH as JSON, rewritten per file "
                         "(also " + progress.ENV + ")")
+    p.add_argument("--check", action="store_true",
+                   help="print {compile, relink, gen_changed} as JSON and stop: what a build would do now, without "
+                        "compiling or linking (the scan still writes the version header and hooked chunk copies)")
     p.add_argument("--gui", action="store_true",
                    help="Windows: also link duskbloods_game_gui.exe, without a console window (its log: afterglow_log.txt beside it)")
     return p.parse_args()
@@ -561,8 +565,32 @@ def jobs_memcap(jobs, meminfo_path=None):
     return effective
 
 
+def check_state(exe_path, stamp, all_objs, n_compile):
+    """--check: relink when anything compiles, the exe is missing or older than an object (a failed link), or
+    <exe>.build.json differs from what a link now would write (lift, knobs, obj dir, flags)"""
+    try:
+        with open(os.path.splitext(exe_path)[0] + ".build.json", encoding="utf-8") as f:
+            built = json.load(f)
+    except (OSError, ValueError):
+        built = {}
+    try:
+        exe_mt = os.path.getmtime(exe_path)
+        stale = any(os.path.getmtime(o) > exe_mt for o in all_objs if os.path.exists(o))
+    except OSError:
+        stale = True
+    gen_changed = built.get("gen") != stamp["gen"]
+    return {"compile": n_compile, "relink": bool(n_compile) or stale or built != stamp, "gen_changed": gen_changed}
+
+
+PROGRESS = None   # (the progress file of a real build, for the failure mark at exit)
+
+
 def main():
+    global PROGRESS
     args = parse_args()
+    if not (args.dry_run or args.check):
+        PROGRESS = args.progress_json
+        progress.reset(PROGRESS)
     args.jobs = jobs_memcap(args.jobs)
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "third_party", "a64-kit", "tools"))
@@ -820,6 +848,10 @@ def main():
         if speed.describe():   # (the knobs' link flags; the default dry run prints what it always did)
             print("link: ... " + " ".join(speed.link_flags(exe_path, os.path.join(build_dir, "lto_cache_" + opt_tag))))
         return
+    if args.check:   # (stdout's last line: the earlier lines are the scan's own)
+        stamp = speed.stamp(gen_dir, opt_tag, speed.chunk_flags(chunk_base) + chunk_tail)
+        print(json.dumps(check_state(exe_path, stamp, all_objs, len(to_compile))))
+        return
 
     print(f"Total compilation targets: {len(all_jobs)} ({len(to_compile)} to rebuild, {len(all_jobs) - len(to_compile)} up-to-date)")
 
@@ -973,4 +1005,12 @@ def write_icon(out_dir, work, win_msvc=False):
     print("Window icon skipped: needs rsvg-convert or magick on PATH")
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as e:
+        if e.code not in (None, 0):
+            progress.fail(PROGRESS, e.code if isinstance(e.code, int) else 1)
+        raise
+    except BaseException:
+        progress.fail(PROGRESS, 1)
+        raise

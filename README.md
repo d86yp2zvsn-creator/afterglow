@@ -59,9 +59,17 @@ Both build scripts print a progress line per compiled file, `[ 12/ 85  14% ETA 4
 25 MB chunks move it, a 40 KB host file barely does) and with an ETA from a smoothed compile rate. `--progress-json
 PATH` (or `AFTERGLOW_PROGRESS_JSON=PATH`) rewrites the same state to `PATH` after every file, by rename, for a
 launcher's progress bar: `{"step": "compile", "done": 12, "total": 85, "percent": 14, "eta_seconds": 242.0,
-"elapsed": 189.4, "seeded": 0, "jobs": 12, "target": "/work/duskbloods_game", "finished": false}`. The step becomes
-`"link"` (no ETA, still `finished: false`) while the linker runs, and `finished` turns true only once it succeeded; a
-tree with nothing to compile still writes `"step": "link"` and ends at `"percent": 100, "finished": true`.
+"elapsed": 189.4, "seeded": 0, "jobs": 12, "target": "/work/duskbloods_game", "finished": false, "failed": false}`.
+`build.py` starts its JSON at `"step": "scan"` until the scan ends (argument-parse errors stop before writing JSON),
+and a run that exits nonzero (a compile error,
+`*** LINK FAILED ***`, or an early stop) leaves its last state with `"failed": true, "finished": false, "exit_code":
+<n>`. The step becomes `"link"` (no ETA, still `finished: false`) while the linker runs, and `finished` turns true only
+once it succeeded; a tree with nothing to compile still writes `"step": "link"` and ends at `"percent": 100,
+"finished": true`. `build.py --check` prints `{"compile": N, "relink": true|false, "gen_changed": true|false}` as its
+last stdout line and exits 0 without compiling or linking: `relink` is true when anything would compile, the exe is
+missing, an object is newer than it, or `<exe>.build.json` differs from what a link now would write. The scan still
+writes the version header and the hooked chunk copies, so pass the same `--work`/`--host` paths (the stamp records
+them) and the same `AFTERGLOW_OBJCACHE` setting as the build.
 
 ### With Nix
 

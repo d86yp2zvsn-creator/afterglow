@@ -150,7 +150,7 @@ class TestCompile(unittest.TestCase):
 
 
 class TestJsonState(unittest.TestCase):
-    KEYS = {"step", "done", "total", "percent", "eta_seconds", "elapsed", "seeded", "jobs", "target", "finished"}
+    KEYS = {"step", "done", "total", "percent", "eta_seconds", "elapsed", "seeded", "jobs", "target", "finished", "failed"}
 
     def test_contract_and_atomic_write(self):
         with tempfile.TemporaryDirectory() as d:
@@ -160,6 +160,7 @@ class TestJsonState(unittest.TestCase):
             with open(path) as f:
                 st = json.load(f)
             self.assertEqual(set(st), self.KEYS)
+            self.assertIs(st["failed"], False)
             self.assertEqual(st["step"], "compile")                 # (as converter_progress.json has it)
             self.assertEqual((st["done"], st["total"], st["percent"], st["finished"]), (0, 2, 0, False))
             clock.t = 2.0
@@ -175,6 +176,29 @@ class TestJsonState(unittest.TestCase):
             self.assertEqual((st["done"], st["percent"], st["finished"]), (2, 100, True))
             self.assertEqual(os.listdir(d), ["progress.json"])      # (no .tmp left behind)
 
+    def test_reset_starts_a_scan_and_drops_the_last_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "progress.json")
+            with open(path, "w") as f:
+                json.dump({"step": "link", "done": 2, "total": 2, "percent": 100, "finished": True, "failed": False}, f)
+            progress.reset(path)
+            with open(path) as f:
+                st = json.load(f)
+            self.assertEqual(set(st), self.KEYS)
+            self.assertEqual((st["step"], st["done"], st["total"], st["percent"], st["eta_seconds"],
+                              st["elapsed"], st["seeded"], st["jobs"], st["target"], st["finished"], st["failed"]),
+                             ("scan", 0, 0, 0, None, 0.0, 0, 0, None, False, False))
+            self.assertEqual(os.listdir(d), ["progress.json"])
+
+    def test_fail_marks_the_last_state_with_the_exit_code(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "progress.json")
+            progress.reset(path)
+            progress.fail(path, 7)
+            with open(path) as f:
+                st = json.load(f)
+            self.assertEqual((st["step"], st["finished"], st["failed"], st["exit_code"]), ("scan", False, True, 7))
+
     def test_unwritable_path_warns_once_and_keeps_going(self):
         err = io.StringIO()
         with tempfile.TemporaryDirectory() as d, contextlib.redirect_stderr(err):
@@ -184,6 +208,61 @@ class TestJsonState(unittest.TestCase):
         self.assertEqual(err.getvalue().count("progress: cannot write"), 1)
         self.assertIsNone(c.path)
         self.assertEqual(c.percent(), 100)
+
+
+class TestCheckState(unittest.TestCase):
+    """build.check_state: the --check verdict from the exe, its build stamp and object mtimes."""
+
+    STAMP = {"gen": "g1", "knobs": ["wt"], "chunk_cflags": ["-O2"]}
+
+    def check(self, d, built, objs=(), n_compile=0, make_exe=True):
+        import build
+        exe = os.path.join(d, "duskbloods_game")
+        if make_exe:
+            with open(exe, "wb"):
+                pass
+            os.utime(exe, (1_700_000_000, 1_700_000_000))
+        if built is not None:
+            with open(exe + ".build.json", "w") as f:
+                json.dump(built, f)
+        paths = []
+        for name, mtime in objs:
+            p = os.path.join(d, name)
+            with open(p, "wb"):
+                pass
+            os.utime(p, (mtime, mtime))
+            paths.append(p)
+        return build.check_state(exe, self.STAMP, paths, n_compile)
+
+    def test_up_to_date(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.check(d, self.STAMP, [("a.o", 1_699_999_000)]),
+                             {"compile": 0, "relink": False, "gen_changed": False})
+
+    def test_missing_exe(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.check(d, self.STAMP, make_exe=False),
+                             {"compile": 0, "relink": True, "gen_changed": False})
+
+    def test_stale_object_newer_than_exe(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.check(d, self.STAMP, [("a.o", 1_700_000_100)]),
+                             {"compile": 0, "relink": True, "gen_changed": False})
+
+    def test_stamp_mismatch(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.check(d, {"gen": "g1", "knobs": ["off"], "chunk_cflags": ["-O2"]}),
+                             {"compile": 0, "relink": True, "gen_changed": False})
+
+    def test_gen_changed(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.check(d, {"gen": "g2", "knobs": ["wt"], "chunk_cflags": ["-O2"]}),
+                             {"compile": 0, "relink": True, "gen_changed": True})
+
+    def test_compile_count_forces_relink(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.check(d, self.STAMP, n_compile=3),
+                             {"compile": 3, "relink": True, "gen_changed": False})
 
 
 class TestSeededJob(unittest.TestCase):

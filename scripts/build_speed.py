@@ -279,15 +279,19 @@ class Speed:
         print("Build: PGO profile %s, trained on lift %s%s" % (self.pgo_use, trained,
                                                                  "" if trained == now else " (STALE: this lift is %s)" % now))
 
-    def write_stamp(self, exe_path, gen_dir, opt_tag, chunk_cflags):
-        """<exe>.build.json: what this exe was built from (scripts/win/ab_run.py compares the gen stamps)"""
+    def stamp(self, gen_dir, opt_tag, chunk_cflags):
+        """What an exe linked now is built from: <exe>.build.json's contents, and what build.py --check compares"""
         lk = os.path.join(gen_dir, "lift_knobs.txt")   # (scripts/lift.py: the AG_LIFT_* knobs of that lift)
         lift = open(lk, encoding="utf-8").read().strip() if os.path.isfile(lk) else None
+        return {"gen": gen_stamp(gen_dir), "knobs": self.describe(), "obj": "obj_" + opt_tag,
+                "chunk_cflags": " ".join(chunk_cflags),
+                "helper_cflags": " ".join(self.helper_flags(["-O1", "-g0"])),
+                "lift_knobs": lift}
+
+    def write_stamp(self, exe_path, gen_dir, opt_tag, chunk_cflags):
+        """<exe>.build.json: what this exe was built from (scripts/win/ab_run.py compares the gen stamps)"""
         with open(os.path.splitext(exe_path)[0] + ".build.json", "w") as f:
-            json.dump({"gen": gen_stamp(gen_dir), "knobs": self.describe(), "obj": "obj_" + opt_tag,
-                       "chunk_cflags": " ".join(chunk_cflags),
-                       "helper_cflags": " ".join(self.helper_flags(["-O1", "-g0"])),
-                       "lift_knobs": lift}, f, indent=1)
+            json.dump(self.stamp(gen_dir, opt_tag, chunk_cflags), f, indent=1)
 
     def describe(self):
         helpers = "helpers -O2" + ("" if self.nofma else " -mfma") + \

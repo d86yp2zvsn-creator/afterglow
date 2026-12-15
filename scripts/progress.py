@@ -113,17 +113,48 @@ class Compile:
         return {"step": self.step, "done": self.done, "total": self.count, "percent": self.percent(),
                 "eta_seconds": None if self.eta is None else round(self.eta, 1),
                 "elapsed": round(self.elapsed(), 1), "seeded": self.seeded, "jobs": self.jobs,
-                "target": self.target, "finished": self.finished}
+                "target": self.target, "finished": self.finished, "failed": False}
 
     def write(self):
-        """The state as JSON, by rename so a reader never sees half a file. One warning, then nothing more."""
+        """The state as JSON. One warning, then nothing more."""
         if not self.path:
             return
-        tmp = "%s.tmp%d" % (self.path, os.getpid())
         try:
-            with open(tmp, "w") as f:
-                json.dump(self.state(), f)
-            os.replace(tmp, self.path)
+            dump(self.path, self.state())
         except OSError as e:
             print("progress: cannot write %s (%s): no more JSON progress" % (self.path, e), file=sys.stderr)
             self.path = None
+
+
+def dump(path, state):
+    """By rename, so a reader never sees half a file."""
+    tmp = "%s.tmp%d" % (path, os.getpid())
+    with open(tmp, "w") as f:
+        json.dump(state, f)
+    os.replace(tmp, path)
+
+
+def reset(path):
+    """A run has begun: until its scan ends the file says so, not what the last run left (finished, maybe)."""
+    if path:
+        try:
+            dump(path, {"step": "scan", "done": 0, "total": 0, "percent": 0, "eta_seconds": None, "elapsed": 0.0,
+                        "seeded": 0, "jobs": 0, "target": None, "finished": False, "failed": False})
+        except OSError:
+            pass   # (Compile's first write warns)
+
+
+def fail(path, code):
+    """The run stopped with exit code `code`: its last state, marked failed."""
+    if not path:
+        return
+    try:
+        with open(path) as f:
+            state = json.load(f)
+    except (OSError, ValueError):
+        state = {}
+    state.update(finished=False, failed=True, exit_code=code)
+    try:
+        dump(path, state)
+    except OSError:
+        pass
