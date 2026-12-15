@@ -1,5 +1,5 @@
-/* HOS_MOVIE_PROBE=1: log-only timing of the .bk2 movie path. HOS_MOVIE_CATCHUP=<0..2> (default 0): let the movie's
-   own catch-up loop run that many frames ahead per present. */
+/* HOS_MOVIE_PROBE=1 logs movie timings. HOS_MOVIE_CATCHUP=<0..64> (default 1): 1 = time-based catch-up (up to 32
+   frames per present, only while the film is behind wall-clock time), >=2 = explicit cap, 0 = off. */
 #include <stdio.h>
 #include <stdlib.h>
 #include "hos.h"
@@ -18,13 +18,17 @@ static int probe_on(void) {
 static int catchup_on(void) {
     if (k_max < 0) {
         const char *e = getenv("HOS_MOVIE_CATCHUP");
-        k_max = e ? atoi(e) : 0;
+        const int v = (e && *e) ? atoi(e) : 1;
+        k_max = (v == 1) ? 32 : v;   /* 1 = time-based: lag_frames gates each skip, so 32 is just a ceiling */
         if (k_max < 0) k_max = 0;
-        if (k_max > 2) k_max = 2;
-        if (k_max) hos_log("[MOVIE] HOS_MOVIE_CATCHUP=%d: at most %d extra movie frame(s) per present", k_max, k_max);
+        if (k_max > 64) k_max = 64;
+        if (k_max && probe_on())
+            hos_log("[MOVIE] HOS_MOVIE_CATCHUP=%d: at most %d extra movie frame(s) per present%s", v, k_max,
+                    v == 1 ? " (time-based: while lag_frames >= 1.0)" : "");
     }
     return k_max > 0;
 }
+int hos_movie_catchup_enabled(void) { return catchup_on(); }
 static int movie_on(void) { return probe_on() || catchup_on(); }
 
 /* the movie is stepped from one thread (the present loop) and the copy runs inside that same call */

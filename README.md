@@ -16,7 +16,6 @@ Known issues:
 - Menu text shows overlapping ghost letters after the language is changed while the game runs. Text is correct when the game starts in that language.
 - The overlay's serif has no CJK, Greek or Cyrillic glyphs: those characters come from the system font, and from a box when the system has none.
 - The tutorial cutscene crashes below 20 fps.
-- The intro movie runs slow below 60 fps.
 - For now performance is limited by the graphics card in heavy scenes: about 32 fps in the chapel on an RX 6600 class card; the target is 60.
 
 ## How it works
@@ -147,6 +146,8 @@ The overlay opens with `Insert`, `F1`, or `Select` and `Start` together (`MINUS`
 - `HOS_LIVE_HANDHELD=1`: the Handheld profile row applies while the game runs, instead of on restart (off by default).
 - `HOS_HANDHELD_OPT=1`: shows the Handheld profile row, which is hidden by default: this game renders the same size docked and handheld, so the row changes nothing you see.
 - `HOS_FIX_A62=5`: guards the two NULL dereferences behind the chapel cutscene crash by taking the game's own empty-device and skip paths; off by default, hits logged as `[A62FIX5 hit #n]`.
+- `HOS_CUT_DT_CAP_FPS=<fps>`: while a cutscene is playing, raises the engine's frame-delta cap (`+704`, a ceiling in fps: 20 = 50 ms is the engine's default) to the given value, so a slow arm lets the cutscene clock follow real time instead of stretching the scene (75.4 s of content took 103.8 s at 58 ms/frame; the hook brings the act back to 75.5 s): `1` = a 1 s ceiling (the default), `10` = 100 ms, and `20` or more changes nothing; `0` turns the hook off, the saved value goes back the frame the cutscene ends, a mid-scene skip included, and nothing is written outside a cutscene. On by default; `HOS_CUT_DT_CAP_TRACE=1` logs the arm/disarm transitions and every write.
+- `HOS_CUT_MOVIE_SYNC=<0|1>`: while a cutscene is playing, clears the movie-act real-delta bypass byte (`+21`) so the movie act uses the engine's smoothed `+612` delta and follows the raised cap; unset or empty follows `HOS_MOVIE_CATCHUP` (on by default), and `0` turns it off.
 - `HOS_FIX_C1=1`: returns empty-payload defaults (`0`/`1`) when a refcounted wrapper sees a NULL payload (off by default).
 - `HOS_FIX_C8=1`: skips calls on two worker paths when a child pointer is NULL (off by default).
 - `RX_VK_LIVE_ROBUST=1`: the Robust buffers row then applies without a restart, on a device with `VK_EXT_pipeline_robustness` and robust buffer access 2; off, it applies on restart (a device without them keeps the restart either way).
@@ -185,7 +186,7 @@ Both knobs grow into the same 592 MiB tail behind the last pool, and are refused
 
 `HOS_MOVIE_PILLARBOX=1` pillarboxes the game's pre-rendered movies on a screen wider than 16:9: a movie frame goes in a centred 16:9 rectangle, the scene keeps the whole width. The renderer knows a movie by the game's steady reads of a `romfs:/movie/` file (a read within the last 750 ms, cleared when the file closes), so no decoder is needed. Off by default; on in either ultrawide mode unless the environment sets it to `0`.
 
-`HOS_MOVIE_CATCHUP=<0..2>` lets pre-rendered `.bk2` movies skip up to that many extra decoded frames per present (`2` is the tested value) when frame times fall behind wall-clock time. Because Bink's own drop query returns `0` when a `.bk2` lacks an embedded Bink sound track, slow frames otherwise let video drift behind audio. Off (`0`) by default; `HOS_MOVIE_PROBE=1` logs per-present movie decode timings and drift without changing behaviour.
+`HOS_MOVIE_CATCHUP=<0..64>` lets pre-rendered `.bk2` movies catch up to wall-clock time: while the film is behind by at least one frame, the movie's own decode loop may skip up to 32 frames per present (default `1`, time-based, so a present rate down to two per second still keeps the film in real time). Because Bink's own drop query returns `0` when a `.bk2` lacks an embedded Bink sound track, slow frames otherwise let video drift behind audio. `0` disables catch-up; `2` or more sets an explicit maximum skip count per present (at most 64). `HOS_MOVIE_PROBE=1` logs per-present movie decode timings and drift without changing behaviour.
 
 `RX_VK_MOVIE_BOX=1` puts the film's own draw in the middle 16:9 of a screen wider than 16:9 instead of letting it stretch across the whole picture: the film keeps its aspect and the sides stay black (the present then takes the picture as it comes, so `HOS_MOVIE_PILLARBOX=1` no longer applies while the film is boxed). Off unless set; on in either ultrawide mode unless the environment sets it to `0`.
 

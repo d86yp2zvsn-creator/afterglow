@@ -227,6 +227,7 @@ uint32_t movie_reader_codec(MovieReader *r);   /* the stream's FourCC: 'VP90', '
 uint64_t hos_ticks(void);
 void hos_sleep_ns(int64_t ns);
 int64_t hos_now_ns(void);
+int hos_movie_catchup_enabled(void);
 int64_t hos_vi_presents(void);   /* (nn_vi.c: frames presented so far, the vi clock of the log's `vi:` lines) */
 
 /* ---- sync model */
