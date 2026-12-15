@@ -512,6 +512,15 @@ bool sync_to_disk(FILE* f) {
     return fsync(fileno(f)) == 0;
 #endif
 }
+// A key this save() writes itself; any other line of the ini (knob-hidden rows, kbm_prompts, a launcher's) is kept
+bool save_owns(const char* key) {
+    if (!strcmp(key, "options_version") || !strcmp(key, "render_scale")) return true;   // (render_scale: migrated)
+    if (can_bind() && (!strncmp(key, "pad_", 4) || !strncmp(key, "key_", 4))) return true;
+    if (!strcmp(key, "display_mode")) return display_mode_count() > 0 && disp_mode_known && getenv("HOS_DISPLAY_MODES");
+    for (const Row& r : rows)
+        if (r.value && r.tab < TAB_COUNT && r.value != &opts.display_mode && !strcmp(key, ini_key(r))) return true;
+    return false;
+}
 void save() {
     apply_fps_limit();   /* (afterglow) the ini's FPS limit reaches the host's pacing */
     sync_row_tabs();
@@ -519,12 +528,15 @@ void save() {
     // (M4a) the ini's WxH is not read back here once the row knows its mode: doing so put the row back on the ini's
     // mode inside every save(), so a pick never survived it (f9bb5 run6). A mode list that arrives late still lands.
     if (!disp_mode_known) display_mode_from_ini();
-    // (afterglow) the lines that are not the menu's are kept: the controls, pad_ and key_ (host/nn_hid.c)
-    std::string kept;
+    std::string kept;   // (the lines save_owns says are not this save's, as they were)
     if (FILE* f = fopen(ini_path().c_str(), "r")) {
         char line[256];
-        while (fgets(line, sizeof line, f))
-            if (!strncmp(line, "pad_", 4) || !strncmp(line, "key_", 4)) kept += line;
+        while (fgets(line, sizeof line, f)) {
+            const char* eq = strchr(line, '=');
+            if (!eq || save_owns(std::string(line, (size_t)(eq - line)).c_str())) continue;
+            kept += line;
+            if (kept.back() != '\n') kept += '\n';
+        }
         fclose(f);
     }
     const std::string path = ini_path(), tmp = path + ".tmp";
@@ -541,7 +553,7 @@ void save() {
         // (2: game_speed below 2 was only ever the old default, see menu_init; 3: the mouse's buttons are bindings, see
         // host/nn_hid.c binds_load)
         fprintf(f, "options_version=5\n");
-        if (!can_bind()) fputs(kept.c_str(), f);
+        fputs(kept.c_str(), f);
         for (int i = 0; i < HOS_KEY_N && can_bind(); i++) {   // (the keys-only controls, HOS_KEY_*, have no pad_ line)
             if (i < HOS_SW_N) fprintf(f, "pad_%s=%d\n", bind_names[i], host->binding(HOS_BIND_PAD, i, 0));
             fprintf(f, "key_%s=%d,%d\n", bind_names[i], host->binding(HOS_BIND_KEY, i, 0), host->binding(HOS_BIND_KEY, i, 1));
