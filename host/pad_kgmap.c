@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include "pad_kgmap.h"
+#include "pad_lastdev.h"
 
 static int kg_env_on(const char *name) {
     const char *e = getenv(name);
@@ -90,7 +91,7 @@ ENTRY_HOOK(0x80978b00) {
     const uint32_t id = (uint32_t)c->x[0], site = (uint32_t)c->x[30];
     if (!live) { live = 1; hos_log("pad_kgmap: hook live (kgicon 0x80978b00, bind 0x81232b4c)"); }
     if (kg_log_on()) kg_log_seen(id, site);
-    if (kg_split_on() && kg_map_set()) {
+    if (kg_split_on() && kg_map_set() && !pad_kbm_live()) {
         const uint32_t to = kg_remap(id, site);
         if (to != id) c->x[0] = (uint64_t)to;   /* low 32 bits: the function tests bit 31 for its none case */
     }

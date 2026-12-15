@@ -5,6 +5,7 @@
 #include "gparam_fx.h"
 #include "dcx_block_serve.h"
 #include "pad_art.h"
+#include "pad_kbm.h"
 #include "../gpu/vk/vk_api.h"   /* (HOS_PAD_FAMILY_*: which pad the -/+ prompts are drawn for) */
 #include <stdio.h>
 #include <stdlib.h>
@@ -54,7 +55,7 @@ static unsigned pad_scatter(unsigned v, unsigned mask) {
     return r;
 }
 
-static unsigned pad_block_off(unsigned bx, unsigned by, unsigned w) {
+unsigned pad_block_off(unsigned bx, unsigned by, unsigned w) {
     return ((bx >> 2) << 13) + ((by >> 7) * (w << 9)) + (((by >> 3) & 15u) << 9) +
            (pad_scatter(bx * 16u, 0x14fu) | pad_scatter(by, 0xb0u));
 }
@@ -1141,16 +1142,36 @@ static int pad_build(void) {
     return good;
 }
 
+int pad_art_kg_tex(unsigned char tex[PAD_KG_BYTES]) {
+    char path[MAX_PATH];
+    unsigned char *file = NULL, *q = NULL;
+    const unsigned char *src;
+    size_t len = 0, qlen = 0, blen = 0;
+    const int ours = pad_on() && pad_build();   /* else the shipped file, whose layout the offsets were measured on */
+    int raw = 0, ok;
+    if (!hos_romfs_dir || !hos_user_dir) return 0;
+    snprintf(path, sizeof path, ours ? "%s/" PAD_CACHE "/%s" : "%s/%s", ours ? hos_user_dir : hos_romfs_dir, PAD_SRC);
+    if (!read_file(path, &file, &len)) return 0;
+    ok = (ours || len == PAD_SHIPPED) && len >= 0x18 && !memcmp(file, "DCX\0", 4) &&
+         dcx_block_source(file, len, PAD_KG_IDX, &src, &qlen, &blen, &raw) && blen == DCX_BLOCK &&
+         (q = (unsigned char *)malloc(DCX_BLOCK)) != NULL &&
+         (raw ? (memcpy(q, src, DCX_BLOCK), 1) : gparam_fx_ooz_decode(src, qlen, q, DCX_BLOCK) == 0);
+    if (ok) memcpy(tex, q + (PAD_KG_TEX - PAD_KG_IDX * DCX_BLOCK), DCX_BLOCK - (PAD_KG_TEX - PAD_KG_IDX * DCX_BLOCK));
+    free(q);
+    free(file);
+    return ok;
+}
 
 int pad_art_override(const char *guest, char *out, size_t cap) {
     const char *rel;
-    if (!pad_on() || !hos_user_dir) return 0;
+    if (!(pad_on() || pad_kbm_on()) || !hos_user_dir) return 0;
     rel = strstr(guest, ":/");                /* "rom:/menugf/..." -> "menugf/..." */
     if (!rel) return 0;
     rel += 2;
     while (*rel == '/') rel++;
     if (strcmp(rel, PAD_SRC) != 0) return 0;
-    if (!pad_build()) return 0;
+    pad_kbm_build();                          /* the atlas opens at boot: the KBM prompts' two sets are made then */
+    if (!pad_on() || !pad_build()) return 0;
     snprintf(out, cap, "%s/%s/%s", hos_user_dir, PAD_CACHE, PAD_SRC);
     return GetFileAttributesA(out) != INVALID_FILE_ATTRIBUTES;
 }

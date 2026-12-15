@@ -357,9 +357,11 @@ static int no_pool(Ctx *c, const char *what) {
     if (told++ < 4) hos_log("nvn: %s of no memory pool (lr %#llx): 0", what, (unsigned long long)c->x[30]);
     return 1;
 }
+void pad_kbm_rt_release(uint64_t gpu, uint64_t size);   /* pad_kbm_rt.c */
 NV(nvnMemoryPoolFinalize) {
     if (no_pool(c, "finalize")) return;
     nvn_pool *o = (nvn_pool *)P(0);
+    pad_kbm_rt_release(o->gpu, o->size);
     if (o->vmap) {   /* (its GPU range is not reused) */
         int mapped = 0;   /* (pages still mapped: what the GPU drew there goes into their memory first) */
         for (uint64_t k = 0; k < o->size / VPAGE && !mapped; k++) mapped = o->vmap->page[k] != 0;
@@ -739,6 +741,8 @@ int nvn_tex_live_at(uint64_t gpu, nvn_tex *out) {
 }
 
 void hos_watch_guest_writes(const uint8_t *data, uint64_t size);   /* (below) */
+void pad_kbm_rt_texture(uint32_t w, uint32_t h, uint32_t levels, int format, uint64_t gpu);   /* pad_kbm_rt.c */
+void pad_kbm_rt_present(void);
 NV(nvnTextureInitialize) {
     const nvn_tex_builder *b = CTB(P(1));
     nvn_tex *o = TX(P(0));
@@ -788,6 +792,7 @@ NV(nvnTextureInitialize) {
     if (b->pkg_data) {   /* packaged data: copied into the storage (a CPU write the dirty tracking sees) */
         if (!o->gpu || !nvn_gpu_write(o->gpu, GP(b->pkg_data), o->L.size)) die("packaged texture data without storage");
     }
+    pad_kbm_rt_texture(o->d.width, o->d.height, o->d.levels, o->d.format, o->gpu);
     o->serial = new_serial();
     live_put(o);
     rx_nvn_texture_created(o);
@@ -806,6 +811,7 @@ NV(nvnTextureInitialize) {
 }
 NV(nvnTextureFinalize) {
     nvn_tex *o = TX(P(0));
+    pad_kbm_rt_release(o->gpu, 1);
     live_del(o);
     rx_nvn_texture_released(o);
     o->magic = 0;
@@ -2528,6 +2534,7 @@ NV(nvnQueuePresentTexture) {
     const int i = I(2);
     if (i < 0 || i >= o->ntex) die("present of window texture %d", i);
     held_flush();   /* (a present flushes the queue) */
+    pad_kbm_rt_present();
     const nvn_tex *pt = o->tex[i];
     if (s_rt_call_count < 20) {
         int idx = ++s_rt_call_count;

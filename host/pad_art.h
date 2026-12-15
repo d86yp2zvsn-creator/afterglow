@@ -11,4 +11,11 @@ int pad_art_override(const char *guest, char *out, size_t cap);
    renderer's rx::bc7_encode). pad_art.c repaints the atlas one block at a time through these. */
 int pad_bc7_decode_block(const unsigned char block[16], unsigned char rgba[64]);
 void pad_bc7_encode_block(const unsigned char rgba[64], unsigned char block[16]);
+
+/* The key guide's atlas (SB_UI0_KG_0, 512x512 BC7) as served: pad_art's repaint when on, else the shipped one. Its last
+   0xa0 B (the next DCX block, no KG cell) stay as they were. 1 when read. */
+#define PAD_KG_BYTES 0x40000u
+int pad_art_kg_tex(unsigned char tex[PAD_KG_BYTES]);
+/* Linear BC7 block (bx, by) -> its byte offset in a block-linear texture w pixels wide. */
+unsigned pad_block_off(unsigned bx, unsigned by, unsigned w);
 #endif

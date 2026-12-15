@@ -1,6 +1,7 @@
 /* pad_ctx.c: HOS_PAD_SPLIT=1 -- one pad, two contexts (pad_ctx.h): the menu latch comes from the pad getter
    0x84788ae8's ask cycle, the A/B glyph flip from 0x80989414's arg3 bit 0; refused beside an ini pad_x or IN10. */
 #include "pad_ctx.h"
+#include "pad_lastdev.h"
 #include "hos.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -140,7 +141,7 @@ ENTRY_HOOK(0x80989414) {
                         (unsigned long long)InterlockedCompareExchange64(&hos_present_count, 0, 0));
             }
         }
-        if (!menu) c->x[3] ^= 1;
+        if (!menu && !pad_kbm_live()) c->x[3] ^= 1;
     }
     return 0;
 }

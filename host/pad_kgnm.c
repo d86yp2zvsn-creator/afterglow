@@ -9,6 +9,7 @@
 #include "pad_kgnm.h"
 #include "pad_kgmap.h"
 #include "pad_ctx.h"
+#include "pad_lastdev.h"
 
 /* the icon-name formats, absolute guest addresses (g_module_base is 0: the image is mapped at its link address) */
 #define NM_FMT_I05D    0x84b641a0ULL   /* "MENU_Icon_%05d"     -- IN78's f_80978b00, hooked in pad_kgmap.c */
@@ -41,7 +42,7 @@ static int nm_log_knob(void) {
 static int nm_remap_knob(void) {
     static int v = -1;
     if (v < 0) v = nm_env_on("HOS_PAD_SPLIT") && nm_env_set("HOS_PAD_KGMAP");
-    return v;
+    return v && !pad_kbm_live();
 }
 
 /* ---- one line per distinct (function, id, site) ---- */
@@ -423,6 +424,7 @@ static void kgr_note(const char *how, const uint32_t from, const uint32_t to, co
 static uint32_t kgr_map(const uint32_t site, const uint32_t from, const char *how, const int pair) {
     int i;
     if (!from) return from;   /* the "none" word, not a code */
+    if (pad_kbm_live()) return from;   /* (under KBM the cell names key_bind[guest button] in both contexts) */
     if (kgr_env_n < 0) kgr_parse_env();
     for (i = 0; i < kgr_env_n; i++)
         if (kgr[i].site == site && kgr[i].from == from) {

@@ -36,6 +36,7 @@
 #include "../gpu/vk/vk_api.h"   /* (the controls' names: HOS_SW_*, HOS_PAD_*) */
 #include "pad_ctx.h"   /* (HOS_PAD_SPLIT: the face buttons by the context; before hid_map.h, which uses it) */
 #include "hid_map.h"   /* (the controls' tables and readings, shared with the launcher's "Test my controller") */
+#include "pad_lastdev.h"
 
 enum { B_A = 0, B_B, B_X, B_Y, B_LS, B_RS, B_L, B_R, B_ZL, B_ZR, B_PLUS, B_MINUS, B_LEFT, B_UP, B_RIGHT, B_DOWN };
 #define STATE_SIZE 0x28
@@ -49,7 +50,58 @@ static int64_t sampling;
 
 int rx_option(int id, int otherwise);
 /* (the Insert menu takes the keyboard while it is open; HOS_KEYS_BY_POSITION: hid_key_at_position) */
-static int key(int vk) { return !rx_option(1, 0) && (GetAsyncKeyState(hid_key_at_position(vk)) & 0x8000) != 0; }
+static volatile uint8_t script_vk[256];   /* HOS_INPUT_KEYS=1: the keys input.live's VK<n> tokens hold down */
+static __thread int real_keys_off;   /* (HOS_INPUT_KEYS=1 where the script alone counts: only script_vk) */
+static int key(int vk) {
+    if (script_vk[vk & 255]) return 1;
+    return !real_keys_off && !rx_option(1, 0) && (GetAsyncKeyState(hid_key_at_position(vk)) & 0x8000) != 0;
+}
+static int input_keys_on(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("HOS_INPUT_KEYS") && atoi(getenv("HOS_INPUT_KEYS")) != 0;
+    return v;
+}
+
+/* ---- pad_lastdev.h: the device the player used last (HOS_PAD_KBM=1 or kbm_prompts=1), set on edges only ---- */
+static volatile LONG lastdev_v, lastdev_g;
+int pad_kbm_prompts(void) {
+    static int v = -1;
+    if (v < 0) v = getenv("HOS_PAD_KBM") ? atoi(getenv("HOS_PAD_KBM")) != 0 : hos_ini_option("kbm_prompts", 0) != 0;
+    return v;
+}
+extern volatile LONG64 hos_present_count;
+static void lastdev_set(int v) {
+    if (InterlockedExchange(&lastdev_v, v) == v) return;
+    const uint32_t g = (uint32_t)InterlockedIncrement(&lastdev_g);
+    if (g > 64) return;   /* the generation counts on; the log stops */
+    if (v == PAD_LASTDEV_KBM)
+        hos_log("pad_lastdev: kbm (gen %u) at present %lld", g, (long long)hos_present_count);
+    else
+        hos_log("pad_lastdev: pad family %d (gen %u) at present %lld", v - PAD_LASTDEV_PAD0, g, (long long)hos_present_count);
+}
+/* shortcut: the first open SDL pad's family, not the pressed pad's (pad_sdl.c merges them); per-pad when 2 pads matter */
+static void lastdev_pad(void) {
+    int hos_pad_family(void);
+    const int f = hos_pad_family();
+    lastdev_set(PAD_LASTDEV_PAD0 + (f ? f : HOS_PAD_FAMILY_XBOX));
+}
+/* new buttons, or a stick crossing half way, since the last call with the same *prev */
+static int pad_edge(uint64_t b, const int32_t s[4], uint64_t *prev) {
+    for (int k = 0; k < 4; k++)
+        if (s[k] > 16000 || s[k] < -16000) b |= 1ULL << (60 + k);
+    const int e = (b & ~*prev) != 0;
+    *prev = b;
+    return e;
+}
+int pad_lastdev(void) {
+    static int forced = -1;
+    if (forced < 0) {
+        const char *e = getenv("HOS_PAD_LASTDEV");
+        forced = !e ? 0 : !strcmp(e, "kbm") ? PAD_LASTDEV_KBM : !strcmp(e, "pad") ? PAD_LASTDEV_PAD0 + HOS_PAD_FAMILY_XBOX : 0;
+    }
+    return forced ? forced : (int)lastdev_v;
+}
+uint32_t pad_lastdev_gen(void) { return (uint32_t)lastdev_g; }
 
 int hos_mouse_take(int32_t *dx, int32_t *dy);   /* display.c */
 
@@ -232,7 +284,7 @@ static int game_in_front(void) {
 /* HOS_INPUT_SCRIPT, and HOS_INPUT_LIVE=<file>: lines appended to that file while the game runs are presses in the
    script's syntax, their times counted from when the line is read ("0:LUP/2000,2:A"): a test can steer the game
    by looking at its screenshots. */
-typedef struct { int64_t start_ms, end_ms; uint64_t buttons; int32_t stick[4]; } Press;
+typedef struct { int64_t start_ms, end_ms; uint64_t buttons; int32_t stick[4]; uint64_t vk[4]; } Press;
 #define MAX_PRESSES 1024
 static Press presses[MAX_PRESSES];
 static int npresses = -1;
@@ -333,6 +385,10 @@ static int parse_presses(const char *s, int64_t base_ms, int live) {
                     if (names[i].b >= 0) p.buttons |= 1ULL << names[i].b;
                     else p.stick[names[i].axis] = names[i].dir * 32767;
                 }
+            if (input_keys_on() && n > 2 && n < 6 && s[0] == 'V' && s[1] == 'K') {   /* VK<decimal>: a key */
+                const int vk = atoi(s + 2);
+                if (vk > 0 && vk < 256) p.vk[vk >> 6] |= 1ULL << (vk & 63);
+            }
             s += n;
             if (*s != '+') break;
             s++;
@@ -354,16 +410,27 @@ static int parse_presses(const char *s, int64_t base_ms, int live) {
     return got;
 }
 
-static void scripted_input(uint64_t *buttons, int32_t stick[4]) {
+/* returns the script's new key presses (HOS_INPUT_KEYS=1), which it also puts in script_vk */
+static int scripted_input(uint64_t *buttons, int32_t stick[4]) {
     if (npresses < 0) parse_script();
     live_input();
     const int64_t ms = script_elapsed_ms(hos_now_ns());
+    uint64_t vk[4] = {0};
     for (int i = 0; i < npresses; i++)
         if (ms >= presses[i].start_ms && ms < presses[i].end_ms) {
             *buttons |= presses[i].buttons;
             for (int k = 0; k < 4; k++)
                 if (presses[i].stick[k]) stick[k] = presses[i].stick[k];
+            for (int k = 0; k < 4; k++) vk[k] |= presses[i].vk[k];
         }
+    if (!input_keys_on()) return 0;
+    int fresh = 0;
+    for (int v = 0; v < 256; v++) {
+        const uint8_t d = (vk[v >> 6] >> (v & 63)) & 1;
+        fresh |= d && !script_vk[v];
+        script_vk[v] = d;
+    }
+    return fresh;
 }
 
 static void stick_max(int32_t stick[4], const int32_t v[4]) {
@@ -415,10 +482,12 @@ int hos_binding(int set, int button, int slot) {
 }
 /* A gamepad input moved to another button gives that one this button's old input (one button an input, none left
    without); a key moved to it is taken from the others */
+void pad_kbm_rebind(void) __attribute__((weak));   /* host/pad_kbm.c: the KBM cells follow the key binds */
 void hos_bind(int set, int button, int slot, int code) {
     binds_load();
     if (button < 0) {
         binds_default();
+        if (pad_kbm_rebind) pad_kbm_rebind();
         return;
     }
     if (button >= (set == HOS_BIND_PAD ? HOS_SW_N : HOS_KEY_N) || slot < 0 || slot > 1) return;
@@ -434,6 +503,7 @@ void hos_bind(int set, int button, int slot, int code) {
             for (int k = 0; k < 2; k++)
                 if (code && key_bind[i][k] == code) InterlockedExchange(&key_bind[i][k], 0);
         InterlockedExchange(&key_bind[button][slot], code);
+        if (pad_kbm_rebind) pad_kbm_rebind();
     }
 }
 
@@ -537,6 +607,10 @@ static void pads_read(uint64_t *buttons, int32_t stick[4]) {
         stick_max(s, v);
     }
     InterlockedExchange(&pad_raw_now, (LONG)((uint32_t)raw | stick_menu_bits(s)));
+    if (pad_kbm_prompts()) {
+        static uint64_t pprev;
+        if (pad_edge(raw, s, &pprev)) lastdev_pad();
+    }
     static int64_t pad_solo_since;
     static int pad_chord_sup;
     chord_filter(&raw, now, &pad_solo_since, &pad_chord_sup);
@@ -575,9 +649,29 @@ static int bound_down(int i, int mouse) {
         const int vk = (int)key_bind[i][k];
         if (vk <= 0) continue;
         const int m = mouse_vk_slot(vk);
-        if (m >= 0 ? mouse && mouse_armed[m] && key(vk) : hid_kmap_down(key_bind[i][k], key)) return 1;
+        if (m >= 0 ? script_vk[vk & 255] || (mouse && mouse_armed[m] && key(vk)) : hid_kmap_down(key_bind[i][k], key)) return 1;
     }
     return 0;
+}
+/* the left stick's and the camera's keys: WASD and the arrows or IJKL by default */
+static void move_keys(int32_t keys[4], int captured) {
+    const int cx = bound_down(HOS_KEY_CAM_RIGHT, captured) - bound_down(HOS_KEY_CAM_LEFT, captured),
+              cy = bound_down(HOS_KEY_CAM_UP, captured) - bound_down(HOS_KEY_CAM_DOWN, captured);
+    keys[0] = (bound_down(HOS_KEY_MOVE_RIGHT, captured) - bound_down(HOS_KEY_MOVE_LEFT, captured)) * 32767;
+    keys[1] = (bound_down(HOS_KEY_MOVE_UP, captured) - bound_down(HOS_KEY_MOVE_DOWN, captured)) * 32767;
+    keys[2] = cx * 32767;
+    keys[3] = cy * 32767;
+}
+/* HOS_INPUT_KEYS=1 where the player's devices do not count: the script's keys alone */
+static void script_keys(uint64_t *buttons, int32_t stick[4]) {
+    real_keys_off = 1;
+    binds_load();
+    for (int i = 0; i < HOS_SW_N; i++)
+        if (bound_down(i, 0)) *buttons |= 1ULL << i;
+    int32_t keys[4];
+    move_keys(keys, 0);
+    stick_max(stick, keys);
+    real_keys_off = 0;
 }
 
 static void read_input(uint64_t *buttons, int32_t stick[4]) {
@@ -585,7 +679,12 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
     memset(stick, 0, 4 * sizeof *stick);
     uint64_t sb = 0;
     int32_t ss[4] = {0};
-    scripted_input(&sb, ss);
+    const int vk_fresh = scripted_input(&sb, ss);
+    if (pad_kbm_prompts()) {
+        static uint64_t sprev;
+        if (pad_edge(sb, ss, &sprev)) lastdev_pad();
+        if (vk_fresh) lastdev_set(PAD_LASTDEV_KBM);
+    }
     const uint32_t s_raw = script_to_pad_raw(sb, ss);
     static int64_t scr_solo_since;
     static int scr_chord_sup;
@@ -605,8 +704,10 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
        the presses add to theirs. HOS_INPUT_EXCLUSIVE=1: the script alone until 5 s after its last press, as before */
     static int exclusive = -1;
     if (exclusive < 0) exclusive = getenv("HOS_INPUT_EXCLUSIVE") != NULL;
-    if (exclusive && npresses > 0 && script_elapsed_ms(hos_now_ns()) < script_end_ms + 5000)
+    if (exclusive && npresses > 0 && script_elapsed_ms(hos_now_ns()) < script_end_ms + 5000) {
+        if (input_keys_on()) script_keys(buttons, stick);
         return;
+    }
     /* (afterglow, issue 389) A scripted press (HOS_INPUT_SCRIPT, HOS_INPUT_LIVE) is the test's own, not the
        player's: it counts with the game's window behind another one, so a test run can drive the game on one
        monitor while the player works in the front window. HOS_INPUT_BACKGROUND still decides the pads. */
@@ -621,6 +722,7 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
         if (!looked) looked = 1, env = getenv("HOS_INPUT_BACKGROUND");
         if (pads_in_background(env, rx_option(4, 0))) pads_read(buttons, stick);
         else InterlockedExchange(&pad_raw_now, (LONG)s_raw);
+        if (input_keys_on()) script_keys(buttons, stick);
         return;
     }
     {   /* (afterglow) while the Insert menu is open the pads are its own, as the keyboard is (key()), and after it
@@ -638,8 +740,10 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
         }
     }
     binds_load();   /* (the keys: hid_key_default's, or afterglow_options.ini's; the mouse's buttons once its capture is known) */
+    uint64_t kb = 0;   /* (the keys' and the mouse's buttons, for pad_lastdev) */
     for (int i = 0; i < HOS_SW_N; i++)
-        if (bound_down(i, 0)) *buttons |= 1ULL << i;
+        if (bound_down(i, 0)) kb |= 1ULL << i;
+    *buttons |= kb;
     int32_t mouse[4] = {0};
     /* the mouse's motion: the camera itself (mouse_native.c) with the menu's Mouse camera on Native, else the right
        stick; also the stick while no camera has been found (mouse_native.c gives the motion back) */
@@ -662,14 +766,19 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
     mouse_buttons_arm(captured);
     if (captured)
         for (int i = 0; i < HOS_SW_N; i++)
-            if (bound_down(i, 1)) *buttons |= 1ULL << i;
-    /* (the left stick's and the camera's keys: WASD and the arrows or IJKL by default) */
-    const int cx = bound_down(HOS_KEY_CAM_RIGHT, captured) - bound_down(HOS_KEY_CAM_LEFT, captured),
-              cy = bound_down(HOS_KEY_CAM_UP, captured) - bound_down(HOS_KEY_CAM_DOWN, captured);
-    const int32_t keys[4] = {(bound_down(HOS_KEY_MOVE_RIGHT, captured) - bound_down(HOS_KEY_MOVE_LEFT, captured)) * 32767,
-                             (bound_down(HOS_KEY_MOVE_UP, captured) - bound_down(HOS_KEY_MOVE_DOWN, captured)) * 32767,
-                             cx * 32767, cy * 32767};
+            if (bound_down(i, 1)) kb |= 1ULL << i;
+    *buttons |= kb;
+    int32_t keys[4];
+    move_keys(keys, captured);
     stick_max(stick, keys);
+    if (pad_kbm_prompts()) {   /* shortcut: the native mouse camera's motion is not counted, only the stick path's */
+        static uint64_t kprev;
+        for (int k = 0; k < 4; k++)
+            if (keys[k]) kb |= 1ULL << (56 + k);
+        if (captured && (mouse[2] || mouse[3])) kb |= 1ULL << 60;
+        if (kb & ~kprev) lastdev_set(PAD_LASTDEV_KBM);
+        kprev = kb;
+    }
 }
 
 static void vibration_send(uint64_t handle, uint64_t value);
