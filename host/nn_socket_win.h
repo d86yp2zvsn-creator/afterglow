@@ -10,6 +10,12 @@
 #ifndef SIO_UDP_CONNRESET
 #define SIO_UDP_CONNRESET _WSAIOW(IOC_VENDOR, 12)
 #endif
+#ifndef MSG_TRUNC   /* llvm-mingw lacks these; Linux values */
+#define MSG_TRUNC 0x20
+#endif
+#ifndef MSG_CTRUNC
+#define MSG_CTRUNC 0x08
+#endif
 #include <errno.h>
 #include <stdarg.h>
 #include <stdint.h>
