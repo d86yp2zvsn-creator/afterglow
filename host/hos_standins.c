@@ -36,12 +36,41 @@ void hos_commit_mapped(uint64_t addr, uint64_t size) {
     if (eager_commit) hos_commit(addr, size);
 }
 
+#if defined(A64_NO_TBI) && defined(_WIN32)
+#include "win/tbi_fix.h"
+#endif
+
 static LONG CALLBACK commit_on_touch(EXCEPTION_POINTERS *info) {
     EXCEPTION_RECORD *rec = info->ExceptionRecord;
+#if defined(A64_NO_TBI) && defined(_WIN32)
+    /* No address mask in this build: a tagged guest address faults here, loses its tag and runs again. Seen
+       once a session: f_81adbfa0 at its loop head, x19 (a stack slot whose top byte f_81dcb488's late flag store hit) */
+    if (tbi_fix(rec, info->ContextRecord)) {
+        static volatile LONG fixed;
+        const LONG n = InterlockedIncrement(&fixed);
+        if (n <= 32 || !(n & (n - 1)))
+            hos_log("tbi: tagged guest address %ld: top byte removed, host pc %p", n, rec->ExceptionAddress);
+        return EXCEPTION_CONTINUE_EXECUTION;
+    }
+#endif
     if (rec->ExceptionCode != EXCEPTION_ACCESS_VIOLATION || rec->NumberParameters < 2) return EXCEPTION_CONTINUE_SEARCH;
     if (rec->ExceptionInformation[0] == 8) return EXCEPTION_CONTINUE_SEARCH;   /* (an execute fault: never a commit) */
     const uint8_t *p = (const uint8_t *)rec->ExceptionInformation[1];
-    if (p < A64_MEM || p >= A64_MEM + HOS_GUEST_SPACE) return EXCEPTION_CONTINUE_SEARCH;
+    if (p < A64_MEM || p >= A64_MEM + HOS_GUEST_SPACE) {
+#if defined(A64_NO_TBI)
+        /* A guard of hos.h HOS_GUARD_SIZE: never committed, never retried. Named in the log (the first 8),
+           then the crash handler reports it like any other fault. */
+        static volatile LONG guard_hits;
+        const int below = p >= A64_MEM - HOS_GUARD_SIZE && p < A64_MEM;
+        const int above = p >= A64_MEM + HOS_GUEST_SPACE && p < A64_MEM + HOS_GUEST_SPACE + HOS_GUARD_SIZE;
+        if ((below || above) && InterlockedIncrement(&guard_hits) <= 8)
+            hos_log("mem: guest %s outside the window: guest address %s%#llx (the guard %s it), host pc %p",
+                    rec->ExceptionInformation[0] == 1 ? "write" : "read", below ? "-" : "",
+                    (unsigned long long)(below ? (uint64_t)(A64_MEM - p) : (uint64_t)(p - A64_MEM)),
+                    below ? "below" : "above", rec->ExceptionAddress);
+#endif
+        return EXCEPTION_CONTINUE_SEARCH;
+    }
     const uint64_t guest = (uint64_t)(p - A64_MEM);
     if (guest < 0x100000) return EXCEPTION_CONTINUE_SEARCH;
     MEMORY_BASIC_INFORMATION mbi;

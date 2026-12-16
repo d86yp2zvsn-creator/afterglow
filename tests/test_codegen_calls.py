@@ -116,6 +116,8 @@ def lift(out, chosen=(F1, G, F2, F3)):
     print("codegen stats: %s" % dict(sorted(codegen.stats.items())))
     _ = a64_lift
 
+SUM = {"AG_LIFT_REGLOCALS": "all", "AG_LIFT_CALLABI": "sum", "AG_LIFT_CALLABI_UNSAFE": "1"}   # (refused without it)
+
 
 def run_lift(out, knobs):
     e = {k: v for k, v in os.environ.items() if not k.startswith(("AG_LIFT_", "A64_", "KD_TEST_"))}
@@ -204,7 +206,9 @@ class TestCalls(unittest.TestCase):
 
     def test_knobs_refused(self):
         for knobs, msg in (({"AG_LIFT_CALLABI": "regs", "AG_LIFT_REGLOCALS": "6"}, "only 'sum' is built"),
-                           ({"AG_LIFT_CALLABI": "sum"}, "needs AG_LIFT_REGLOCALS")):
+                           ({"AG_LIFT_CALLABI": "sum"}, "needs AG_LIFT_REGLOCALS"),
+                           ({"AG_LIFT_CALLABI": "sum", "AG_LIFT_REGLOCALS": "6"}, "ENTRY_HOOKs"),
+                           ({"AG_LIFT_REGLOCALS_BLR": "all"}, "needs AG_LIFT_REGLOCALS")):
             with tempfile.TemporaryDirectory() as t:
                 with self.assertRaises(AssertionError) as cm:
                     run_lift(t, knobs)
@@ -213,7 +217,7 @@ class TestCalls(unittest.TestCase):
     def test_emitted_c(self):
         with tempfile.TemporaryDirectory() as t:
             run_lift(os.path.join(t, "b"), {"AG_LIFT_REGLOCALS": "all"})
-            out = run_lift(os.path.join(t, "d"), {"AG_LIFT_REGLOCALS": "all", "AG_LIFT_CALLABI": "sum"})
+            out = run_lift(os.path.join(t, "d"), dict(SUM))
             self.assertIn("'callabi_sites': 2", out)
             b1, d1 = fn(code_of(os.path.join(t, "b")), F1), fn(code_of(os.path.join(t, "d")), F1)
             call_g = "x30_ = 0x%xULL; " % (F1 + 0x14)
@@ -246,8 +250,8 @@ class TestCalls(unittest.TestCase):
             d = {k: os.path.join(t, k) for k in "abdxh"}
             run_lift(d["a"], {})
             run_lift(d["b"], {"AG_LIFT_REGLOCALS": "all"})
-            run_lift(d["d"], {"AG_LIFT_REGLOCALS": "all", "AG_LIFT_CALLABI": "sum"})
-            run_lift(d["x"], {"AG_LIFT_REGLOCALS": "all", "AG_LIFT_CALLABI": "sum", "KD_TEST_BREAK": "1"})
+            run_lift(d["d"], dict(SUM))
+            run_lift(d["x"], dict(SUM, KD_TEST_BREAK="1"))
             run_lift(d["h"], {"AG_LIFT_HLEDIRECT": "1"})
 
             def kd(x, y, *more):

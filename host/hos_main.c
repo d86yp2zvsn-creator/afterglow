@@ -114,9 +114,70 @@ static void *reserve_large(SIZE_T size) {
 #if !defined(_WIN32) && !defined(A64_MEM_ZERO)
 extern int hos_guest_memfd;   /* (below) */
 #endif
+#if defined(A64_NO_TBI) && !defined(A64_MEM_ZERO)
+/* The guards of hos.h HOS_GUARD_SIZE. In an A64_NO_TBI build a guard that cannot be reserved stops the
+   start: there the guards are what turns a wild guest pointer into a fault. */
+static int reserve_guards(void) {
+    const uint64_t at[2] = {A64_HOST_BASE - HOS_GUARD_SIZE, A64_HOST_BASE + HOS_GUEST_SPACE};
+    int ok = 1;
+    for (int i = 0; i < 2; i++) {
+#if defined(_WIN32)
+        const int got = VirtualAlloc((void *)at[i], HOS_GUARD_SIZE, MEM_RESERVE, PAGE_NOACCESS) == (void *)at[i];
+#else
+        const int got = mmap((void *)at[i], HOS_GUARD_SIZE, PROT_NONE,
+                             MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0) == (void *)at[i];
+#endif
+        if (!got) hos_log("mem: the guard %s the guest window (%#llx, 64 GB) could not be reserved",
+                          i ? "above" : "below", (unsigned long long)at[i]);
+        ok &= got;
+    }
+    hos_log("mem: A64_NO_TBI build (no address mask): guards %s", ok ? "reserved" : "MISSING, not starting");
+    return ok;
+}
+#endif
+
+#if defined(A64_TBI_COUNT)
+/* (AFTERGLOW_TBI=count) every guest access whose address has a top byte comes here (gen/a64.h A64_PTR).
+   Kept: the total, a count per tag byte, and the first 32 hits (address, host return address: the map file names the
+   lifted function or the HLE). Logged: each of the first 32 hits, then at every power of two; and a line every 10 s
+   with the total, so a run that is killed still shows "0 tagged" in its log. */
+static uint64_t tbi_total, tbi_by_tag[256];
+__attribute__((noinline, cold)) void a64_tbi_hit(uint64_t addr) {
+    const uint64_t n = __atomic_add_fetch(&tbi_total, 1, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&tbi_by_tag[addr >> 56], 1, __ATOMIC_RELAXED);
+    if (n <= 32 || (n & (n - 1)) == 0)
+        hos_log("tbi: hit %llu: guest address %#llx (tag %#llx), host caller %p, thread %s", (unsigned long long)n,
+                (unsigned long long)addr, (unsigned long long)(addr >> 56), __builtin_return_address(0),
+                hos_thread_name(hos_self()));
+}
+static void tbi_line(void) {
+    char tags[256] = "";
+    int at = 0;
+    for (int t = 0; t < 256 && at < 230; t++) {
+        const uint64_t v = __atomic_load_n(&tbi_by_tag[t], __ATOMIC_RELAXED);
+        if (v) at += snprintf(tags + at, sizeof tags - at, " %02x:%llu", t, (unsigned long long)v);
+    }
+    hos_log("tbi: %llu tagged guest accesses so far%s%s", (unsigned long long)__atomic_load_n(&tbi_total, __ATOMIC_RELAXED),
+            at ? "; by tag byte:" : " (none: the mask did nothing yet)", tags);
+}
+#if defined(_WIN32)
+static DWORD WINAPI tbi_reporter(void *p) { (void)p; for (;;) { Sleep(10000); tbi_line(); } return 0; }
+#endif
+#endif
+
 /* The guest window lives at the constant A64_HOST_BASE (rt/a64.h), so lifted code never loads its base. */
 static int reserve_guest(const char *image) {
     (void)image;
+#if defined(A64_NO_TBI) && !defined(A64_MEM_ZERO)
+    if (!reserve_guards()) return 0;
+#endif
+#if defined(A64_TBI_COUNT)
+    hos_log("mem: A64_TBI_COUNT build: tagged guest addresses are counted (tbi: lines); not for timing");
+    atexit(tbi_line);
+#if defined(_WIN32)
+    CloseHandle(CreateThread(NULL, 0, tbi_reporter, NULL, 0, NULL));
+#endif
+#endif
 #if defined(A64_MEM_ZERO)
     hos_space_end = (uint64_t)(uintptr_t)&__global_base & ~0xFFFFULL;
     return hos_space_end >= (1ULL << 30);

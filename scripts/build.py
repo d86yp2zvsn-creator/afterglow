@@ -618,7 +618,44 @@ def main():
     # FMA codegen changes every chunk object, so a nofma build needs its own obj dir: A64_FPX_FMA3=0
     # -> obj_O2_wt_nofma. Chunk flags only (host/gen sources never take -mfma).
     fma3_on = os.environ.get("A64_FPX_FMA3", "1") != "0"
-    opt_tag = args.chunk_opt + ("_wt" if wt_flags else "") + ("_ic" if ic_flags else "") + ("" if fma3_on else "_nofma") + speed.chunk_tag()
+    # AFTERGLOW_TBI=count: the address mask also counts tagged guest pointers (measurement only);
+    # AFTERGLOW_TBI=off: no mask (gen/a64.h A64_NO_TBI). Needs gen/a64.h from `python lifter/rtgen.py --patch-tbi`
+    # or a lift with AFTERGLOW_TBI set. The flag goes to the chunks, the generated helpers and the host (GP() is A64_PTR).
+    tbi = os.environ.get("AFTERGLOW_TBI", "").strip().lower()
+    if tbi not in ("", "mask", "count", "off"):
+        sys.exit(f"AFTERGLOW_TBI={tbi}: count, off or unset")
+    if tbi == "off" and not (os.name == "nt" or win_mingw):
+        sys.exit("AFTERGLOW_TBI=off: no fault-time tag fixer on Linux yet (Windows only)")
+    tbi_flags = {"count": ["-DA64_TBI_COUNT"], "off": ["-DA64_NO_TBI"]}.get(tbi, [])
+    if tbi_flags:
+        with open(os.path.join(gen_dir, "a64.h"), encoding="utf-8", errors="replace") as fh:
+            if "A64_TBI_MASK" not in fh.read():
+                sys.exit("AFTERGLOW_TBI: gen/a64.h has one form of A64_PTR; run python lifter/rtgen.py --patch-tbi <gen dir>")
+        wt_flags = wt_flags + tbi_flags   # (wt_flags reaches the chunks, the helpers, the host C and the host C++)
+        print(f"Build: AFTERGLOW_TBI={tbi} ({tbi_flags[0]})")
+    # AFTERGLOW_MARKS=count|audit (measurement only, host/hos_marks.c): the marked stores are counted, or the stores of
+    # functions off the keep-list (lift knob AG_LIFT_MARK_KEEP) are checked against the main table. Needs gen/a64.h from
+    # `python lifter/rtgen.py --patch-marks` or from a lift with a keep-list.
+    marks = os.environ.get("AFTERGLOW_MARKS", "").strip().lower()
+    if marks not in ("", "count", "audit"):
+        sys.exit(f"AFTERGLOW_MARKS={marks}: count, audit or unset")
+    mk_flags = {"count": ["-DA64_MARK_COUNT"], "audit": ["-DA64_MARK_AUDIT"]}.get(marks, [])
+    if mk_flags:
+        with open(os.path.join(gen_dir, "a64.h"), encoding="utf-8", errors="replace") as fh:
+            if "A64_MARK_NM" not in fh.read():
+                sys.exit("AFTERGLOW_MARKS: gen/a64.h has one form of A64_MARK; run python lifter/rtgen.py --patch-marks <gen dir>")
+        # (count names a store by its return address: that must lie in the lifted function the store was written in;
+        # audit has the function's address from the lift and builds with any flags)
+        if marks == "count" and (speed.lto or speed.lto_host or speed.fsec or speed.pgo_use or speed.pgo_gen or not speed.map):
+            sys.exit("AFTERGLOW_MARKS=count: needs AFTERGLOW_LINK_MAP=1 and no LTO, function sections or PGO "
+                     "(inlining and folding would name the wrong function)")
+        if marks == "audit":
+            lk = os.path.join(gen_dir, "lift_knobs.txt")
+            if not os.path.exists(lk) or "marks kept in" not in open(lk, encoding="utf-8", errors="replace").read():
+                sys.exit("AFTERGLOW_MARKS=audit: this lift has no keep-list (AG_LIFT_MARK_KEEP): nothing to check")
+        wt_flags = wt_flags + mk_flags   # (chunks, helpers and host)
+        print(f"Build: AFTERGLOW_MARKS={marks} ({mk_flags[0]}{', chunks -fno-inline' if marks == 'count' else ''}): not a timing build")
+    opt_tag = args.chunk_opt + ("_wt" if os.environ.get("AFTERGLOW_WRITE_TRACK", "1") != "0" else "") + ("_tbi" + tbi if tbi_flags else "") + ("_mk" + marks if mk_flags else "") + ("_ic" if ic_flags else "") + ("" if fma3_on else "_nofma") + speed.chunk_tag()
     obj_subdir = f"obj_win_{opt_tag}" if win_mingw else f"obj_{opt_tag}"
     obj_dir = os.path.join(build_dir, obj_subdir)
     if not args.dry_run:
@@ -639,7 +676,8 @@ def main():
     # holds f_<addr> is copied under build/sa/gen_hooked and the call is spliced into the copy, so exactly that one
     # chunk recompiles (needs_build sees the copy) and the object name, hence the link order, is unchanged.
     hooked_chunks = {}
-    entry_hooks = collect_entry_hooks([args.host, os.path.join(args.host, "posix")])
+    entry_hooks = collect_entry_hooks([args.host, os.path.join(args.host, "posix"),   # (and the extra host sources')
+                                       os.environ.get("AFTERGLOW_EXTRA_HOST_DIR") or os.path.join(args.work, "hle_native")])
     # (T137) one locate pass feeds both the spliced copies and the per-chunk keys the objects record
     located = locate_entry_functions(gen_dir, sorted(entry_hooks)) if entry_hooks else {}
     keys = hook_keys(located, entry_hooks)
@@ -749,7 +787,8 @@ def main():
         "-fno-vectorize", "-fno-slp-vectorize",
         "-fno-unroll-loops",
         "-I" + gen_dir,
-    ] + wt_flags + ic_flags
+        "-DA64_CHUNK",
+    ] + wt_flags + ic_flags + (["-fno-inline"] if marks == "count" else [])
     if fma3_on:
         print("Build: A64_FPX_FMA3 enabled (-mfma -ffp-contract=off)")
         chunk_tail += ["-mfma", "-ffp-contract=off"]

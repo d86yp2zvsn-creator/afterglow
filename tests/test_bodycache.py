@@ -186,7 +186,8 @@ class TestBody(unittest.TestCase):
 class TestLiftOnly(unittest.TestCase):
     def test_same_c(self):
         for knobs in ({}, {"AG_LIFT_SDIVSAFE": "0"}, {"AG_LIFT_REGLOCALS": "all", "AG_LIFT_FLAGLOCALS": "1"},
-                      {"AG_LIFT_REGLOCALS": "6", "AG_LIFT_FLAGLOCALS": "1", "AG_LIFT_CALLABI": "sum"},
+                      {"AG_LIFT_REGLOCALS": "6", "AG_LIFT_FLAGLOCALS": "1", "AG_LIFT_CALLABI": "sum",
+                       "AG_LIFT_CALLABI_UNSAFE": "1"},
                       {"AG_LIFT_ADDRFOLD": "1", "AG_LIFT_HLEDIRECT": "1"}):
             with tempfile.TemporaryDirectory() as t:
                 a, b = os.path.join(t, "a"), os.path.join(t, "b")

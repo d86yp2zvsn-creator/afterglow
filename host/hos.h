@@ -73,6 +73,11 @@ int hos_ipc_dispatch(uint32_t h, uint32_t cmd, uint8_t *tls);    /* hos_ipc.c: a
 #define HOS_SYSTEM_END 0x07000000ULL
 #define HOS_HEAP_BASE 0x1000000000ULL
 #define HOS_GUEST_SPACE (1ULL << 39)
+/* No-access address space below and above the guest window: [A64_HOST_BASE - 64 GB, A64_HOST_BASE) and
+   [A64_HOST_BASE + 512 GB, + 576 GB), i.e. host 0x0FF000000000-0x100000000000 and 0x108000000000-0x109000000000.
+   Without the TBI mask (A64_NO_TBI) guest address -X is host A64_HOST_BASE - X: the lower guard takes every
+   sign-extended 32-bit value and every NULL-minus-offset up to 64 GB. Reserved, never committed: no memory. */
+#define HOS_GUARD_SIZE (64ULL << 30)
 extern const uint64_t hos_image_base, hos_image_end;   /* (gen/hos_image.c) */
 extern const uint64_t hos_program_id;                  /* (gen/hos_image.c: main.npdm's) */
 extern const char hos_main_build_id[];                 /* (gen/hos_image.c: main's NSO build id, hex) */

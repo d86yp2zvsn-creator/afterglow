@@ -52,7 +52,7 @@ _USE_LTO = object()
 
 
 def _on(name):
-    return os.environ.get(name, "") not in ("", "0")
+    return os.environ.get(name, "").strip().lower() not in ("", "0", "off", "false", "no")
 
 
 def _lto(name):

@@ -7,7 +7,10 @@ AG_LIFT_REGLOCALS=<k>   a function's k most used guest registers (and SP) as C l
                         asm helpers pass values in x14-x17), and only in functions that start at an .eh_frame entry
                         (compiler-made: V8 builtins and hand-written asm have none and keep the context). After a call
                         x0-x18 and x30 are read again, all registers after a call of a function that is not compiler-made
-                        or that calls setjmp. NOT CHECKED: no lift with it was compared or run; the builds leave it off.
+                        or that calls setjmp. Checked on synthetic code only (tests/test_reglocals_diff.py); the builds
+                        leave it off. The functions build.py splices into mid-body (SPLICED) keep the context.
+AG_LIFT_REGLOCALS_BLR=all  (with AG_LIFT_REGLOCALS) after an indirect call (BLR) all registers are read again: its
+                        target may be hand-written code that changes x19-x29 or SP. Without it, x0-x18 and x30.
 AG_LIFT_FLAGLOCALS=1    N, Z, C and V as locals of every function (a64-kit's A64_LOCAL_FLAGS): stored to the context only
                         at tail calls, indirect jumps, SVCs and traps.
 AG_LIFT_DEADFLAGS=1     the dead-flag pass (on by default) also looks through tail calls: a tail call reads only the flags
@@ -24,6 +27,12 @@ AG_LIFT_CALLABI=sum     (with AG_LIFT_REGLOCALS) per function the registers it a
                         hook, PLT stub, setjmp, V8 site, address hook or not compiler-made code). A call of a function
                         with a summary writes back only the changed registers it may touch, reads again only the ones it
                         may write; the rest stay changed in their locals. AG_LIFT_CALLABI=regs (step 2) is not built.
+                        REFUSED unless AG_LIFT_CALLABI_UNSAFE=1 (tests): build.py's ENTRY_HOOKs are not in the summaries.
+AG_LIFT_MARK_KEEP=<file>  only the functions listed (hex addresses or f_<addr>, one a line, # comments) keep the write
+                        marks of their stores (rt/a64.h A64_MARK); every other function stores through the _nm forms
+                        (lifter/rtgen.py), which mark nothing, or a second table in build.py's AFTERGLOW_MARKS=audit
+                        build. The list comes from a counting build (scripts/marks_keep.py). A writer of GPU-visible
+                        memory missing from the list is a stale buffer or texture with no error: run the audit build.
 AG_LIFT_ADDRFOLD=1      a guest access at a base register plus an immediate (under 16 MB) masks the base and adds the
                         immediate after it (recomp_<op>_o, A64_PTR_O): x86 folds the immediate into the access and one
                         mask serves all of a base's offsets. The same byte for every address in the guest window; the
@@ -46,6 +55,10 @@ AG_LIFT_VSIMD2=1        TBL/TBX, EXT, ZIP/UZP/TRN, integer vector compares, BIT/
 AG_LIFT_VSIMD3=1        integer ABS/NEG/SMAX/SMIN/UMAX/UMIN as SSE helpers in a64_fpx.h (default off;
                         A64_NO_VSIMD3 turns it off at lift time). Bitwise/FABS and the other W24 families are audited
                         in a64_lift.py but stay scalar until their real-function diffs are zero.
+AG_LIFT_VMOVE=1         NEON data moves write the register once (lifter/vmove.py): LDR/LDP/STR/STP Q and LD1/ST1 as one
+                        unaligned 16-byte move (two 8-byte halves before), EXT/DUP/INS/ZIP/UZP/TRN/REV/TBL/bitwise as one
+                        shuffle or op (byte arrays before), FMUL .2S as one SSE multiply, and no zero-then-narrow-write of a
+                        result. The halves cost a failed store forward at the next 16-byte use. x86-64 hosts only.
 (The main PLT stubs' trace guard is a64_lift.py's own, always on: dusk-win-h6 7906190.)
 
 The ABI assumptions the default lift already makes stay: NZCV is not passed across calls and returns (the dead-flag
@@ -57,10 +70,14 @@ import re
 
 import a64_lift
 import a64emit
+import vmove
 
 DEFAULT_K = 6
 ABI_RELOAD = 0x4007FFFF   # x0-x18 and x30: what a call may change
 ALL_REGS = 0xFFFFFFFF
+# scripts/build.py splices host calls into these bodies (TEXPOOL_FUNC, A62_FIX5_SITES): its needles are spelled c->x[n]
+# and the host code reads the context there, so they keep it (tests/test_reglocals_diff.py compares the two lists)
+SPLICED = (0x81c11d30, 0x84452280, 0x84568500)
 FLAG_ORDER = "nzcv"
 
 # a register write the way the lifted text spells one (stricter than a64-kit's REG_WRITE: also ++ / --)
@@ -81,8 +98,52 @@ def reglocals():
     return int(v) if v.isdigit() else 0
 
 
+def blr_all():
+    v = os.environ.get("AG_LIFT_REGLOCALS_BLR", "").strip().lower()
+    if v not in ("", "0", "off", "all"):
+        raise SystemExit("AG_LIFT_REGLOCALS_BLR=%s: only 'all' is known" % v)
+    return v == "all"
+
+
+_keep = None      # (AG_LIFT_MARK_KEEP, set by install) the functions that keep their write marks
+MARKED_STORE = re.compile(r"\b(recomp_(?:store8|store16|store32|store64|stp32|stp64)(?:_o)?|a64_stlr(?:8|16|32|64))\(")
+FUNC_ADDR = re.compile(r"\bvoid f_([0-9a-f]{8})\w*\(")
+
+
+def mark_keep_list(path):
+    """the addresses in a keep-list file"""
+    keep = set()
+    with open(path, encoding="utf-8") as f:
+        for n, line in enumerate(f, 1):
+            for w in line.split("#")[0].split():
+                m = re.fullmatch(r"(?:f_|0x)?([0-9a-fA-F]{8})", w)
+                if not m:
+                    raise SystemExit("AG_LIFT_MARK_KEEP: %s:%d: %r is not a function address" % (path, n, w))
+                keep.add(int(m.group(1), 16))
+    return keep
+
+
+def unmark(text):
+    """a function off the keep-list: its marked stores as the _nm forms (a text without a function head is left alone)"""
+    m = FUNC_ADDR.search(text[:text.find(") {\n") + 1])
+    if m is None:
+        stats["mark_unknown_texts"] += 1
+        return text
+    if int(m.group(1), 16) in _keep:
+        stats["mark_kept_functions"] += 1
+        return text
+    text, a = MARKED_STORE.subn(r"\1_nm(", text)
+    text, b = re.subn(r"\bA64_MARK\(", "A64_MARK_NM(", text)
+    stats["mark_nm_functions"] += 1
+    stats["mark_nm_sites"] += a + b
+    if a + b:   # (the audit build's A64_MARK_NM names the function by this)
+        head, rest = _split_head(text)
+        text = head + "\n    enum { a64_fn_ = 0x%sU };\n" % m.group(1) + rest
+    return text
+
+
 def _on(name):
-    return os.environ.get(name, "").strip().lower() not in ("", "0", "off", "no")
+    return os.environ.get(name, "").strip().lower() not in ("", "0", "off", "false", "no")
 
 
 def flaglocals():
@@ -131,14 +192,16 @@ def summary():
         reglocals(), "on" if flaglocals() else "off", "on" if deadflags() else "off", dispatch() or "default")
     # (only when set: a lift without them writes the same lift_knobs.txt as before)
     n = _hot_fpx_count()
-    return s + (", HLE direct on" if hledirect() else "") + (", call ABI %s" % callabi() if callabi() else "") + \
+    return s + (", all registers read again after BLR" if blr_all() else "") + \
+        (", marks kept in %d listed functions" % len(_keep) if _keep is not None else "") + \
+        (", HLE direct on" if hledirect() else "") + (", call ABI %s" % callabi() if callabi() else "") + \
         (", address fold on" if addrfold() else "") + (", sdiv safe on" if sdivsafe() else "") + \
         (", hot fpx %d" % n if n else "") + (", bitops on" if _on("AG_LIFT_BITOPS") else "") + \
         (", fpx slow on" if _on("AG_LIFT_FPX_SLOW") else "") + \
         (", ordered loads on" if _on("AG_LIFT_ORDERED_LOADS") else "") + \
         (", vint on" if _on("AG_LIFT_VINT") else "") + (", vfma on" if _on("AG_LIFT_VFMA") else "") + \
         (", vdiv on" if _on("AG_LIFT_VFDIV") else "") + (", vsimd2 on" if _on("AG_LIFT_VSIMD2") else "") + \
-        (", vsimd3 on" if _on("AG_LIFT_VSIMD3") else "")
+        (", vsimd3 on" if _on("AG_LIFT_VSIMD3") else "") + (", vmove on" if vmove.on() else "")
 
 
 _reg_writes = {}
@@ -162,6 +225,7 @@ _narrow = {}      # (AG_LIFT_CALLABI) call index -> (may touch, may write) of it
 _hle = {}         # (AG_LIFT_HLEDIRECT) the lifter's hle_map(), and the HLE names the function now calls
 _hle_used = set()
 _fold_on = False    # (AG_LIFT_ADDRFOLD, set by install)
+_vmove_on = False   # (AG_LIFT_VMOVE, set by install)
 stats = collections.Counter()
 
 
@@ -188,6 +252,10 @@ def localize_regs(text, local, dirty):
         text = hle_direct(text, _hle)
     if _fold_on:
         text = addr_fold(text)
+    if _keep is not None:
+        text = unmark(text)
+    if _vmove_on:
+        text = vmove.q_moves(text)
     if flags:
         text = a64_lift.FLAG_REF.sub(r"f\1_", text)
         stats["flag_locals"] += 1
@@ -770,12 +838,17 @@ _installed = False
 
 def install():
     """patches a64-kit's lifter and rtgen.py for the knobs that are set; nothing when none is"""
-    global _installed, _fold_on
+    global _installed, _fold_on, _keep, _vmove_on
     if _installed:
         return
     _installed = True
+    if os.environ.get("AG_LIFT_MARK_KEEP", "").strip():
+        _keep = mark_keep_list(os.environ["AG_LIFT_MARK_KEEP"].strip())
+        print("codegen: AG_LIFT_MARK_KEEP: %d functions keep their write marks" % len(_keep))
+    mk = _keep is not None
     k, fl, dfl, disp, hle, cabi = reglocals(), flaglocals(), deadflags(), dispatch(), hledirect(), callabi()
     fold = _fold_on = addrfold()
+    vm = _vmove_on = vmove.on()
     if os.environ.get("AG_LIFT_PLTGUARD"):
         print("codegen: AG_LIFT_PLTGUARD is gone (ignored): the PLT trace guard is a64_lift.py's, dusk-win-h6 7906190")
     if disp and disp != "hash":
@@ -784,14 +857,21 @@ def install():
         raise SystemExit("AG_LIFT_CALLABI=%s: only 'sum' is built (step 2, the registers as arguments, is not)" % cabi)
     if cabi and not k:
         raise SystemExit("AG_LIFT_CALLABI=sum narrows the register locals' sync at calls: it needs AG_LIFT_REGLOCALS")
-    if not (k or fl or dfl or disp or hle or cabi or fold):
+    if cabi and not _on("AG_LIFT_CALLABI_UNSAFE"):
+        raise SystemExit("AG_LIFT_CALLABI=sum is refused: build.py's ENTRY_HOOKs read registers the call summaries do not "
+                         "know, so a caller may leave out a store a hook needs. "
+                         "AG_LIFT_CALLABI_UNSAFE=1 lifts anyway (tests only)")
+    blr = blr_all()
+    if blr and not k:
+        raise SystemExit("AG_LIFT_REGLOCALS_BLR=all changes the register locals' reload: it needs AG_LIFT_REGLOCALS")
+    if not (k or fl or dfl or disp or hle or cabi or fold or mk or vm):
         return
     if fl:
         a64_lift.local_flags = lambda: True
     if k:
         a64_lift.local_regs = lambda: k
         a64_lift.reg_writes = reg_writes
-    if k or fl or dfl or hle or fold:
+    if k or fl or dfl or hle or fold or mk or vm:
         a64_lift.localize_regs = localize_regs
     base_emit = a64_lift.Lifter.emit_function
 
@@ -820,6 +900,9 @@ def install():
                         _full_reload.add(i)
                     elif cabi and e not in sj and pc not in v8 and self._ag_callabi.get(t) is not None:
                         _narrow[i] = self._ag_callabi[t]
+                elif kk[0] == "blr" and blr:
+                    _full_reload.add(i)
+                    stats["blr_full_reloads"] += 1
         text, refs = base_emit(self, e, texts)
         if _hle_used:
             refs.update(_hle_used)
@@ -846,6 +929,8 @@ def install():
     if hle:
         import rtgen
         rtgen.SUBST["a64.h"].append((rtgen.POLL_DECL, rtgen.POLL_DECL + X16_X17_C))
+    if vm:
+        vmove.install(fold)   # (first: the fold's helpers, inserted later at the same place, end up before its own)
     if fold:
         import rtgen
         rtgen.SUBST["a64.h"].append((rtgen.POLL_DECL, rtgen.POLL_DECL + FOLD_C))
@@ -882,5 +967,6 @@ def prepare(L):
     for e, (body, _) in L.funcs.items():
         if e not in L._ag_eh or (after and not after.isdisjoint(body)):
             L.no_local.add(e)
+    L.no_local.update(e for e in SPLICED if e in L.funcs)
     print("codegen: %s; register locals in %d of %d functions (the rest are not compiler-made)"
           % (summary(), len(L.funcs) - len(L.no_local & set(L.funcs)), len(L.funcs)))
