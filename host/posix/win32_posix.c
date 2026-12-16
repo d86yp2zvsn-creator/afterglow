@@ -1,6 +1,9 @@
 /* (linux) The Win32 calls of host/posix/windows.h, on POSIX. Built into the executable and, on its own, into
    afterglow_vk.so (each its own copy, -Bsymbolic: the executable exports nothing of it). */
 #define _GNU_SOURCE
+#ifdef __APPLE__
+#define _XOPEN_SOURCE 600   /* (the fibers' ucontext calls; _DARWIN_C_SOURCE keeps the rest of the system's API) */
+#endif
 #include <windows.h>
 #include <mmsystem.h>
 
@@ -10,13 +13,32 @@
 #include <fcntl.h>
 #include <fnmatch.h>
 #include <limits.h>
-#include <link.h>
-#include <linux/futex.h>
 #include <signal.h>
 #include <sys/resource.h>
-#include <sys/syscall.h>
 #include <sys/time.h>
 #include <ucontext.h>
+#ifdef __APPLE__
+/* (macOS) futexes are os_sync_wait_on_address, thread ids Mach thread ports, the memory map mach_vm_region */
+#include <mach/mach.h>
+#include <mach/mach_vm.h>
+#include <mach-o/dyld.h>
+#include <os/os_sync_wait_on_address.h>
+#include "page_discard_mac.h"
+#include <pthread.h>
+#define FUTEX_WAIT_PRIVATE 128
+#define FUTEX_WAKE_PRIVATE 129
+#define MAP_FIXED_NOREPLACE 0   /* (a hint is kept when the range is free; every caller checks the address) */
+#ifndef MAP_STACK
+#define MAP_STACK 0
+#endif
+#define fdatasync fsync
+static pid_t current_tid(void) { return (pid_t)pthread_mach_thread_np(pthread_self()); }
+#else
+#include <link.h>
+#include <linux/futex.h>
+#include <sys/syscall.h>
+static pid_t current_tid(void) { return (pid_t)syscall(SYS_gettid); }
+#endif
 
 /* the guest window (third_party/a64-kit/rt/a64.h A64_HOST_BASE, host/hos.h HOS_GUEST_SPACE): one mapping, all of it
    readable and writable, which VirtualQuery reports as committed without asking the kernel */
@@ -52,9 +74,14 @@ static int64_t now_ns(void) {
     clock_gettime(CLOCK_MONOTONIC, &ts);
     return (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec;
 }
+#ifdef __APPLE__
+#define COND_CLOCK CLOCK_REALTIME   /* (pthread_condattr_setclock is not there) */
+#else
+#define COND_CLOCK CLOCK_MONOTONIC
+#endif
 static struct timespec abs_after_ms(DWORD ms) {
     struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
+    clock_gettime(COND_CLOCK, &ts);
     ts.tv_sec += ms / 1000;
     ts.tv_nsec += (long)(ms % 1000) * 1000000L;
     if (ts.tv_nsec >= 1000000000L) ts.tv_sec++, ts.tv_nsec -= 1000000000L;
@@ -63,7 +90,9 @@ static struct timespec abs_after_ms(DWORD ms) {
 static void monitor_init(pthread_mutex_t *mu, pthread_cond_t *cv) {
     pthread_condattr_t a;
     pthread_condattr_init(&a);
+#ifndef __APPLE__
     pthread_condattr_setclock(&a, CLOCK_MONOTONIC);
+#endif
     pthread_cond_init(cv, &a);
     pthread_condattr_destroy(&a);
     pthread_mutex_init(mu, NULL);
@@ -80,9 +109,25 @@ static void monitor_init(pthread_mutex_t *mu, pthread_cond_t *cv) {
     } while (0)
 
 /* ---- futexes: condition variables, WaitOnAddress ---- */
+#ifdef __APPLE__
+/* (macOS 14.4+) FUTEX_WAIT: os_sync_wait_on_address, relative timeouts; FUTEX_WAKE: one waiter or all of them */
+static long futex(volatile uint32_t *a, int op, uint32_t v, const struct timespec *ts) {
+    if (op == FUTEX_WAKE_PRIVATE) {
+        if (v == 1) os_sync_wake_by_address_any((void *)a, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        else os_sync_wake_by_address_all((void *)a, 4, OS_SYNC_WAKE_BY_ADDRESS_NONE);
+        return 0;
+    }
+    const int r = ts ? os_sync_wait_on_address_with_timeout((void *)a, v, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE,
+                                                            OS_CLOCK_MACH_ABSOLUTE_TIME,
+                                                            (uint64_t)ts->tv_sec * 1000000000ULL + (uint64_t)ts->tv_nsec)
+                     : os_sync_wait_on_address((void *)a, v, 4, OS_SYNC_WAIT_ON_ADDRESS_NONE);
+    return r < 0 ? -1 : 0;
+}
+#else
 static long futex(volatile uint32_t *a, int op, uint32_t v, const struct timespec *ts) {
     return syscall(SYS_futex, a, op, v, ts, NULL, 0);
 }
+#endif
 static struct timespec rel_ms(DWORD ms) {
     struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
     return ts;
@@ -202,7 +247,7 @@ static pid_t thread_tid(HThread *t) {
 static HThread *thread_self(void) {
     if (!self_thread) {   /* (a thread this file did not start: the main thread, a library's) */
         HThread *t = thread_new();
-        t->tid = (pid_t)syscall(SYS_gettid);
+        t->tid = current_tid();
         t->refs = 1;   /* (kept for the thread's life) */
         self_thread = t;
     }
@@ -234,7 +279,10 @@ static void thread_finish(DWORD code) {
 static void *thread_entry(void *p) {
     HThread *t = (HThread *)p;
     self_thread = t;
-    __atomic_store_n(&t->tid, (pid_t)syscall(SYS_gettid), __ATOMIC_RELEASE);   /* (before fn: a caller that has the handle may ask) */
+    __atomic_store_n(&t->tid, current_tid(), __ATOMIC_RELEASE);   /* (before fn: a caller that has the handle may ask) */
+#ifdef __APPLE__
+    if (t->name[0]) pthread_setname_np(t->name);   /* (a name given before it ran: only a thread can name itself) */
+#endif
     thread_finish(t->fn(t->arg));
     return NULL;
 }
@@ -289,7 +337,14 @@ BOOL SetThreadPriority(HANDLE h, int p) {
     t->priority = p;
     const int nice = p <= THREAD_PRIORITY_IDLE ? 19 : p <= THREAD_PRIORITY_LOWEST ? 10 : p == THREAD_PRIORITY_BELOW_NORMAL ? 5 : 0;
     const pid_t tid = thread_tid(t);
+#ifndef __APPLE__
     if (nice && tid > 0) setpriority(PRIO_PROCESS, (id_t)tid, nice);
+#else
+    (void)nice, (void)tid;
+    /* (a raise is the calling thread's QoS class, which also stops its sleeps being coalesced by several ms) */
+    if (p >= THREAD_PRIORITY_ABOVE_NORMAL && (h == PSEUDO_THREAD || t == self_thread))
+        pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
+#endif
     thread_unref(t);
     return TRUE;
 }
@@ -301,6 +356,11 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask) {
     HThread *t = thread_of_ref(h);
     if (!t) { last_error = ERROR_INVALID_PARAMETER; return 0; }
     if (!mask) { last_error = ERROR_INVALID_PARAMETER; thread_unref(t); return 0; }
+#ifdef __APPLE__   /* (macOS has no thread affinity: every thread may run anywhere, as before) */
+    thread_unref(t);
+    const long ncpu = sysconf(_SC_NPROCESSORS_CONF);
+    return ncpu >= 64 ? ~(DWORD_PTR)0 : (((DWORD_PTR)1 << ncpu) - 1);
+#else
     /* Residual: the kernel may reuse a tid after exit, so a late pin or name can hit a new thread (rare; Windows handles share it). */
     const pid_t tid = thread_tid(t);   /* (a thread that has exited: ESRCH below) */
     cpu_set_t old, want;
@@ -321,15 +381,20 @@ DWORD_PTR SetThreadAffinityMask(HANDLE h, DWORD_PTR mask) {
     for (int i = 0; i < 64; i++) if (CPU_ISSET(i, &old)) r |= (DWORD_PTR)1 << i;
     thread_unref(t);
     return r ? r : 1;
+#endif
 }
 BOOL GetProcessAffinityMask(HANDLE p, DWORD_PTR *proc, DWORD_PTR *sys) {
     (void)p;
+    long n = sysconf(_SC_NPROCESSORS_CONF);
+#ifdef __APPLE__
+    const DWORD_PTR m = n >= 64 ? ~(DWORD_PTR)0 : (((DWORD_PTR)1 << n) - 1);
+#else
     cpu_set_t s;
     CPU_ZERO(&s);
     sched_getaffinity(0, sizeof s, &s);
     DWORD_PTR m = 0;
     for (int i = 0; i < 64; i++) if (CPU_ISSET(i, &s)) m |= (DWORD_PTR)1 << i;
-    long n = sysconf(_SC_NPROCESSORS_CONF);
+#endif
     *proc = m;
     *sys = n >= 64 ? ~(DWORD_PTR)0 : (((DWORD_PTR)1 << n) - 1);
     return TRUE;
@@ -378,6 +443,10 @@ int MultiByteToWideChar(UINT cp, DWORD flags, LPCSTR s, int n, LPWSTR w, int cap
 /* (pthread_setname_np for another thread, by its tid: the kernel's own copy of the name, 15 characters, as libc's
    does it; a thread that has gone is nothing to report, the name is bookkeeping) */
 static void thread_setname(pid_t tid, const char *name) {
+#ifdef __APPLE__   /* (a thread can only name itself) */
+    if (tid == current_tid()) pthread_setname_np(name);
+    return;
+#endif
     char path[64];
     snprintf(path, sizeof path, "/proc/self/task/%d/comm", (int)tid);
     const int fd = open(path, O_WRONLY | O_CLOEXEC);
@@ -417,10 +486,21 @@ BOOL GetThreadTimes(HANDLE h, FILETIME *create, FILETIME *exit_, FILETIME *kerne
     if (!t) { last_error = ERROR_INVALID_HANDLE; return FALSE; }
     if (t->done) { last_error = ERROR_INVALID_HANDLE; thread_unref(t); return FALSE; }
     const pid_t tid = thread_tid(t);
+#ifdef __APPLE__   /* (the Mach thread's user and system time) */
+    thread_basic_info_data_t bi;
+    mach_msg_type_number_t cnt = THREAD_BASIC_INFO_COUNT;
+    if (tid <= 0 || thread_info((thread_act_t)tid, THREAD_BASIC_INFO, (thread_info_t)&bi, &cnt) != KERN_SUCCESS) {
+        last_error = ERROR_INVALID_HANDLE; thread_unref(t); return FALSE;
+    }
+    const int64_t us = ((int64_t)bi.user_time.seconds + bi.system_time.seconds) * 1000000LL + bi.user_time.microseconds +
+                       bi.system_time.microseconds;
+    ts.tv_sec = (time_t)(us / 1000000), ts.tv_nsec = (long)(us % 1000000) * 1000L;
+#else
     /* (pthread_getcpuclockid's clockid, made here from the tid: MAKE_THREAD_CPUCLOCK(tid, CPUCLOCK_SCHED) is
        (~tid << 3) | CPUCLOCK_PERTHREAD_MASK | CPUCLOCK_SCHED; the thread's own utime + stime) */
     const clockid_t clk = (clockid_t)((~(unsigned)tid << 3) | 4 | 2);
     if (tid <= 0 || clock_gettime(clk, &ts)) { last_error = ERROR_INVALID_HANDLE; thread_unref(t); return FALSE; }
+#endif
     filetime_ns(create, 0), filetime_ns(exit_, 0), filetime_ns(kernel, 0);
     filetime_ns(user, (int64_t)ts.tv_sec * 1000000000LL + ts.tv_nsec);
     thread_unref(t);
@@ -525,7 +605,15 @@ DWORD WaitForSingleObject(HANDLE h, DWORD ms) {
     } else if (is(h, H_TIMER)) {
         const int64_t due = ((HTimer *)h)->due;
         struct timespec ts = {(time_t)(due / 1000000000LL), (long)(due % 1000000000LL)};
+#ifdef __APPLE__
+        (void)ts;
+        for (int64_t left; (left = due - now_ns()) > 0;) {
+            struct timespec rel = {(time_t)(left / 1000000000LL), (long)(left % 1000000000LL)};
+            nanosleep(&rel, NULL);
+        }
+#else
         while (clock_nanosleep(CLOCK_MONOTONIC, TIMER_ABSTIME, &ts, NULL) == EINTR) {}
+#endif
         r = WAIT_OBJECT_0;
     } else {
         last_error = ERROR_INVALID_HANDLE;
@@ -583,12 +671,14 @@ void *CreateFiberEx(SIZE_T commit, SIZE_T reserve, DWORD flags, LPFIBER_START_RO
     size = (size + 0xFFFF) & ~(size_t)0xFFFF;
     void *stack = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_STACK, -1, 0);
     if (stack == MAP_FAILED) { last_error = ERROR_NOT_ENOUGH_MEMORY; return NULL; }
-    mprotect(stack, 4096, PROT_NONE);   /* (a guard page at the bottom) */
+    /* (a guard page of the host's size at the bottom, outside the context's stack: macOS's makecontext writes there) */
+    const size_t guard = (size_t)sysconf(_SC_PAGESIZE);
+    mprotect(stack, guard, PROT_NONE);
     Fiber *f = (Fiber *)calloc(1, sizeof *f);
     f->param = param, f->fn = fn, f->stack = stack, f->stack_size = size;
     getcontext(&f->uc);
-    f->uc.uc_stack.ss_sp = stack;
-    f->uc.uc_stack.ss_size = size;
+    f->uc.uc_stack.ss_sp = (char *)stack + guard;
+    f->uc.uc_stack.ss_size = size - guard;
     f->uc.uc_link = NULL;
     const uint64_t p = (uint64_t)(uintptr_t)f;
     makecontext(&f->uc, (void (*)(void))fiber_start, 2, (unsigned)p, (unsigned)(p >> 32));
@@ -686,10 +776,15 @@ static int discard_pages(void *p, size_t n) {
     static int looked;
     if (!looked) fn = (DiscardFn)dlsym(RTLD_DEFAULT, "hos_posix_guest_discard"), looked = 1;
     if (fn && (uintptr_t)p >= GUEST_LO && (uintptr_t)p + n <= GUEST_HI) return fn(p, n);
+#ifdef __APPLE__
+    return mac_discard_pages(p, n);
+#else
     return madvise(p, n, MADV_DONTNEED);
+#endif
 }
 void *VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect) {
     const uintptr_t page = 4096;
+    const uintptr_t host_page = (uintptr_t)sysconf(_SC_PAGESIZE);   /* (mprotect's granule: 16 KB on Apple silicon) */
     if (type & MEM_RESET) {   /* (the contents are not wanted any more: they read as zero after this) */
         const uintptr_t lo = ((uintptr_t)addr + page - 1) & ~(page - 1), hi = ((uintptr_t)addr + size) & ~(page - 1);
         if (hi > lo) discard_pages((void *)lo, hi - lo);
@@ -698,7 +793,7 @@ void *VirtualAlloc(void *addr, SIZE_T size, DWORD type, DWORD protect) {
     if (addr && (type & MEM_COMMIT) && !(type & MEM_RESERVE)) {
         /* (inside a reservation: made accessible; the guest window is accessible already) */
         if ((uintptr_t)addr >= GUEST_LO && (uintptr_t)addr + size <= GUEST_HI) return addr;
-        const uintptr_t lo = (uintptr_t)addr & ~(page - 1), hi = ((uintptr_t)addr + size + page - 1) & ~(page - 1);
+        const uintptr_t lo = (uintptr_t)addr & ~(host_page - 1), hi = ((uintptr_t)addr + size + host_page - 1) & ~(host_page - 1);
         if (mprotect((void *)lo, hi - lo, prot_of(protect))) { fail_errno(); return NULL; }
         return addr;
     }
@@ -736,7 +831,8 @@ BOOL VirtualFree(void *addr, SIZE_T size, DWORD type) {
     return FALSE;
 }
 BOOL VirtualProtect(void *addr, SIZE_T size, DWORD protect, DWORD *old) {
-    const uintptr_t lo = (uintptr_t)addr & ~(uintptr_t)4095, hi = ((uintptr_t)addr + size + 4095) & ~(uintptr_t)4095;
+    const uintptr_t pg = (uintptr_t)sysconf(_SC_PAGESIZE);
+    const uintptr_t lo = (uintptr_t)addr & ~(pg - 1), hi = ((uintptr_t)addr + size + pg - 1) & ~(pg - 1);
     if (old) *old = PAGE_READWRITE;
     return mprotect((void *)lo, hi - lo, prot_of(protect)) == 0 ? TRUE : fail_errno();
 }
@@ -751,6 +847,31 @@ SIZE_T VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T size
         mbi->State = MEM_COMMIT, mbi->Protect = mbi->AllocationProtect = PAGE_READWRITE, mbi->Type = 0x20000;
         return sizeof *mbi;
     }
+#ifdef __APPLE__
+    {   /* (anything else: the kernel's map of the process, through mach_vm_region) */
+        mach_vm_address_t ra = (mach_vm_address_t)a;
+        mach_vm_size_t rs = 0;
+        vm_region_basic_info_data_64_t bi;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        mbi->State = MEM_FREE, mbi->Protect = PAGE_NOACCESS, mbi->RegionSize = 4096;
+        if (mach_vm_region(mach_task_self(), &ra, &rs, VM_REGION_BASIC_INFO_64, (vm_region_info_t)&bi, &cnt, &obj) ==
+            KERN_SUCCESS) {
+            if (ra > a) {   /* (a hole up to the next region) */
+                mbi->RegionSize = (SIZE_T)(ra - page);
+            } else {
+                const int r = bi.protection & VM_PROT_READ, w = bi.protection & VM_PROT_WRITE, x = bi.protection & VM_PROT_EXECUTE;
+                mbi->AllocationBase = (void *)(uintptr_t)ra;
+                mbi->RegionSize = (SIZE_T)(ra + rs - page);
+                mbi->State = r || w || x ? MEM_COMMIT : MEM_RESERVE;
+                mbi->Protect = mbi->AllocationProtect = !r ? PAGE_NOACCESS : x ? (w ? PAGE_EXECUTE_READWRITE : PAGE_EXECUTE_READ)
+                                                                               : (w ? PAGE_READWRITE : PAGE_READONLY);
+                mbi->Type = 0x20000;
+            }
+        }
+        return sizeof *mbi;
+    }
+#endif
     /* (anything else: the kernel's map of the process) */
     FILE *f = fopen("/proc/self/maps", "r");
     char line[512];
@@ -781,18 +902,40 @@ SIZE_T VirtualQuery(const void *addr, MEMORY_BASIC_INFORMATION *mbi, SIZE_T size
 
 /* ---- modules ---- */
 static void exe_path(char *out, size_t cap) {
+#ifdef __APPLE__
+    char raw[PATH_MAX];
+    uint32_t n = sizeof raw;
+    out[0] = 0;
+    if (_NSGetExecutablePath(raw, &n) == 0 && !realpath(raw, out)) snprintf(out, cap, "%s", raw);
+#else
     const ssize_t n = readlink("/proc/self/exe", out, cap - 1);
     out[n > 0 ? n : 0] = 0;
+#endif
 }
 /* a Windows library name, as the Linux one: SDL3.dll -> libSDL3.so.0, SDL2.dll -> libSDL2-2.0.so.0,
    vulkan-1.dll -> libvulkan.so.1, x.dll -> x.so */
+#ifdef __APPLE__
+#define LIB_EXT ".dylib"
+#else
+#define LIB_EXT ".so"
+#endif
 static const char *linux_name(const char *base) {
+#ifdef __APPLE__   /* (Homebrew's names) */
+    static const char *map[][2] = {{"sdl3.dll", "libSDL3.0.dylib"}, {"sdl2.dll", "libSDL2-2.0.0.dylib"},
+                                   {"vulkan-1.dll", "libvulkan.1.dylib"}};
+#else
     static const char *map[][2] = {{"sdl3.dll", "libSDL3.so.0"}, {"sdl2.dll", "libSDL2-2.0.so.0"},
                                    {"vulkan-1.dll", "libvulkan.so.1"}};
+#endif
     for (size_t i = 0; i < sizeof map / sizeof map[0]; i++)
         if (!strcasecmp(base, map[i][0])) return map[i][1];
     return NULL;
 }
+#ifdef __APPLE__
+static struct { HMODULE h; char path[PATH_MAX]; } loaded[32];
+static int nloaded;
+static pthread_mutex_t loaded_mu = PTHREAD_MUTEX_INITIALIZER;
+#endif
 HMODULE LoadLibraryA(LPCSTR name) {
     if (!name) return NULL;
     char path[PATH_MAX];
@@ -807,10 +950,24 @@ HMODULE LoadLibraryA(LPCSTR name) {
         const size_t n = strlen(path);
         if (n > 4 && !strcasecmp(path + n - 4, ".dll")) {
             if (!slash) return NULL;   /* (a Windows system library: kernel32, xinput, imm32 ...) */
-            strcpy(path + n - 4, ".so");
+            strcpy(path + n - 4, LIB_EXT);
         }
     }
     HMODULE m = dlopen(path, RTLD_NOW | RTLD_LOCAL);
+#ifdef __APPLE__
+    /* (a bare name: dlopen looks in neither Homebrew's folder nor the executable's rpaths) */
+    static const char *const dirs[] = {"@rpath/", "/opt/homebrew/lib/", "/usr/local/lib/"};
+    for (size_t i = 0; !m && !strchr(path, '/') && i < sizeof dirs / sizeof dirs[0]; i++) {
+        char full[PATH_MAX];
+        snprintf(full, sizeof full, "%s%s", dirs[i], path);
+        m = dlopen(full, RTLD_NOW | RTLD_LOCAL);
+    }
+    if (m) {   /* (kept for GetModuleFileNameA: macOS has no dlinfo) */
+        pthread_mutex_lock(&loaded_mu);
+        if (nloaded < 32) loaded[nloaded].h = m, snprintf(loaded[nloaded].path, sizeof loaded[nloaded].path, "%s", path), nloaded++;
+        pthread_mutex_unlock(&loaded_mu);
+    }
+#endif
     if (!m) {
         last_error = ERROR_FILE_NOT_FOUND;
         const char *err = dlerror();
@@ -849,8 +1006,15 @@ DWORD GetModuleFileNameA(HMODULE m, LPSTR out, DWORD cap) {
             snprintf(path, sizeof path, "%s", di.dli_fname);
         if (!path[0]) exe_path(path, sizeof path);
     } else {
+#ifdef __APPLE__   /* (a handle from LoadLibraryA: the path it was opened by) */
+        pthread_mutex_lock(&loaded_mu);
+        for (int i = 0; i < nloaded; i++)
+            if (loaded[i].h == m) snprintf(path, sizeof path, "%s", loaded[i].path);
+        pthread_mutex_unlock(&loaded_mu);
+#else
         void *lm = NULL;   /* (a handle from LoadLibraryA) */
         if (dlinfo(m, RTLD_DI_LINKMAP, &lm) == 0 && lm) snprintf(path, sizeof path, "%s", ((const char **)lm)[1]);
+#endif
     }
     if (!cap) return 0;
     const size_t n = strlen(path);
@@ -1132,6 +1296,28 @@ static LPTOP_LEVEL_EXCEPTION_FILTER unhandled;
 static struct sigaction previous[32];
 static pthread_mutex_t handlers_mu = PTHREAD_MUTEX_INITIALIZER;
 
+#ifdef __APPLE__
+/* (arm64) pc and sp go in Rip and Rsp, x0-x15 in the general registers' slots; a handler that moves Rip moves the pc */
+static uint64_t sig_pc(const ucontext_t *uc) { return (uint64_t)uc->uc_mcontext->__ss.__pc; }
+static void context_from(CONTEXT *c, const ucontext_t *uc) {
+    const uint64_t *x = (const uint64_t *)uc->uc_mcontext->__ss.__x;
+    c->Rax = x[0], c->Rcx = x[1], c->Rdx = x[2], c->Rbx = x[3], c->Rbp = x[5], c->Rsi = x[6], c->Rdi = x[7];
+    c->R8 = x[8], c->R9 = x[9], c->R10 = x[10], c->R11 = x[11], c->R12 = x[12], c->R13 = x[13], c->R14 = x[14], c->R15 = x[15];
+    c->Rsp = (DWORD64)uc->uc_mcontext->__ss.__sp, c->Rip = sig_pc(uc), c->EFlags = (DWORD)uc->uc_mcontext->__ss.__cpsr;
+    c->ContextFlags = CONTEXT_FULL;
+}
+static void context_to(ucontext_t *uc, const CONTEXT *c) {
+    if (c->Rip != sig_pc(uc)) uc->uc_mcontext->__ss.__pc = (uint64_t)c->Rip;
+}
+/* ESR class 0x20/0x21: instruction abort (execute); 0x24/0x25 with WnR (bit 6): a write */
+static ULONG_PTR fault_kind(const ucontext_t *uc) {
+    const uint32_t esr = uc->uc_mcontext->__es.__esr, ec = esr >> 26;
+    if (ec == 0x20 || ec == 0x21) return 8;
+    return (ec == 0x24 || ec == 0x25) && (esr & (1u << 6)) ? 1 : 0;
+}
+#else
+static uint64_t sig_pc(const ucontext_t *uc) { return (uint64_t)uc->uc_mcontext.gregs[REG_RIP]; }
+static ULONG_PTR fault_kind(const ucontext_t *uc) { return (uc->uc_mcontext.gregs[REG_ERR] & 2) ? 1 : 0; }
 static void context_from(CONTEXT *c, const ucontext_t *uc) {
     const greg_t *g = uc->uc_mcontext.gregs;
     c->Rax = (DWORD64)g[REG_RAX], c->Rcx = (DWORD64)g[REG_RCX], c->Rdx = (DWORD64)g[REG_RDX], c->Rbx = (DWORD64)g[REG_RBX];
@@ -1148,6 +1334,7 @@ static void context_to(ucontext_t *uc, const CONTEXT *c) {
     g[REG_R12] = (greg_t)c->R12, g[REG_R13] = (greg_t)c->R13, g[REG_R14] = (greg_t)c->R14, g[REG_R15] = (greg_t)c->R15;
     g[REG_RIP] = (greg_t)c->Rip;
 }
+#endif
 /* ---- fatal signal report: the fault nobody claims is about to end the process (async-signal-safe only) ---- */
 static int fatal_reported;
 static uint64_t fatal_base;
@@ -1166,12 +1353,14 @@ static void fatal_num(char **p, int64_t v) {
     do t[n++] = (char)('0' + (int)(v % 10)), v /= 10; while (v);
     while (n) *(*p)++ = t[--n];
 }
+#ifndef __APPLE__
 static int fatal_phdr(struct dl_phdr_info *info, size_t size, void *data) {
     (void)size;
     if (info->dlpi_name && info->dlpi_name[0]) return 0;
     *(uint64_t *)data = (uint64_t)info->dlpi_addr;
     return 1;
 }
+#endif
 void hos_backtrace(void) __attribute__((weak));
 
 static void fatal_report(int sig, siginfo_t *si, ucontext_t *uc) {
@@ -1180,11 +1369,19 @@ static void fatal_report(int sig, siginfo_t *si, ucontext_t *uc) {
     char buf[1024], tname[24], *p = buf;
     if (pthread_getname_np(pthread_self(), tname, sizeof tname) != 0) tname[0] = 0;
     fatal_put(&p, "host: fatal signal "); fatal_num(&p, sig);
-    fatal_put(&p, " at rip "); fatal_hex(&p, (uint64_t)uc->uc_mcontext.gregs[REG_RIP]);
+    fatal_put(&p, " at pc "); fatal_hex(&p, sig_pc(uc));
     fatal_put(&p, " addr "); fatal_hex(&p, (uint64_t)(uintptr_t)si->si_addr);
     fatal_put(&p, " thread "); fatal_put(&p, tname[0] ? tname : "?"); *p++ = '\n';
     void *bt[24];
-    const int n = backtrace(bt, 24);
+    int n = 0;
+#ifdef __APPLE__
+    /* (macOS's backtrace walks to the thread's stack bounds: from a fiber's stack it runs past the top and faults here) */
+    const uint64_t top = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(pthread_self()), sp = uc->uc_mcontext->__ss.__sp;
+    if (sp < top && sp >= top - pthread_get_stacksize_np(pthread_self())) n = backtrace(bt, 24);
+    else fatal_put(&p, "host: on a fiber's stack, no host backtrace\n");
+#else
+    n = backtrace(bt, 24);
+#endif
     fatal_put(&p, "host: backtrace");
     for (int i = 0; i < n; i++) { *p++ = ' '; fatal_hex(&p, (uint64_t)(uintptr_t)bt[i]); }
     *p++ = '\n';
@@ -1206,7 +1403,7 @@ static void on_signal(int sig, siginfo_t *si, void *uctx) {
     rec.ExceptionAddress = (void *)(uintptr_t)ctx.Rip;
     if (sig == SIGSEGV || sig == SIGBUS) {
         rec.NumberParameters = 2;
-        rec.ExceptionInformation[0] = (uc->uc_mcontext.gregs[REG_ERR] & 2) ? 1 : 0;   /* (1: a write) */
+        rec.ExceptionInformation[0] = fault_kind(uc);   /* (1: a write, 8: an execute) */
         rec.ExceptionInformation[1] = (ULONG_PTR)si->si_addr;
     }
     EXCEPTION_POINTERS ep = {&rec, &ctx};
@@ -1236,7 +1433,11 @@ static void install_signals(void) {
     static int done;
     if (done) return;
     done = 1;
+#ifdef __APPLE__
+    fatal_base = (uint64_t)(uintptr_t)_dyld_get_image_header(0);
+#else
     dl_iterate_phdr(fatal_phdr, &fatal_base);
+#endif
     { void *warm[1]; (void)backtrace(warm, 1); }
     const int sigs[] = {SIGSEGV, SIGBUS, SIGILL, SIGFPE};
     for (size_t i = 0; i < sizeof sigs / sizeof sigs[0]; i++) {
@@ -1332,8 +1533,11 @@ int MessageBoxA(HWND w, LPCSTR text, LPCSTR caption, UINT type) {
     (void)w, (void)type;
     fprintf(stderr, "%s: %s\n", caption ? caption : "Afterglow", text ? text : "");
     typedef int (*ShowFn)(uint32_t, const char *, const char *, void *);   /* (SDL3's and SDL2's alike; its result unread) */
-    void *sdl = dlopen("libSDL3.so.0", RTLD_NOW | RTLD_NOLOAD);
-    if (!sdl) sdl = dlopen("libSDL2-2.0.so.0", RTLD_NOW | RTLD_NOLOAD);
+    void *sdl = dlopen(linux_name("sdl3.dll"), RTLD_NOW | RTLD_NOLOAD);
+    if (!sdl) sdl = dlopen(linux_name("sdl2.dll"), RTLD_NOW | RTLD_NOLOAD);
+#ifdef __APPLE__
+    if (!sdl) sdl = dlopen("/opt/homebrew/lib/libSDL3.0.dylib", RTLD_NOW | RTLD_NOLOAD);
+#endif
     ShowFn show = sdl ? (ShowFn)dlsym(sdl, "SDL_ShowSimpleMessageBox") : NULL;
     if (show) show(0x10, caption ? caption : "Afterglow", text ? text : "", NULL);
     return 1;

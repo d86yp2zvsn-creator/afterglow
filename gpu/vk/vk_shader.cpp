@@ -559,6 +559,13 @@ private:
     std::unordered_map<uint64_t, bool> pointer_answers;   // (IsCbufStorageBufferPointer's)
 };
 
+/// Stages that may use subgroup operations: not tessellation evaluation on Metal, which has no SIMD-group functions there
+static uint32_t subgroup_stages() {
+    uint32_t m = VK_SHADER_STAGE_ALL;
+    if (dev.portability) m &= ~(1u << static_cast<uint32_t>(Shader::Stage::TessellationEval));
+    return m;
+}
+
 Shader::Profile make_profile() {
     Shader::Profile p{};
     p.supported_spirv = 0x00010600;
@@ -573,7 +580,7 @@ Shader::Profile make_profile() {
     p.support_fp32_denorm_preserve = p.support_fp32_denorm_flush = true;
     p.support_fp16_signed_zero_nan_preserve = p.support_fp32_signed_zero_nan_preserve = true;
     p.support_vote = true;
-    p.supported_subgroup_stages = VK_SHADER_STAGE_ALL;
+    p.supported_subgroup_stages = subgroup_stages();
     p.support_viewport_index_layer_non_geometry = true;
     p.support_typeless_image_loads = true;
     p.support_demote_to_helper_invocation = true;
@@ -1030,6 +1037,8 @@ uint64_t disk_stamp() {
     const uint32_t modes[] = {(uint32_t)Shader::Backend::SPIRV::mma_software, (uint32_t)Shader::Backend::SPIRV::frag_nan_guard,
                               (uint32_t)Shader::Backend::SPIRV::position_invariant};
     add(modes, sizeof modes);
+    // (only where it is not every stage, so caches made elsewhere keep their stamp)
+    if (const uint32_t stages = subgroup_stages(); stages != VK_SHADER_STAGE_ALL) add(&stages, sizeof stages);
     // every env knob that changes emitted SPIR-V; scripts/check_translation_env.py fails when one is missing
     static const char* const translation_env[] = {
         "RX_VK_AFTERGLOW", "RX_VK_MMA", "RX_VK_NATIVE", "RX_VK_NAN", "RX_VK_TASK_CAP", "RX_VK_NETWORK", "RX_VK_GP",

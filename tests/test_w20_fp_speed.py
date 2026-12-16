@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 KIT = os.path.join(REPO, "third_party", "a64-kit")
@@ -81,14 +82,25 @@ class TestHelperFlags(unittest.TestCase):
             return build_speed.Speed("O2")
 
     def test_default_o2_fma(self):
-        s = self._speed()
-        f = s.helper_flags(["-O1", "-g0"])
-        self.assertIn("-O2", f)
-        self.assertIn("-mfma", f)
+        import build_speed
+        with mock.patch.object(build_speed, "MAC", False):
+            s = self._speed()
+            f = s.helper_flags(["-O1", "-g0"])
+            self.assertIn("-O2", f)
+            self.assertIn("-mfma", f)
+            self.assertIn("-ffp-contract=off", f)
+            self.assertIn("-march=x86-64-v3", f)
+            self.assertEqual(s.helper_tag(), "_o2f")
+            self.assertIn("helpers -O2 -mfma", s.describe())
+
+    def test_mac_flags(self):
+        import build_speed
+        with mock.patch.object(build_speed, "MAC", True):
+            f = self._speed().helper_flags(["-O1", "-g0"])
+        self.assertIn("-mcpu=apple-m1", f)
         self.assertIn("-ffp-contract=off", f)
-        self.assertIn("-march=x86-64-v3", f)
-        self.assertEqual(s.helper_tag(), "_o2f")
-        self.assertIn("helpers -O2 -mfma", s.describe())
+        self.assertNotIn("-mfma", f)
+        self.assertNotIn("-march=x86-64-v3", f)
 
     def test_opt_out(self):
         s = self._speed(AFTERGLOW_HELPERS_O2="0")

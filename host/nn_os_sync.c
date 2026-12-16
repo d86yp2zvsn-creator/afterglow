@@ -16,6 +16,9 @@
 #include <intrin.h>
 #elif defined(__x86_64__) || defined(__i386__)
 #include <x86intrin.h>   /* (Linux: __rdtsc and _mm_pause; MSVC's own <intrin.h> is not a system header here) */
+#elif defined(__aarch64__)
+/* (macOS on Apple silicon) the generic timer stands in for the TSC: the sync stats only compare its deltas */
+static inline uint64_t __rdtsc(void) { uint64_t v; __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v)); return v; }
 #endif
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>

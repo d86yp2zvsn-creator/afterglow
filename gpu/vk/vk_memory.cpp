@@ -1952,6 +1952,30 @@ void bg_main() {
     }
 }
 
+// (MoltenVK) buffers with device addresses are resident in every in-flight encoder, so freeing one fails those command
+// buffers ("Invalid Resource"): they are held and freed with the queue idle. RX_VK_QUIET_FREE=0/1, on by default there
+struct Grave {
+    VkBuffer buffer = VK_NULL_HANDLE;
+    VmaAllocation alloc = nullptr;
+    VkDeviceMemory memory = VK_NULL_HANDLE;
+    std::vector<VkDeviceMemory> pieces;
+};
+std::vector<Grave> graves;   // (pools_mu held)
+bool quiet_free_on() {
+    static const bool on = getenv("RX_VK_QUIET_FREE") ? atoi(getenv("RX_VK_QUIET_FREE")) != 0 : dev.portability;
+    return on;
+}
+void grave_free(Grave& g) {
+    if (g.alloc) destroy_buffer(g.buffer, g.alloc);
+    else if (g.buffer) vkDestroyBuffer(dev.device, g.buffer, nullptr);
+    if (g.memory) vkFreeMemory(dev.device, g.memory, nullptr);
+    for (VkDeviceMemory m : g.pieces) vkFreeMemory(dev.device, m, nullptr);
+}
+void release(Grave g) {   // (pools_mu held)
+    if (quiet_free_on()) graves.push_back(std::move(g));
+    else grave_free(g);
+}
+
 /// The imports the thread made, into the table (pools_mu held); one already there makes the new one redundant
 void bg_drain() {
     std::vector<std::pair<uint64_t, Pool>> ready;
@@ -1963,9 +1987,7 @@ void bg_drain() {
     for (auto& [lo, p] : ready) {
         auto imp = imported.find(lo);
         if (imp != imported.end() && imp->second.hi >= p.hi) {
-            vkDestroyBuffer(dev.device, p.buffer, nullptr);
-            vkFreeMemory(dev.device, p.memory, nullptr);
-            for (VkDeviceMemory m : p.pieces) vkFreeMemory(dev.device, m, nullptr);
+            release({p.buffer, nullptr, p.memory, std::move(p.pieces)});
             continue;
         }
         bool overlap = false;   // (amd-fix: a chunk imported ahead that an import made since covers in part: the pools stay disjoint)
@@ -1981,9 +2003,7 @@ void bg_drain() {
         }
         if (overlap) {
             st_prefetch_dropped++;
-            vkDestroyBuffer(dev.device, p.buffer, nullptr);
-            vkFreeMemory(dev.device, p.memory, nullptr);
-            for (VkDeviceMemory m : p.pieces) vkFreeMemory(dev.device, m, nullptr);
+            release({p.buffer, nullptr, p.memory, std::move(p.pieces)});
             continue;
         }
         if (imp != imported.end()) retire_pool(imp);
@@ -3410,6 +3430,18 @@ uint64_t st_mirror_bytes_freed = 0;
 // issues 132 and 195, AMD after a scene change). The table goes back to guest memory at once, as before
 struct DeadMirror { VkBuffer buffer; VmaAllocation alloc; uint64_t value; };
 std::deque<DeadMirror> dead_mirrors;
+// (RX_VK_FREE_LATE=0/1, on by default on MoltenVK: a freed mirror or import waits for the newest recording of any thread,
+// which may still reach it through the page table, and texel buffer views over it are remade, vk_texture.cpp)
+static std::atomic<uint32_t> buffers_leaving_gen{1};
+uint32_t memory_buffers_leaving() { return buffers_leaving_gen.load(std::memory_order_relaxed); }
+uint64_t memory_newest_recording() { return std::max(mem_rec_value, mem_rec_newest.load(std::memory_order_relaxed)); }
+static uint64_t free_after(uint64_t last_value) {
+    static const bool on = getenv("RX_VK_FREE_LATE") ? atoi(getenv("RX_VK_FREE_LATE")) != 0 : dev.portability;
+    if (!on) return std::max(mem_rec_value, last_value);
+    buffers_leaving_gen.fetch_add(1, std::memory_order_relaxed);
+    const uint64_t rec = memo_stamp_on() ? std::max(mem_rec_value, mem_rec_newest.load(std::memory_order_relaxed)) : mem_rec_value;
+    return std::max(rec, last_value);
+}
 // A retired pool's import, given back the same way. Each import is a userptr buffer object to amdgpu, and RADV lists every
 // buffer object in every submission (buffer device addresses): the kernel checks every page of every userptr object at each
 // DRM_IOCTL_AMDGPU_CS. Retired pools were never given back, so the pages it checked only grew with each pool merge: in Kokiri
@@ -3427,13 +3459,11 @@ void reap_mirrors() {   // (pools_mu held)
             logf("vk: addr mirror freed at gpu %#llx (value %llu, completed %llu)", (unsigned long long)vkGetBufferDeviceAddress(dev.device, &da),
                  (unsigned long long)dead_mirrors.front().value, (unsigned long long)mem_completed);
         }
-        destroy_buffer(dead_mirrors.front().buffer, dead_mirrors.front().alloc);
+        release({dead_mirrors.front().buffer, dead_mirrors.front().alloc, VK_NULL_HANDLE, {}});
         dead_mirrors.pop_front();
     }
     while (!dead_imports.empty() && dead_imports.front().value <= mem_completed) {
-        vkDestroyBuffer(dev.device, dead_imports.front().buffer, nullptr);
-        vkFreeMemory(dev.device, dead_imports.front().memory, nullptr);
-        for (VkDeviceMemory m : dead_imports.front().pieces) vkFreeMemory(dev.device, m, nullptr);
+        release({dead_imports.front().buffer, nullptr, dead_imports.front().memory, std::move(dead_imports.front().pieces)});
         st_retired_imports_freed++, st_retired_import_bytes_freed += dead_imports.front().bytes;
         dead_imports.pop_front();
     }
@@ -3456,7 +3486,7 @@ void retired_imports_give_back() {   // (pools_mu held)
         const bool done = p.retired_value <= mem_completed && p.last_value <= mem_completed;
         // (a pool in VRAM is no import: its buffer goes, kept or not)
         if ((p.device_only && done) || (!keep && p.mstate == Pool::MIRROR_NONE && !p.inherit_pending && done)) {
-            dead_imports.push_back({p.buffer, p.memory, std::max(mem_rec_value, p.last_value), p.hi - p.lo, std::move(p.pieces)});
+            dead_imports.push_back({p.buffer, p.memory, free_after(p.last_value), p.hi - p.lo, std::move(p.pieces)});
             p.pieces.clear();
             p.buffer = VK_NULL_HANDLE, p.memory = VK_NULL_HANDLE, p.address = 0;
             pools_gen++;
@@ -3488,7 +3518,7 @@ void mirror_free(Pool& p) {
         const auto live = imported.find(p.lo);
         if (live != imported.end() && &live->second == &p) guest_pages_set(p.lo, p.hi, p.address);
     }
-    dead_mirrors.push_back({p.mirror, p.mirror_alloc, std::max(mem_rec_value, p.last_value)});
+    dead_mirrors.push_back({p.mirror, p.mirror_alloc, free_after(p.last_value)});
     p.mirror = VK_NULL_HANDLE, p.mirror_alloc = nullptr, p.mirror_address = 0;
     mirror_bytes -= p.hi - p.lo;
     st_mirror_bytes_freed += p.hi - p.lo;
@@ -3541,9 +3571,7 @@ constexpr uint64_t kImportIdle = 600;
 void imports_give_back() {   // (pools_mu held)
     while (!evicted_pools.empty() && evicted_pools.front().mapped().retired_value <= mem_completed) {
         Pool& p = evicted_pools.front().mapped();
-        vkDestroyBuffer(dev.device, p.buffer, nullptr);
-        vkFreeMemory(dev.device, p.memory, nullptr);
-        for (VkDeviceMemory m : p.pieces) vkFreeMemory(dev.device, m, nullptr);   // (a pool imported as several dma-bufs)
+        release({p.buffer, nullptr, p.memory, std::move(p.pieces)});
         evicted_pools.pop_front();
     }
     // (afterglow) Off by default on Windows, as giving retired imports back is (RX_VK_KEEP_RETIRED, retired_imports_give_back:
@@ -3608,7 +3636,32 @@ void imports_give_back() {   // (pools_mu held)
              (long long)st_imports_evicted, (unsigned long long)(st_import_bytes_evicted >> 20));
 }
 
+void quiet_free_flush() {
+    if (!quiet_free_on()) return;
+    std::vector<Grave> now;
+    {
+        std::lock_guard lk(pools_mu);
+        static uint64_t last_epoch;
+        if (graves.empty() || (mirror_epoch - last_epoch < 30 && graves.size() < 64)) return;
+        last_epoch = mirror_epoch;
+        now.swap(graves);
+    }
+    const auto t0 = std::chrono::steady_clock::now();
+    {
+        std::lock_guard qk(dev.present_mu);
+        vkQueueWaitIdle(dev.queue);
+        for (Grave& g : now) grave_free(g);
+    }
+    static uint64_t n, freed;
+    n++, freed += now.size();
+    if (n <= 8 || n % 64 == 0)
+        logf("vk: quiet free: %zu buffers destroyed with the queue idle (%.1f ms); %llu in %llu such frees", now.size(),
+             std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count(), (unsigned long long)freed,
+             (unsigned long long)n);
+}
+
 void memory_begin_submission() {
+    quiet_free_flush();
     std::lock_guard lk(pools_mu);
     reap_mirrors();
     retired_imports_give_back();

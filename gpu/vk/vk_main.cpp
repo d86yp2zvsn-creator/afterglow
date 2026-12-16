@@ -31,6 +31,13 @@ VKX_DEVICE3(VKX_DEFINE)
 static PFN_vkGetInstanceProcAddr get_instance_proc;
 
 bool load_global() {
+#ifdef __APPLE__
+    // (MoltenVK defaults; a value already set wins. A failed Metal command buffer otherwise loses the whole device)
+    setenv("MVK_CONFIG_RESUME_LOST_DEVICE", "1", 0);
+    setenv("MVK_CONFIG_LOG_LEVEL", "2", 0);
+    // (argument buffers lift Metal's 16-sampler limit, which the game's fragment shaders exceed)
+    setenv("MVK_CONFIG_USE_METAL_ARGUMENT_BUFFERS", "1", 0);
+#endif
     HMODULE m = LoadLibraryA("vulkan-1.dll");   // (linux: libvulkan.so.1, host/posix/win32_posix.c)
     if (!m) return false;
     get_instance_proc = (PFN_vkGetInstanceProcAddr)(void*)GetProcAddress(m, "vkGetInstanceProcAddr");
@@ -131,7 +138,10 @@ bool create_instance() {
         vkEnumerateInstanceExtensionProperties(nullptr, &n, nullptr);
         std::vector<VkExtensionProperties> all(n);
         vkEnumerateInstanceExtensionProperties(nullptr, &n, all.data());
-        for (const char* want : {"VK_KHR_xlib_surface", "VK_KHR_xcb_surface", "VK_KHR_wayland_surface"})
+        for (const char* want : {"VK_KHR_xlib_surface", "VK_KHR_xcb_surface", "VK_KHR_wayland_surface",
+                                 // (macOS: MoltenVK is listed only with portability enumeration)
+                                 "VK_EXT_metal_surface", "VK_KHR_portability_enumeration",
+                                 "VK_KHR_get_physical_device_properties2"})
             if (has_extension(all, want)) exts[n_exts++] = want;
     }
 #endif
@@ -157,6 +167,9 @@ bool create_instance() {
     ci.pApplicationInfo = &app;
     ci.enabledExtensionCount = n_exts;
     ci.ppEnabledExtensionNames = exts;
+    for (uint32_t i = 0; i < n_exts; i++)
+        if (!std::strcmp(exts[i], "VK_KHR_portability_enumeration"))
+            ci.flags |= 0x00000001;   // (VK_INSTANCE_CREATE_ENUMERATE_PORTABILITY_BIT_KHR)
     if (validation) {
         ci.enabledLayerCount = 1;
         ci.ppEnabledLayerNames = &layer;
@@ -286,6 +299,7 @@ bool create_device() {
     std::vector<VkExtensionProperties> exts(n);
     vkEnumerateDeviceExtensionProperties(dev.physical, nullptr, &n, exts.data());
     std::vector<const char*> want = {VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+    if (has_extension(exts, "VK_KHR_portability_subset")) want.push_back("VK_KHR_portability_subset"), dev.portability = true;
     auto optional = [&](const char* name, bool& flag) {
         flag = has_extension(exts, name);
         if (flag) want.push_back(name);
@@ -567,8 +581,13 @@ bool create_swapchain(uint32_t width, uint32_t height) {
 #endif
     const bool windowed = !exclusive_held;
     const char* const sync_env = getenv("RX_VK_PRESENT_WINDOWED_SYNC");
+#ifdef __APPLE__
+    // (macOS composites windows, so immediate cannot tear; MoltenVK has no mailbox and FIFO rounded 23 fps down to 20)
+    const bool windowed_sync = sync_env && atoi(sync_env) != 0;
+#else
     const bool windowed_sync = !sync_env || atoi(sync_env) != 0;   // (0: a window keeps the request, immediate too)
-#ifdef _WIN32
+#endif
+#if defined(_WIN32) || defined(__APPLE__)
     const bool immediate_fallback = true;   // (a mailbox-less driver: immediate fullscreen, as before)
 #else
     const bool immediate_fallback = false;

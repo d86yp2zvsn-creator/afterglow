@@ -12,7 +12,11 @@
 #ifndef CREATE_WAITABLE_TIMER_HIGH_RESOLUTION   /* (older Windows SDKs lack it: Windows 10 1803 and later take it) */
 #define CREATE_WAITABLE_TIMER_HIGH_RESOLUTION 0x00000002
 #endif
+#if defined(__aarch64__)
+#define _mm_pause() __asm__ __volatile__("yield")   /* (arm64: the spin-wait hint) */
+#else
 #include <emmintrin.h>
+#endif
 #ifdef __EMSCRIPTEN__
 #include <sched.h>
 #include <stdatomic.h>

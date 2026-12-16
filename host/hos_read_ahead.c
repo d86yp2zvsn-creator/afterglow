@@ -3,7 +3,9 @@
    Nothing is computed ahead and nothing is written. Phases 31 and 67 are hooked here; the other four jobs have their hooks in
    hos_patches.c: one call of hos_read_ahead_chars(c) there (phases 28, 35, 43, 50) covers them. */
 #include <stdlib.h>
+#if defined(__x86_64__) || defined(_M_X64)
 #include <xmmintrin.h>
+#endif
 #include "hos.h"
 
 static int ra_on(int bit) {
@@ -16,7 +18,11 @@ static int ra_on(int bit) {
     return on & bit;
 }
 /* (a fetch never faults: the address may be anything) */
+#if defined(__x86_64__) || defined(_M_X64)
 static inline void ahead(uint64_t a) { _mm_prefetch((const char *)A64_PTR(a), _MM_HINT_T0); }
+#else
+static inline void ahead(uint64_t a) { __builtin_prefetch((const void *)A64_PTR(a), 0, 3); }
+#endif
 /* May a word be read at a (and up to 0x4000 above it)? Inside the guest's window, from the image up: there a read cannot fail
    (hos_standins.c: reserved pages are committed on first touch). Every pointer followed below passes this first. */
 static inline int ra_ptr(uint64_t a) { return a >= hos_image_base && a < HOS_SPACE_END - 0x4000 && !(a & 7); }

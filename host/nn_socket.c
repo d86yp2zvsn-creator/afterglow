@@ -13,7 +13,14 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef __APPLE__
+#include "posix/eventfd_mac.h"
+#ifndef MSG_NOSIGNAL   /* (macOS: SIGPIPE is ignored process-wide instead, hos_main.c) */
+#define MSG_NOSIGNAL 0
+#endif
+#else
 #include <sys/eventfd.h>
+#endif
 #include <sys/select.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -45,10 +52,32 @@ static void net_tracep(const char *call, unsigned long long arg, long long ret) 
     if (net_trace_on()) hos_log("net: trace %s(%#llx) -> %lld errno %d", call, arg, ret, last_errno);
 }
 
+/* The guest's errno numbers are Linux's. macOS (BSD) numbers its networking ones from 35 differently; 1-34 agree. */
+static int guest_errno(int err) {
+#ifdef __APPLE__
+    switch (err) {
+    case EAGAIN: return 11;          case EINPROGRESS: return 115;   case EALREADY: return 114;
+    case ENOTSOCK: return 88;        case EDESTADDRREQ: return 89;   case EMSGSIZE: return 90;
+    case EPROTOTYPE: return 91;      case ENOPROTOOPT: return 92;    case EPROTONOSUPPORT: return 93;
+    case ESOCKTNOSUPPORT: return 94; case EOPNOTSUPP: return 95;     case EPFNOSUPPORT: return 96;
+    case EAFNOSUPPORT: return 97;    case EADDRINUSE: return 98;     case EADDRNOTAVAIL: return 99;
+    case ENETDOWN: return 100;       case ENETUNREACH: return 101;   case ENETRESET: return 102;
+    case ECONNABORTED: return 103;   case ECONNRESET: return 104;    case ENOBUFS: return 105;
+    case EISCONN: return 106;        case ENOTCONN: return 107;      case ESHUTDOWN: return 108;
+    case ETOOMANYREFS: return 109;   case ETIMEDOUT: return 110;     case ECONNREFUSED: return 111;
+    case ELOOP: return 40;           case ENAMETOOLONG: return 36;   case EHOSTDOWN: return 112;
+    case EHOSTUNREACH: return 113;   case ENOSYS: return 38;         case ENOTSUP: return 95;
+    case ECANCELED: return 125;      case EOVERFLOW: return 75;      case EPROTO: return 71;
+    case ETIME: return 62;           case ENODATA: return 61;        case EBADMSG: return 74;
+    default: return err;
+    }
+#else
+    return err;
+#endif
+}
 static void set_err(int err) {
-    /* newlib errno numbers are the Linux ones, so both fields hold the host value */
     last_host_errno = err;
-    last_errno = err;
+    last_errno = guest_errno(err);
 }
 
 static int map_msg_flags(int gflags) {
@@ -136,7 +165,7 @@ int hos_loopback_ip_on(void) {
    forcing (127.0.0.1; 443 -> the front door port except for bind) applies to its result, or with AG_PLUGIN_NET=1 the
    clamp (127.x kept, any other address 127.0.0.1, 443 -> the front door port); only AG_PLUGIN_REAL_NET=1 too (the
    owner's knob) leaves it as returned ---- */
-#define NET_UNREACH 101   /* ENETUNREACH, the Linux value the guest libc uses */
+#define NET_UNREACH ENETUNREACH
 static const char *const plugin_op_name[] = {"?", "connect", "bind", "sendto", "received", "localname", "ownaddr", "close"};
 
 static int sock_stream(int fd) {
@@ -328,20 +357,17 @@ static void hle_socket_impl(Ctx *c) {
     int proto = (int)ARG(2);
     long long r;
     if (!force_online()) {
-        last_errno = 100; /* ENETDOWN, the Linux value the guest libc uses */
-        last_host_errno = 100;
+        set_err(ENETDOWN);
         r = -1;
     } else {
         int type = raw_type & 0xf;
         if (raw_type & ~0xf) hos_log("net: socket type high flags %#x", raw_type & ~0xf);
         if (family != 2) {
             /* EAFNOSUPPORT for INET6 (28) and the rest, as Eglantine-v31 bsd.cpp SocketImpl and lichii-v4 on a v4-only host */
-            last_errno = 97;
-            last_host_errno = 97;
+            set_err(EAFNOSUPPORT);
             r = -1;
         } else if (type != 1 && type != 2) {
-            last_errno = 22;
-            last_host_errno = 22;
+            set_err(EINVAL);
             r = -1;
         } else {
             int fd = socket(AF_INET, (type == 1) ? SOCK_STREAM : SOCK_DGRAM, proto);
@@ -367,8 +393,7 @@ static void hle_connect_impl(Ctx *c) {
     char ta[96];
     long long r;
     if (!gaddr || glen < 8) {
-        last_errno = 22;
-        last_host_errno = 22;
+        set_err(EINVAL);
         r = -1;
         snprintf(ta, sizeof ta, "fd=%d addr=?", fd);
     } else {
@@ -480,7 +505,16 @@ static void hle_write_impl(Ctx *c) {
     void *buf = GP(ARG(1));
     size_t len = (size_t)ARG(2);
     hos_commit(ARG(1), len);   /* (the kernel copies it: a page only reserved fails, nn_fs.c read_at) */
-    ssize_t ret = prologue_flush(fd, 0) < 0 ? -1 : write(fd, buf, len);
+    ssize_t ret;
+#ifdef __APPLE__
+    /* (an EventFd is a pipe here: an 8-byte write() is EventFdWrite, which a plain write() to its read end refuses) */
+    if (mac_efd_is(fd)) {
+        eventfd_t v;
+        if (len < 8) { errno = EINVAL; ret = -1; }
+        else { memcpy(&v, buf, 8); ret = eventfd_write(fd, v) < 0 ? -1 : 8; }
+    } else
+#endif
+    ret = prologue_flush(fd, 0) < 0 ? -1 : write(fd, buf, len);
     long long r;
     if (ret < 0) { set_err(errno); r = -1; } else r = (long long)ret;
     char ta[64];
@@ -514,7 +548,16 @@ static void hle_read_impl(Ctx *c) {
     void *buf = GP(ARG(1));
     size_t len = (size_t)ARG(2);
     hos_commit(ARG(1), len);   /* (the kernel copies it: a page only reserved fails, nn_fs.c read_at) */
-    ssize_t ret = read(fd, buf, len);
+    ssize_t ret;
+#ifdef __APPLE__
+    if (mac_efd_is(fd)) {
+        eventfd_t v;
+        if (len < 8) { errno = EINVAL; ret = -1; }
+        else if (eventfd_read(fd, &v) < 0) ret = -1;
+        else { memcpy(buf, &v, 8); ret = 8; }
+    } else
+#endif
+    ret = read(fd, buf, len);
     long long r;
     if (ret < 0) { set_err(errno); r = -1; } else r = (long long)ret;
     char ta[64];
@@ -732,6 +775,9 @@ static void hle_close_impl(Ctx *c) {
         hos_plugin_socket(LICHII_SOCKET_CLOSE, (uint64_t)fd, sock_stream(fd), NULL, NULL, NULL, NULL);
         prologue_drop(fd);
     }
+#ifdef __APPLE__
+    mac_efd_close(fd);
+#endif
     int ret = close(fd);
     long long r;
     if (ret < 0) { set_err(errno); r = -1; } else r = 0;
@@ -843,7 +889,7 @@ static void hle_getsockopt_impl(Ctx *c) {
             r = -1;
         } else {
             if (val && optlen && G32(optlen) >= sizeof(int)) {
-                G32(val) = err;
+                G32(val) = guest_errno(err);
                 G32(optlen) = sizeof(int);
             }
             r = 0;
@@ -1138,9 +1184,9 @@ static void set_guest_errno(Ctx *c, int err) {
 
 static void check_guest_errno(Ctx *c) {
     if ((int64_t)c->x[0] == -1 || (int32_t)c->x[0] == -1) {
-        /* the guest libc is newlib: its errno numbers are the Linux ones, so the host value goes out as is */
-        set_guest_errno(c, last_host_errno);
-        if (net_trace_on()) hos_log("net: trace gerrno=%d", last_host_errno);
+        /* the guest libc is newlib: its errno numbers are the Linux ones (guest_errno: macOS's differ) */
+        set_guest_errno(c, guest_errno(last_host_errno));
+        if (net_trace_on()) hos_log("net: trace gerrno=%d", guest_errno(last_host_errno));
     }
 }
 

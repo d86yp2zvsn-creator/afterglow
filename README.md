@@ -2,7 +2,7 @@
 
 A native PC port of *The Duskbloods*, made by static recompilation. The game's AArch64 code is lifted to C, compiled for x86-64 and run on top of a high-level emulation (HLE) of the Switch 2 OS, with NVN2 graphics translated to Vulkan.
 
-Linux comes first; an experimental Windows cross-build (tested under Wine) is also supported.
+Linux comes first; an experimental Windows cross-build (tested under Wine) and an experimental macOS build on Apple silicon are also supported.
 
 **This repository contains no game code or data.** You need your own dump of the game.
 
@@ -82,6 +82,17 @@ nix run . -- build   # step 3; step 2 comes prebuilt in the package and is copie
 nix run . -- run
 ```
 
+### On macOS (Apple silicon)
+
+The same three steps build `afterglow_vk.dylib` and `duskbloods_game` natively with the system clang and linker; Vulkan runs on MoltenVK. Tested on an Apple M4 with macOS 26 (macOS 14.4 or newer is needed).
+
+```sh
+brew install molten-vk vulkan-loader vulkan-headers spirv-headers sdl3 ffmpeg opus openssl pkgconf
+python3 -m pip install lz4
+```
+
+`VMA_DIR` may point at the Vulkan Memory Allocator; without it `gpu/vk/compat/vma_direct` stands in (one allocation per resource). `build.py` defaults to one job per 4 GB of memory. Native 1080p is GPU-bound at about 12 fps on an M4.
+
 ### On Windows
 
 The same three steps build a Windows pair, `afterglow_vk.dll` and `duskbloods_game.exe`, when `RX_TARGET=windows` is set. The build is a cross build and runs on the Linux host; only the game itself needs Windows.
@@ -129,7 +140,7 @@ The overlay opens with `Insert`, `F1`, or `Select` and `Start` together (`MINUS`
 - `HOS_WINDOW_SIZE=0|1|2|3`: windowed mode resolution (0 = 1280x720 default, 1 = 1920x1080, 2 = 2560x1440, 3 = 3840x2160; applies on restart).
 - `HOS_LIVE_RESIZE=1`: the Window size and Resolution rows then apply while the game runs; without it they apply on restart.
 - `HOS_UW_KEEP_RSW=1|2`: with the ultrawide scene on, keep the UI band at the game's own width (=1) or widen only the picture band to the scene width (=2, the UI page stays inside the 16:9 band); `2` by default in either ultrawide mode (an explicit `0` turns it off), `HOS_RENDER_SIZE_W` still wins.
-- `RX_VK_PRESENT_MODE=0|1|2`: presentation mode (0 = Auto/mailbox default, 1 = VSync/FIFO, 2 = Uncapped/immediate; `RX_VK_FIFO` and `RX_VK_IMMEDIATE` override).
+- `RX_VK_PRESENT_MODE=0|1|2`: presentation mode (0 = Auto/mailbox default, 1 = VSync/FIFO, 2 = Uncapped/immediate; `RX_VK_FIFO` and `RX_VK_IMMEDIATE` override). On macOS, MoltenVK has no mailbox and every window is composited, so Auto in a window is immediate (FIFO held a 23 fps game to every third 60 Hz refresh, 20 fps); `RX_VK_PRESENT_WINDOWED_SYNC=1` restores FIFO.
 - `RX_VK_UPSCALE=0|1|2`: upscaling filter (0 = off, 1 = Catmull-Rom, 2 = Lanczos).
 - `RX_VK_MEMO_STAMP=0`: turns off the bind-memo stamp, which marks a buffer's pool in use on a memo hit so a pool merge cannot free memory the GPU is still reading (on by default).
 - `RX_VK_PRECOMPILE=1`: builds the noted shader programs and pipelines before the game starts (off by default; boot takes about a second longer, and the first corridor and save loads no longer stall).

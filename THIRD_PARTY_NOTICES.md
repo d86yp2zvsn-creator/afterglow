@@ -69,6 +69,13 @@ This project is licensed under the GNU General Public License, version 3 or (at 
 - Use: decoding the game's KRAK-compressed `param/drawparam` gparams at startup when `HOS_GPARAM_FX` asks for an effect toggle, then re-wrapping the patched payload as a stored-block Kraken stream (`host/gparam_fx.c`). It also decodes the Controller Settings pad sprite's blocks on the first open when `HOS_PAD_ART=1` (`host/pad_art.c`). The decoder's own `main()` is compiled but unused (renamed at build time); `host/gparam_fx_ooz.cpp` and `host/pad_bc7.cpp` are the C++ in the host.
 - Notice: Linking ooz subjects the resulting binary to GPL-3.0 terms, which this project already is.
 
+## sse2neon
+- Source: https://github.com/DLTcollab/sse2neon (`sse2neon.h` at the repository root)
+- Pinned Commit: `2272251cc3ad9cba8b8c47c4065811cfb396b802`; md5 `d8acbea9e08d865270fe384fbf50530d` for `sse2neon.h`
+- License: MIT License (`third_party/ooz/sse2neon-LICENSE`)
+- Components vendored: `third_party/ooz/sse2neon.h`, unmodified.
+- Use: the macOS build on Apple silicon (arm64), where ooz's SSE2 intrinsics are translated to NEON (`third_party/ooz/stdafx.h`).
+
 ## bc7decomp (BC7 block decoder)
 - Source: https://github.com/richgel999/bc7enc_rdo (`bc7decomp.cpp` and `bc7decomp.h` at the repository root)
 - Pinned Commit: `b9438627eef73a1157e84201b6fa6eb2ffd6d9f0`; md5 `ed9b8415299ba41068b55fe267d4b28f` for `bc7decomp.cpp`, `eedd142d7a79da3d3447955aa814bf44` for `bc7decomp.h`

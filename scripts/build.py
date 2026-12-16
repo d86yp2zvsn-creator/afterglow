@@ -14,9 +14,16 @@ import progress
 import re
 
 WIN = os.name == "nt"   # (Windows: scripts/win_build.py has the target, the libraries and the link)
+MAC = sys.platform == "darwin"   # (Apple silicon, Homebrew, the system linker)
 if WIN:
     import win_build
     from win_build import POSIX_ON_WINDOWS
+
+def mac_jobs():
+    """(macOS) one job per 4 GB of memory, at most one per core"""
+    mem = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+    return max(1, min(os.cpu_count() or 1, mem >> 32))
+
 
 def parse_args():
     env_opt = os.environ.get("BUILD_CHUNK_OPT", "O2").upper()
@@ -24,7 +31,7 @@ def parse_args():
     p = argparse.ArgumentParser(description="Compile and link duskbloods_game")
     p.add_argument("--work", default=env.WORK_DIR)
     p.add_argument("--host", default=str(env.REPO / "host"))
-    p.add_argument("--jobs", "-j", type=int, default=12)
+    p.add_argument("--jobs", "-j", type=int, default=mac_jobs() if MAC else 12)
     p.add_argument("--force", action="store_true", help="Recompile all files")
     p.add_argument("--chunk-opt", choices=["O1", "O2", "o1", "o2"], default=default_chunk_opt,
                    help="Optimization level for lifted chunks: O2 (default, adds -march=x86-64-v3) or O1")
@@ -617,7 +624,7 @@ def main():
     ic_flags = ["-DA64_ICALL_IC2"] if os.environ.get("AG_LIFT_BLR_IC") else []
     # FMA codegen changes every chunk object, so a nofma build needs its own obj dir: A64_FPX_FMA3=0
     # -> obj_O2_wt_nofma. Chunk flags only (host/gen sources never take -mfma).
-    fma3_on = os.environ.get("A64_FPX_FMA3", "1") != "0"
+    fma3_on = os.environ.get("A64_FPX_FMA3", "1") != "0" and not MAC
     # AFTERGLOW_TBI=count: the address mask also counts tagged guest pointers (measurement only);
     # AFTERGLOW_TBI=off: no mask (gen/a64.h A64_NO_TBI). Needs gen/a64.h from `python lifter/rtgen.py --patch-tbi`
     # or a lift with AFTERGLOW_TBI set. The flag goes to the chunks, the generated helpers and the host (GP() is A64_PTR).
@@ -655,7 +662,7 @@ def main():
                 sys.exit("AFTERGLOW_MARKS=audit: this lift has no keep-list (AG_LIFT_MARK_KEEP): nothing to check")
         wt_flags = wt_flags + mk_flags   # (chunks, helpers and host)
         print(f"Build: AFTERGLOW_MARKS={marks} ({mk_flags[0]}{', chunks -fno-inline' if marks == 'count' else ''}): not a timing build")
-    opt_tag = args.chunk_opt + ("_wt" if os.environ.get("AFTERGLOW_WRITE_TRACK", "1") != "0" else "") + ("_tbi" + tbi if tbi_flags else "") + ("_mk" + marks if mk_flags else "") + ("_ic" if ic_flags else "") + ("" if fma3_on else "_nofma") + speed.chunk_tag()
+    opt_tag = args.chunk_opt + ("_wt" if os.environ.get("AFTERGLOW_WRITE_TRACK", "1") != "0" else "") + ("_tbi" + tbi if tbi_flags else "") + ("_mk" + marks if mk_flags else "") + ("_ic" if ic_flags else "") + ("" if fma3_on or MAC else "_nofma") + speed.chunk_tag()
     obj_subdir = f"obj_win_{opt_tag}" if win_mingw else f"obj_{opt_tag}"
     obj_dir = os.path.join(build_dir, obj_subdir)
     if not args.dry_run:
@@ -766,6 +773,13 @@ def main():
             ]
         else:
             pkgs = ["sdl2", "libavcodec", "libswscale", "libswresample", "libavutil", "opus", "openssl"]
+            if MAC:   # (SDL is only loaded at run time, hos_sdl.c; Homebrew's OpenSSL is keg-only)
+                pkgs.remove("sdl2")
+                for keg in ("openssl@4", "openssl@3", "openssl"):
+                    pc = os.path.join(os.environ.get("HOMEBREW_PREFIX", "/opt/homebrew"), "opt", keg, "lib", "pkgconfig")
+                    if os.path.isdir(pc):
+                        os.environ["PKG_CONFIG_PATH"] = pc + os.pathsep + os.environ.get("PKG_CONFIG_PATH", "")
+                        break
             try:
                 r = subprocess.run(["pkg-config", "--cflags"] + pkgs, capture_output=True, text=True, check=True)
                 pkg_cflags = r.stdout.split()
@@ -781,7 +795,7 @@ def main():
 
     all_jobs = []
     # 1. Chunks
-    chunk_base = ["-O2", "-march=x86-64-v3"] if args.chunk_opt == "O2" else ["-O1"]
+    chunk_base = (["-O2", "-mcpu=apple-m1"] if MAC else ["-O2", "-march=x86-64-v3"]) if args.chunk_opt == "O2" else ["-O1"]
     chunk_tail = [
         "-g0",
         "-fno-vectorize", "-fno-slp-vectorize",
@@ -792,6 +806,8 @@ def main():
     if fma3_on:
         print("Build: A64_FPX_FMA3 enabled (-mfma -ffp-contract=off)")
         chunk_tail += ["-mfma", "-ffp-contract=off"]
+    elif MAC:   # (arm64 clang contracts to FMADD by default; the guest's separate roundings must stay)
+        chunk_tail += ["-ffp-contract=off"]
     selected = set(speed.select_chunks(chunk_srcs)) if speed.selective() else None
     if selected is not None:
         print("Build: selective ThinLTO: %d of %d chunks (top %d order symbols), the rest stay native"
@@ -845,7 +861,7 @@ def main():
         ] + extra_host_inc + ([] if win_any else ["-I" + os.path.join(args.host, "posix")]) + [
             "-I" + os.path.join(os.path.dirname(args.host), "third_party", "stb"),
             "-D_WIN32_WINNT=0x0A00" if win_mingw else "-D_GNU_SOURCE",
-        ] + wt_flags + ic_flags + speed.host_flags() + pkg_cflags
+        ] + (["-D_DARWIN_C_SOURCE", "-ffp-contract=off"] if MAC else []) + wt_flags + ic_flags + speed.host_flags() + pkg_cflags
         cmd = host_flags + [
             "-MD", "-MF", o + ".d",
             "-c", s, "-o", o
@@ -935,6 +951,18 @@ def main():
         ] + pkg_libs + [
             "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic", "-lws2_32", "-lwinmm", "-lole32", "-lavrt", "-lbcrypt",
             "-lpsapi", "-ldwmapi", "-lshlwapi", "-lgdi32", "-luser32", "-lkernel32", "-ladvapi32", "-lshell32",
+            "-o", exe_path
+        ]
+    elif MAC:
+        rpaths = sorted({f"-Wl,-rpath,{arg[2:]}" for arg in pkg_libs if arg.startswith("-L")})
+        link_cmd = [
+            "clang++",
+            "@" + rsp_path,
+            "-lpthread", "-lm",
+            "-framework", "CoreFoundation", "-framework", "IOKit",
+            # (an undefined weak reference, null as on ELF)
+            "-Wl,-U,_hos_spawn_tour_frame",
+        ] + pkg_libs + rpaths + [
             "-o", exe_path
         ]
     else:

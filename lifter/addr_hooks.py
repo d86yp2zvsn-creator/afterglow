@@ -273,7 +273,7 @@ def write_c(gen_dir, img, meta, got):
     if got.sites:
         lines += ["const uint64_t hos_site_addr[] = {%s};" % ", ".join("%#xULL" % s[0] for s in got.sites),
                   "const uint32_t hos_site_word[] = {%s};" % ", ".join("0x%08xu" % s[1] for s in got.sites),
-                  "unsigned char hos_site_armed[%d];" % len(got.sites)]
+                  "unsigned char hos_site_armed[%d] = {0};" % len(got.sites)]
     text = "\n".join(lines) + "\n"
     path = os.path.join(gen_dir, "a64_plugin.c")
     if not os.path.exists(path) or open(path).read() != text:

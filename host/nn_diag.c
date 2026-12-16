@@ -12,6 +12,10 @@ static int pthread_getname_np(int t, char *buf, size_t n) {
     snprintf(buf, n, "%s", h ? hos_thread_name(h) : "");
     return 0;
 }
+#elif defined(__APPLE__)
+#include <pthread.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
 #else
 #include <pthread.h>
 #include <link.h>
@@ -73,7 +77,22 @@ void hos_null_child_report(Ctx *c, uint64_t node, uint64_t idx) {
     fflush(stderr);
 }
 /* step36/38: f_81adbfa0 entered with a NULL or wild param (first 3 hits) */
-#ifndef _WIN32
+#if defined(__APPLE__)
+/* (macOS) the executable's loaded segments, from its Mach-O header: lo, hi */
+static void diag_main_range(uint64_t *r) {
+    const struct mach_header_64 *mh = (const struct mach_header_64 *)_dyld_get_image_header(0);
+    const intptr_t slide = _dyld_get_image_vmaddr_slide(0);
+    r[0] = ~0ULL, r[1] = 0;
+    const uint8_t *lc = (const uint8_t *)(mh + 1);
+    for (uint32_t i = 0; mh && i < mh->ncmds; i++, lc += ((const struct load_command *)lc)->cmdsize) {
+        const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+        if (seg->cmd != LC_SEGMENT_64 || !seg->vmsize || !strcmp(seg->segname, "__PAGEZERO")) continue;
+        const uint64_t lo = seg->vmaddr + (uint64_t)slide, hi = lo + seg->vmsize;
+        if (lo < r[0]) r[0] = lo;
+        if (hi > r[1]) r[1] = hi;
+    }
+}
+#elif !defined(_WIN32)
 static int diag_main_phdr(struct dl_phdr_info *info, size_t size, void *data) {
     (void)size;
     if (info->dlpi_name && info->dlpi_name[0]) return 0;
@@ -106,6 +125,12 @@ void hos_null_param_report(Ctx *c) {
     ULONG_PTR slo = 0, shi = 0;
     GetCurrentThreadStackLimits(&slo, &shi);
     stk[0] = slo, stk[1] = shi;
+#elif defined(__APPLE__)
+    diag_main_range(bin);
+    {
+        const uint64_t top = (uint64_t)(uintptr_t)pthread_get_stackaddr_np(pthread_self());
+        stk[1] = top, stk[0] = top - pthread_get_stacksize_np(pthread_self());
+    }
 #else
     dl_iterate_phdr(diag_main_phdr, bin);
     pthread_attr_t at;

@@ -16,7 +16,11 @@
 #include <windows.h>
 #include <intrin.h>
 #else
+#if defined(__aarch64__) || defined(__arm64__)
+#include "sse2neon.h"    /* (macOS on Apple silicon) the same SSE2 intrinsics, on NEON: sse2neon (MIT, sse2neon-LICENSE) */
+#else
 #include <emmintrin.h>   /* SSE2: the _mm_* intrinsics kraken.cpp uses (MSVC's stdafx.h brings these in) */
+#endif
 #define __forceinline inline __attribute__((always_inline))
 #define __declspec(x)
 typedef long long __int64;

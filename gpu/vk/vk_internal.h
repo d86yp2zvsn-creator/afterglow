@@ -19,6 +19,10 @@
 #include <x86intrin.h>
 #define AFTERGLOW_RDTSC() ((uint64_t)__rdtsc())
 #define AFTERGLOW_PAUSE() _mm_pause()
+#elif defined(__aarch64__)
+static inline uint64_t afterglow_cntvct() { uint64_t v; __asm__ __volatile__("mrs %0, cntvct_el0" : "=r"(v)); return v; }
+#define AFTERGLOW_RDTSC() afterglow_cntvct()
+#define AFTERGLOW_PAUSE() __asm__ __volatile__("yield")
 #endif
 
 typedef struct VmaAllocation_T* VmaAllocation;   // (vk_mem_alloc.h's handle)
@@ -68,6 +72,7 @@ struct Device {
          graphics_pipeline_library = false, custom_border_color = false, dynamic_state3 = false,
          depth_clip_control = false, null_descriptor = false, index_uint8 = false, push_descriptor = false,
          conditional_rendering = false, provoking_vertex = false, vertex_divisor = false, stencil_export = false, memory_budget = false,
+         portability = false,   // (VK_KHR_portability_subset: MoltenVK)
          checkpoints = false,   // (RX_VK_CHECKPOINTS: VK_NV_device_diagnostic_checkpoints)
          buffer_marker = false, // (RX_VK_CHECKPOINTS=1 without the NV extension: VK_AMD_buffer_marker, AMD and Intel)
          device_fault = false,  // (VK_EXT_device_fault: what a lost device faulted on)
@@ -336,6 +341,9 @@ void memory_note_readback(uint64_t guest, uint64_t size);   // (PR 430) a CPU re
 bool memory_rb_refresh(VkCommandBuffer up);
 /// (vk_replay.cpp) The GPU's progress on the recordings' timeline, and a wait for it to reach v
 uint64_t vk_timeline_completed();
+/// (vk_memory.cpp) Bumped whenever a mirror or import is queued to be freed; the newest value any thread is recording
+uint32_t memory_buffers_leaving();
+uint64_t memory_newest_recording();
 void vk_timeline_wait(uint64_t v);
 uint32_t memory_generation();
 /// 1: a page of [guest, guest + size) was written after generation gen; 0: none was

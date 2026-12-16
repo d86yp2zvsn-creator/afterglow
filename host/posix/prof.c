@@ -11,6 +11,15 @@
    Frames are written as <module>+<offset from its load base>: afterglow and afterglow_vk.so,
    offsets as in their linker maps (position-independent, based at 0). */
 #include "../hos.h"
+#ifdef __APPLE__
+/* (macOS) none of these: they read /proc, sample with tgkill and set perf breakpoints. Asked for, they say so. */
+#include <stdlib.h>
+void hos_prof_start(void) {
+    static const char *const knobs[] = {"HOS_THREAD_TIMES", "HOS_PROFILE", "HOS_SAMPLE_ALL", "HOS_WATCH"};
+    for (size_t i = 0; i < sizeof knobs / sizeof knobs[0]; i++)
+        if (getenv(knobs[i]) && *getenv(knobs[i])) hos_log("prof: %s is not available on macOS", knobs[i]);
+}
+#else
 #include <dirent.h>
 #include <dlfcn.h>
 #include <errno.h>
@@ -507,3 +516,4 @@ void hos_prof_start(void) {
     const char *watch = getenv("HOS_WATCH");
     if (watch && *watch) CreateThread(NULL, 0, watch_thread, (void *)watch, 0, NULL);
 }
+#endif   /* !__APPLE__ */

@@ -41,9 +41,11 @@ Every link writes duskbloods_game.build.json beside the exe: the knobs and a sta
 import hashlib
 import json
 import os
+import sys
 import re
 
 WIN = os.name == "nt"
+MAC = sys.platform == "darwin"   # (arm64: FMA is in the baseline; the separate roundings still must stay)
 
 # (a lifted function's definition: "void f_%08x(Ctx ...) {" in third_party/a64-kit/lift/a64_lift.py; calls have no "void")
 _FUNC_DEF = re.compile(r"\bvoid\s+f_([0-9A-Fa-f]{8})\s*\(")
@@ -226,12 +228,14 @@ class Speed:
     def helper_flags(self, flags):
         if self.helpers_o2:
             flags = ["-O2" if f == "-O1" else f for f in flags]
-            if self.march:
+            if MAC:
+                flags = flags + ["-mcpu=apple-m1", "-ffp-contract=off"]
+            elif self.march:
                 flags = [f for f in flags if f != "-march=x86-64-v3"] + \
                         ([] if self.march == "none" else ["-march=" + self.march])
             else:
                 flags = flags + ["-march=x86-64-v3"]
-            if not self.nofma:   # (the chunks' -mfma -ffp-contract=off; A64_FPX_FMA3=0 drops both everywhere)
+            if not self.nofma and not MAC:   # (the chunks' -mfma -ffp-contract=off; A64_FPX_FMA3=0 drops both)
                 flags = flags + ["-mfma", "-ffp-contract=off"]
         else:
             flags = list(flags)
@@ -294,7 +298,7 @@ class Speed:
             json.dump(self.stamp(gen_dir, opt_tag, chunk_cflags), f, indent=1)
 
     def describe(self):
-        helpers = "helpers -O2" + ("" if self.nofma else " -mfma") + \
+        helpers = "helpers -O2" + ("" if self.nofma or MAC else " -mfma") + \
                   ("" if not self.march else (" -march %s" % self.march))
         on = [n for n, v in (("chunks -O3", self.o3), ("hot selective LTO -O3", self.hot_o3), (helpers, self.helpers_o2),
                              ("host x86-64-v3", self.host_v3), ("LTO %s" % self.lto, self.lto),

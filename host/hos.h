@@ -15,6 +15,9 @@
 #include "a64.h"
 #include <stdarg.h>
 #include <string.h>
+#if defined(__aarch64__) && !defined(_MSC_VER)
+#define __builtin_ia32_pause() __asm__ __volatile__("yield")   /* (arm64: the spin-wait hint, for host code that names the x86 one) */
+#endif
 
 extern int hos_trace;
 extern int hos_plt_trace_on;   /* (also in a64.h of a newer lift) the main PLT stubs' trace switch, hos_main.c */

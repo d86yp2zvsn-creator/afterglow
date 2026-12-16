@@ -4196,10 +4196,25 @@ VkBufferView texel_buffer_view(const nvn_tex* t, const nvn_view* v, bool storage
     const uint64_t size = (uint64_t)std::max(1u, t->d.width) * bpb;
     // (a formatted store into it: textures over that memory are uploaded again once the GPU is done)
     if (storage) texture_gpu_wrote(t->gpu, size);
-    static std::unordered_map<uint64_t, VkBufferView> views;
+    // (a view outlived its buffer when a pool merged or a mirror was freed: remade once any buffer has left since)
+    struct TexelView { VkBufferView view; uint32_t gen; };
+    static std::unordered_map<uint64_t, TexelView> views;
+    static std::deque<std::pair<VkBufferView, uint64_t>> old_views;
+    const uint32_t gen = memory_buffers_leaving();
     const uint64_t key = mix(mix(t->gpu, (uint64_t)f << 1 | storage), size);
     auto it = views.find(key);
-    if (it != views.end()) return it->second;
+    if (it != views.end()) {
+        if (it->second.gen == gen) return it->second.view;
+        if (it->second.view) old_views.push_back({it->second.view, memory_newest_recording()});
+        views.erase(it);
+    }
+    if (!old_views.empty()) {
+        const uint64_t done = vk_timeline_completed();
+        while (!old_views.empty() && old_views.front().second <= done) {
+            vkDestroyBufferView(dev.device, old_views.front().first, nullptr);
+            old_views.pop_front();
+        }
+    }
     BufferRef b = gpu_buffer(t->gpu, size);
     VkBufferView bv = VK_NULL_HANDLE;
     if (b && b.offset % std::max<uint64_t>(dev.props.limits.minTexelBufferOffsetAlignment, 1) == 0) {
@@ -4210,7 +4225,7 @@ VkBufferView texel_buffer_view(const nvn_tex* t, const nvn_view* v, bool storage
         ci.range = std::min<uint64_t>(size, (uint64_t)dev.props.limits.maxTexelBufferElements * bpb);
         vkCreateBufferView(dev.device, &ci, nullptr, &bv);
     }
-    views[key] = bv;
+    views[key] = {bv, gen};
     return bv;
 }
 

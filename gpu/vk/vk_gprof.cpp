@@ -15,7 +15,10 @@ namespace {
 
 constexpr int kSlots = 48;                // (vk_replay.cpp's kRecordings)
 constexpr uint32_t kQ = 2048;             // timestamps a command buffer can take in a recording
-VkQueryPool pool = VK_NULL_HANDLE;
+VkQueryPool pool = VK_NULL_HANDLE;       // (pools[0], once made)
+// (one pool per command buffer: Metal caps a counter sample buffer at 4096 queries, so one big pool read back zeros)
+VkQueryPool pools[kSlots * 2];
+int profiled_slots = kSlots;
 struct Span {
     std::string label;
     uint32_t qb = 0, qe = 0;              // (its timestamps: a run of a pass shares them with its neighbours)
@@ -28,6 +31,7 @@ struct Span {
 struct Stream {
     VkCommandBuffer cmd = VK_NULL_HANDLE;
     uint32_t base = 0;                    // (its first query)
+    VkQueryPool qp = VK_NULL_HANDLE;
     std::vector<Span> spans;
     uint32_t nq = 0;                      // (timestamps taken)
     uint32_t dirty = kQ;                  // (queries that may hold a result: the next use resets them; all of them before the first)
@@ -70,7 +74,7 @@ Stream* find(VkCommandBuffer cmd) {
     return nullptr;
 }
 uint32_t stamp(Stream& st, VkCommandBuffer cmd) {
-    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, pool, st.base + st.nq);
+    vkCmdWriteTimestamp2(cmd, VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT, st.qp, st.base + st.nq);
     return st.nq++;
 }
 
@@ -103,26 +107,43 @@ static int level() {
 void gprof_begin_recording(int slot, VkCommandBuffer cmd, VkCommandBuffer upload) {
     if (!gprof_on() || slot < 0 || slot >= kSlots) return;
     if (!pool) {
+        static bool gave_up;
+        if (gave_up) return;
         VkQueryPoolCreateInfo qi{VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO};
         qi.queryType = VK_QUERY_TYPE_TIMESTAMP;
-        qi.queryCount = kSlots * 2 * kQ;
-        if (vkCreateQueryPool(dev.device, &qi, nullptr, &pool) != VK_SUCCESS) return;
+        qi.queryCount = kQ;
+        // (MoltenVK has ~30 counter buffers; pools past them read 0. RX_VK_PROF_SLOTS=<n>, 14 there: the rest go unprofiled)
+        int want = kSlots;
+        if (dev.portability) want = 14;
+        if (const char* e = getenv("RX_VK_PROF_SLOTS")) want = std::max(1, std::min(kSlots, atoi(e)));
+        for (int i = 0; i < want * 2; i++)
+            if (vkCreateQueryPool(dev.device, &qi, nullptr, &pools[i]) != VK_SUCCESS) {
+                while (i--) vkDestroyQueryPool(dev.device, pools[i], nullptr), pools[i] = VK_NULL_HANDLE;
+                gave_up = true;
+                logf("vk: GPU pass timing off: a timestamp query pool could not be made");
+                return;
+            }
+        profiled_slots = want;
+        pool = pools[0];
+        if (want < kSlots) logf("vk: GPU timing on %d of %d recording slots (Metal's counter buffers)", want, kSlots);
         if (gprof_every_s() > 0)
             logf("vk: GPU passes on (RX_VK_GPU_PASSES=%g, RX_VK_PASS_TIMING level %d): every %g s the spans of GPU work are logged "
                  "as 'vk: GPU passes:' lines; the replay records serially while it is on", gprof_every_s(), level(), gprof_every_s());
         else
             logf("vk: GPU pass timing on (RX_VK_PASS_TIMING=%d): every 600 presents the spans of GPU work are logged", level());
     }
+    if (slot >= profiled_slots) { cur = -1; return; }
     cur = slot;
     Slot& s = slots[slot];
     s.used = true, s.up_sent = false;
     for (int k = 0; k < 2; k++) {
         Stream& st = s.s[k];
         st.cmd = k ? upload : cmd;
-        st.base = (uint32_t)(slot * 2 + k) * kQ;
+        st.base = 0;
+        st.qp = pools[slot * 2 + k];
         st.spans.clear();
         st.outer = st.run = -1;
-        if (st.dirty) vkCmdResetQueryPool(st.cmd, pool, st.base, st.dirty);   // (an upload command buffer that is not sent resets nothing: its dirty stands)
+        if (st.dirty) vkCmdResetQueryPool(st.cmd, st.qp, st.base, st.dirty);   // (an upload command buffer that is not sent resets nothing: its dirty stands)
         st.nq = 0;
     }
 }
@@ -199,7 +220,7 @@ void gprof_collect(int slot) {
         }
         std::vector<uint64_t> t(st.nq);
         // (no WAIT flag: the slot's work is done, its value waited for by the ring itself before the slot is used again)
-        if (vkGetQueryPoolResults(dev.device, pool, st.base, st.nq, t.size() * 8, t.data(), 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
+        if (vkGetQueryPoolResults(dev.device, st.qp, st.base, st.nq, t.size() * 8, t.data(), 8, VK_QUERY_RESULT_64_BIT) != VK_SUCCESS) {
             st.spans.clear();
             continue;
         }

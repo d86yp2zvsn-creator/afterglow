@@ -73,6 +73,9 @@ def parse_args():
                         "(also " + progress.ENV + ")")
     return p.parse_args()
 
+MAC = sys.platform == "darwin"   # (Apple silicon: Homebrew's Vulkan headers and loader, MoltenVK)
+
+
 def get_win_paths():
     """(windows) the header folders from the environment, never nix-build; the loader is not linked (vk_main.cpp loads vulkan-1.dll)"""
     keys = ("VULKAN_HEADERS_DIR", "SPIRV_HEADERS_DIR", "VMA_DIR")
@@ -80,6 +83,16 @@ def get_win_paths():
     if missing:
         sys.exit("build_vk.py: set " + ", ".join(missing) + " (scripts/build_vk_win.cmd does)")
     return tuple(os.environ[k] for k in keys) + (os.environ.get("VULKAN_LOADER_DIR", ""),)
+
+def get_mac_paths(repo):
+    """(macOS) Homebrew's vulkan-headers, spirv-headers and vulkan-loader; VMA from VMA_DIR, else this repository's
+    stand-in for the part of it the renderer uses (gpu/vk/compat/vma_direct)"""
+    brew = os.environ.get("HOMEBREW_PREFIX", "/opt/homebrew")
+    def where(key, formula):
+        return os.environ.get(key) or os.path.join(brew, "opt", formula)
+    return (where("VULKAN_HEADERS_DIR", "vulkan-headers"), where("SPIRV_HEADERS_DIR", "spirv-headers"),
+            os.environ.get("VMA_DIR") or os.path.join(repo, "gpu", "vk", "compat", "vma_direct"),
+            where("VULKAN_LOADER_DIR", "vulkan-loader"))
 
 def get_nix_paths():
     given = [os.environ.get(k) for k in ("VULKAN_HEADERS_DIR", "SPIRV_HEADERS_DIR", "VMA_DIR", "VULKAN_LOADER_DIR")]
@@ -169,9 +182,11 @@ def main():
     vk_dir = os.path.join(args.repo, "gpu", "vk")
     obj_dir = os.path.join(args.work, "vk_build", "obj_win" if win_mingw else "obj")
     os.makedirs(obj_dir, exist_ok=True)
-    out_so = os.path.join(args.work, "afterglow_vk.so" if not (win_msvc or win_mingw) else "afterglow_vk.dll")
+    out_so = os.path.join(args.work, "afterglow_vk.dll" if (win_msvc or win_mingw) else
+                          "afterglow_vk.dylib" if MAC else "afterglow_vk.so")
 
-    vk_headers, spirv_headers, vma, vk_loader = get_win_paths() if win_msvc else get_nix_paths()
+    vk_headers, spirv_headers, vma, vk_loader = (get_win_paths() if win_msvc else get_mac_paths(args.repo) if MAC
+                                                 else get_nix_paths())
 
     includes = [
         "-I" + os.path.join(vk_dir, "compat"),
@@ -215,7 +230,7 @@ def main():
             "-D_GNU_SOURCE", "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING",
             "-DAGVK_INCLUDES=2",
             "-DNDEBUG", "-Wno-everything"
-        ] + includes
+        ] + (["-D_DARWIN_C_SOURCE", "-mcpu=apple-m1"] if MAC else []) + includes
     stamp, stamp_files, stamp_bytes = translator_stamp(args.repo, stamp_flags(cxx_flags, args.repo))
     if args.stamp:
         print(f"shader stamp 0x{int(args.stamp, 0):016x} (given; the translator's {stamp_files} sources and its flags "
@@ -229,6 +244,7 @@ def main():
 
     c_flags = [
         "clang", "-O2", "-g0", "-fPIC", "-D_GNU_SOURCE", "-Wno-everything",
+        *(["-D_DARWIN_C_SOURCE"] if MAC else []),
         "-ffile-prefix-map=" + os.path.abspath(args.repo) + "=src",
         "-I" + os.path.join(args.repo, "host", "posix"),
         "-I" + os.path.join(args.repo, "third_party", "stb"),
@@ -310,6 +326,16 @@ def main():
             "-static-libstdc++", "-static-libgcc",
             "@" + rsp,
             "-lkernel32", "-luser32", "-lgdi32",
+            "-o", out_so
+        ]
+    elif MAC:   # (the system linker; the executable's hos_* the module calls are found when it is loaded)
+        loader_lib = os.path.join(vk_loader, "lib")
+        link_cmd = [
+            "clang++", "-dynamiclib", "-Wl,-dead_strip", "-undefined", "dynamic_lookup",
+            "-Wl,-rpath," + loader_lib,
+            "-L" + loader_lib,
+            "@" + rsp,
+            "-lpthread", "-lm",
             "-o", out_so
         ]
     else:

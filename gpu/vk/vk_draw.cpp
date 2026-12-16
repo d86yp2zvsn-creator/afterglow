@@ -615,6 +615,15 @@ void ensure_layout(Program& p) {
         add(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, st.vk_stage, st.info.image_descriptors);
     }
     p.push = dev.push_descriptor && vkCmdPushDescriptorSetKHR && total <= dev.max_push_descriptors;
+    // (MoltenVK: pushed sets use Metal's per-stage slots, 16 samplers and ~24 free buffers; larger stages use argument buffers)
+    if (p.push && dev.portability)
+        for (const Stage& st : p.stages) {
+            uint32_t samplers = 0, buffers = 0;
+            for (const auto& d : st.info.texture_descriptors) samplers += d.count;
+            for (const auto& d : st.info.constant_buffer_descriptors) buffers += d.count;
+            for (const auto& d : st.info.storage_buffers_descriptors) buffers += d.count;
+            if (samplers > 16 || buffers > 24) p.push = false;
+        }
     VkDescriptorSetLayoutCreateInfo li{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
     if (p.push) li.flags = VK_DESCRIPTOR_SET_LAYOUT_CREATE_PUSH_DESCRIPTOR_BIT_KHR;
     li.bindingCount = (uint32_t)bindings.size();

@@ -34,6 +34,9 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/syscall.h>
+#ifdef __APPLE__   /* (macOS: an address hint is kept when the range is free, which the callers check) */
+#define MAP_FIXED_NOREPLACE 0
+#endif
 #endif
 /* (linux) the separator of the paths the executable's folder is joined with */
 #ifdef _WIN32
@@ -217,6 +220,7 @@ static int reserve_guest(const char *image) {
        (udmabuf, gpu/vk/vk_memory.cpp import_dma_buf) instead of a host pointer: amdgpu checks every page of a host-pointer
        import again at each command submission, 15-45 ms a submission in Kokiri Forest. Pages of a shared mapping are freed
        with MADV_REMOVE, not MADV_DONTNEED (hos_posix_guest_discard). HOS_GUEST_MEMFD=0: anonymous memory, as before */
+#ifdef __linux__   /* (macOS: no udmabuf; MoltenVK imports host pointers) */
     {
         /* (only where /dev/udmabuf can be opened: a shared mapping's pages cannot be host-pointer imports (RADV:
            VK_ERROR_INVALID_EXTERNAL_HANDLE), so a pool udmabuf refused would be no import at all. A pool larger than udmabuf's
@@ -260,6 +264,7 @@ static int reserve_guest(const char *image) {
             hos_log("mem: no memfd for the guest window (errno %d): anonymous memory", errno);
         }
     }
+#endif
     if (mmap((void *)A64_HOST_BASE, GUEST_SPACE, PROT_READ | PROT_WRITE,
              MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE | MAP_NORESERVE, -1, 0) != (void *)A64_HOST_BASE)
         return 0;
@@ -269,7 +274,9 @@ static int reserve_guest(const char *image) {
     /* (issue 312) no transparent huge pages in the guest window: the renderer imports its pools as userptr memory, and every
        collapse khugepaged makes in them changes their mappings, which the kernel answers by pinning the pages again at the
        next submission: ~250 ms a submit on RADV while the GPU sat idle. HOS_THP=1: as before */
+#ifdef MADV_NOHUGEPAGE
     if (!getenv("HOS_THP")) madvise((void *)A64_HOST_BASE, GUEST_SPACE, MADV_NOHUGEPAGE);
+#endif
 #ifdef __linux__
     /* (HOS_NO_THP=1, experiment: none outside the window either. With THP "always" 400-450 MB of the host heap's and the binary's bss are huge
        pages, each resident whole when any of its 2 MB is touched) */
@@ -284,9 +291,14 @@ static int reserve_guest(const char *image) {
    they read as zero again on either kind of mapping */
 int hos_guest_memfd = -1;
 int hos_posix_guest_memfd(void) { return hos_guest_memfd; }
+#ifdef __APPLE__
+#include "posix/page_discard_mac.h"
+int hos_posix_guest_discard(void *p, size_t n) { return mac_discard_pages(p, n); }
+#else
 int hos_posix_guest_discard(void *p, size_t n) {
     return madvise(p, n, hos_guest_memfd >= 0 ? MADV_REMOVE : MADV_DONTNEED);
 }
+#endif
 #endif
 
 /* The guest window, for the renderer (gpu/render/rx_buffer.cpp). */
@@ -647,9 +659,16 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
     hos_mem_init(hos_image_end);
 #ifndef _WIN32
     /* Enforce PROT_READ on .rodata segments so read-only segments are not writable */
-    mprotect(A64_MEM + 2224205824ULL, 13713408ULL, PROT_READ);  /* main .rodata */
-    mprotect(A64_MEM + 2260815872ULL, 176128ULL, PROT_READ);    /* subsdk0 .rodata */
-    mprotect(A64_MEM + 2324262912ULL, 6225920ULL, PROT_READ);   /* sdk .rodata */
+    {   /* (only whole host pages inside each segment: with 16 KB pages a rounded range would cover writable data) */
+        static const uint64_t ro[][2] = {{2224205824ULL, 13713408ULL},   /* main .rodata */
+                                         {2260815872ULL, 176128ULL},     /* subsdk0 .rodata */
+                                         {2324262912ULL, 6225920ULL}};   /* sdk .rodata */
+        const uint64_t page = (uint64_t)sysconf(_SC_PAGESIZE);
+        for (int i = 0; i < 3; i++) {
+            const uint64_t lo = (ro[i][0] + page - 1) & ~(page - 1), hi = (ro[i][0] + ro[i][1]) & ~(page - 1);
+            if (hi > lo) mprotect(A64_MEM + lo, (size_t)(hi - lo), PROT_READ);
+        }
+    }
     hos_log("mem: [0, 0x01000000) and [0x07000000, 0x80000000) PROT_NONE (system region [0x01000000, 0x07000000) open for thread stacks/objects), .rodata segments PROT_READ enforced");
 #endif
     {   /* (afterglow) Widescreen and ultrawide: HOS_ASPECT=<ratio> (2.3889 for 3440x1440), else the Insert menu's
@@ -826,6 +845,9 @@ int main(int argc, char **argv) {
     signal(SIGTERM, on_term_signal);
     signal(SIGINT, on_term_signal);
     signal(SIGUSR1, on_usr1_signal);
+#ifdef __APPLE__
+    signal(SIGPIPE, SIG_IGN);   /* (macOS has no MSG_NOSIGNAL) */
+#endif
     setenv("SDL_NO_SIGNAL_HANDLERS", "1", 1);
 #else
     _putenv("SDL_NO_SIGNAL_HANDLERS=1");
