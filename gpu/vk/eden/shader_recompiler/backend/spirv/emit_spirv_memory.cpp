@@ -112,7 +112,24 @@ Id EmitLoadGlobalS16(EmitContext& ctx, Id address) {
     return LoadGlobalNarrow(ctx, address, 16, true);
 }
 
-Id EmitLoadGlobal32(EmitContext& ctx, Id address) {
+// (RX_VK_GLOBAL_GROUP, spirv_emit_context.cpp: a grouped load's value; its group's first member makes the one call)
+static bool GroupedGlobalLoad(EmitContext& ctx, const IR::Inst* inst, Id address, Id type, Id& value) {
+    const auto it{ctx.global_load_group_of.find(inst)};
+    if (it == ctx.global_load_group_of.end()) {
+        return false;
+    }
+    EmitContext::GlobalLoadGroup& group{ctx.global_load_groups[it->second.first]};
+    if (it->second.second == 0) {
+        group.value = ctx.OpFunctionCall(group.type, group.func, address);
+    }
+    value = ctx.OpCompositeExtract(type, group.value, it->second.second);
+    return true;
+}
+
+Id EmitLoadGlobal32(EmitContext& ctx, IR::Inst* inst, Id address) {
+    if (Id value{}; GroupedGlobalLoad(ctx, inst, address, ctx.U32[1], value)) {
+        return value;
+    }
     if (ctx.profile.support_int64) {
         return ctx.OpFunctionCall(ctx.U32[1], ctx.load_global_func_u32, address);
     }
@@ -120,7 +137,10 @@ Id EmitLoadGlobal32(EmitContext& ctx, Id address) {
     return ctx.Const(0u);
 }
 
-Id EmitLoadGlobal64(EmitContext& ctx, Id address) {
+Id EmitLoadGlobal64(EmitContext& ctx, IR::Inst* inst, Id address) {
+    if (Id value{}; GroupedGlobalLoad(ctx, inst, address, ctx.U32[2], value)) {
+        return value;
+    }
     if (ctx.profile.support_int64) {
         return ctx.OpFunctionCall(ctx.U32[2], ctx.load_global_func_u32x2, address);
     }
@@ -128,7 +148,10 @@ Id EmitLoadGlobal64(EmitContext& ctx, Id address) {
     return ctx.Const(0u, 0u);
 }
 
-Id EmitLoadGlobal128(EmitContext& ctx, Id address) {
+Id EmitLoadGlobal128(EmitContext& ctx, IR::Inst* inst, Id address) {
+    if (Id value{}; GroupedGlobalLoad(ctx, inst, address, ctx.U32[4], value)) {
+        return value;
+    }
     if (ctx.profile.support_int64) {
         return ctx.OpFunctionCall(ctx.U32[4], ctx.load_global_func_u32x4, address);
     }

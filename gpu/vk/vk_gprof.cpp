@@ -22,6 +22,7 @@ struct Span {
     int items = 1;
     uint64_t bytes = 0;
     bool nested = false;                  // (a program's run inside a pass: counted by itself, not in the command buffer's total)
+    int queue = 0;                        // (the game's queue it came from: its place in game_queues)
     int pos = 0;                          // (RX_VK_GPU_PASSES: its place among the frame's spans, counted from the last present)
 };
 struct Stream {
@@ -50,6 +51,10 @@ std::unordered_map<std::string, Agg> totals[3];   // label -> what its spans too
 double active_ns[3], sum_ns[3];                   // (the command buffers' first timestamp to last, and what their spans took)
 int64_t recs[3], dropped;
 int acc_frames = 0;
+constexpr int kGameQueues = 4;
+uint64_t game_queues[kGameQueues];                // (the game's queues as they came; the last place takes any more)
+int game_queue_now = 0;
+std::map<std::string, Agg> by_queue[kGameQueues]; // (of the recordings' command buffers: kind of span -> what it took)
 int frame_pos = 0;                                // (the spans begun since the last present)
 // the window present (present_image: its own thread's ring of 3 frames; the report reads its totals under win_mu)
 constexpr int kWin = 4;
@@ -135,6 +140,7 @@ bool gprof_begin(VkCommandBuffer cmd) {
     }
     Span sp;
     sp.qb = stamp(*st, cmd);
+    sp.queue = game_queue_now;
     sp.pos = frame_pos++;
     st->spans.push_back(std::move(sp));
     st->outer = (int)st->spans.size() - 1;
@@ -170,6 +176,14 @@ void gprof_run(VkCommandBuffer cmd, uint64_t key) {
     st->run = (int)st->spans.size() - 1, st->run_key = key;
 }
 
+void gprof_queue(uint64_t queue) {
+    if (!gprof_on() || !queue) return;
+    int i = 0;
+    while (i < kGameQueues - 1 && game_queues[i] && game_queues[i] != queue) i++;
+    if (!game_queues[i]) game_queues[i] = queue;
+    game_queue_now = i;
+}
+
 void gprof_collect(int slot) {
     if (!pool || slot < 0 || slot >= kSlots) return;
     Slot& s = slots[slot];
@@ -197,6 +211,10 @@ void gprof_collect(int slot) {
             Agg& a = totals[k][sp.label];
             a.ns += ns, a.n++, a.items += sp.items, a.bytes += sp.bytes, a.pos += sp.pos;
             if (sp.nested) continue;
+            if (k == 0) {
+                Agg& q = by_queue[sp.queue][sp.label.substr(0, sp.label.find(' '))];
+                q.ns += ns, q.n++, q.items += sp.items;
+            }
             sum += ns;
             first = std::min(first, t[sp.qb]), last = std::max(last, t[sp.qe]);
         }
@@ -440,8 +458,39 @@ void gprof_report(int frames) {
         logf("vk:     %c %-9s %7.3f ms %5.1f%%  %7.1f spans  %8.1f items  %7.2f MB  %7.1f us a span", c.k ? 'u' : 'm', c.name.c_str(),
              c.a.ns / f / 1e6, 100.0 * c.a.ns / std::max(active_ns[c.k], 1.0), c.a.n / f, c.a.items / f, c.a.bytes / f / mb,
              c.a.ns / std::max<int64_t>(c.a.n, 1) / 1e3);
-    logf("vk:   the 25 spans that took the most (ms a frame, spans a frame, us a span, items a frame, MB a frame):");
-    for (size_t i = 0; i < rows.size() && i < 25; i++) {
+    for (int i = 0; i < kGameQueues; i++) {
+        if (by_queue[i].empty()) continue;
+        double ns = 0;
+        std::string line;
+        for (const auto& [name, a] : by_queue[i]) {
+            char part[96];
+            snprintf(part, sizeof part, "%s %s %.3f ms / %.1f spans / %.1f items", line.empty() ? "" : ",", name.c_str(), a.ns / f / 1e6,
+                     a.n / f, a.items / f);
+            line += part, ns += a.ns;
+        }
+        logf("vk:   the game's queue %d (%#llx): %.3f ms:%s", i, (unsigned long long)game_queues[i], ns / f / 1e6, line.c_str());
+        by_queue[i].clear();
+    }
+    // (RX_VK_PASS_TIMING_TOP=<n>: the n first spans, not 25, after a table of the passes by what they draw into: a pass's label
+    // names its programs, so the many small ones are each too little for the list; 25 left 3 to 4 of 11.5 ms unnamed)
+    static const size_t top = getenv("RX_VK_PASS_TIMING_TOP") ? (size_t)std::max(1, atoi(getenv("RX_VK_PASS_TIMING_TOP"))) : 0;
+    if (top) {
+        std::map<std::string, Agg> by_shape;
+        for (const Row& r : rows)
+            if (!r.k && r.name.compare(0, 5, "pass ") == 0) {
+                Agg& c = by_shape[r.name.substr(5, r.name.find(", ") - 5)];
+                c.ns += r.a.ns, c.n += r.a.n, c.items += r.a.items;
+            }
+        std::vector<std::pair<std::string, Agg>> shapes(by_shape.begin(), by_shape.end());
+        std::sort(shapes.begin(), shapes.end(), [](const auto& a, const auto& b) { return a.second.ns > b.second.ns; });
+        logf("vk:   passes by target (ms a frame, passes a frame, us a pass, draws a frame), %zu targets:", shapes.size());
+        for (const auto& [name, a] : shapes)
+            logf("vk:   target %7.3f ms  %6.1f x  %7.1f us  %8.1f draws  %s", a.ns / f / 1e6, a.n / f,
+                 a.ns / std::max<int64_t>(a.n, 1) / 1e3, a.items / f, name.c_str());
+    }
+    const size_t list = top ? top : 25;
+    logf("vk:   the %zu spans that took the most (ms a frame, spans a frame, us a span, items a frame, MB a frame):", list);
+    for (size_t i = 0; i < rows.size() && i < list; i++) {
         const Row& r = rows[i];
         logf("vk:   %c %7.3f ms  %6.1f x  %7.1f us  %8.1f items  %6.2f MB  %s", r.k ? 'u' : 'm', r.a.ns / f / 1e6, r.a.n / f,
              r.a.ns / std::max<int64_t>(r.a.n, 1) / 1e3, r.a.items / f, r.a.bytes / f / mb, r.name.c_str());

@@ -19,5 +19,8 @@ void copy_b2t(VkCommandBuffer cmd, NvnState& s, const nvn_p_copy_bt& p, bool to_
 void copy_t2t(VkCommandBuffer cmd, NvnState& s, const nvn_p_copy_tt& p);
 /// a whole level to a value (nvn_p_clear_tex)
 void clear_tex(VkCommandBuffer cmd, NvnState& s, const nvn_p_clear_tex& p);
+/// (afterglow, RX_VK_RECLEAR_TAKE=1) whether that clear is of the whole texture, every layer of level 0 and colour; if it is,
+/// the CPU's writes into it after are taken over the clear (texture_mark_only_cleared)
+void clear_tex_note_whole(const nvn_p_clear_tex& p);
 
 } // namespace agvk

@@ -215,6 +215,7 @@ static const AgVkHost vk_host = {
 };
 
 static const AgVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */
+static void (*vk_nvn_recorded)(uint64_t);   /* optional agvk_nvn_recorded export (RX_VK_UNITS=1) */
 
 /* The game registers its first textures and samplers before the window's thread starts the renderer (NVN is up
    first): those calls are kept here and given to the renderer rx_start chose, in order. Without that the Vulkan back
@@ -277,7 +278,8 @@ static void flush_early(void) {
 }
 
 /* dll: afterglow_vk.dll (our Vulkan back end) or afterglow_eden.dll (Eden's renderer driven natively, gpu/eden): one export */
-static const AgVkRenderer *load_vulkan(const char *dll) {
+static const AgVkRenderer *load_vulkan(const char *dll, HMODULE *out_mod) {
+    if (out_mod) *out_mod = NULL;
     char path[MAX_PATH];
     const DWORD n = GetModuleFileNameA(NULL, path, MAX_PATH);
     char *slash = n ? (strrchr(path, '\\') ? strrchr(path, '\\') : strrchr(path, '/')) : NULL;   /* (linux: '/') */
@@ -294,6 +296,7 @@ static const AgVkRenderer *load_vulkan(const char *dll) {
         hos_log("rx: the Vulkan back end did not start: WebGPU");
         return NULL;
     }
+    if (out_mod) *out_mod = m;
     return r;
 }
 
@@ -302,9 +305,16 @@ int rx_start(void *hwnd) {
     const int eden = b && !_stricmp(b, "eden");
     if (!b || !_stricmp(b, "vulkan") || eden) {   /* (afterglow: Vulkan unless told otherwise; a started game has no RX_BACKEND) */
         const char *dll = eden ? "afterglow_eden.dll" : "afterglow_vk.dll";
-        const AgVkRenderer *r = load_vulkan(dll);
+        HMODULE m = NULL;
+        const AgVkRenderer *r = load_vulkan(dll, &m);
         if (r && r->start(hwnd)) {
             vk = r;
+            void (*rec)(uint64_t) = m ? (void (*)(uint64_t))(void *)GetProcAddress(m, "agvk_nvn_recorded") : NULL;
+            __atomic_store_n(&vk_nvn_recorded, rec, __ATOMIC_RELEASE);
+            const char *ue = getenv("RX_VK_UNITS");
+            if (ue && atoi(ue) != 0)
+                hos_log("rx: RX_VK_UNITS: recordings are handed to the renderer at EndRecording%s",
+                        rec ? "" : " (NOT: the DLL has no agvk_nvn_recorded)");
             hos_log("rx: renderer: %s (%s)", eden ? "Eden's" : "Vulkan", dll);
             flush_early();
             return 1;
@@ -318,7 +328,7 @@ int rx_start(void *hwnd) {
 /* (afterglow) afterglow --prepare-shaders: the Vulkan back end started with no window and no game, which prepares
    every shader in its start (gpu/vk/vk_main.cpp started_up) and is then let go. 0 when there is no usable Vulkan */
 int rx_prepare_shaders(void) {
-    const AgVkRenderer *r = load_vulkan("afterglow_vk.dll");
+    const AgVkRenderer *r = load_vulkan("afterglow_vk.dll", NULL);
     return r && r->start(NULL);
 }
 void rx_resize(int width, int height) { vk ? vk->resize(width, height) : wgr_resize(width, height); }
@@ -512,4 +522,8 @@ void rx_nvn_pool_created(uint64_t gpu, uint64_t size) {
     const int64_t t0 = rx_slow_begin();
     if (vk && vk->nvn_pool_created) vk->nvn_pool_created(gpu, size);
     rx_slow_end("a memory pool creation", t0);
+}
+void rx_nvn_recorded(uint64_t handle) {
+    void (*fn)(uint64_t) = __atomic_load_n(&vk_nvn_recorded, __ATOMIC_ACQUIRE);
+    if (fn) fn(handle);
 }

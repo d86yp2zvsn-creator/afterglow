@@ -10,14 +10,40 @@
 
 namespace agvk {
 extern std::atomic<uint64_t> work_epoch;   // (vk_texture.cpp)
+// (RX_VK_BARRIER_FASTPATH=1) This thread's own work count: the thread recording a barrier is the one comparing counts
+// (last_barrier_cmd is thread_local), and it saves an atomic RMW on every command that does GPU work. Off: the shared one.
+extern thread_local uint64_t work_epoch_tl;
+extern bool barrier_fastpath_on;   // (vk_texture.cpp: RX_VK_BARRIER_FASTPATH)
+// (RX_VK_UNITS_BARRIER_DEDUPE=1) A unit's command buffer is one thread's from its begin to its end, so that thread's own count says
+// whether anything was recorded into it since its last barrier: back-to-back barriers are left out in units as on the replay thread
+extern thread_local bool tl_unit;          // (vk_internal.h has it too)
+extern bool unit_barrier_dedupe_on;        // (vk_texture.cpp)
+inline bool own_work_count() { return barrier_fastpath_on || (unit_barrier_dedupe_on && tl_unit); }
+inline uint64_t work_epoch_now() {
+    return own_work_count() ? work_epoch_tl : work_epoch.load(std::memory_order_relaxed);
+}
 inline void note_work() {
+    if (own_work_count()) {
+        ++work_epoch_tl;   // (this thread's own: see the comment above)
+        return;
+    }
     // (an add, not a load and a store: a thread preempted between the two would store a stale count over another thread's, which could
     // make the count equal the one a barrier was recorded at with work recorded since, and the next barrier is left out for it)
     work_epoch.fetch_add(1, std::memory_order_relaxed);
 }
 } // namespace agvk
 
-#define vkCmdPipelineBarrier2(...) (::agvk::note_work(), ::vkx::vkCmdPipelineBarrier2(__VA_ARGS__))
+// (RX_VK_BARRIER_DIAG=1) Every vkCmdPipelineBarrier2 the renderer records, all sites: the profiler's barrier call count.
+// (its own block so that the fastpath's edit of note_work above does not touch it)
+namespace agvk {
+extern std::atomic<int64_t> st_pipeline_barrier_calls;   // (vk_texture.cpp)
+extern bool barrier_diag_on;                             // (vk_texture.cpp: RX_VK_BARRIER_DIAG)
+inline void note_pipeline_barrier() {
+    if (barrier_diag_on) st_pipeline_barrier_calls.fetch_add(1, std::memory_order_relaxed);
+}
+} // namespace agvk
+
+#define vkCmdPipelineBarrier2(...) (::agvk::note_work(), ::agvk::note_pipeline_barrier(), ::vkx::vkCmdPipelineBarrier2(__VA_ARGS__))
 #define vkCmdBeginRendering(...) (::agvk::note_work(), ::vkx::vkCmdBeginRendering(__VA_ARGS__))
 #define vkCmdEndRendering(...) (::agvk::note_work(), ::vkx::vkCmdEndRendering(__VA_ARGS__))
 #define vkCmdDraw(...) (::agvk::note_work(), ::vkx::vkCmdDraw(__VA_ARGS__))

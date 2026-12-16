@@ -101,7 +101,14 @@ Pool* pool_lookup(uint64_t guest, uint64_t size);
 Pool* pool_of(uint64_t guest, uint64_t size);
 struct SrwMutex {   // (a slim reader/writer lock: half std::mutex's cost, taken for every buffer a draw binds)
     SRWLOCK l = SRWLOCK_INIT;
-    void lock() { AcquireSRWLockExclusive(&l); }
+    std::atomic<int64_t> waits{0}, wait_ns{0};   // (counted only when another thread holds it)
+    void lock() {
+        if (TryAcquireSRWLockExclusive(&l)) return;
+        const int64_t t0 = par_now_ns();
+        AcquireSRWLockExclusive(&l);
+        wait_ns.fetch_add(par_now_ns() - t0, std::memory_order_relaxed);
+        waits.fetch_add(1, std::memory_order_relaxed);
+    }
     void unlock() { ReleaseSRWLockExclusive(&l); }
 };
 SrwMutex pools_mu;
@@ -545,7 +552,10 @@ void sync_vmap_pages_locked() {
     }
 }
 void sync_vmap_pages() {
-    if (mirror_table_on() && par_active.load(std::memory_order_relaxed)) return;   // (a replay thread's table is its own)
+    // (a parallel replay's segments are recorded while the table is read: rewritten under them, a worker's page lookups
+    // mix two tables and a pool it is binding reads through the wrong one. The table is brought up to date by the
+    // recording after the segments, where sync_vmap_pages runs again with par_active clear)
+    if (tl_unit || (mirror_table_on() && par_active.load(std::memory_order_relaxed))) return;
     std::lock_guard pk(pools_mu);
     sync_vmap_pages_locked();
 }
@@ -819,7 +829,7 @@ bool gpu_pages_on() {
 void m2_refuse_range(uint64_t guest, uint64_t size);
 
 void memory_stamp_gpu(uint64_t guest, uint64_t size) {
-    if (!size) return;
+    if (!size || unit_effect({UnitEffect::Stamp, 0, nullptr, guest, size})) return;
     m2_refuse_range(guest, size);
     memory_stamp(guest, size);
     if (!gpu_pages_on()) return;
@@ -854,6 +864,7 @@ bool prot_page_since(uint64_t page, uint32_t synced) {
     return it != prot_pages.end() && it->second >= synced;
 }
 void memory_protect_gpu(uint64_t guest, uint64_t size) {
+    if (unit_effect({UnitEffect::Protect, 0, nullptr, guest, size})) return;
     m2_refuse_range(guest, size);
     if (!size || !protect_bare_on()) return;
     const uint64_t p0 = guest >> kPageShift, p1 = (guest + size - 1) >> kPageShift;
@@ -981,8 +992,11 @@ void cap_buf_free(VkBuffer buffer, VmaAllocation alloc, void* map, uint64_t size
         destroy_buffer(buffer, alloc);
     }
 }
+// (RX_VK_SUBMITTED_PAGE_CACHE=2: no kept capture is older than this generation. Captures retire oldest first, pools_mu held)
+std::atomic<uint32_t> cap_min_gen{0};
 void cap_buf_retire(std::map<uint32_t, CapBuf>::iterator it) {
     cap_bytes -= it->second.size;
+    cap_min_gen.store(it->first + 1, std::memory_order_release);   // (before its buffer can be used again)
     cap_buf_free(it->second.buffer, it->second.alloc, it->second.map, it->second.size);
     cap_bufs.erase(it);
 }
@@ -1203,8 +1217,85 @@ struct SubmittedPage {
     uint8_t bytes[4096]{};
 };
 thread_local SubmittedPage submitted_page;
+// (RX_VK_UB_FINAL_CHECK: this thread's last memory_read_as_submitted took bytes from a capture's copy)
+static thread_local bool submitted_from_capture = false;
+bool memory_last_read_from_capture() { return submitted_from_capture; }
+
+// RX_VK_SUBMITTED_PAGE_CACHE (off by default): memory_read_as_submitted keeps 16 pages a thread, not one, so a draw
+// that reads two or three pages in turn does not take pools_mu and copy 4 KB at each change of page. The entries are
+// copies, not pointers into the captures' buffers: a retired buffer goes straight to the next capture or is destroyed.
+// 1: an entry holds while its page's write generation and the capture view are the ones it was made at (the rule of
+// the one-page cache). 2: the view is not asked; an entry of a capture's bytes holds while the page's generation is
+// that capture's and the capture is kept (cap_min_gen), one of guest memory while the page's generation is unchanged.
+static int submitted_cache_mode() {
+    static const int v = getenv("RX_VK_SUBMITTED_PAGE_CACHE") ? atoi(getenv("RX_VK_SUBMITTED_PAGE_CACHE")) : 0;
+    return v;
+}
+constexpr size_t kSubmittedPages = 16;
+static thread_local std::unique_ptr<SubmittedPage[]> submitted_pages;   // (made at a thread's first read: 64 KB)
+static std::atomic<int64_t> st_subc_copy{0}, st_subc_live{0}, st_subc_miss{0}, st_subc_wide{0};
+static inline SubmittedPage& submitted_slot(uint64_t page) {
+    if (!submitted_pages) submitted_pages.reset(new SubmittedPage[kSubmittedPages]);
+    return submitted_pages[page & (kSubmittedPages - 1)];
+}
+static inline bool submitted_slot_holds(const SubmittedPage& e, uint64_t page, uint32_t pgen, int mode) {
+    if (e.page != page || e.pgen != pgen || !e.view) return false;
+    if (mode == 1) return e.view == cap_view_gen.load(std::memory_order_acquire);
+    return !e.overlay || pgen >= cap_min_gen.load(std::memory_order_acquire);
+}
+
+void memory_pools_lock_stats(int64_t* waits, int64_t* ns) {
+    *waits = pools_mu.waits.load(std::memory_order_relaxed), *ns = pools_mu.wait_ns.load(std::memory_order_relaxed);
+}
+void memory_submitted_cache_stats(int64_t* from_copy, int64_t* live, int64_t* miss, int64_t* wide) {
+    *from_copy = st_subc_copy.load(std::memory_order_relaxed), *live = st_subc_live.load(std::memory_order_relaxed);
+    *miss = st_subc_miss.load(std::memory_order_relaxed), *wide = st_subc_wide.load(std::memory_order_relaxed);
+}
+
+static bool read_as_submitted_cached(uint64_t gpu, void* dst, uint64_t n, int mode) {
+    const uint64_t guest = gpu < (1ull << 40) ? gpu : host->gpu_guest(gpu);
+    const uint64_t page = guest >> kPageShift;
+    if (!guest || page != (guest + n - 1) >> kPageShift) return false;   // (unmapped, or over two pages: the caller's path)
+    SubmittedPage& e = submitted_slot(page);
+    if (submitted_slot_holds(e, page, page_gen(page), mode)) {
+        if (e.overlay) {
+            std::memcpy(dst, e.bytes + (guest & 4095), (size_t)n);
+            st_subc_copy.fetch_add(1, std::memory_order_relaxed);
+            submitted_from_capture = true;
+            return true;
+        }
+        if (!host->gpu_read(gpu, dst, n)) return false;   // (guest memory stands for this page)
+        st_subc_live.fetch_add(1, std::memory_order_relaxed);
+        return true;
+    }
+    if (!host->gpu_read(gpu, dst, n)) return false;
+    st_subc_miss.fetch_add(1, std::memory_order_relaxed);
+    std::lock_guard lk(pools_mu);   // (the capture table, the kept buffers and their retirement are under it)
+    e.page = page;
+    e.pgen = page_gen(page);
+    e.view = cap_view_gen.load(std::memory_order_relaxed);
+    e.overlay = false;
+    const CapEntry ce = cap_entry(page);
+    if (ce.gen && ce.gen == e.pgen) {
+        auto b = cap_bufs.find(ce.gen);
+        if (b != cap_bufs.end() && b->second.map) {
+            std::memcpy(e.bytes, (const uint8_t*)b->second.map + (uint64_t)ce.slot * 4096, 4096);
+            e.overlay = true;
+            std::memcpy(dst, e.bytes + (guest & 4095), (size_t)n);
+            submitted_from_capture = true;
+        }
+    }
+    return true;
+}
 
 bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n) {
+    submitted_from_capture = false;
+    if (tl_unit) return unit_memory_read(gpu, dst, n);   // (RX_VK_UNITS: as it is at the EndRecording, asked again at the submit)
+    if (const int mode = submitted_cache_mode(); mode && n && capture_on() && captures_seen.load(std::memory_order_relaxed)) {
+        const uint64_t g0 = gpu < (1ull << 40) ? gpu : host->gpu_guest(gpu);
+        if (g0 && g0 >> kPageShift == (g0 + n - 1) >> kPageShift) return read_as_submitted_cached(gpu, dst, n, mode);
+        st_subc_wide.fetch_add(1, std::memory_order_relaxed);
+    }
     // (once a capture exists, every uniform word took pools_mu to ask whether its page was in one. The next words are
     // the same page: the answer is kept until a stamp or a new capture)
     if (n && capture_on() && captures_seen.load(std::memory_order_relaxed)) {
@@ -1216,6 +1307,7 @@ bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n) {
                                                        submitted_page.pgen, submitted_page.view) &&
                 submitted_page.overlay) {
                 std::memcpy(dst, submitted_page.bytes + (guest & 4095), (size_t)n);
+                submitted_from_capture = true;
                 return true;
             }
         }
@@ -1242,6 +1334,7 @@ bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n) {
             std::memcpy((uint8_t*)dst + (a - guest), (const uint8_t*)b->second.map + (uint64_t)e.slot * 4096 + (a - (page << kPageShift)), z - a);
             from++;
         }
+        submitted_from_capture = from != 0;
         if (page0 == page1) {
             submitted_page.page = page0;
             submitted_page.pgen = page_gen(page0);
@@ -1997,7 +2090,7 @@ bool nocpu_run(bool after_all, Rec rec) {
     {
         std::lock_guard qk(dev.present_mu);
         queue_flush_locked();
-        r = vkQueueSubmit2(dev.queue, 1, &si, fence);
+        r = queue_submit2(dev.queue, 1, &si, fence, SUBMIT_WHY_SPARSE);
     }
     if (r != VK_SUCCESS) return false;
     const bool done = vkWaitForFences(dev.device, 1, &fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS;
@@ -2272,18 +2365,37 @@ bool memory_device_io(uint64_t gpu, void* data, uint64_t n, bool write) {
         return true;
     };
     constexpr uint64_t kChunk = 64ull << 20;   // (the staging buffer's size at most)
-    VkBuffer sb = VK_NULL_HANDLE;
-    VmaAllocation sa = nullptr;
-    void* map = nullptr;
-    if (!create_buffer_cached(std::min(n, kChunk), VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, sb, sa,
-                              &map, false, "vk-device-io") || !map)
-        return false;
+    // (4.5A) RX_VK_DEVIO_STAGING_MB=<n>: one host-visible staging buffer of min(n, 64 MB) kept between calls, instead of
+    // a buffer made and freed per call (a vkAllocateMemory and a vkFreeMemory of up to 64 MB on the caller's thread, with
+    // pools_mu held across them). 0: made and freed per call, as before.
+    static const uint64_t staging_keep = []() -> uint64_t {
+        const char* e = getenv("RX_VK_DEVIO_STAGING_MB");
+        const long mb = e ? strtol(e, nullptr, 10) : 0;
+        return (uint64_t)(mb > 0 ? mb : 0) << 20;
+    }();
+    static VkBuffer kept_buf = VK_NULL_HANDLE;
+    static VmaAllocation kept_alloc = nullptr;
+    static void* kept_map = nullptr;
+    const uint64_t step = staging_keep ? std::min(kChunk, staging_keep) : kChunk;
+    VkBuffer sb = kept_buf;
+    VmaAllocation sa = kept_alloc;
+    void* map = kept_map;
+    if (!sb) {
+        const uint64_t size = staging_keep ? step : std::min(n, kChunk);   // (the kept one is made at its full size)
+        if (!create_buffer_cached(size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, sb, sa, &map,
+                                  false, "vk-device-io") || !map)
+            return false;
+        if (staging_keep) {
+            kept_buf = sb, kept_alloc = sa, kept_map = map;
+            logf("vk: device I/O: a %llu MB staging buffer kept (RX_VK_DEVIO_STAGING_MB)", (unsigned long long)(step >> 20));
+        }
+    }
     uint8_t* d = (uint8_t*)data;
     if (!write) std::memset(d, 0, n);
     std::vector<agvk_nocpu::IoPart> parts;
     bool ok = true;
-    for (uint64_t at = 0; at < n && ok; at += kChunk) {
-        const uint64_t len = std::min(kChunk, n - at);
+    for (uint64_t at = 0; at < n && ok; at += step) {
+        const uint64_t len = std::min(step, n - at);
         if (!agvk_nocpu::io_parts(gpu + at, len, mapped, where, parts)) {
             ok = false;
             break;
@@ -2304,7 +2416,7 @@ bool memory_device_io(uint64_t gpu, void* data, uint64_t n, bool write) {
             for (const auto& p : parts) std::memcpy(d + at + p.at, (const uint8_t*)map + p.at, p.n);
         }
     }
-    destroy_buffer(sb, sa);
+    if (!staging_keep) destroy_buffer(sb, sa);   // (the kept one lives to the process's end)
     static std::atomic<int64_t> calls{0}, bytes{0};
     const int64_t k = ++calls, b = bytes += (int64_t)n;
     if (k <= 8 || k % 500 == 0)
@@ -2847,6 +2959,11 @@ void memory_note_readback(uint64_t guest, uint64_t size) {
 }
 /// Records the refresh copies into the submission's upload command buffer; true when it recorded any
 bool memory_rb_refresh(VkCommandBuffer up) {
+    // (not in a segment's uploads: a later segment's copies would run after the earlier segments' GPU writes, and the
+    // pages would be refreshed from a guest memory the GPU has already moved on from. The recording after the segments
+    // calls this again with par_active clear, and its copies are ordered after all of them - the same place the whole
+    // submission's mirror syncs are put)
+    if (tl_unit) return false;
     std::lock_guard lk(pools_mu);
     if (rb_pages.empty() || !up) return false;
     std::map<Pool*, std::vector<VkBufferCopy>> by_pool;
@@ -2962,11 +3079,72 @@ bool guest_span_cached(uint64_t gpu, uint64_t* lo, uint64_t* hi) {
 void guest_span_store(uint64_t lo, uint64_t hi) {   // (pools_mu held: the generation matches the table just read)
     guest_span = {lo, hi, guest_pools_gen.load(std::memory_order_relaxed)};
 }
+// (RX_VK_UNITS_SPANS=1) A mapped run once found serves every later address in it, for that unit alone. The game may remap a virtual page
+// meanwhile, and a unit's own bind may remake a pool (pool_of): its end and its submit ask for both (unit_stale), and drop it
+struct UnitSpan {
+    uint64_t unit = 0, lo = 0, end = 0;        // (the run: GPU addresses)
+    const uint8_t* bytes = nullptr;            // (lo's, in this process)
+    uint64_t bind_lo = 0, bind_end = 0;        // (the part of it in one pool, bound for reading)
+    VkBuffer buffer = VK_NULL_HANDLE;
+    uint64_t offset = 0;                       // (bind_lo's in buffer)
+};
+static thread_local UnitSpan unit_spans[256];   // (by 64 KB page)
+static thread_local UnitSpan unit_mru[4];
+static thread_local uint32_t unit_mru_next = 0;
+static UnitSpan* unit_span(uint64_t gpu) {
+    static const bool on = getenv("RX_VK_UNITS_SPANS") && atoi(getenv("RX_VK_UNITS_SPANS")) != 0;
+    static const bool mru_on = getenv("RX_VK_UNIT_SPAN_MRU") && atoi(getenv("RX_VK_UNIT_SPAN_MRU")) != 0;
+    if (!tl_unit || gpu < (1ull << 40)) return nullptr;
+    if (!on) return tl_unit_maps_any = true, nullptr;
+    if (mru_on) {
+        for (int i = 0; i < 4; ++i) {
+            UnitSpan& m = unit_mru[i];
+            if (m.unit == tl_unit_id && gpu >= m.lo && gpu < m.end) return &m;
+        }
+    }
+    UnitSpan& e = unit_spans[(gpu >> 16) & 255];
+    if (e.unit == tl_unit_id && gpu >= e.lo && gpu < e.end) return &e;
+    uint64_t avail = 0;
+    const uint8_t* const p = host->gpu_ptr(gpu, &avail);
+    if (!p || !avail) {
+        if (tl_unit_maps.empty() || tl_unit_maps.back().lo != gpu) tl_unit_maps.push_back({gpu, gpu, nullptr});
+        return nullptr;
+    }
+    tl_unit_maps.push_back({gpu, gpu + avail, p});
+    if (mru_on) {
+        UnitSpan& m = unit_mru[unit_mru_next++ & 3];
+        m = {tl_unit_id, gpu, gpu + avail, p};
+        return &m;
+    }
+    e = {tl_unit_id, gpu, gpu + avail, p};
+    return &e;
+}
+bool unit_mapped(uint64_t gpu) {
+    if (!tl_unit || !unit_span(gpu) || !unit_flat()) return host->gpu_guest(gpu) != 0;
+    if (unit_check_on()) unit_memo_check(host->gpu_guest(gpu) != 0, "a span (mapped)", gpu, 1, 0, 0, 0);
+    return true;
+}
+const uint8_t* unit_span_bytes(uint64_t gpu, uint64_t n) {
+    const UnitSpan* const e = unit_span(gpu);
+    return e && n <= e->end - gpu ? e->bytes + (gpu - e->lo) : nullptr;
+}
+
 uint64_t gpu_pool_end(uint64_t gpu) {
     uint64_t lo, hi;
+    // (a run as long as the host answers at most, 1 GB, may go on: asked for each address then)
+    if (!nocpu_dev_count.load(std::memory_order_acquire))
+        if (const UnitSpan* const e = unit_span(gpu); e && e->end - e->lo < (1ull << 30)) {
+            if (unit_check_on()) {
+                uint64_t avail = 0;
+                const uint8_t* const p = host->gpu_ptr(gpu, &avail);
+                unit_memo_check(p && gpu + avail == e->end, "a span (bytes, end)", gpu, (uint64_t)(e->bytes + (gpu - e->lo)), e->end, (uint64_t)p, gpu + avail);
+            }
+            return e->end;
+        }
     // (afterglow) above 1 TB (NVN2's pools sit there) the end of the host's contiguous mapping, as gpu_buffer_bind checks it
     if (gpu >= (1ull << 40)) {
         uint64_t avail = 0;
+        unit_span(gpu);   // (a unit's: the run noted)
         if (!host->gpu_ptr(gpu, &avail) || !avail) return 0;
         if (nocpu_dev_count.load(std::memory_order_acquire)) {   // (RX_VK_NOCPU_DEVICE: a pool in VRAM is a buffer of its own:
             const uint64_t g = host->gpu_guest(gpu);             // not past its edge, into it or out of it)
@@ -3004,6 +3182,9 @@ uint64_t gpu_pool_start(uint64_t gpu) {   // (EvilOOT) where it begins
 }
 
 // (pools leaving, a mirror made, or the next submission: a remembered read binding is looked up again)
+uint64_t memory_pools_generation() {
+    return pools_gen.load(std::memory_order_relaxed);
+}
 uint64_t gpu_bind_stamp() {
     return pools_gen.load(std::memory_order_relaxed) ^ (mirror_epoch * 0x9E3779B97F4A7C15ull);
 }
@@ -3049,6 +3230,39 @@ void m2_refuse_range(uint64_t guest, uint64_t size) {
     if (Pool* p = pool_of(guest, size)) m2_refuse(*p);
 }
 
+// (RX_VK_UNITS) a unit's bind: the pool's buffer or mirror as they stand, or the unit fails (a bind the replay thread must act on).
+// pool_of may import a pool here and retire the ones in its range: pools_gen then drops every unit begun before, this one too
+static BufferRef unit_buffer_bind(uint64_t guest, uint64_t size, bool written, mirror2::BindKind kind) {
+    TlPool& tl = tl_pools[(guest >> 16) & 1023];
+    Pool* p = tl.p && tl.gen == pools_gen.load(std::memory_order_relaxed) && guest >= tl.p->lo && guest + size <= tl.p->hi
+                  ? tl.p : nullptr;
+    if (!p) {
+        std::lock_guard lk(pools_mu);
+        p = pool_of(guest, size);
+        if (!p) return unit_fail("a buffer outside the pools"), BufferRef{};
+        tl = {p, pools_gen.load(std::memory_order_relaxed)};
+    }
+    static thread_local struct { const Pool* p; uint64_t unit; } noted[64];   // (one note a pool and unit, or nearly)
+    auto& nt = noted[((uintptr_t)p >> 6) & 63];
+    if (nt.p != p || nt.unit != tl_unit_id) nt = {p, tl_unit_id}, unit_effect({UnitEffect::Use, 0, nullptr, guest, size});
+    const uint64_t off = guest - p->lo;
+    if (!mirror_on() || p->mstate == Pool::MIRROR_REFUSED) return {p->buffer, off, size, 0};
+    const bool ro = mirror_mode() == mirror2::Mode::ReadOnly;
+    if (p->mstate == Pool::MIRROR_ON) {
+        if (!ro) return {p->mirror, off, size, 0};
+        const mirror2::Choice c = mirror2::choose(true, kind, written);
+        if (c.refuse) return unit_fail("a mirror this bind refuses"), BufferRef{};
+        return {c.mirror ? p->mirror : p->buffer, off, size, 0};
+    }
+    if (ro && p->mstate == Pool::MIRROR_WANTED) return {p->buffer, off, size, 0};
+    return unit_fail("a pool with no mirror yet"), BufferRef{};
+}
+
+void memory_unit_used(uint64_t guest, uint64_t size) {
+    std::lock_guard lk(pools_mu);
+    if (Pool* p = pool_of(guest, size); p && p->last_value < mem_rec_value) p->last_value = mem_rec_value;
+}
+
 BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
     return gpu_buffer_bind_kind(gpu, size, written, (int)mirror2::BindKind::Unknown);
 }
@@ -3056,14 +3270,30 @@ BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written) {
 BufferRef gpu_buffer_bind_kind(uint64_t gpu, uint64_t size, bool written, int kind_int) {
     const bool ro = mirror_mode() == mirror2::Mode::ReadOnly;
     const mirror2::BindKind kind = (mirror2::BindKind)kind_int;
-    if (written) texture_gpu_wrote(gpu, size);
+    if (written && !tl_unit) texture_gpu_wrote(gpu, size);
+    UnitSpan* const span = !written && !ro && size ? unit_span(gpu) : nullptr;
+    const bool spanned = span && span->buffer && gpu >= span->bind_lo && gpu < span->bind_end && size <= span->bind_end - gpu;
+    if (spanned && !unit_check_on()) return {span->buffer, span->offset + (gpu - span->bind_lo), size, 0};
     // (below 1 TB a GPU address is the guest address itself, and a pool holds the whole range or nothing: the host's
     // two translations are for the virtual pools above)
     uint64_t guest = gpu;
     if (gpu >= (1ull << 40)) {
         uint64_t avail = 0;
+        if (!span) unit_span(gpu);   // (a unit's: the run noted)
         if (!host->gpu_ptr(gpu, &avail) || avail < size) return {};
         guest = host->gpu_guest(gpu);
+    }
+    if (tl_unit) {
+        const BufferRef r = unit_buffer_bind(guest, size, written, kind);
+        // (a written one is bound again at the submit: the stream's order of writes, the write-back, the stamps)
+        if (written && r) unit_effect({UnitEffect::Bind, kind_int, nullptr, gpu, size, r.buffer, r.offset});
+        if (spanned)
+            unit_memo_check(r.buffer == span->buffer && r.offset == span->offset + (gpu - span->bind_lo), "a span (buffer, offset)", gpu,
+                            (uint64_t)span->buffer, span->offset + (gpu - span->bind_lo), (uint64_t)r.buffer, r.offset);
+        else if (span && r)   // (unit_buffer_bind left the pool it found in tl_pools)
+            if (const Pool* const p = tl_pools[(guest >> 16) & 1023].p; p && guest >= p->lo && guest < p->hi)
+                span->bind_lo = gpu, span->bind_end = std::min(span->end, gpu + (p->hi - guest)), span->buffer = r.buffer, span->offset = r.offset;
+        return r;
     }
     // (the same read, while that stamp still stands: the buffer and the offset are the ones found before. a miss
     // runs the lookup below, including a mirror sync, and remembers what it returned. a write is not remembered)
@@ -3082,7 +3312,7 @@ BufferRef gpu_buffer_bind_kind(uint64_t gpu, uint64_t size, bool written, int ki
     // (a read binding of a pool this thread found before and whose mirror is in use this submission or that has none,
     // without the lock: every thread's, the replay thread's too (each draw binds several uniform buffers: the pool's
     // lookup under the lock was ~8% of the replay's time in a race); the rest under it, as below)
-    const bool par = par_active.load(std::memory_order_relaxed);
+    const bool par = par_like();
     TlPool& tl = tl_pools[(guest >> 16) & 1023];
     if (!written && !ro && tl.p && tl.gen == pools_gen.load(std::memory_order_relaxed) && guest >= tl.p->lo &&
         guest + size <= tl.p->hi) {
@@ -3099,7 +3329,6 @@ BufferRef gpu_buffer_bind_kind(uint64_t gpu, uint64_t size, bool written, int ki
     Pool* p = pool_of(guest, size);
     if (!p) return nocpu_note_unbound(gpu, guest, size), BufferRef{};
     tl = {p, pools_gen.load(std::memory_order_relaxed)};
-    (void)par;
     if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;
     const uint64_t off = guest - p->lo;
     auto note_direct_write = [&](bool always) {
@@ -3138,8 +3367,12 @@ BufferRef gpu_buffer_bind_kind(uint64_t gpu, uint64_t size, bool written, int ki
     // over the moment a write landed came out in two (shadows dark below a line for a frame, the line moving; a new
     // pool every so many frames as the per-frame data moves on). Not when this part already wrote it in guest memory:
     // the copy at the part's start would miss that. RX_VK_MIRROR_DEFER=1: at the next submission, as before)
+    // (not on a parallel replay's segment thread either: a mirror made there copies the whole pool -- 100s of MB -- into
+    // one segment's uploads while the segments before and after it already bound the pool in guest memory, so one
+    // submission reads the pool from two places, and its write-backs then copy a mirror the GPU never wrote into guest
+    // memory over what it did. The pool is wanted instead, and made at the next submission's start, for all of them)
     static const bool defer = getenv("RX_VK_MIRROR_DEFER") != nullptr;
-    if (p->mstate == Pool::MIRROR_NONE && !defer && p->direct_write_epoch != mirror_epoch && mirror_make(*p)) {
+    if (!tl_unit && p->mstate == Pool::MIRROR_NONE && !defer && p->direct_write_epoch != mirror_epoch && mirror_make(*p)) {
         publish_cap_ranges();
         static int64_t made_now;
         if (++made_now % 200 == 1)

@@ -69,11 +69,14 @@ struct Texture {
     uint64_t first_written = 0;    // (the frame its GPU contents began: written in that frame alone, a table the game baked)
     uint64_t verify_hash = 0;      // (RX_VK_VERIFY_DIM: its guest memory's hash when last uploaded)
     uint32_t checked_epoch = 0;
+    uint64_t unit_checked = 0;   // (RX_VK_UNITS: the unit that last found its memory unwritten)
     uint64_t upload_value = 0;   // (the submission its last upload was recorded in, and the parallel replay's segment
     uint64_t upload_seg = 0;     // that recorded it: one before it in the stream uploads it again)
     uint64_t last_frame = 0;  // the present it was last used in (the cache's age)
     uint64_t first_render_frame = 0;   // the present it was first rendered into in (0: never)
     uint64_t last_value = 0;  // the timeline value of the last submission that used it
+    uint64_t write_seq = 0;   // (afterglow) the GPU's writes recorded into it: a copy of its texels is of one of them
+                              // (RX_VK_READ_TEXELS_ASYNC: vk_texture.cpp, texture_flush_from_ring)
     uint64_t bytes = 0;       // device memory it holds (the texels', or a sparse image's chunks)
     uint64_t pad = 0;         // (what the allocator gave it beyond that: padding and alignment; counted in the budget with bytes)
     uint32_t id = 0;          // (its creation number: diagnostics tell images at one address apart)
@@ -82,6 +85,9 @@ struct Texture {
     uint64_t prev_render_frame = 0;   // (the present it was rendered into before owned_frame's: RX_VK_PIPE_SKIP_RECENT)
     uint32_t key_layout = 0, key_cls = 0;   // (the key's storage layout and format class)
     bool vw_listed = false;   // (in the list of GPU-written textures of virtual pools: texture_flush_to_guest)
+    // (RX_VK_TEX_WARM: made at a recording's start as a guess at what its draws would want. Nothing touched it yet:
+    // RX_VK_TEX_WARM_FREE gives it back at the next present when no draw used it)
+    bool speculative = false;
     std::unordered_map<uint64_t, VkImageView> views;
 };
 
@@ -96,8 +102,14 @@ void texture_resident_flush(Texture* tex);
 /// What the replay's recording is: the main command buffer, and the one uploads and new images' layout changes go to
 /// (submitted right before it, so nothing has to end a render pass for them)
 void texture_begin_recording(VkCommandBuffer upload_cmd, uint64_t value);
+void texture_begin_unit(VkCommandBuffer upload_cmd, bool begun);   // (RX_VK_UNITS: this thread's alone, nothing of the submission's)
+bool texture_unit_uploads();
+void texture_unit_touch(Texture* tex);   // (RX_VK_UNITS: a texture a unit samples, checked and uploaded at its submit)
+void texture_cleared(Texture* tex);      // (a transfer clear of it: written, and only cleared when nothing else was drawn)
 /// true when anything was recorded into the upload command buffer since texture_begin_recording
 bool texture_uploads_recorded();
+/// Drains any images created by unit threads into the recording's upload command buffer
+void texture_drain_image_inits();
 /// The recording's upload command buffer, to record into (its first use orders it after the work before)
 VkCommandBuffer upload_command_buffer();
 /// A copy of an RGBA8 region (decoded ASTC kept as RGBA8) into a texture kept as BC3: through the encoder
@@ -126,6 +138,10 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling);
 Texture* texture_find(const nvn_tex* t);   // (the one texture_get returns, if made: none made, none touched)
 /// Newest submission value across all textures sharing this GPU address
 uint64_t texture_last_value_at(uint64_t gpu);
+/// (RX_VK_ROSTER_PROBE_SRC=<0xADDR>) The newest live texture at this GPU address (null: none)
+Texture* texture_at_gpu(uint64_t gpu);
+/// (RX_VK_ROSTER_PROBE_SRC=auto) The most recently used large cube / square power-of-two colour target: a reflection source
+Texture* texture_pick_reflection();
 /// A view of it: the view's levels and layers (all when v is null), as view_type, in the view's format
 /// (attachment: one level, one layer; storage: one level, every layer, in a storage-capable format)
 enum class ViewUse { Sample, Attachment, Storage };
@@ -174,9 +190,29 @@ int texture_flush_to_guest(uint64_t gpu, uint64_t size);
 /// the image of `t` the GPU wrote, when `flush`: read back and written into its memory first (1; -1 when that failed).
 /// Without `flush`, or for one that cannot be (ASTC kept as BC3, sparse, over 16 MB ...): only logged (0).
 int texture_flush_for_cpu(const nvn_tex* t, bool flush, bool read);
+/// (afterglow, RX_VK_RECLEAR_TAKE=1) a whole-texture colour clear just went into `t` (clear_tex, its texture_written done):
+/// the CPU's writes into it after are taken over the clear, as after a first clear (only_cleared)
+void texture_mark_only_cleared(Texture* t);
+/// (afterglow; RX_VK_READ_TEXELS_ASYNC=1, with RX_VK_READ_TEXELS_FLUSH) the texels of `t`, which the GPU wrote, from the
+/// copy the submission that wrote them made into the ring, when that submission is done and no later write came: its
+/// memory holds them now (1). 0 when there is no such copy yet (the caller does the synchronous read-back instead),
+/// -1 when writing them into its memory failed. Nothing is submitted and nothing is waited for.
+int texture_flush_from_ring(const nvn_tex* t);
+/// (afterglow; RX_VK_READ_TEXELS_ASYNC=1) a recording starts: what the one before noted goes (its command buffer may not
+/// be the one that gets the copies)
+void texture_async_readback_begin();
+/// (afterglow; RX_VK_READ_TEXELS_ASYNC=1) a parallel replay's dry pass noted the submission's writes on the replay thread:
+/// they stand across the recordings before its end, the one after the segments (submitted after them), which copies them
+void texture_async_readback_hold(bool on);
+/// (afterglow; RX_VK_READ_TEXELS_ASYNC=1) a recording ends: one copy per small texture the GPU wrote in it, into its slot
+/// in the ring, in `cmd`, in the submission `value` (nothing extra is submitted, nothing is waited for)
+void texture_async_readback_end(VkCommandBuffer cmd, uint64_t value);
 size_t texture_count();
 uint64_t texture_made();
 void texture_unswizzle_stats(int64_t* bytes, int64_t* ns);
+/// (RX_VK_TEX_PREDECODE) the CPU transforms a worker made ahead and upload() used, the blocks it dropped, and the bytes
+/// of the ones it used, since the start
+void texture_predecode_stats(int64_t* used, int64_t* dropped, int64_t* bytes);
 uint64_t texture_bytes();
 /// A full memory barrier (all commands, all accesses): what separates dependent work for now
 /// (why: its label in RX_VK_PASS_TIMING's barrier lines; at: its call site, counted by barrier_sites_line)
@@ -202,6 +238,21 @@ void order_barrier(VkCommandBuffer cmd, const char* why, std::source_location at
 /// The full barriers by call site since the last call, made / left out a frame (frames: presents since then), the
 /// busiest first: the stats line's (vk_replay.cpp)
 std::string barrier_sites_line(double frames);
+/// RX_VK_XFER_BARRIER_GATE=1 (default off) is on (the stats line prints with it; the gate itself also needs par, a dump and
+/// a probe off, and RX_VK_BARRIER_DEDUPE_OFF unset)
+bool xfer_gate_on();
+/// A transfer write of a buffer's guest range [lo, hi) or of an image (its texture id): with the gate off, the full barrier
+/// the site recorded before; with it on, one barrier at the first reader instead (vk_transfer_gate.h)
+void xfer_barrier(VkCommandBuffer cmd, uint64_t lo, uint64_t hi);
+void xfer_image_barrier(VkCommandBuffer cmd, uint64_t image_id);
+/// If the gate holds a write and nothing before the reader records a full barrier, record its one TRANSFER_WRITE ->
+/// ALL_COMMANDS barrier now
+void xfer_gate_flush(VkCommandBuffer cmd);
+/// A full barrier in this command buffer subsumes the gate: forget it (counted as absorbed). A barrier in another command
+/// buffer orders nothing here, so the gate stays armed for its own
+void xfer_gate_absorb(VkCommandBuffer cmd);
+/// The gate's armed / flushed / absorbed counts since the start (all 0 with the knob off)
+void xfer_gate_stats(int64_t* armed, int64_t* flushed, int64_t* absorbed);
 void texture_stats(int64_t* uploads, int64_t* astc_gpu, int64_t* bytes_uploaded);
 /// RX_VK_DUMP_TEX: the textures uploaded next written to that folder as PPM (diagnostics)
 void texture_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcopyRegion* r, uint8_t* dst,

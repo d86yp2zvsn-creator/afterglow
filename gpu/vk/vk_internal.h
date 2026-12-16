@@ -31,6 +31,29 @@ void logf(const char* fmt, ...);
 void queue_flush_locked();   // (vk_replay.cpp, RX_VK_BATCH: held submits out; dev.present_mu held)
 void queue_flush();          // (the same, taking dev.present_mu)
 
+// (RX_VK_SUBMIT_DIAG=1) every vkQueueSubmit2 timed, per call and per reason: the submit-coalescing gate's measurement
+// (DESIGN_submit_coalesce.md 2.3). Off, the wrapper is one flag test and the same call through the same pointer.
+enum SubmitWhy {
+    SUBMIT_WHY_RECORDING = 0,   // a game submission's recording (47 a frame with RX_VK_BATCH=0)
+    SUBMIT_WHY_CHUNK,           // RX_VK_CHUNK's split (~7.3 a frame)
+    SUBMIT_WHY_SEGMENT,         // RX_VK_PARALLEL's segment recording
+    SUBMIT_WHY_PRESENT_COPY,    // do_present's copy recording
+    SUBMIT_WHY_FRAMEGEN,        // a made frame's recording
+    SUBMIT_WHY_SWAP,            // present_image's swapchain blit
+    SUBMIT_WHY_BATCH,           // queue_flush_locked (RX_VK_BATCH / RX_VK_SUBMIT_WORKER)
+    SUBMIT_WHY_READBACK,        // a texture's write-back for a CPU read
+    SUBMIT_WHY_SPARSE,          // a sparse bind's flush
+    SUBMIT_WHY_OTHER,           // a one-off setup submit (coopmat import, ...)
+    SUBMIT_WHY_COUNT
+};
+extern bool submit_diag;   // (RX_VK_SUBMIT_DIAG=1; vk_replay.cpp)
+VkResult submit_diag_call(VkQueue queue, uint32_t count, const VkSubmitInfo2* si, VkFence fence, int why);   // (when on)
+inline VkResult queue_submit2(VkQueue queue, uint32_t count, const VkSubmitInfo2* si, VkFence fence,
+                              int why = SUBMIT_WHY_OTHER) {
+    if (!submit_diag) return vkQueueSubmit2(queue, count, si, fence);
+    return submit_diag_call(queue, count, si, fence, why);
+}
+
 struct Device {
     VkInstance instance = VK_NULL_HANDLE;
     VkPhysicalDevice physical = VK_NULL_HANDLE;
@@ -93,6 +116,8 @@ BufferRef gpu_buffer(uint64_t gpu, uint64_t size);   // (empty when no pool hold
 /// A range as a binding of the replay sees it: the pool's VRAM mirror when it has one (vk_memory.cpp), else the
 /// imported pool. written: the GPU may write it (copied back to guest memory at the submission's end).
 BufferRef gpu_buffer_bind(uint64_t gpu, uint64_t size, bool written);
+/// (RX_VK_UNITS) the pool holding a range a unit read: in use until this submission is done
+void memory_unit_used(uint64_t guest, uint64_t size);
 /// Changes when a read binding remembered earlier must be looked up again (a pool left, a mirror was made, a new submission)
 uint64_t gpu_bind_stamp();
 /// Around each submission's recording: mirrors wanted since the last one are made (begin), what the GPU wrote into
@@ -122,7 +147,9 @@ void checkpoint_mark(VkCommandBuffer cmd, uint64_t key, char kind);
 
 /// Parallel replay (vk_replay.cpp, RX_VK_PARALLEL): while segments of a submission are recorded on several threads,
 /// what they share (textures and their uploads, programs, pipelines, samplers, pools and memory stamps) is used under
-/// one lock; the per-draw caches are each thread's own
+/// one lock; the per-draw caches are each thread's own. State that cannot take that lock (the guest page table and a
+/// pool's mirror are made and rewritten per submission, not per draw) is only touched when par_active is clear:
+/// sync_vmap_pages and memory_rb_refresh return, and a binding defers its mirror to the next submission (vk_memory.cpp)
 extern std::atomic<bool> par_active;
 extern std::atomic<int64_t> par_lock_wait_ns, par_locks;   // (contention: the time threads waited for it)
 std::recursive_mutex& par_mutex();
@@ -143,9 +170,89 @@ inline bool robust_chain(VkPipelineRobustnessCreateInfoEXT& rb, const void*& pne
 void robust_poll();      ///< (vk_replay.cpp, once a frame) picks up the row's change, logs it
 
 int64_t par_now_ns();
+// RX_VK_UNITS (vk_replay.cpp): this thread is a game thread translating a command buffer at its EndRecording. It takes
+// the locks a parallel replay's thread takes; what only the replay thread may do fails the unit (unit_fail) or throws.
+extern thread_local bool tl_unit;
+extern thread_local const char* tl_unit_failed;   // (why the unit cannot be used; null: usable so far)
+extern thread_local uint64_t tl_unit_id;
+inline void unit_fail(const char* why) {
+    if (tl_unit && !tl_unit_failed) tl_unit_failed = why;
+}
+struct UnitAbandon {};   // (thrown where a unit's thread would wait for the replay or the GPU)
+[[noreturn]] inline void unit_abandon(const char* why) {
+    unit_fail(why);
+    throw UnitAbandon{};
+}
+// What a unit's translation would have changed for the submits after it, in its order: noted there, done at its submit by
+// the replay thread (unit_effects_apply), with a sampled texture's check and upload and a written buffer's binding.
+struct Texture;
+struct UnitEffect {
+    enum Kind : uint8_t { Touch, Written, Rendered, Cleared, ClearedWhole, Bind, Wrote, Stamp, Protect, Use } k;
+    int bind = 0;             // (Bind: its mirror2::BindKind)
+    Texture* tex = nullptr;
+    uint64_t a = 0, n = 0;    // (Bind, Wrote: a GPU address; Stamp, Protect: a guest one)
+    VkBuffer buffer = VK_NULL_HANDLE;   // (Bind: what the unit bound, and where)
+    uint64_t offset = 0;
+};
+extern thread_local std::vector<UnitEffect> tl_unit_effects;
+/// True when this thread translates a unit: e is noted, and the caller leaves it at that
+inline bool unit_effect(const UnitEffect& e) {
+    if (!tl_unit) return false;
+    tl_unit_effects.push_back(e);
+    return true;
+}
+// A unit starts from the queue's state as it stood at its translation. Every piece of state a draw, dispatch, clear or copy
+// in it uses that its own command buffer had not set is noted (unit_state_used), and compared at its submit with the state
+// the command buffers before it left: another value, and the unit is not used. loose: only perhaps read (a bank bound whole).
+struct NvnState;
+struct Program;
+void unit_state_set(const NvnState& s, const void* field, size_t n);
+void unit_state_used(const NvnState& s, const void* field, size_t n, bool loose = false);
+bool unit_check_on();   // (RX_VK_UNITS_CHECK)
+/// (RX_VK_UNITS_SPANS=1) up to n bytes at a GPU address a unit's thread may read in place; null: ask the host
+const uint8_t* unit_span_bytes(uint64_t gpu, uint64_t n);
+bool unit_locks_off();   // (RX_VK_UNITS_LOCKS=1: no lock around what a unit's thread only reads or owns)
+size_t unit_deps_noted();   // (the pieces of start state the unit being translated has noted)
+bool unit_lean();        // (RX_VK_UNITS_LEAN=1: a unit without the work that comes to nothing)
+bool unit_flat();        // (RX_VK_UNITS_FLAT=1: a unit's draws with fewer reads, copies and clock calls for the same descriptors)
+bool unit_rejoin();      // (RX_VK_UNITS_REJOIN=1: units go on while the replay is behind: vk_replay.cpp UnitsExclusive::let_in)
+bool unit_slots_moved();   // (a slot the unit asked about was registered since it asked)
+bool unit_mapped(uint64_t gpu);   // (vk_memory.cpp) whether a GPU address is mapped: host->gpu_guest's answer, from the unit's runs
+/// (RX_VK_UNITS_CHECK) an answer a unit remembered (was) against one asked anew (now); the first 8 that differ are logged
+extern std::atomic<int64_t> st_unit_memo_checked;
+void unit_memo_differs(const char* kind, uint64_t key, uint64_t was_a, uint64_t was_b, uint64_t now_a, uint64_t now_b);
+inline void unit_memo_check(bool same, const char* kind, uint64_t key, uint64_t was_a, uint64_t was_b, uint64_t now_a, uint64_t now_b) {
+    st_unit_memo_checked.fetch_add(1, std::memory_order_relaxed);
+    if (!same) unit_memo_differs(kind, key, was_a, was_b, now_a, now_b);
+}
+// The runs of the virtual pools a unit used (bytes null: unmapped), asked again when the game remapped any page since (unit_stale).
+// tl_unit_maps_any: it used some that are not noted, so any remap drops it. RX_VK_UNITS_MAPS=0: not asked, as before
+struct UnitMap {
+    uint64_t lo = 0, end = 0;
+    const uint8_t* bytes = nullptr;
+};
+extern thread_local std::vector<UnitMap> tl_unit_maps;
+extern thread_local bool tl_unit_maps_any;
+/// Guest memory read for a unit being translated, noted: read again at its submit, and other bytes drop the unit
+bool unit_memory_read(uint64_t gpu, void* dst, uint64_t n);
+/// n bytes at off of a uniform binding of kUnitObjectBind bytes, read for a unit: that size is a buffer object the stream's
+/// copies rewrite, its memory not final at the EndRecording. From the last copy into it in this recording, or the unit fails
+constexpr uint64_t kUnitObjectBind = 0x10000;
+bool unit_object_read(uint64_t addr, uint64_t off, void* dst, uint64_t n);
+/// (vk_shader.cpp) what a draw or dispatch with p reads of the bound resources and vertex streams
+void program_state_used(const NvnState& s, const Program& p);
+/// (vk_bank.cpp) the fields behind n bytes of a stage's driver bank (c0, c2)
+void bank_state_used(const NvnState& s, int bank, int stage, uint32_t off, uint32_t n, bool loose);
+// (vk_bank.cpp) the texture slots the unit being translated asked about, and whether they hold now what they did
+void unit_slots_begin();
+void unit_slots_end(std::vector<std::pair<int, uint64_t>>* out);
+bool unit_slots_same(const std::vector<std::pair<int, uint64_t>>& slots);
+inline bool par_like() { return tl_unit || par_active.load(std::memory_order_relaxed); }
+void unit_recorded(uint64_t handle);   // (the host's EndRecording, through the export agvk_nvn_recorded)
+uint64_t memory_pools_generation();    // (bumped when a pool or its mirror leaves: a unit's buffers are stale)
 struct ParLock {
     bool on;
-    explicit ParLock(bool want = true) : on(want && par_active.load(std::memory_order_relaxed)) {
+    explicit ParLock(bool want = true) : on(want && par_like()) {
         if (!on) return;
         par_locks.fetch_add(1, std::memory_order_relaxed);
         if (par_mutex().try_lock()) return;
@@ -158,6 +265,16 @@ struct ParLock {
     }
     ParLock(const ParLock&) = delete;
     ParLock& operator=(const ParLock&) = delete;
+};
+/// The window in which a submission's segments are recorded on the worker threads: par_active up for as long as it is,
+/// however the block leaves. A plain store pair left it set when the recording threw, and every ParLock after that took
+/// the lock for one thread alone (no dedupe, no worker order). end() closes it early, before what follows the segments.
+struct ParScope {
+    ParScope() { par_active.store(true, std::memory_order_relaxed); }
+    void end() { par_active.store(false, std::memory_order_relaxed); }
+    ~ParScope() { end(); }
+    ParScope(const ParScope&) = delete;
+    ParScope& operator=(const ParScope&) = delete;
 };
 void memory_pool_created(uint64_t gpu, uint64_t size);
 /// Whether guest memory in [lo, hi) is in an imported pool, live or retired (the GPU may read or write it)
@@ -192,6 +309,11 @@ bool memory_has_shadow(uint64_t guest, uint64_t n);
 /// A read of guest memory by the replay as the submission being recorded had it: the pages a kept capture holds from
 /// there (the game writes several submits ahead of the replay), the rest from guest memory. False when unreadable
 bool memory_read_as_submitted(uint64_t gpu, void* dst, uint64_t n);
+/// (RX_VK_SUBMITTED_PAGE_CACHE) its one-page reads since the start: from a kept copy, from guest memory on a kept
+/// answer, made again under the lock; and the reads over two pages, which it leaves alone
+void memory_submitted_cache_stats(int64_t* from_copy, int64_t* live, int64_t* miss, int64_t* wide);
+void memory_pools_lock_stats(int64_t* waits, int64_t* ns);   // (pools_mu: the times a thread found it held, and its wait)
+bool memory_last_read_from_capture();   // (this thread's last memory_read_as_submitted: bytes of a capture's copy)
 uint64_t memory_capture_view();          // (bumped when a capture is published or any page is stamped)
 uint32_t memory_page_stamp(uint64_t gpu); // (that address's page only)
 uint64_t gpu_pool_end(uint64_t gpu);   // (afterglow) where the memory pool holding that address ends, 0: in none (vk_memory.cpp)
@@ -282,8 +404,10 @@ namespace agvk {
 enum ProfPhase { PROF_SUBMIT, PROF_PRESENT, PROF_DRAW, PROF_DESC, PROF_TEXGET, PROF_UPLOAD, PROF_PIPE, PROF_PROGRAM,
                  PROF_CMDS, PROF_DISPATCH, PROF_MEMSYNC, PROF_QSUBMIT, PROF_SLOTWAIT,
                  PROF_WAITPROG, PROF_WAITPIPE,   // (inside "draw": its wait for its program's translation, for its pipeline's build)
+                 PROF_BARRIER,   // (RX_VK_BARRIER_DIAG=1: the game's barrier ops and full_barrier; vk_texture.cpp)
                  PROF_COUNT };
 extern int64_t prof_ns[PROF_COUNT];
+extern thread_local int64_t* tl_prof;   // (RX_VK_UNITS_COUNTERS=1: a unit's own sums, added to prof_ns at its end)
 extern const char* const prof_names[PROF_COUNT];   // (vk_main.cpp: the log lines' names)
 /// Nanoseconds from a performance-counter reading. An integer number of nanoseconds per tick is a multiply, so a
 /// reading past 2^53 does not lose its low bits the way the double divide does.
@@ -323,9 +447,33 @@ inline int64_t prof_now() {
 struct ProfScope {
     int phase;
     int64_t t0;
-    explicit ProfScope(int p) : phase(p), t0(prof_now()) {}
-    ~ProfScope() { prof_ns[phase] += prof_now() - t0; }
+    explicit ProfScope(int p) : phase(p), t0(tl_unit && unit_flat() ? INT64_MIN : prof_now()) {}
+    ~ProfScope() {
+        if (t0 == INT64_MIN) return;   // (RX_VK_UNITS_FLAT: ten clock reads a draw; a unit's whole time is kept by its thread)
+        int64_t* const own = tl_prof;
+        (own ? own : prof_ns)[phase] += prof_now() - t0;
+    }
+};
+// (RX_VK_BARRIER_DIAG=1) PROF_BARRIER around the barrier paths. Off, no clock is read. A game barrier that calls
+// full_barrier is counted once: the inner scope adds nothing while an outer one runs (prof_barrier_nest).
+extern bool barrier_diag_on;
+extern thread_local int prof_barrier_nest;
+struct ProfBarrierScope {
+    bool active, outer;
+    int64_t t0;
+    explicit ProfBarrierScope(bool on) : active(on), outer(false), t0(0) {
+        if (active) {
+            outer = prof_barrier_nest++ == 0;
+            if (outer) t0 = prof_now();
+        }
+    }
+    ~ProfBarrierScope() {
+        if (!active) return;
+        if (outer) prof_ns[PROF_BARRIER] += prof_now() - t0;
+        prof_barrier_nest--;
+    }
 };
 void validation_report();
 } // namespace agvk
 #define PROF(phase) ::agvk::ProfScope prof_scope_##phase(::agvk::phase)
+#define PROF_BARRIER_IF_ON() ::agvk::ProfBarrierScope prof_barrier_scope(::agvk::barrier_diag_on)

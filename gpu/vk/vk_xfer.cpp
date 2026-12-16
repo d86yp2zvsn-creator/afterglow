@@ -190,6 +190,7 @@ void copy_b2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_bt& p, bool to
         }
     }
     if (to_image && p.tex && (!b2t_gpu || astc)) {
+        if (tl_unit) unit_abandon("a copy into a texture made on the CPU");
         uint64_t avail = 0;
         const uint8_t* src = host->gpu_ptr(p.buf, &avail);
         if (src && memory_device_only(p.buf, 1)) {   // (RX_VK_NOCPU_DEVICE: its guest memory holds nothing: on the GPU, or skipped)
@@ -354,7 +355,7 @@ void copy_t2t(VkCommandBuffer cmd, NvnState& st, const nvn_p_copy_tt& p) {
         vkCmdBlitImage(cmd, s.tex->image, VK_IMAGE_LAYOUT_GENERAL, d.tex->image, VK_IMAGE_LAYOUT_GENERAL, 1, &bl,
                        linear ? VK_FILTER_LINEAR : VK_FILTER_NEAREST);
     }
-    full_barrier(cmd);
+    xfer_image_barrier(cmd, d.tex->id);   // (RX_VK_XFER_BARRIER_GATE=1: at the first reader; off, the full barrier it was)
     texture_written(d.tex);
 }
 
@@ -418,10 +419,20 @@ void clear_tex(VkCommandBuffer cmd, NvnState& st, const nvn_p_clear_tex& p) {
             vkCmdEndRendering(cmd);
         }
     }
-    full_barrier(cmd);
-    const bool fresh = !s.tex->gpu_written || s.tex->released || s.tex->only_cleared;
-    texture_written(s.tex);
-    s.tex->only_cleared = fresh && s.tex->aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+    if ((whole && s.tex->type != VK_IMAGE_TYPE_3D) || (whole && whole3d)) xfer_image_barrier(cmd, s.tex->id);
+    else full_barrier(cmd);   // (a region clear is attachment work in a pass, not a transfer write)
+    texture_cleared(s.tex);
+}
+
+/// (afterglow) RX_VK_RECLEAR_TAKE=1: whether this clear covers the texture whole (level 0, every layer, colour). A clear of
+/// the whole one of a texture the GPU drew before leaves its image as the content again, and the CPU's glyph writes after it
+/// are taken over it as for a first clear (texture_mark_only_cleared): the game's text cache, cleared when the language changes
+void clear_tex_note_whole(const nvn_p_clear_tex& p) {
+    Sub s;
+    if (!resolve(p.tex, &p.view, p.has_view != 0, p.r, s)) return;
+    if (!(s.aspect & VK_IMAGE_ASPECT_COLOR_BIT) || s.level != 0 || s.tex->type == VK_IMAGE_TYPE_3D) return;
+    const uint32_t lw = std::max(1u, s.tex->width >> s.level), lh = std::max(1u, s.tex->height >> s.level);
+    if (!s.x && !s.y && s.w == lw && s.h == lh && s.layers == s.tex->layers) texture_mark_only_cleared(s.tex);
 }
 
 } // namespace agvk

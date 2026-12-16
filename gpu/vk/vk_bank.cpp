@@ -41,6 +41,9 @@ std::atomic<uint64_t> samp_gen{1};  // (bumped when a sampler registration's con
 // (and a version a slot: caches of what a slot resolves to check theirs, not every registration's)
 constexpr int kSlotVersions = 1 << 20;
 std::unique_ptr<std::atomic<uint32_t>[]> slot_versions{new std::atomic<uint32_t>[kSlotVersions]()};
+// (RX_VK_UNITS_LOCKS=1) what each slot's registration holds, as a hash + 1 (0: never registered): written under reg_mu after the slot's new
+// version, so a thread that reads it without the lock and then resolves the slot never resolves something older than it noted
+std::unique_ptr<std::atomic<uint64_t>[]> slot_contents{unit_locks_off() ? new std::atomic<uint64_t>[kSlotVersions]() : nullptr};
 
 // NVN2 compute's c0: the workgroup counts at 0, then the uniform buffer table, the storage buffer table, texture
 // handles and image handles, as many slots of each as the control section says (+0xb1, +0xb2, +0xb3, +0xb6)
@@ -61,8 +64,20 @@ CsLayout cs_layout_of(const uint8_t* c) {   // (c: the control section from +0x5
     l.push = ((uint32_t)c[0xa9 - 0x58] * 4 + 15) & ~15u;
     return l;
 }
+CsLayout cs_layout_find(const NvnState& s);
 CsLayout cs_layout(const NvnState& s) {
     if (seed_cs_control) return cs_layout_of(seed_cs_control + 0x58);
+    struct Last { uint64_t serial; CsLayout l; bool on; };
+    static thread_local Last last{};   // (RX_VK_UNITS_LOCKS: a serial's layout is never another)
+    if (tl_unit && unit_locks_off()) {
+        if (last.on && last.serial == s.prog.serial) return last.l;
+        const CsLayout l = cs_layout_find(s);
+        last = {s.prog.serial, l, true};
+        return l;
+    }
+    return cs_layout_find(s);
+}
+CsLayout cs_layout_find(const NvnState& s) {
     static std::mutex mu;
     static std::unordered_map<uint64_t, CsLayout> by_serial;
     std::lock_guard lk(mu);
@@ -140,6 +155,33 @@ void register_texture(int id, const nvn_tex* t, const nvn_view* v) {
     v = (const nvn_view*)descriptor_ok(v, sizeof(nvn_view));   // a bad view only loses the view
     register_texture_copy(id, *t, v);
 }
+static uint64_t reg_hash(const TexReg& r) {   // (never 0)
+    uint64_t h = 0xcbf29ce484222325ull;
+    const auto mix = [&h](const void* q, size_t n) {
+        for (size_t i = 0; i < n; i += 8) {
+            uint64_t w = 0;
+            std::memcpy(&w, static_cast<const uint8_t*>(q) + i, std::min<size_t>(8, n - i));
+            h = (h ^ w) * 0x9E3779B97F4A7C15ull, h ^= h >> 32;
+        }
+    };
+    mix(&r.t.serial, 8), mix(&r.t.gpu, 8), mix(&r.t.d, sizeof r.t.d);
+    if (r.has_view) mix(&r.v, sizeof r.v);
+    return (h << 3) | (r.has_view ? 4u : 0u) | (r.released ? 2u : 0u) | 1u;
+}
+// (RX_VK_UNITS_REJOIN=1) the registrations of each slot the replay thread has not applied yet, and what the last one will make it hold
+std::unique_ptr<std::atomic<uint32_t>[]> slot_pending{unit_rejoin() ? new std::atomic<uint32_t>[kSlotVersions]() : nullptr};
+std::unique_ptr<std::atomic<uint64_t>[]> slot_next{unit_rejoin() ? new std::atomic<uint64_t>[kSlotVersions]() : nullptr};
+void unit_slot_issued(int id, const nvn_tex& t, const nvn_view* v) {
+    if (!slot_pending || id < 0 || id >= kSlotVersions) return;
+    TexReg r;
+    r.t = t, r.has_view = v != nullptr;
+    if (v) r.v = *v;
+    slot_next[id].store(reg_hash(r), std::memory_order_relaxed);
+    slot_pending[id].fetch_add(1, std::memory_order_release);
+}
+void unit_slot_applied(int id) {
+    if (slot_pending && id >= 0 && id < kSlotVersions) slot_pending[id].fetch_sub(1, std::memory_order_release);
+}
 void register_texture_copy(int id, const nvn_tex& tex, const nvn_view* v) {
     if (id < 0 || id >= (1 << 20)) return;
     const nvn_tex* t = &tex;
@@ -173,9 +215,85 @@ void register_texture_copy(int id, const nvn_tex& tex, const nvn_view* v) {
     r.released = false;
     regs_by_serial[t->serial].push_back(id);
     slot_versions[id].fetch_add(1, std::memory_order_acq_rel);
+    if (slot_contents) slot_contents[id].store(reg_hash(r), std::memory_order_release);
     reg_gen++;
 }
+// (RX_VK_UNITS) the texture slots a unit's translation asked about, each with what its registration held then
+thread_local std::unordered_map<int, uint64_t> unit_slots;
+thread_local std::vector<std::pair<int, uint64_t>> unit_slot_list;   // (RX_VK_UNITS_LOCKS: these instead; a slot may be in it twice)
+static uint64_t slot_now(int id) {
+    return id >= 0 && id < kSlotVersions ? slot_contents[id].load(std::memory_order_acquire) : 0;
+}
+static uint64_t reg_contents_locked(int id) {
+    if (id < 0 || (size_t)id >= tex_regs.size() || !tex_regs[id].ok) return 1;
+    const TexReg& r = tex_regs[id];
+    uint64_t h = 0xcbf29ce484222325ull;
+    const auto mix = [&h](const void* q, size_t n) {
+        for (size_t i = 0; i < n; i++) h = (h ^ static_cast<const uint8_t*>(q)[i]) * 0x100000001b3ull;
+    };
+    mix(&r.t.serial, 8), mix(&r.t.gpu, 8), mix(&r.t.d, sizeof r.t.d);
+    if (r.has_view) mix(&r.v, sizeof r.v);
+    return (h << 2) | (r.released ? 2u : 0u);
+}
+thread_local std::vector<std::pair<int, uint32_t>> unit_slot_vers;   // (RX_VK_UNITS_REJOIN: each slot's version as the unit first asked)
+/// A unit's first question about a slot: its version noted; other contents on their way to it give the unit up (its submit would)
+static void unit_slot_first(int id) {
+    if (!slot_pending || id < 0 || id >= kSlotVersions) return;
+    unit_slot_vers.emplace_back(id, slot_versions[id].load(std::memory_order_acquire));
+    if (!slot_pending[id].load(std::memory_order_acquire)) return;
+    std::lock_guard lk(reg_mu);
+    const uint64_t now = (size_t)id < tex_regs.size() && tex_regs[id].ok ? reg_hash(tex_regs[id]) : 0;
+    if (slot_next[id].load(std::memory_order_relaxed) != now) unit_fail("a slot it uses has other contents on their way");
+}
+bool unit_slots_moved() {
+    for (const auto& [id, version] : unit_slot_vers)
+        if (slot_versions[id].load(std::memory_order_acquire) != version) return true;
+    return false;
+}
+static void unit_slot_read(int id) {
+    static const bool quick = (getenv("RX_VK_UNITS_VIEWS") && atoi(getenv("RX_VK_UNITS_VIEWS")) != 0) || slot_contents;
+    static thread_local struct { uint64_t unit; int id; } asked[1024];
+    if (quick) {
+        auto& a = asked[(uint32_t)id & 1023];
+        if (a.unit == tl_unit_id && a.id == id) return;
+        a = {tl_unit_id, id};
+    }
+    if (slot_contents) {
+        unit_slot_first(id);
+        unit_slot_list.emplace_back(id, slot_now(id));
+        if (unit_check_on()) {
+            std::lock_guard lk(reg_mu);
+            const bool ok = id >= 0 && (size_t)id < tex_regs.size() && tex_regs[id].ok;
+            const uint64_t was = slot_now(id), now = ok ? reg_hash(tex_regs[id]) : 0;
+            unit_memo_check(was == now, "a texture slot's contents", (uint64_t)id, was, 0, now, 0);
+        }
+        return;
+    }
+    if (unit_slots.find(id) != unit_slots.end()) return;
+    unit_slot_first(id);
+    std::lock_guard lk(reg_mu);
+    unit_slots.emplace(id, reg_contents_locked(id));
+}
+void unit_slots_begin() {
+    unit_slots.clear(), unit_slot_list.clear(), unit_slot_vers.clear();
+}
+void unit_slots_end(std::vector<std::pair<int, uint64_t>>* out) {
+    if (slot_contents) out->swap(unit_slot_list);
+    else out->assign(unit_slots.begin(), unit_slots.end());
+}
+bool unit_slots_same(const std::vector<std::pair<int, uint64_t>>& slots) {
+    if (slot_contents) {
+        for (const auto& [id, contents] : slots)
+            if (slot_now(id) != contents) return false;
+        return true;
+    }
+    std::lock_guard lk(reg_mu);
+    for (const auto& [id, contents] : slots)
+        if (reg_contents_locked(id) != contents) return false;
+    return true;
+}
 uint32_t texture_slot_version(int id) {
+    if (tl_unit) unit_slot_read(id);
     return id >= 0 && id < kSlotVersions ? slot_versions[id].load(std::memory_order_acquire) : 0;
 }
 uint64_t registrations_generation() {
@@ -206,10 +324,14 @@ void texture_released(uint64_t serial) {
     auto it = regs_by_serial.find(serial);
     if (it == regs_by_serial.end()) return;
     for (int id : it->second)
-        if (id >= 0 && (size_t)id < tex_regs.size()) tex_regs[id].released = true, slot_versions[id].fetch_add(1);
+        if (id >= 0 && (size_t)id < tex_regs.size()) {
+            tex_regs[id].released = true, slot_versions[id].fetch_add(1);
+            if (slot_contents) slot_contents[id].store(reg_hash(tex_regs[id]), std::memory_order_release);
+        }
     reg_gen++;
 }
 bool texture_of(int id, nvn_tex* t, nvn_view* v, bool* has_view) {
+    if (tl_unit) unit_slot_read(id);
     std::lock_guard lk(reg_mu);
     if (id < 0 || (size_t)id >= tex_regs.size() || !tex_regs[id].ok) return false;
     const TexReg& r = tex_regs[id];
@@ -421,6 +543,46 @@ uint32_t driver_bank_word(const NvnState& s, int bank, int stage, uint32_t offse
     }
     if (stage == 0 && offset == 0x610) return std::bit_cast<uint32_t>(2047.9375f);
     return 0;
+}
+
+// (RX_VK_UNITS) as driver_bank_word lays the banks out
+void bank_state_used(const NvnState& s, int bank, int stage, uint32_t off, uint32_t n, bool loose) {
+    if (stage < 0 || stage >= kNvnStages || off >= 0xA00) return;
+    const uint32_t end = std::min<uint32_t>(off + n, 0xA00);
+    const auto buf = [&](const nvn_p_bind_buf& b) { unit_state_used(s, &b.addr, 16, loose); };
+    const auto handle = [&](const uint64_t& t) { unit_state_used(s, &t, 8, loose); };
+    if (bank == 2) {
+        for (uint32_t o = off & ~7u; o < end; o += 8) {
+            if (o >= 0x568 && o < 0x568 + 8 * 128) handle(s.samp[stage][(o - 0x568) / 8]);
+            else if (o >= 0x168 && o < 0x568) handle(s.tex[stage][(o - 0x168) / 8]);
+            else if (o >= 0x120 && o < 0x120 + 8 * 9) handle(s.img[stage][(o - 0x120) / 8]);
+            else if (o >= 0x20 && o < 0x120) handle(s.tex[stage][(o - 0x20) / 8]);
+        }
+        return;
+    }
+    if (bank != 0) return;
+    const auto pointers = [&] {   // (pointer_table looks through all of the stage's small storage buffers)
+        for (const nvn_p_bind_buf& b : s.ssbo[stage]) unit_state_used(s, &b.addr, 16, true);
+    };
+    if (stage == 5) {
+        const CsLayout l = cs_layout(s);
+        for (uint32_t o = off & ~3u; o < end; o += 4) {
+            if (o < 0x10) continue;   // (the grid: the dispatch's own)
+            if (o < l.ubo_at()) unit_state_used(s, s.cs_push + (o - 0x10), 4, loose);
+            else if (o < l.ssbo_at()) { if ((o - l.ubo_at()) / 16 < 16) buf(s.ubo[5][(o - l.ubo_at()) / 16]); }
+            else if (o < l.tex_at()) { if ((o - l.ssbo_at()) / 16 < 16) buf(s.ssbo[5][(o - l.ssbo_at()) / 16]); }
+            else if (o < l.img_at()) handle(s.tex[5][std::min<uint32_t>((o - l.tex_at()) / 8, 127)]);
+            else if (o < l.end()) handle(s.img[5][std::min<uint32_t>((o - l.img_at()) / 8, 31)]);
+            else break;
+        }
+        if (l.end() <= kPointerTable && end > kPointerTable) pointers();
+        return;
+    }
+    static constexpr uint32_t kSsboTable[kNvnStages] = {0x110, 0x510, 0x410, 0x210, 0x310, 0, 0x670, 0x770};
+    if (const uint32_t base = kSsboTable[stage])
+        for (uint32_t i = 0; i < 16; i++)
+            if (base + 16 * i < end && base + 16 * i + 16 > off) buf(s.ssbo[stage][i]);
+    if ((stage == 6 || stage == 7) && end > kPointerTable) pointers();
 }
 
 } // namespace agvk

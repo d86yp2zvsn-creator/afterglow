@@ -66,7 +66,11 @@ extern thread_local const uint8_t* seed_cs_control;
 bool sampler_of(int id, nvn_samp_par* p);
 /// Changes whenever a texture slot may resolve to another texture (a registration, a texture finalized)
 uint64_t registrations_generation();
+uint64_t sampler_registrations_generation();
 /// Changes whenever the slot may resolve to another texture (its registrations, its texture finalized)
+// (vk_bank.cpp, RX_VK_UNITS_REJOIN) a registration handed to the replay thread, and applied there
+void unit_slot_issued(int id, const nvn_tex& t, const nvn_view* v);
+void unit_slot_applied(int id);
 uint32_t texture_slot_version(int id);
 
 /// One word of a driver constant bank (c0 / c2) as the NVN driver lays it out for the bound state

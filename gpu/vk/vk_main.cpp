@@ -60,9 +60,10 @@ namespace agvk {
 std::vector<std::string> gpu_device_names;
 const AgVkHost* host;
 int64_t prof_ns[PROF_COUNT];
+thread_local int64_t* tl_prof = nullptr;
 const char* const prof_names[] = {"submit", "present", "draw", "descriptors", "texture lookups", "uploads", "pipelines", "programs",
                                   "commands", "dispatch", "memory sync", "queue submit", "slot wait", "shader waits",
-                                  "pipeline waits"};
+                                  "pipeline waits", "barrier"};
 static_assert(sizeof prof_names / sizeof prof_names[0] == PROF_COUNT, "a name for every ProfPhase");
 Device dev;
 PFN_vkGetInstanceProcAddr instance_proc() { return vkx::instance_proc_addr(); }
@@ -739,6 +740,17 @@ int start(void* hwnd) {
     if (!hwnd) {   // (HOS_HEADLESS: no window; the frames are rendered all the same, RX_VK_SHOTS writes them out)
         dev.offscreen = true;
         dev.swap_extent = {1920, 1080};
+        // (afterglow) a headless run measures the render size too: HOS_RENDER_H=<h> or HOS_WINDOW_SIZE=<idx|WxH>
+        if (const char* e = getenv("HOS_RENDER_H")) {
+            const int h = atoi(e);
+            if (h >= 36) dev.swap_extent = {(uint32_t)(((uint64_t)h * 16 / 9 + 4) & ~7ull), (uint32_t)h};
+        } else if (const char* e = getenv("HOS_WINDOW_SIZE")) {
+            static const int hs[4] = {720, 1080, 1440, 2160};
+            int w = 0, h = 0;
+            const int i = atoi(e);
+            if (sscanf(e, "%dx%d", &w, &h) == 2 && w >= 64 && h >= 64) dev.swap_extent = {(uint32_t)w, (uint32_t)h};
+            else if (i >= 0 && i < 4) dev.swap_extent = {(uint32_t)(hs[i] * 16 / 9), (uint32_t)hs[i]};
+        }
         dev.swap_format = VK_FORMAT_R8G8B8A8_UNORM;
         logf("vk: no window: presents render offscreen (%ux%u)", dev.swap_extent.width, dev.swap_extent.height);
         return started_up() ? 1 : 0;
@@ -806,6 +818,16 @@ AgVkRenderer table;
 } // namespace
 } // namespace agvk
 
+// (RX_VK_UNITS) the host's nvnCommandBufferEndRecording, on the game thread that recorded: looked up by name in this DLL
+extern "C"
+#ifdef _WIN32
+__declspec(dllexport)
+#else
+__attribute__((visibility("default")))
+#endif
+void agvk_nvn_recorded(uint64_t handle) {
+    agvk::unit_recorded(handle);
+}
 extern "C"
 #ifdef _WIN32
 __declspec(dllexport)

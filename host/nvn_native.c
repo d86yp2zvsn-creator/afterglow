@@ -1598,6 +1598,17 @@ static void watch_handle_called(Ctx *c, uint64_t h, const char *how) {
         hos_log("nvn: watched recording %llx %s at %.3f s from %s", (unsigned long long)h, how, hos_now_ns() * 1e-9, b);
     }
 }
+/* RX_VK_UNITS=1 (off by default; the Vulkan DLL reads the same variable): each recording is handed to the renderer at its
+   EndRecording, on this thread, which may translate it there (agvk_nvn_recorded, looked up on the module rx_backend.c
+   loaded). Not one with a deferred bind: its handle array is read at the submit. */
+static void rec_units_call(uint64_t handle) {
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("RX_VK_UNITS");
+        on = e && atoi(e) != 0;
+    }
+    if (on) rx_nvn_recorded(handle);
+}
 NV(nvnCommandBufferEndRecording) {
     nvn_cmd *o = CB(P(0));
     uint8_t *p = cmd_alloc(o, 8);
@@ -1635,6 +1646,7 @@ NV(nvnCommandBufferEndRecording) {
                 "(%.1f MB)", (unsigned long long)made, ncopies, copy_bytes / 1048576.0, npins, (long long)seg_count,
                 seg_bytes / 1048576.0);
     ReleaseSRWLockExclusive(&copy_lock);
+    if (!o->deferred) rec_units_call((uint64_t)(uintptr_t)copy);
     if (watch_draw_cmd && watch_draw_cmd == (void *)o && nwatch_handles < 16) {
         watch_handles[nwatch_handles++] = (uint64_t)(uintptr_t)copy;
         watch_draw_cmd = NULL;

@@ -525,6 +525,10 @@ void EmitSetSampleMask(EmitContext& ctx, Id value) {
 }
 
 void EmitSetFragDepth(EmitContext& ctx, Id value) {
+    if (ctx.depth_less) {   // (what DepthLess promises, held whatever path the value came by: it is such a min already)
+        const Id z{ctx.OpLoad(ctx.F32[1], ctx.OpAccessChain(ctx.input_f32, ctx.input_position, ctx.Const(2u)))};
+        value = ctx.OpNMin(ctx.F32[1], value, z);
+    }
     if (!ctx.runtime_info.convert_depth_mode || ctx.profile.support_native_ndc) {
         ctx.OpStore(ctx.frag_depth, value);
         return;

@@ -7,6 +7,9 @@
 #pragma once
 
 #include <array>
+#include <unordered_map>
+#include <utility>
+#include <vector>
 
 #include <sirit/sirit.h>
 #include "common/container/unordered_set.h"
@@ -357,6 +360,16 @@ public:
     std::array<Id, 9> atomic_global_func_u32{};
     Id atomic_global_cas_func_u32{};   // (hookshot) (address, comparator, value) -> the old value
 
+    // (RX_VK_GLOBAL_GROUP) global loads of one block that share a base pointer: one call at the first of them returns
+    // every member's value. By load instruction: its group and its member there (member 0 makes the call)
+    struct GlobalLoadGroup {
+        Id func{};
+        Id type{};
+        Id value{};
+    };
+    std::vector<GlobalLoadGroup> global_load_groups;
+    std::unordered_map<const IR::Inst*, std::pair<u32, u32>> global_load_group_of;
+
     Id load_global_func_u32{};
     Id load_global_func_u32x2{};
     Id load_global_func_u32x4{};
@@ -381,6 +394,7 @@ public:
     std::array<Id, 8> frag_color{};
     Id sample_mask{};
     Id frag_depth{};
+    bool depth_less{};   // (the depth written is at most gl_FragCoord.z: emit_spirv.cpp WritesDepthLess)
 
     std::vector<Id> interfaces;
     std::vector<std::pair<u32, spv::Op>> opcode_rewrites;
@@ -458,7 +472,7 @@ private:
     void DefineImages(const Info& info, u32& binding, u32& scaling_index);
     void DefineAttributeMemAccess(const Info& info);
     void DefineWriteStorageCasLoopFunction(const Info& info);
-    void DefineGlobalMemoryFunctions(const Info& info);
+    void DefineGlobalMemoryFunctions(const Info& info, IR::Program& program);
     void DefineRescalingInput(const Info& info);
     void DefineRescalingInputPushConstant();
     void DefineRescalingInputUniformConstant();

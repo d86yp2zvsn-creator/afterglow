@@ -19,8 +19,84 @@
 #include "shader_recompiler/frontend/ir/program.h"
 #include "shader_recompiler/backend/spirv/mma_layout.h"   // (hookshot)
 
+namespace Shader::Optimization {
+extern thread_local bool g_nvn2_depth_less_this;
+extern thread_local u32 g_nvn2_depth_less;
+}
+
 namespace Shader::Backend::SPIRV {
 namespace {
+/// RX_VK_DEPTH_LESS: whether every depth the stage writes is min(gl_FragCoord.z, x), gl_FragCoord.z itself or 0, through phis,
+/// selects and bit casts (the game's dithered pixel depth offset, its depth reversed: never nearer than the triangle). x alone
+/// is let through too (the arm a NaN takes in the game's min): EmitSetFragDepth takes the min once more.
+bool WritesDepthLess(const IR::Program& program) {
+    const auto is_z{[](const IR::Value& v) {
+        const IR::Inst* const inst{v.IsImmediate() ? nullptr : v.TryInstRecursive()};
+        return inst && inst->GetOpcode() == IR::Opcode::GetAttribute && inst->Arg(0).Attribute() == IR::Attribute::PositionZ;
+    }};
+    const auto strip{[](IR::Value v) {
+        for (;;) {
+            v = v.Resolve();
+            if (v.IsImmediate()) return v;
+            const IR::Inst* const inst{v.TryInstRecursive()};
+            if (!inst || (inst->GetOpcode() != IR::Opcode::BitCastF32U32 && inst->GetOpcode() != IR::Opcode::BitCastU32F32)) return v;
+            v = inst->Arg(0);
+        }
+    }};
+    std::vector<const IR::Inst*> others;   // (the x of each min)
+    bool any_min{};
+    // (pass 0 finds the mins; pass 1 checks that nothing else gets to the output)
+    for (int pass = 0; pass < 2; ++pass) {
+        std::vector<const IR::Inst*> seen;
+        std::vector<IR::Value> todo;
+        for (const IR::Block* const block : program.blocks) {
+            for (const IR::Inst& inst : block->Instructions()) {
+                if (inst.GetOpcode() == IR::Opcode::SetFragDepth) todo.push_back(inst.Arg(0));
+            }
+        }
+        while (!todo.empty()) {
+            const IR::Value v{strip(todo.back())};
+            todo.pop_back();
+            if (v.IsImmediate()) {
+                const bool zero{(v.Type() == IR::Type::U32 && v.U32() == 0) || (v.Type() == IR::Type::F32 && v.F32() == 0.0f)};
+                if (pass && !zero) return false;
+                continue;
+            }
+            const IR::Inst* const inst{v.TryInstRecursive()};
+            if (!inst) return false;
+            if (is_z(v) || std::ranges::find(seen, inst) != seen.end()) continue;
+            seen.push_back(inst);
+            if (pass && std::ranges::find(others, inst) != others.end()) continue;
+            switch (inst->GetOpcode()) {
+            case IR::Opcode::Phi:
+                for (size_t i = 0; i < inst->NumArgs(); ++i) todo.push_back(inst->Arg(i));
+                break;
+            case IR::Opcode::SelectF32:
+            case IR::Opcode::SelectU32:
+                todo.push_back(inst->Arg(1)), todo.push_back(inst->Arg(2));
+                break;
+            case IR::Opcode::UndefU32:   // (a path that never wrote the register: emitted as 0, and the last min holds for it in any case)
+                break;
+            case IR::Opcode::FPMin32: {
+                const IR::Value a{strip(inst->Arg(0))}, b{strip(inst->Arg(1))};
+                if (!is_z(a) && !is_z(b)) {
+                    if (pass) return false;
+                    break;
+                }
+                any_min = true;
+                const IR::Value other{is_z(a) ? b : a};
+                if (!other.IsImmediate() && other.TryInstRecursive()) others.push_back(other.TryInstRecursive());
+                break;
+            }
+            default:
+                if (pass) return false;
+                break;
+            }
+        }
+    }
+    return any_min;
+}
+
 template <class Func>
 struct FuncTraits {};
 
@@ -370,6 +446,7 @@ void DefineEntryPoint(const IR::Program& program, EmitContext& ctx, Id main) {
         }
         if (program.info.stores_frag_depth) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::DepthReplacing);
+            if (ctx.depth_less) ctx.AddExecutionMode(main, spv::ExecutionMode::DepthLess);
         }
         if (ctx.runtime_info.force_early_z) {
             ctx.AddExecutionMode(main, spv::ExecutionMode::EarlyFragmentTests);
@@ -662,6 +739,12 @@ void PatchMeshInstructions(std::vector<u32>& code, const EmitContext& ctx) {
 
 std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_info, IR::Program& program, Bindings& bindings) {
     EmitContext ctx{profile, runtime_info, program, bindings};
+    if (Optimization::g_nvn2_depth_less_this && program.stage == Stage::Fragment && program.info.stores_frag_depth &&
+        (!runtime_info.convert_depth_mode || profile.support_native_ndc) && !ctx.need_input_position_indirect &&
+        WritesDepthLess(program)) {
+        ctx.depth_less = true;
+        ++Optimization::g_nvn2_depth_less;
+    }
     if (program.info.uses_cooperative_matrix && mma_software) DefineSoftwareMatrixFunction(ctx);
     Id main{};
     if (runtime_info.mesh_fallback_vertex) {   // (hookshot: the fallback's generated vertex stage, which reads the records)

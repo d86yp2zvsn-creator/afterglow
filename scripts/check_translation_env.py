@@ -57,6 +57,7 @@ RUNTIME_ONLY = {
     "RX_VK_LOG_BRX": "one log line in the branch table tracker",
     "RX_VK_NO_PROGRAM_CACHE": "the cache is not opened at all (disk_init), so no stamp and no modules from it",
     "RX_VK_PICK_BIND_GEN": "which program a draw picks, not what the programs are",
+    "RX_VK_STATE_LIST_TESS": "whether the state list makes tessellated pipelines ahead of play (state_list_prepare), not what they are",
     "RX_VK_PTR_DIAG": "the pointer pass's counts, printed and reset per translation: a dump",
     "RX_VK_REGISTER_AT_ONCE": "whether descriptors are registered as the program is picked (canonical_answer)",
     "RX_VK_REJECT_KEYS": "which programs are refused at pick time, for bisecting a bad translation",

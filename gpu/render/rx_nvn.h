@@ -275,6 +275,8 @@ void rx_nvn_pool_created(uint64_t gpu, uint64_t size);   /* (the Vulkan back end
 void rx_nvn_vmap_changing(uint64_t gpu, uint64_t size);
 /* the CPU set an event's value (nvnEventSignal): in order with the submits, for the GPU's waits on it */
 void rx_nvn_event_signal(uint64_t gpu, uint32_t value);
+/* (RX_VK_UNITS=1) a recording just ended (nvnCommandBufferEndRecording): handed to the Vulkan back end on this thread */
+void rx_nvn_recorded(uint64_t handle);
 
 #ifdef __cplusplus
 }

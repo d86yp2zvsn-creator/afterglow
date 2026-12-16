@@ -12,6 +12,7 @@
 #include "shader_recompiler/runtime_info.h"
 #include "shader_recompiler/shader_info.h"
 
+#include "vk_inline_later.h"
 #include "vk_internal.h"
 #include "vk_state.h"
 
@@ -49,6 +50,7 @@ struct Program {
     // the other state is made again. shortcut: retired ones are kept for the life of the run (a recorded draw may use them)
     std::atomic<int> compute_robust{-1};
     std::vector<VkPipeline> retired_compute;
+    InlineLater later;             // (RX_VK_INLINE_LATER: the compute pipeline with its loads inlined)
     bool push = false;             // its set is pushed (VK_KHR_push_descriptor)
     VkShaderStageFlags push_stages = 0;
     bool uses_render_area = false;
@@ -77,7 +79,8 @@ struct Program {
     // (afterglow) the translation's texture questions as answered, in the order asked: what makes this variant again with nothing
     // bound (the pipeline state list, vk_draw.cpp)
     std::vector<uint8_t> questions;
-    uint64_t codes[4]{};   // (afterglow) its stages' code keys: vertex (mesh), fragment, task, the header-only stage (the state list)
+    uint64_t codes[4]{};   // (afterglow) its stages' code keys: vertex (mesh), fragment, task (tessellation control), the header-only stage
+                           // (tessellation evaluation) (the state list)
 };
 
 enum class ProgramKind { Graphics, Compute, Mesh };
@@ -119,13 +122,15 @@ void program_cache_borrow(uint64_t key, const std::function<void(Program&)>& fn)
 const Program* program_find(uint64_t key, uint64_t variant);
 /// (afterglow) The pipeline state list (vk_draw.cpp): a program by its stages' code keys (graphics: vertex, fragment; mesh: mesh,
 /// fragment, task) and the vertex inputs and colour output types it was drawn with, from the seed (seed_open first): translated
-/// and kept unless kept already (null then, or when it does not translate). *key_out: its key, 0 when a stage is not in the seed
-std::unique_ptr<Program> seed_program_of(const uint64_t code[3], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8],
+/// and kept unless kept already (null then, or when it does not translate). *key_out: its key, 0 when a stage is not in the seed.
+/// code[2], code[3] of a graphics program: its tessellation control and evaluation stages (RX_VK_STATE_LIST_TESS=1, else not taken)
+bool state_list_tess_on();
+std::unique_ptr<Program> seed_program_of(const uint64_t code[4], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8],
                                          uint64_t* key_out);
 /// (afterglow) The same for a program variant made by other textures' answers: translated with the answers given in the order asked
 /// (Program::questions) and taking those answers (Program::answers); kept in memory for the precompile, and in the program cache.
 /// Null when a stage is not in the seed or it does not translate
-const Program* seed_variant_of(const uint64_t code[3], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8],
+const Program* seed_variant_of(const uint64_t code[4], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8],
                                const std::vector<uint8_t>& questions, const std::vector<Program::Answer>& answers);
 /// The NVN stages of the bound program, for logs (stage field of each control section)
 void log_program_stages(const NvnState& s, const char* why);

@@ -22,7 +22,9 @@
 #include <atomic>
 #include <chrono>
 #include <cmath>
+#include <condition_variable>
 #include <cstring>
+#include <functional>
 #include <map>
 #include <deque>
 #include <memory>
@@ -33,6 +35,7 @@
 #include <vector>
 
 #include "vk_texture.h"
+#include "readback_ring.h"
 #include "vk_menu.h"
 #include "vk_draw.h"
 #include "vk_gprof.h"
@@ -54,6 +57,7 @@
 #include "target_overlap.h"
 #include "tex_budget.h"
 #include "host_shaders/block_linear_unswizzle_2d_comp_spv.h"
+#include "vk_transfer_gate.h"
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 
 namespace agvk {
@@ -205,16 +209,27 @@ struct Dead {
 std::deque<Dead> dead;
 
 // ---- the recording's upload command buffer ----
+// (the submission being recorded, and its epoch: a parallel replay's segment threads all begin at the same value, and
+// one of them bumps the epoch for all of them. Written without a lock by every one of those threads, so atomic: a lost
+// bump left a segment's textures checked against another submission's epoch, and a texture re-checked and re-uploaded
+// once per segment, each copy into the segment's own uploads)
 thread_local VkCommandBuffer up_cmd = VK_NULL_HANDLE;   // (each recording thread's: a parallel replay's segments
-uint64_t rec_value = 0;                                   // record their own uploads)
+std::atomic<uint64_t> rec_value{0};                       // record their own uploads)
+thread_local bool up_begun = true;   // (up_cmd is being recorded)
 thread_local bool up_used = false;
 thread_local uint64_t tl_seg = 0;
-uint32_t epoch = 0;
+std::atomic<uint32_t> epoch{0};
 int64_t st_uploads, st_astc, st_bytes, st_gpu_unswizzled;
 
 VkCommandBuffer upload_cmd() {
     if (!up_used) {
         up_used = true;
+        if (!up_begun) {   // (RX_VK_UNITS_LEAN: a unit's first upload; it fails the unit at its end)
+            VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+            bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+            vkBeginCommandBuffer(up_cmd, &bi);
+            up_begun = true;
+        }
         full_barrier(up_cmd);   // (after the work submitted before: it may still read what is replaced)
     }
     return up_cmd;
@@ -227,6 +242,7 @@ struct Arena {
     uint8_t* mapped = nullptr;
     uint64_t size = 0, used = 0, value = 0;   // value: the last submission that reads it
     std::chrono::steady_clock::time_point used_at;   // (when it last staged something)
+    bool pinned = false;   // (RX_VK_STAGING_PRESIZE_MB: made ahead of use, exempt from the reclaim)
 };
 std::vector<Arena> arenas;
 constexpr uint64_t kArena = 64ull << 20;
@@ -276,6 +292,130 @@ Staging staging(uint64_t n, uint64_t align = 256) {
         logf("vk: staging arenas: %zu (%llu MB in this one)", arenas.size(), (unsigned long long)(a.size >> 20));
     return {a.buffer, 0, a.mapped};
 }
+
+// ---- (RX_VK_TEX_POOL) the CPU transforms' own worker group ----
+// The recording thread un-swizzles one dirty run of a big level on up to 8 threads (below) and gathers a big sparse
+// storage's pages on up to 6 (guest_bytes), each created and joined per run: a 12-level texture whose pages are all
+// dirty made and destroyed up to 96 OS threads between two draws, each with a stack commit. With RX_VK_TEX_POOL=1
+// those parts run on a group that outlives the runs, so a recording allocates a thread once and never again.
+// A group of its own, not jobs_push's (that one is shared with shader translation and pipeline builds, which a 100 ms
+// transform would starve); below normal priority, as its workers are, and a part that throws is counted anyway so the
+// caller cannot wait for it forever. part(0) stays on the caller, so a one-part run is today's path byte for byte,
+// and nothing about the copy's ordering changes: the workers only fill a private staging span and the caller records
+// the copy after they return.
+struct TexPool {
+    std::mutex mu;
+    std::condition_variable work_cv, done_cv;
+    std::vector<std::thread> threads;
+    const std::function<void(unsigned)>* part = nullptr;   // (the run's: alive until its last part returns)
+    unsigned parts = 0, next = 1, left = 0, n = 0;
+    bool stop = false;
+    ~TexPool() {
+        {
+            std::lock_guard lk(mu);
+            stop = true;
+        }
+        work_cv.notify_all();
+        for (std::thread& t : threads) t.join();
+    }
+    void worker();
+};
+TexPool tex_pool;
+std::mutex tex_pool_run_mu;   // (one run at a time: a parallel replay's segments may each ask)
+bool tex_pool_on() {
+    static const bool on = getenv("RX_VK_TEX_POOL") && atoi(getenv("RX_VK_TEX_POOL")) != 0;
+    return on;
+}
+void TexPool::worker() {
+    SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+    SetThreadDescription(GetCurrentThread(), L"agvk tex");
+    for (;;) {
+        const std::function<void(unsigned)>* f = nullptr;
+        unsigned i = 0;
+        {
+            std::unique_lock lk(mu);
+            work_cv.wait(lk, [this] { return stop || next < parts; });
+            if (stop) return;
+            f = part, i = next++;
+        }
+        try {
+            (*f)(i);
+        } catch (...) {   // (a part that throws must still be counted, or the caller waits for it forever)
+            static std::atomic<int> told{0};
+            if (told++ < 4) logf("vk: a texture transform part failed (not a std::exception)");
+        }
+        {
+            std::lock_guard lk(mu);
+            if (--left == 0) done_cv.notify_all();
+        }
+    }
+}
+/// Runs part(t) for every t in [0, n): part(0) on the caller, the rest on the group. Returns when all have.
+/// Not re-entrant: a part may not start a run of its own (neither does today's code).
+void tex_pool_run(unsigned n, const std::function<void(unsigned)>& part) {
+    if (n <= 1) {
+        part(0);
+        return;
+    }
+    static const unsigned most = std::clamp(std::thread::hardware_concurrency() / 4, 2u, 4u);
+    std::lock_guard run(tex_pool_run_mu);
+    TexPool& p = tex_pool;
+    std::unique_lock lk(p.mu);
+    if (p.threads.empty()) {
+        p.n = std::min(n, most);
+        for (unsigned i = 1; i < p.n; i++) p.threads.emplace_back([&p] { p.worker(); });
+        logf("vk: texture transform pool: %u threads (RX_VK_TEX_POOL=1)", p.n);
+    }
+    p.part = &part, p.parts = n, p.next = 1, p.left = n - 1;
+    p.work_cv.notify_all();
+    lk.unlock();
+    part(0);
+    lk.lock();
+    p.done_cv.wait(lk, [&p] { return p.left == 0; });
+}
+
+// (4.5B) RX_VK_STAGING_PRESIZE_MB=<n>: the arenas a scene change's first uploads need, made at the first present and kept,
+// so that frame does not allocate 64 MB of staging on the replay thread. Bounded by the reclaim's own budget. 0: as before.
+uint64_t staging_keep_bytes() {
+    // (the shrink's budget: 64 MB on a card of 6 GB or less, 256 elsewhere; RX_VK_STAGING_KEEP_MB: as before)
+    static const uint64_t keep = []() -> uint64_t {
+        if (const char* e = getenv("RX_VK_STAGING_KEEP_MB")) return (uint64_t)atoi(e) << 20;
+        uint64_t used = 0, allowed = 0;
+        return (vram_usage(&used, &allowed) && allowed <= (6ull << 30) + (512ull << 20) ? 64ull : 256ull) << 20;
+    }();
+    return keep;
+}
+
+void staging_presize(uint64_t keep) {
+    static int done = -1;   // (-1: not called yet, 0: not asked for, 1: made)
+    if (done >= 0) return;
+    done = 0;
+    const char* e = getenv("RX_VK_STAGING_PRESIZE_MB");
+    const uint64_t want = e ? (uint64_t)atoll(e) << 20 : 0;
+    if (!want) return;
+    done = 1;
+    const uint64_t most = keep >= kArena ? keep / kArena : 1;   // (a pinned arena stays outside the shrinking budget)
+    const uint64_t asked = (want + kArena - 1) / kArena;
+    const uint64_t count = asked < most ? asked : most;
+    uint64_t made = 0;
+    for (uint64_t i = 0; i < count; i++) {
+        Arena a;
+        a.size = kArena;
+        void* m = nullptr;
+        if (!create_buffer(a.size, VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, true, a.buffer,
+                           a.allocation, &m, false, "vk-staging") || !m) {
+            destroy_buffer(a.buffer, a.allocation);
+            break;
+        }
+        a.mapped = (uint8_t*)m;
+        a.pinned = true, a.used_at = std::chrono::steady_clock::now();
+        arenas.push_back(a);
+        made++;
+    }
+    logf("vk: staging: %llu of %llu arenas of %llu MB presized (%llu MB, RX_VK_STAGING_PRESIZE_MB)", (unsigned long long)made,
+         (unsigned long long)asked, (unsigned long long)(kArena >> 20), (unsigned long long)(made * (kArena >> 20)));
+}
+
 
 // ---- the GPU ASTC decoder (Eden's) ----
 struct AstcPush {
@@ -630,17 +770,21 @@ const uint8_t* guest_bytes(uint64_t gpu, uint64_t n, std::vector<uint8_t>& scrat
         scratch.resize(n);
         const uint32_t nt = std::clamp(std::thread::hardware_concurrency() / 2, 1u, 6u);
         const uint64_t per = ((n + nt - 1) / nt + 0xFFFF) & ~0xFFFFull;
-        std::vector<std::thread> pool;
         auto part = [&](uint32_t t) {
             const uint64_t a = (uint64_t)t * per, b = std::min(n, a + per);
             for (uint64_t at = a; at < b; at += 0x10000)
                 if (!host->gpu_read(gpu + at, scratch.data() + at, std::min<uint64_t>(0x10000, b - at)))
                     std::memset(scratch.data() + at, 0, std::min<uint64_t>(0x10000, b - at));
         };
-        for (uint32_t t = 1; t < nt; t++)
-            pool.emplace_back([&part, t] { SetThreadDescription(GetCurrentThread(), L"agvk texture gather"); part(t); });
-        part(0);
-        for (std::thread& t : pool) t.join();
+        if (tex_pool_on()) {
+            tex_pool_run(nt, part);
+        } else {
+            std::vector<std::thread> pool;
+            for (uint32_t t = 1; t < nt; t++)
+                pool.emplace_back([&part, t] { SetThreadDescription(GetCurrentThread(), L"agvk texture gather"); part(t); });
+            part(0);
+            for (std::thread& t : pool) t.join();
+        }
         return scratch.data();
     }
     scratch.assign(n, 0);
@@ -658,6 +802,253 @@ void widen_rows(uint8_t* dst, const uint8_t* src, size_t texels, int from, int t
         if (comp == 1) a[0] = 0xFF;
         else if (comp == 2) a[0] = 0x00, a[1] = 0x3C;   // (half 1.0; UNORM16 would want 0xFFFF: close enough for alpha)
         else { const float one = 1.0f; std::memcpy(a, &one, 4); }
+    }
+}
+
+// ---- (RX_VK_TEX_PREDECODE) a dirty run's transform, made on a worker ahead of the frame that copies it ----
+// upload() does, per dirty run of a level: read the guest bytes, un-swizzle them into a staging span, then record a
+// copy of that span. Only the copy is a Vulkan call, and the transform is the same work whenever it is done and
+// whatever the frame draws with it afterwards. So with RX_VK_TEX_PREDECODE=<MB> upload() remembers each run it
+// transformed whose output is at least <MB>, and at the present texture_frame hands those to a background thread,
+// which reads the same guest bytes and un-swizzles them into a buffer of its own. When upload() next meets the same
+// run of the same image and every generation says nothing it read has changed, it memcpys those finished bytes into
+// its staging span instead of transforming (the arena, the copy and the ordering are today's: I4, I2). Anything a
+// check cannot vouch for is dropped, counted and today's path runs byte for byte: a stale block is never used, only
+// wasted (I7).
+// Scope: block-linear, uncompressed, un-widened textures whose storage is guest memory (not a VRAM-only pool, not a
+// capture shadow, not a sparse image). ASTC (the GPU decoder, or DecompressSerial), BC3 and widened formats keep
+// today's path: each is a different transform, added behind its own check later.
+struct PredecodeKey {   // (the image and the run: never a Texture*, which dies at destroy_later; I9)
+    uint64_t gpu = 0;
+    uint32_t id = 0, level = 0, layer = 0, row0 = 0;
+    bool operator==(const PredecodeKey& o) const {
+        return gpu == o.gpu && id == o.id && level == o.level && layer == o.layer && row0 == o.row0;
+    }
+};
+struct PredecodeHash {
+    size_t operator()(const PredecodeKey& k) const {
+        uint64_t h = mix(k.gpu, k.id);
+        h = mix(h, (uint64_t)k.level << 32 | k.layer);
+        return (size_t)mix(h, k.row0);
+    }
+};
+/// One run of upload(): what its transform and its copy both depend on. Two runs give the same bytes iff these match.
+struct RunGeo {
+    uint32_t level = 0, layer = 0, row0 = 0, nrow = 0;
+    uint32_t tw = 0, th = 0, td = 0, w = 0, px_h = 0, d = 0;
+    unsigned tile_h = 0, tile_d = 0;
+    int src_bpb = 0, out_bpb = 0;
+    uint64_t read_off = 0, read_n = 0;   // (the guest bytes, from the storage's start: the run's own block rows)
+    uint64_t block_bytes = 0, out_bytes = 0;
+    bool operator==(const RunGeo& o) const {
+        return level == o.level && layer == o.layer && row0 == o.row0 && nrow == o.nrow && tw == o.tw && th == o.th &&
+               td == o.td && w == o.w && px_h == o.px_h && d == o.d && tile_h == o.tile_h && tile_d == o.tile_d &&
+               src_bpb == o.src_bpb && out_bpb == o.out_bpb && read_off == o.read_off && read_n == o.read_n &&
+               block_bytes == o.block_bytes && out_bytes == o.out_bytes;
+    }
+};
+struct Predecode {
+    PredecodeKey k;
+    RunGeo geo;
+    uint64_t guest_size = 0;
+    int nvn_format = 0;
+    uint32_t gen_at_read = 0, maps_at_read = 0;   // (both taken *before* the read: a write during it makes it stale)
+    std::vector<uint8_t> bytes;                   // (the finished transform's output: what the staging span would hold)
+    std::atomic<bool> ready{false};
+    bool counted = false;                         // (under pd_mu: its bytes are in pd_held)
+};
+std::mutex pd_mu;
+std::unordered_map<PredecodeKey, std::shared_ptr<Predecode>, PredecodeHash> pd_table;
+uint64_t pd_held = 0;
+constexpr size_t kPdMost = 128;                // (blocks kept, and the bytes they may hold: a block is a hint)
+constexpr uint64_t kPdHeldMost = 96ull << 20;
+constexpr uint64_t kPdBlockMost = 64ull << 20;   // (a run bigger than this is not worth a second buffer beside its arena)
+int64_t st_predecoded, st_predecode_dropped, st_predecode_bytes;
+struct PdJob {
+    PredecodeKey k;
+    RunGeo geo;
+    uint64_t guest_size = 0;
+    int nvn_format = 0;
+};
+thread_local std::vector<PdJob> tl_pd_jobs;   // (this recording thread's runs, drained at the present)
+bool pd_on() {
+    static const bool on = getenv("RX_VK_TEX_PREDECODE") && atoi(getenv("RX_VK_TEX_PREDECODE")) > 0;
+    return on;
+}
+uint64_t pd_threshold() {
+    static const uint64_t mb = [] {
+        const char* e = getenv("RX_VK_TEX_PREDECODE");
+        return (uint64_t)std::max(1, e ? atoi(e) : 0);
+    }();
+    return mb << 20;
+}
+/// (pd_mu held) the bytes of an entry leave the held total once, whatever removes it
+void pd_uncount(const std::shared_ptr<Predecode>& pd) {
+    if (!pd->counted) return;
+    pd->counted = false;
+    pd_held -= std::min<uint64_t>(pd_held, pd->bytes.size());
+}
+/// (pd_mu held) over the cap: the whole table goes (a queued block is only a hint, and its image is made again)
+void pd_trim() {
+    if (pd_table.size() <= kPdMost && pd_held <= kPdHeldMost) return;
+    for (auto& kv : pd_table) pd_uncount(kv.second);
+    st_predecode_dropped += (int64_t)pd_table.size();
+    pd_table.clear();
+}
+/// (the worker) the run's bytes: the read and the un-swizzle upload() does, into a buffer of its own (I5, I6)
+void pd_make(const std::shared_ptr<Predecode>& pd) {
+    const RunGeo& g = pd->geo;
+    if (g.block_bytes != g.out_bytes || g.src_bpb != g.out_bpb) {   // (not this function's transform: never staged here)
+        pd->ready = false;
+        return;
+    }
+    const uint32_t gen = memory_generation();
+    const uint32_t maps = host->maps_generation() + host->vmap_generation();
+    std::vector<uint8_t> src((size_t)g.read_n, 0);
+    // (past the storage's end: zeros, as upload() stages them. Reading on would take another variable's bytes)
+    const uint64_t have = g.read_off < pd->guest_size ? std::min(g.read_n, pd->guest_size - g.read_off) : 0;
+    const uint64_t at = pd->k.gpu + g.read_off;
+    for (uint64_t o = 0; o < have; o += 0x10000) {   // (64 KB pages: never a raw pointer off-thread)
+        const uint64_t n = std::min<uint64_t>(0x10000, have - o);
+        if (!host->gpu_read(at + o, src.data() + o, n)) std::memset(src.data() + o, 0, (size_t)n);
+    }
+    pd->bytes.assign((size_t)g.out_bytes, 0);
+    Tegra::Texture::UnswizzleTexture(std::span<uint8_t>(pd->bytes.data(), (size_t)g.block_bytes),
+                                     std::span<const uint8_t>(src.data(), (size_t)g.read_n), (u32)g.src_bpb, g.tw,
+                                     g.th, g.td, g.tile_h, g.tile_d, 1);
+    // (the mapping or the memory may have moved while it read: then this block is dropped, never used)
+    pd->gen_at_read = gen;
+    pd->maps_at_read = maps;
+    pd->ready = host->maps_generation() + host->vmap_generation() == maps &&
+                !memory_written_since(pd->k.gpu + g.read_off, g.read_n, gen);
+    std::lock_guard lk(pd_mu);
+    auto it = pd_table.find(pd->k);
+    if (it == pd_table.end() || it->second != pd) {   // (taken, or retired, while it was made)
+        // Keep pd->bytes intact so any concurrent taker holding a shared_ptr can finish memcpy safely.
+        pd->ready = false;
+        return;
+    }
+    pd->counted = true;
+    pd_held += pd->bytes.size();
+    pd_trim();
+}
+// (one background thread of its own: not jobs_push's (shared with shader translation and pipeline builds, which a
+// 50 ms transform would starve) and not RX_VK_TEX_POOL's group (a run's parts must never wait behind a queued
+// transform). Off the recording thread entirely, below normal priority like the other workers)
+struct PdQueue {
+    std::mutex mu;
+    std::condition_variable cv;
+    std::deque<std::function<void()>> jobs;
+    std::thread thread;
+    bool started = false, stop = false;
+    void worker() {
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        SetThreadDescription(GetCurrentThread(), L"agvk tex predecode");
+        for (;;) {
+            std::function<void()> fn;
+            {
+                std::unique_lock lk(mu);
+                cv.wait(lk, [this] { return stop || !jobs.empty(); });
+                if (stop) return;
+                fn = std::move(jobs.front());
+                jobs.pop_front();
+            }
+            try {
+                fn();
+            } catch (...) {
+                static std::atomic<int> told{0};
+                if (told++ < 4) logf("vk: a predecode failed (not a std::exception)");
+            }
+        }
+    }
+    void post(std::function<void()> fn) {
+        {
+            std::lock_guard lk(mu);
+            if (jobs.size() >= 32) {   // (a backlog: the frames after it are not worth the memory)
+                st_predecode_dropped++;
+                return;
+            }
+            if (!started) {
+                started = true;
+                thread = std::thread([this] { worker(); });
+            }
+            jobs.push_back(std::move(fn));
+        }
+        cv.notify_one();
+    }
+    ~PdQueue() {
+        bool join = false;
+        {
+            std::lock_guard lk(mu);
+            stop = true, join = started;
+        }
+        cv.notify_all();
+        if (join && thread.joinable()) thread.join();
+    }
+};
+PdQueue pd_queue;
+/// (RX_VK_TEX_PREDECODE, the recording thread) this run's finished bytes, when every check vouches for them (I7)
+bool predecode_take(Texture& tex, const RunGeo& geo, uint8_t* out, uint64_t out_bytes) {
+    if (!pd_on()) return false;
+    std::shared_ptr<Predecode> pd;
+    {
+        std::lock_guard lk(pd_mu);
+        auto it = pd_table.find(PredecodeKey{tex.gpu, tex.id, geo.level, geo.layer, geo.row0});
+        if (it == pd_table.end()) return false;
+        pd = it->second;
+        pd_uncount(pd);
+        pd_table.erase(it);
+    }
+    if (!pd->ready.load() || !(pd->geo == geo) || pd->guest_size != tex.guest_size ||
+        pd->nvn_format != tex.nvn_format ||
+        pd->maps_at_read != host->maps_generation() + host->vmap_generation() ||
+        memory_written_since(tex.gpu + pd->geo.read_off, pd->geo.read_n, pd->gen_at_read) || tex.gpu_written ||
+        tex.released || pd->bytes.size() < out_bytes) {
+        st_predecode_dropped++;
+        return false;
+    }
+    std::memcpy(out, pd->bytes.data(), (size_t)out_bytes);
+    st_predecoded++;
+    st_predecode_bytes += (int64_t)pd->bytes.size();
+    return true;
+}
+/// (RX_VK_TEX_PREDECODE, the recording thread) this run is worth transforming ahead next time
+void predecode_note(const Texture& tex, const RunGeo& geo) {
+    if (!pd_on() || geo.out_bytes < pd_threshold() || geo.out_bytes > kPdBlockMost || tl_pd_jobs.size() >= 512) return;
+    tl_pd_jobs.push_back({PredecodeKey{tex.gpu, tex.id, geo.level, geo.layer, geo.row0}, geo, tex.guest_size, tex.nvn_format});
+}
+/// (RX_VK_TEX_PREDECODE, texture_frame) queue what this present's recording transformed; retire what cannot be used
+void pd_frame() {
+    if (!pd_on()) {
+        if (!tl_pd_jobs.empty()) tl_pd_jobs.clear();
+        return;
+    }
+    if (!tl_pd_jobs.empty()) {
+        std::vector<PdJob> jobs;
+        jobs.swap(tl_pd_jobs);
+        for (const PdJob& j : jobs) {
+            auto pd = std::make_shared<Predecode>();
+            pd->k = j.k, pd->geo = j.geo, pd->guest_size = j.guest_size, pd->nvn_format = j.nvn_format;
+            {
+                std::lock_guard lk(pd_mu);
+                auto old = pd_table.find(j.k);
+                if (old != pd_table.end()) {   // (the run again: the newer block replaces the older)
+                    pd_uncount(old->second);
+                    pd_table.erase(old);
+                }
+                pd_table[j.k] = pd;
+                pd_trim();
+            }
+            pd_queue.post([pd] { pd_make(pd); });
+        }
+    }
+    // (an image that went took its blocks' meaning with it, and an id never comes back: a destroy retires them all)
+    static uint64_t last_destroy = texture_destroy_generation();
+    if (texture_destroy_generation() != last_destroy) {
+        last_destroy = texture_destroy_generation();
+        std::lock_guard lk(pd_mu);
+        for (auto& kv : pd_table) pd_uncount(kv.second);
+        pd_table.clear();
     }
 }
 
@@ -1070,6 +1461,7 @@ uint32_t gpu_owned_since(uint64_t gpu, uint64_t n) {
 }
 
 bool upload(Texture& tex, const Ranges* dirty) {
+    if (tl_unit) return unit_fail("a texture upload"), false;   // (RX_VK_UNITS: uploads stay in submit order)
     PROF(PROF_UPLOAD);
     if (!tex.gpu || tex.samples != VK_SAMPLE_COUNT_1_BIT) return false;
     const uint64_t total = tex.guest_size;
@@ -1137,6 +1529,12 @@ bool upload(Texture& tex, const Ranges* dirty) {
     const int out_bpb = tex.astc ? 4 : widen_from ? (widen_from == 3 ? 4 : widen_from == 6 ? 8 : 16) : src_bpb;
     const uint32_t copy_layers = tex.type == VK_IMAGE_TYPE_3D ? 1 : tex.layers;
     const VkImageAspectFlags aspect = tex.aspect;
+    // (RX_VK_TEX_PREDECODE: this texture's runs may be transformed ahead, and a run of them may use a block made ahead.
+    // The exclusions are the transforms of their own (ASTC, BC3, widen) and the storages a worker may not read as this
+    // thread would: a virtual pool's pages, a VRAM-only pool's copy, and the capture's shadow of a storage)
+    const bool pd_here = pd_on() && !linear && !tex.astc && !tex.bc && !tex.sparse && !widen_from &&
+                         tex.gpu < (1ull << 40) && vram.empty() && !memory_has_shadow(tex.gpu, total) &&
+                         !memory_device_only(tex.gpu, total);
     std::vector<VkBufferImageCopy> copies;
     std::vector<uint8_t> scratch, lin;
     VkBuffer buffer = VK_NULL_HANDLE;
@@ -1178,6 +1576,18 @@ bool upload(Texture& tex, const Ranges* dirty) {
                 const uint64_t block_bytes = (uint64_t)g.tw * th * g.td * src_bpb;
                 const uint32_t px_h = std::min(g.h - y0 * (uint32_t)tex.block_h, th * (uint32_t)tex.block_h);
                 const uint64_t out_bytes = tex.astc ? (uint64_t)g.w * px_h * g.d * 4 : (uint64_t)g.tw * th * g.td * out_bpb;
+                RunGeo pd_geo;   // (RX_VK_TEX_PREDECODE: what this run's transform and its copy depend on)
+                // (2D runs alone, as the threaded unswizzle above is: a level with slices reads across them, so the
+                // run's own block rows are no longer its whole source)
+                const bool pd_run = pd_here && g.td == 1 && g.tile_d == 0;
+                if (pd_run) {
+                    pd_geo.level = level, pd_geo.layer = layer, pd_geo.row0 = row0, pd_geo.nrow = nrow;
+                    pd_geo.tw = g.tw, pd_geo.th = th, pd_geo.td = g.td, pd_geo.w = g.w, pd_geo.px_h = px_h, pd_geo.d = g.d;
+                    pd_geo.tile_h = g.tile_h, pd_geo.tile_d = g.tile_d;
+                    pd_geo.src_bpb = src_bpb, pd_geo.out_bpb = out_bpb;
+                    pd_geo.read_off = src_off + (uint64_t)row0 * row_bytes, pd_geo.read_n = (uint64_t)nrow * row_bytes;
+                    pd_geo.block_bytes = block_bytes, pd_geo.out_bytes = out_bytes;
+                }
                 const Staging st = staging((out_bytes + 15) & ~15ull, 16);
                 if (!st.buffer) return false;
                 if (buffer && st.buffer != buffer && !copies.empty()) {   // (a new arena: copy what the last one holds)
@@ -1190,11 +1600,12 @@ bool upload(Texture& tex, const Ranges* dirty) {
                 buffer = st.buffer;
                 uint8_t* out = st.data;
                 uint8_t* blocks = (tex.astc || widen_from) ? (lin.resize(block_bytes), lin.data()) : out;
+                const bool predecoded = pd_run && predecode_take(tex, pd_geo, out, out_bytes);
                 if (linear) {
                     const uint64_t row = (uint64_t)g.tw * src_bpb;
                     const uint8_t* src = src_bytes(src_off, (uint64_t)stride * (g.th - 1) + row, scratch);
                     for (uint32_t y = 0; y < g.th; y++) std::memcpy(blocks + y * row, src + (uint64_t)y * stride, row);
-                } else {
+                } else if (!predecoded) {   // (RX_VK_TEX_PREDECODE: a block made ahead is already in `out`)
                     // (suyu's unswizzle reads the whole swizzled span without bounds checks: a span the storage
                     // ends in is read from a zero-padded copy)
                     const uint64_t from = src_off + (uint64_t)row0 * row_bytes;
@@ -1247,11 +1658,15 @@ bool upload(Texture& tex, const Ranges* dirty) {
                                     std::span<const uint8_t>(rows, rows_n), (u32)src_bpb, g.tw, h, 1, g.tile_h, 0, 1);
                             }
                         };
-                        std::vector<std::thread> pool;
-                        for (uint32_t t = 1; t < nthreads; t++)
-                            pool.emplace_back([&part, t] { SetThreadDescription(GetCurrentThread(), L"agvk unswizzle"); part(t); });
-                        part(0);
-                        for (std::thread& t : pool) t.join();
+                        if (tex_pool_on()) {
+                            tex_pool_run(nthreads, part);
+                        } else {
+                            std::vector<std::thread> pool;
+                            for (uint32_t t = 1; t < nthreads; t++)
+                                pool.emplace_back([&part, t] { SetThreadDescription(GetCurrentThread(), L"agvk unswizzle"); part(t); });
+                            part(0);
+                            for (std::thread& t : pool) t.join();
+                        }
                         static const bool check = getenv("RX_VK_UNSWIZZLE_CHECK") != nullptr;   // (against one thread)
                         if (check && src) {
                             std::vector<uint8_t> ref(block_bytes);
@@ -1334,6 +1749,7 @@ bool upload(Texture& tex, const Ranges* dirty) {
                 c.imageOffset = {0, (int32_t)(y0 * (uint32_t)tex.block_h), 0};
                 c.imageExtent = {g.w, px_h, g.d};
                 copies.push_back(c);
+                if (pd_run && !predecoded) predecode_note(tex, pd_geo);   // (worth making ahead next time)
             }
         }
     }
@@ -1440,8 +1856,10 @@ bool texture_dirty(Texture& tex, uint32_t gen, Ranges& out) {
 
 uint64_t destroy_gen = 1;   // (bumped when textures go: what was resolved to them goes stale)
 
+void image_inits_forget(VkImage image);   // (below)
 void destroy_later(Texture& tex) {
     destroy_gen++;
+    image_inits_forget(tex.image);
     Dead d{tex.last_value, tex.image, tex.allocation, {}, {}};
     for (auto& kv : tex.views)
         if (kv.second) d.views.push_back(kv.second);
@@ -1459,6 +1877,54 @@ void forget_gpu(Texture* tex) {
             by_gpu.erase(it);
             break;
         }
+}
+
+struct ImageInit {
+    VkImage image;
+    VkFormat format;
+    VkImageAspectFlags aspect;
+};
+std::mutex image_inits_mu;
+std::vector<ImageInit> image_inits;   // (RX_VK_UNITS: images units made, not yet in GENERAL)
+void image_inits_forget(VkImage image) {
+    std::lock_guard lk(image_inits_mu);
+    std::erase_if(image_inits, [&](const ImageInit& i) { return i.image == image; });
+}
+/// A new image's first commands: into GENERAL, and zeros
+void image_init(VkCommandBuffer cmd, const ImageInit& x) {
+    const bool depth = (x.aspect & VK_IMAGE_ASPECT_COLOR_BIT) == 0;
+    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
+    b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    b.image = x.image;
+    b.subresourceRange = {x.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
+    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    di.imageMemoryBarrierCount = 1;
+    di.pImageMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &di);
+    if (depth) {
+        const VkClearDepthStencilValue z{0.0f, 0};
+        vkCmdClearDepthStencilImage(cmd, x.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &b.subresourceRange);
+    } else if (!is_bc(x.format) && !is_astc(x.format)) {
+        const VkClearColorValue z{};
+        vkCmdClearColorImage(cmd, x.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &b.subresourceRange);
+    }
+    if (!is_bc(x.format) && !is_astc(x.format)) {
+        // (the clear finished before anything after it in this command buffer writes the image: the upload of its contents
+        // comes right after, a copy into the same image. Two transfer writes with no barrier between them may run in either
+        // order; NVIDIA's ran in order, AMD's (a fast clear) landed last, so a texture uploaded in the recording that made it
+        // read zeros there. The menus' text is that case: the CPU writes each string's letters into a new R8 texture, which is
+        // drawn once into the string's label, so every menu and title text was blank on AMD cards)
+        b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+        b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+        b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
+        vkCmdPipelineBarrier2(cmd, &di);
+    }
 }
 
 Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw, int bh, int bpb) {
@@ -1696,38 +2162,13 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
     if (!x.sparse && !by_estimate) x.pad = std::max(x.bytes, allocation_size(x.allocation)) - x.bytes;
     total_bytes += x.bytes + x.pad;
     // into GENERAL, and cleared (a target the game renders into before writing it all reads zeros, not garbage)
-    VkCommandBuffer cmd = upload_cmd();
-    VkImageMemoryBarrier2 b{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER_2};
-    b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-    b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-    b.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-    b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-    b.srcQueueFamilyIndex = b.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-    b.image = x.image;
-    b.subresourceRange = {x.aspect, 0, VK_REMAINING_MIP_LEVELS, 0, VK_REMAINING_ARRAY_LAYERS};
-    VkDependencyInfo di{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
-    di.imageMemoryBarrierCount = 1;
-    di.pImageMemoryBarriers = &b;
-    vkCmdPipelineBarrier2(cmd, &di);
-    if (depth) {
-        const VkClearDepthStencilValue z{0.0f, 0};
-        vkCmdClearDepthStencilImage(cmd, x.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &b.subresourceRange);
-    } else if (!is_bc(x.format) && !is_astc(x.format)) {
-        const VkClearColorValue z{};
-        vkCmdClearColorImage(cmd, x.image, VK_IMAGE_LAYOUT_GENERAL, &z, 1, &b.subresourceRange);
-    }
-    if (!is_bc(x.format) && !is_astc(x.format)) {
-        // (the clear finished before anything after it in this command buffer writes the image: the upload of its contents
-        // comes right after, a copy into the same image. Two transfer writes with no barrier between them may run in either
-        // order; NVIDIA's ran in order, AMD's (a fast clear) landed last, so a texture uploaded in the recording that made it
-        // read zeros there. The menus' text is that case: the CPU writes each string's letters into a new R8 texture, which is
-        // drawn once into the string's label, so every menu and title text was blank on AMD cards)
-        b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
-        b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
-        b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
-        b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
-        b.oldLayout = b.newLayout = VK_IMAGE_LAYOUT_GENERAL;
-        vkCmdPipelineBarrier2(cmd, &di);
+    // (RX_VK_UNITS: an image a unit makes: by the next recording's uploads, ahead of every submit that could use it; in the
+    // unit's own commands it came after an earlier submit's use, or never when the unit was dropped)
+    if (tl_unit) {
+        std::lock_guard lk(image_inits_mu);
+        image_inits.push_back({x.image, x.format, x.aspect});
+    } else {
+        image_init(upload_cmd(), {x.image, x.format, x.aspect});
     }
     Texture* p = tex.get();
     static uint32_t ids;
@@ -1785,11 +2226,21 @@ Texture* create(const Key& key, const nvn_tex* t, VkFormat vf, bool astc, int bw
 } // namespace
 
 std::atomic<uint64_t> work_epoch{0};
+std::atomic<int64_t> st_pipeline_barrier_calls{0};
+bool barrier_diag_on = [] {
+    const char* e = getenv("RX_VK_BARRIER_DIAG");
+    return e && atoi(e) != 0;
+}();
+thread_local int prof_barrier_nest = 0;
 namespace {
 // (each thread's own: the display thread's present records barriers too)
 thread_local VkCommandBuffer last_barrier_cmd = VK_NULL_HANDLE;   // (the command buffer this thread's last full barrier went into, and the work count then)
 thread_local uint64_t last_barrier_epoch = 0;
 std::atomic<int64_t> st_barriers_made{0}, st_barriers_left_out{0};
+// (RX_VK_XFER_BARRIER_GATE=1) The transfer writes no reader has seen yet (vk_transfer_gate.h), and what the gate did.
+xgate::Gate xfer_gate;
+thread_local VkCommandBuffer xfer_gate_cmd = VK_NULL_HANDLE;   // (the command buffer the gate's writes are in)
+std::atomic<int64_t> st_xfer_gate_armed{0}, st_xfer_gate_flushed{0}, st_xfer_gate_absorbed{0};
 // (RX_VK_GAME_BARRIER_NARROW: the narrowed game barriers this thread recorded last, on which command buffer, the work count
 // then, and what they order together; none of them counts in the full barriers above)
 thread_local VkCommandBuffer last_game_cmd = VK_NULL_HANDLE;
@@ -1808,8 +2259,23 @@ struct BarrierSite {
 constexpr uint32_t kBarrierSites = 256;
 BarrierSite barrier_sites[kBarrierSites];
 std::mutex barrier_sites_mu;
+// (RX_VK_BARRIER_FASTPATH=1) The sites this thread called last, cheapest first: the measured ones repeat in long runs, so the
+// hash and the open-addressed probe are skipped. Off, the cache is not read or written.
+struct SiteHit {
+    BarrierSite* site = nullptr;
+    const char* why = nullptr;
+    const char* file = nullptr;
+    uint32_t line = 0;
+};
+thread_local SiteHit site_hits[4];
+thread_local unsigned site_hit_next = 0;
 BarrierSite* barrier_site(const char* why, const std::source_location& at) {
+    if (barrier_fastpath_on) {
+        for (const SiteHit& h : site_hits)
+            if (h.site && h.line == at.line() && h.file == at.file_name() && h.why == why) return h.site;
+    }
     const uint32_t h = (at.line() * 2654435761u) >> 24;
+    BarrierSite* found = nullptr;
     for (uint32_t k = 0; k < kBarrierSites; k++) {
         BarrierSite& s = barrier_sites[(h + k) % kBarrierSites];
         if (!s.used.load(std::memory_order_acquire)) {
@@ -1817,14 +2283,35 @@ BarrierSite* barrier_site(const char* why, const std::source_location& at) {
             if (!s.used.load(std::memory_order_relaxed)) {
                 s.why = why, s.file = at.file_name(), s.line = at.line();
                 s.used.store(true, std::memory_order_release);
-                return &s;
             }
         }
-        if (s.line == at.line() && s.file == at.file_name() && s.why == why) return &s;
+        if (s.line == at.line() && s.file == at.file_name() && s.why == why) {
+            found = &s;
+            break;
+        }
     }
-    return nullptr;   // (the table full: the totals still count it)
+    if (barrier_fastpath_on && found) {
+        SiteHit& hit = site_hits[site_hit_next++ & 3];
+        hit = SiteHit{found, why, at.file_name(), at.line()};
+    }
+    return found;   // (null: the table full, the totals still count it)
 }
 } // namespace
+// (RX_VK_BARRIER_FASTPATH=1) The thread's own work count (vk_work.h) and the switch. Defined apart from work_epoch's line so
+// the diagnostic patch's counters there stay a separate hunk.
+thread_local uint64_t work_epoch_tl = 0;
+bool barrier_fastpath_on = [] {
+    const char* e = getenv("RX_VK_BARRIER_FASTPATH");
+    return e && atoi(e) != 0;
+}();
+bool unit_barrier_dedupe_on = [] {   // (RX_VK_UNITS_BARRIER_DEDUPE=1, off by default: vk_work.h)
+    const char* e = getenv("RX_VK_UNITS_BARRIER_DEDUPE");
+    return e && atoi(e) != 0;
+}();
+/// Whether a barrier with nothing recorded since the last one on its command buffer may be left out on this thread now
+static bool barrier_dedupe_here() {
+    return tl_unit ? unit_barrier_dedupe_on : !par_like();   // (a parallel replay's threads share command buffers and the count)
+}
 void barrier_stats(int64_t* made, int64_t* left_out) {
     *made = st_barriers_made.load(std::memory_order_relaxed), *left_out = st_barriers_left_out.load(std::memory_order_relaxed);
 }
@@ -1863,20 +2350,89 @@ std::string barrier_sites_line(double frames) {
     return out.empty() ? " none" : out;
 }
 
+// (RX_VK_XFER_BARRIER_GATE=1) The gate's one barrier, its flush at a reader, and the sites' arm. vk_transfer_gate.h has the
+// ranges and the overlap rule; off (or in a dump, a probe, a parallel replay, or with the dedupe off) every site records the
+// full barrier it did before, byte for byte.
+bool xfer_gate_on() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_XFER_BARRIER_GATE");
+        return e && atoi(e) != 0;
+    }();
+    return on;
+}
+static bool xfer_gate_usable() {
+    static const bool dedupe_off = getenv("RX_VK_BARRIER_DEDUPE_OFF") != nullptr;
+    // (a parallel replay's threads share command buffers, and a dump or a probe is compared with the baseline's stream)
+    return xfer_gate_on() && !par_like() && !dump_on() && !probe_on() && !dedupe_off;
+}
+void xfer_gate_flush(VkCommandBuffer cmd) {
+    if (!xfer_gate.need_read() || cmd != xfer_gate_cmd) return;   // (a reader on another command buffer: its ordering is the submit's)
+    xfer_gate.take();
+    xfer_gate_cmd = VK_NULL_HANDLE;
+    st_xfer_gate_flushed.fetch_add(1, std::memory_order_relaxed);
+    // (TRANSFER_WRITE -> ALL_COMMANDS, every access a later command can make but HOST_READ: OPUS 1.3's (B) restricted to
+    // the transfer source, and cheaper than full_barrier's ALL_COMMANDS -> ALL_COMMANDS even when it records)
+    VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    b.srcStageMask = VK_PIPELINE_STAGE_2_ALL_TRANSFER_BIT;
+    b.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
+    b.dstAccessMask = VK_ACCESS_2_MEMORY_READ_BIT | VK_ACCESS_2_MEMORY_WRITE_BIT;
+    VkDependencyInfo d{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    d.memoryBarrierCount = 1;
+    d.pMemoryBarriers = &b;
+    vkCmdPipelineBarrier2(cmd, &d);
+}
+void xfer_gate_absorb(VkCommandBuffer cmd) {
+    if (!xfer_gate.need_read() || cmd != xfer_gate_cmd) return;   // (a barrier in another command buffer orders nothing here)
+    xfer_gate.clear();
+    xfer_gate_cmd = VK_NULL_HANDLE;
+    st_xfer_gate_absorbed.fetch_add(1, std::memory_order_relaxed);
+}
+static void xfer_gate_arm(VkCommandBuffer cmd, const xgate::Range& r) {
+    if (!xfer_gate_usable()) {
+        full_barrier(cmd);   // (off: the barrier the site had, byte for byte)
+        return;
+    }
+    if (xfer_gate.need_read() && cmd != xfer_gate_cmd) xfer_gate_flush(xfer_gate_cmd);   // (its own buffer, where the writes are)
+    if (!xfer_gate.written(r)) {   // (an overlapping write is armed, or the gate is full: order them first)
+        xfer_gate_flush(cmd);
+        xfer_gate.written(r);
+    }
+    xfer_gate_cmd = cmd;
+    st_xfer_gate_armed.fetch_add(1, std::memory_order_relaxed);
+}
+void xfer_barrier(VkCommandBuffer cmd, uint64_t lo, uint64_t hi) {
+    xgate::Range r;
+    r.lo = lo, r.hi = hi;
+    xfer_gate_arm(cmd, r);
+}
+void xfer_image_barrier(VkCommandBuffer cmd, uint64_t image_id) {
+    xgate::Range r;
+    r.image = true, r.image_id = image_id;
+    xfer_gate_arm(cmd, r);
+}
+void xfer_gate_stats(int64_t* armed, int64_t* flushed, int64_t* absorbed) {
+    *armed = st_xfer_gate_armed.load(std::memory_order_relaxed);
+    *flushed = st_xfer_gate_flushed.load(std::memory_order_relaxed);
+    *absorbed = st_xfer_gate_absorbed.load(std::memory_order_relaxed);
+}
+
 // (afterglow) A full barrier right after another one on the same command buffer, no command that does or orders GPU work in between
 // (vk_work.h counts them), orders nothing the first did not: left out. The game's own barrier (end of a pass), then the next pass's
 // start barrier, then a dispatch's, were two or three in a row. RX_VK_BARRIER_DEDUPE_OFF=1: all recorded, as before.
 void full_barrier(VkCommandBuffer cmd, const char* why, std::source_location at) {
+    PROF_BARRIER_IF_ON();   // (RX_VK_BARRIER_DIAG=1: the barrier path's cost, in the replay time line's units)
     static const bool off = getenv("RX_VK_BARRIER_DEDUPE_OFF") != nullptr;
-    const bool dedupe = !off && !par_active.load(std::memory_order_relaxed);   // (a parallel replay's threads share command buffers and the count)
+    const bool dedupe = !off && barrier_dedupe_here();
     BarrierSite* site = barrier_site(why, at);
-    if (dedupe && cmd == last_barrier_cmd && work_epoch.load(std::memory_order_relaxed) == last_barrier_epoch) {
+    if (dedupe && cmd == last_barrier_cmd && work_epoch_now() == last_barrier_epoch) {
         st_barriers_left_out.fetch_add(1, std::memory_order_relaxed);
         if (site) site->left_out.fetch_add(1, std::memory_order_relaxed);
         return;
     }
     st_barriers_made.fetch_add(1, std::memory_order_relaxed);
     if (site) site->made.fetch_add(1, std::memory_order_relaxed);
+    xfer_gate_absorb(cmd);   // (RX_VK_XFER_BARRIER_GATE=1: this full barrier already orders what the gate held)
     GprofSpan gp(cmd, why);   // (RX_VK_PASS_TIMING: what a barrier costs the GPU that has nothing left to wait for)
     VkMemoryBarrier2 b{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
     b.srcStageMask = b.dstStageMask = VK_PIPELINE_STAGE_2_ALL_COMMANDS_BIT;
@@ -1886,7 +2442,7 @@ void full_barrier(VkCommandBuffer cmd, const char* why, std::source_location at)
     d.memoryBarrierCount = 1;
     d.pMemoryBarriers = &b;
     vkCmdPipelineBarrier2(cmd, &d);
-    last_barrier_cmd = cmd, last_barrier_epoch = work_epoch.load(std::memory_order_relaxed);
+    last_barrier_cmd = cmd, last_barrier_epoch = work_epoch_now();
 }
 
 // (afterglow) RX_VK_GAME_BARRIER_NARROW=1: game_barrier_map.h has the mapping and its source (the driver's own words).
@@ -1923,8 +2479,8 @@ bool narrow_barrier(VkCommandBuffer cmd, uint32_t nvn_bits, uint32_t rec_mode) {
         return false;
     }
     static const bool off = getenv("RX_VK_BARRIER_DEDUPE_OFF") != nullptr;
-    const bool dedupe = !off && !par_active.load(std::memory_order_relaxed);   // (as full_barrier's)
-    const uint64_t now = work_epoch.load(std::memory_order_relaxed);
+    const bool dedupe = !off && barrier_dedupe_here();   // (as full_barrier's)
+    const uint64_t now = work_epoch_now();
     // (right after a full barrier, or after narrowed ones that order all this one would: nothing new to order)
     if (dedupe && ((cmd == last_barrier_cmd && now == last_barrier_epoch) ||
                    (cmd == last_game_cmd && now == last_game_epoch && game_barrier_covers(last_game, want)))) {
@@ -1942,7 +2498,7 @@ bool narrow_barrier(VkCommandBuffer cmd, uint32_t nvn_bits, uint32_t rec_mode) {
     vkCmdPipelineBarrier2(cmd, &d);
     // (two narrowed ones back to back, nothing between: together they order what either does)
     last_game = dedupe && cmd == last_game_cmd && now == last_game_epoch ? game_barrier_union(last_game, want) : want;
-    last_game_cmd = cmd, last_game_epoch = work_epoch.load(std::memory_order_relaxed);
+    last_game_cmd = cmd, last_game_epoch = work_epoch_now();
     return true;
 }
 
@@ -1955,8 +2511,8 @@ void game_barrier_stats(int64_t* narrowed, int64_t* left_out, int64_t* kept_full
 
 void order_barrier(VkCommandBuffer cmd, const char* why, std::source_location at) {
     static const bool off = getenv("RX_VK_BARRIER_DEDUPE_OFF") != nullptr;
-    if (!off && !par_active.load(std::memory_order_relaxed) && cmd == last_game_cmd &&
-        work_epoch.load(std::memory_order_relaxed) == last_game_epoch && game_barrier_narrow_on()) {
+    if (!off && barrier_dedupe_here() && cmd == last_game_cmd &&
+        work_epoch_now() == last_game_epoch && game_barrier_narrow_on()) {
         st_barriers_left_out.fetch_add(1, std::memory_order_relaxed);   // (a full barrier left out: the site table shows where)
         if (BarrierSite* site = barrier_site(why, at)) site->left_out.fetch_add(1, std::memory_order_relaxed);
         return;
@@ -1964,14 +2520,154 @@ void order_barrier(VkCommandBuffer cmd, const char* why, std::source_location at
     full_barrier(cmd, why, at);
 }
 
+// ---- (RX_VK_TEX_WARM) the images a frame will want, made at its start ----
+// A texture is made (vkCreateImage, VMA, a layout change and a zero clear) on the draw that first needs it, and again
+// after every eviction (~100 textures every 10 frames is the note at the budget below). With RX_VK_TEX_WARM=<n>
+// texture_get remembers the textures its recordings resolved, and at the next recording's start up to <n> of those
+// that are gone are made again, there: the upload command buffer is fresh (nothing recorded into it yet, so no pass to
+// split and nothing in flight to order after), and create() is called rather than texture_get(), whose texture_touch
+// would stamp the image as used by a draw that never drew it. RX_VK_TEX_WARM_MB caps what a frame's guesses may cost
+// (96 MB), and RX_VK_TEX_WARM_FREE=1 gives back at the next present one that nothing used.
+struct WarmEntry {
+    Key key;
+    nvn_tex t;
+};
+thread_local std::deque<WarmEntry> warm_entries;              // (this recording thread's recordings' textures)
+thread_local std::unordered_set<Key, KeyHash> warm_seen;      // (the same texture is resolved many times a submission)
+bool warm_on() {
+    static const bool on = getenv("RX_VK_TEX_WARM") && atoi(getenv("RX_VK_TEX_WARM")) > 0;
+    return on;
+}
+int warm_budget() {
+    static const int n = getenv("RX_VK_TEX_WARM") ? std::clamp(atoi(getenv("RX_VK_TEX_WARM")), 0, 64) : 0;
+    return n;
+}
+uint64_t warm_cap() {
+    static const uint64_t mb = getenv("RX_VK_TEX_WARM_MB") ? (uint64_t)atoi(getenv("RX_VK_TEX_WARM_MB")) : 96;
+    return mb << 20;
+}
+bool warm_free_on() {
+    static const bool on = getenv("RX_VK_TEX_WARM_FREE") && atoi(getenv("RX_VK_TEX_WARM_FREE")) != 0;
+    return on;
+}
+void warm_note(const Key& k, const nvn_tex* t) {
+    if (!warm_on() || !t) return;
+    if (!warm_seen.insert(k).second) return;
+    if (warm_entries.size() >= 1024) {
+        warm_seen.erase(warm_entries.front().key);
+        warm_entries.pop_front();
+    }
+    warm_entries.push_back({k, *t});
+}
+/// (texture_begin_recording, after its upload command buffer is fresh) the images the draws that follow are likely to
+/// want, made now: the ones remembered and gone. Nothing is touched, so an unused guess still reads as unused.
+void warm_frame() {
+    const int budget = warm_budget();
+    if (!budget || par_like()) return;   // (a parallel replay's segments share the cache)
+    static std::mutex mu;
+    static uint64_t warmed = 0;
+    std::lock_guard lk(mu);
+    if (warmed == frame_no) return;   // (once a present, whatever the submissions it is recorded in)
+    warmed = frame_no;
+    const uint64_t cap = warm_cap();
+    uint64_t bytes = 0;
+    int made = 0;
+    for (const WarmEntry& e : warm_entries) {
+        if (made >= budget || bytes >= cap) break;
+        if (textures.find(e.key) != textures.end()) continue;
+        const VkFormatInfo fi = vk_format(e.t.d.format);
+        if (fi.format == VK_FORMAT_UNDEFINED) continue;
+        int bw = 1, bh = 1;
+        const int bpb = nvn_block_size(e.t.d.format, &bw, &bh);
+        if (bpb <= 0) continue;
+        Texture* p = create(e.key, &e.t, fi.format, fi.astc, bw, bh, bpb);
+        if (!p) continue;
+        // (a guess: not touched, so texture_frame can give it back; the submission that records its clear is this one,
+        // so it cannot be given back before that has completed)
+        p->speculative = true;
+        p->last_value = rec_value;
+        bytes += p->bytes + p->pad;
+        made++;
+    }
+    if (made) {
+        static int logged;
+        if (logged++ < 8)
+            logf("vk: warm: %d images (%.1f MB) made at the start of present %llu, %zu remembered", made,
+                 (double)bytes / 1048576.0, (unsigned long long)frame_no, warm_entries.size());
+    }
+}
+/// (texture_frame) RX_VK_TEX_WARM_FREE: a guess nothing drew since is given back (the image's clear went into a
+/// submission that has completed by then: destroy_later holds it until that value does). Its key is forgotten too, or
+/// the next warm pass would make it again to give it back again.
+void warm_reclaim() {
+    if (!warm_free_on()) return;
+    for (auto it = textures.begin(); it != textures.end();) {
+        Texture* t = it->second.get();
+        if (!t->speculative || t->last_frame + 2 >= frame_no) {
+            ++it;
+            continue;
+        }
+        const Key key = it->first;
+        const uint32_t id = t->id;
+        const uint64_t gpu = t->gpu, w = t->width, h = t->height;
+        if (remade_log_on()) {   // (RX_VK_LOG_REMADE keeps a texture's "made again" age by pointer: it goes with it)
+            std::lock_guard lk(evicted_mu);
+            remade.erase(t);
+        }
+        destroy_later(*t);
+        forget_gpu(t);
+        it = textures.erase(it);
+        for (size_t i = 0; i < warm_entries.size();) {
+            if (warm_entries[i].key == key) warm_entries.erase(warm_entries.begin() + i);
+            else i++;
+        }
+        static int logged;
+        if (logged++ < 8)
+            logf("vk: warm: texture #%u %#llx %llux%llu, guessed and not drawn, given back", id, (unsigned long long)gpu,
+                 (unsigned long long)w, (unsigned long long)h);
+    }
+}
+
+void texture_drain_image_inits() {
+    std::vector<ImageInit> init;
+    {
+        std::lock_guard lk(image_inits_mu);
+        init.swap(image_inits);
+    }
+    for (const ImageInit& i : init) image_init(upload_cmd(), i);
+}
+
 void texture_begin_recording(VkCommandBuffer upload, uint64_t value) {
     last_barrier_cmd = VK_NULL_HANDLE;   // (a new recording: its command buffers start afresh, whatever their handles held)
     last_game_cmd = VK_NULL_HANDLE;
     up_cmd = upload;
-    if (value != rec_value) epoch++;   // (a submission's parts check a texture's memory once: nothing is collected between)
-    rec_value = value;
+    // (one segment's thread bumps the epoch for the submission, whichever gets there first; the others find their value
+    // already in and add nothing. The compare-and-swap is what makes it one)
+    uint64_t was = rec_value.load(std::memory_order_relaxed);
+    if (value != was && rec_value.compare_exchange_strong(was, value, std::memory_order_relaxed)) {
+        epoch.fetch_add(1, std::memory_order_relaxed);   // (a submission's parts check a texture's memory once)
+    }
     up_used = false;
+    texture_drain_image_inits();
     memory_table_begin();
+    texture_async_readback_begin();   // (RX_VK_READ_TEXELS_ASYNC: what the recording before noted is not this one's)
+    warm_frame();   // (RX_VK_TEX_WARM: this recording's upload command buffer is fresh)
+}
+void texture_begin_unit(VkCommandBuffer upload, bool begun) {
+    up_begun = begun;
+    last_barrier_cmd = VK_NULL_HANDLE;
+    last_game_cmd = VK_NULL_HANDLE;
+    up_cmd = upload;
+    up_used = false;
+    tl_seg = UINT64_MAX;   // (no segment is after it: the upload-order tests of a parallel replay never hold)
+}
+bool texture_unit_uploads() {
+    return up_used;
+}
+void texture_unit_touch(Texture* tex) {
+    if (tex->unit_checked == tl_unit_id) return;   // (another unit's thread may take the mark: noted twice then, no harm)
+    tex->unit_checked = tl_unit_id;
+    unit_effect({UnitEffect::Touch, 0, tex});
 }
 VkCommandBuffer upload_command_buffer() {
     return upload_cmd();
@@ -2043,6 +2739,7 @@ Texture* texture_get(const nvn_tex* t, bool for_sampling) {
     VkFormatInfo fi;
     int bw, bh, bpb;
     if (!texture_key(t, k, fi, bw, bh, bpb, true)) return nullptr;
+    if (warm_on()) warm_note(k, t);   // (RX_VK_TEX_WARM: what this recording resolved, for the next one's warm pass)
     Texture* tex;
     auto it = textures.find(k);
     if (it == textures.end()) {
@@ -2073,18 +2770,56 @@ uint64_t texture_last_value_at(uint64_t gpu) {
     return v;
 }
 
+Texture* texture_at_gpu(uint64_t gpu) {   // (RX_VK_ROSTER_PROBE_SRC=<0xADDR>: the texture at the address)
+    if (!gpu) return nullptr;
+    Texture* best = nullptr;
+    auto [a, b] = by_gpu.equal_range(gpu);
+    for (auto it = a; it != b; ++it) {
+        Texture* t = it->second;
+        if (!t || t->released) continue;
+        if (!best || t->last_value > best->last_value) best = t;
+    }
+    return best;
+}
+
+// (RX_VK_ROSTER_PROBE_SRC=auto) A live reflection source for the roster's no-probe slot: a cube map first, then the
+// largest square power-of-two colour target (the world reflection / deferred env, not a shadow map or the 1x1 placeholder).
+Texture* texture_pick_reflection() {
+    Texture* best = nullptr;
+    int best_class = -1;
+    uint64_t best_area = 0;
+    for (const auto& e : textures) {
+        Texture* t = e.second.get();
+        if (!t || t->released) continue;
+        if (t->aspect != VK_IMAGE_ASPECT_COLOR_BIT) continue;
+        if (!t->gpu_written && !t->uploaded) continue;
+        if (t->width < 64 || t->height < 64) continue;
+        const bool cube = t->cube || t->layers >= 6;
+        const bool square_pow2 = t->width == t->height && (t->width & (t->width - 1)) == 0;
+        if (!cube && !square_pow2) continue;
+        const int cls = cube ? 1 : 0;
+        const uint64_t area = (uint64_t)t->width * t->height;
+        if (cls > best_class || (cls == best_class && area > best_area) ||
+            (cls == best_class && area == best_area && (!best || t->last_value > best->last_value)))
+            best = t, best_class = cls, best_area = area;
+    }
+    return best;
+}
+
 uint64_t texture_destroy_generation() {
     return destroy_gen;
 }
 
 uint32_t texture_epoch() {
-    return epoch;
+    return epoch.load(std::memory_order_relaxed);
 }
 
 Texture* texture_touch(Texture* tex, bool for_sampling) {
+    tex->speculative = false;
     tex->last_frame = frame_no;
     tex->last_value = rec_value;
     if (!for_sampling) return tex;
+    if (tl_unit) return texture_unit_touch(tex), tex;   // (its contents: at the unit's submit)
     // contents: from guest memory unless the GPU wrote the image (then it is the content, unless the texture was
     // finalized since and the CPU writes its memory again). What the CPU writes into it after the GPU's write is taken
     // all the same, those ranges alone, the rest staying the GPU's: Eden's texture cache takes a CPU write over the
@@ -2095,8 +2830,9 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
         // (afterglow) and a texture the GPU only cleared: the game's font cache, whose letters the CPU writes as text appears. Its menu text
         // went missing at random (Hookshot issues 40 and 44), whenever the clear reached the image first
         static const bool take = getenv("RX_VK_CPU_OVER_GPU") != nullptr;
-        if ((!take && !tex->only_cleared) || tex->checked_epoch == epoch) return tex;
-        tex->checked_epoch = epoch;
+        const uint32_t ep = texture_epoch();   // (one read: a check against one epoch then a store of another skips it)
+        if ((!take && !tex->only_cleared) || tex->checked_epoch == ep) return tex;
+        tex->checked_epoch = ep;
         static thread_local Ranges cpu, inner;
         if (!texture_dirty(*tex, std::max(tex->upload_gen, tex->gpu_gen), cpu)) return tex;
         const uint64_t first = (0x1000 - (tex->gpu & 0xFFF)) & 0xFFF;
@@ -2127,10 +2863,11 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
         }();
         (void)parsed;
         static thread_local uint64_t last;
-        if (rw && tex->width == rw && tex->height == rh && tex->uploaded && tex->checked_epoch != epoch &&
+        const uint32_t ep = texture_epoch();
+        if (rw && tex->width == rw && tex->height == rh && tex->uploaded && tex->checked_epoch != ep &&
             last != frame_no) {
             last = frame_no;
-            tex->checked_epoch = epoch;
+            tex->checked_epoch = ep;
             upload(*tex, nullptr);
             return tex;
         }
@@ -2142,8 +2879,9 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
         tex->upload_seg = tl_seg;
         return tex;
     }
-    if (tex->uploaded && tex->checked_epoch == epoch) return tex;
-    tex->checked_epoch = epoch;
+    const uint32_t ep = texture_epoch();
+    if (tex->uploaded && tex->checked_epoch == ep) return tex;
+    tex->checked_epoch = ep;
     static thread_local Ranges dirty;
     static const bool no_partial = getenv("RX_VK_NO_PARTIAL") != nullptr;   // (A/B: whole re-uploads)
     // (a buffer the GPU wrote over its storage, done since: all of it again; the tiles of MKW's terrain are filled so
@@ -2472,8 +3210,25 @@ namespace {
 constexpr uint64_t kFlushMax = 16ull << 20;   // (the small ones: render targets that size and more are not)
 std::mutex vw_mu;
 std::map<uint64_t, uint64_t> vw;   // (storage start -> end of the GPU-written textures of virtual pools that may be flushed)
-bool flushable(const Texture& t) {
-    if (!t.guest_size || t.guest_size > kFlushMax || t.astc || t.bc || t.sparse || t.skip ||
+std::atomic<uint64_t> vw_seq{0}, vw_min{~0ull}, vw_max{0};
+std::atomic<bool> vw_empty{true};
+void vw_publish_bounds() {
+    const uint64_t s = vw_seq.load(std::memory_order_relaxed);
+    vw_seq.store(s + 1, std::memory_order_relaxed);
+    std::atomic_thread_fence(std::memory_order_release);
+    if (vw.empty()) {
+        vw_empty.store(true, std::memory_order_relaxed);
+        vw_min.store(~0ull, std::memory_order_relaxed);
+        vw_max.store(0, std::memory_order_relaxed);
+    } else {
+        vw_empty.store(false, std::memory_order_relaxed);
+        vw_min.store(vw.begin()->first, std::memory_order_relaxed);
+        vw_max.store(vw.rbegin()->first + kFlushMax, std::memory_order_relaxed);
+    }
+    vw_seq.store(s + 2, std::memory_order_release);
+}
+bool flushable(const Texture& t, uint64_t cap = kFlushMax) {
+    if (!t.guest_size || t.guest_size > cap || t.astc || t.bc || t.sparse || t.skip ||
         t.samples != VK_SAMPLE_COUNT_1_BIT || t.aspect != VK_IMAGE_ASPECT_COLOR_BIT || t.bpb <= 0 || !t.image ||
         (nvn_tex_is_linear(&t.d) && (t.levels != 1 || t.type == VK_IMAGE_TYPE_3D)))   // (linear: one level, rows)
         return false;
@@ -2488,6 +3243,7 @@ void vw_note(Texture& t) {
     uint64_t& end = vw[t.gpu];
     end = std::max(end, t.gpu + t.guest_size);
     t.vw_listed = true;
+    vw_publish_bounds();
 }
 void vw_forget(const Texture& t) {   // (the entry goes; other listed textures at that start stay listed)
     if (!t.vw_listed) return;
@@ -2499,6 +3255,7 @@ void vw_forget(const Texture& t) {   // (the entry goes; other listed textures a
             uint64_t& end = vw[t.gpu];
             end = std::max(end, t.gpu + it->second->guest_size);
         }
+    vw_publish_bounds();
 }
 // (a command buffer of its own for the read-backs, submitted and waited for at once)
 VkCommandPool rb_pool = VK_NULL_HANDLE;
@@ -2544,14 +3301,50 @@ bool readback_submit_wait() {
     {
         std::lock_guard qk(dev.present_mu);   // (one queue: submits and presents take turns)
         queue_flush_locked();
-        if (vkQueueSubmit2(dev.queue, 1, &si, rb_fence) != VK_SUCCESS) return false;
+        if (queue_submit2(dev.queue, 1, &si, rb_fence, SUBMIT_WHY_READBACK) != VK_SUCCESS) return false;
     }
     return vkWaitForFences(dev.device, 1, &rb_fence, VK_TRUE, 5000000000ull) == VK_SUCCESS;
+}
+/// One level and layer of a read-back: where its bytes land in the buffer, and its geometry in the storage
+struct FlushPart {
+    uint32_t level, layer;
+    uint64_t at, n;
+    LevelGeo g;
+};
+/// The layout a read-back fills: every level and layer of the texture, its rows of blocks, 16 bytes apart (0: nothing)
+uint64_t flush_parts(const Texture& t, std::vector<FlushPart>& parts) {
+    parts.clear();
+    uint64_t total = 0;
+    const uint32_t layers = t.type == VK_IMAGE_TYPE_3D ? 1 : t.layers;
+    for (uint32_t level = 0; level < t.levels; level++) {
+        const LevelGeo g = level_geo(t, level);
+        for (uint32_t layer = 0; layer < layers; layer++) {
+            const uint64_t n = (uint64_t)g.tw * g.th * g.td * (uint64_t)t.bpb;
+            parts.push_back({level, layer, total, n, g});
+            total += (n + 15) & ~15ull;
+        }
+    }
+    return total;
+}
+/// The copies that fill that layout: the texture's levels and layers into a buffer, from `base`
+void flush_copies(const Texture& t, const std::vector<FlushPart>& parts, uint64_t base, std::vector<VkBufferImageCopy>& c) {
+    c.clear();
+    for (const FlushPart& p : parts) {
+        VkBufferImageCopy r{};
+        r.bufferOffset = base + p.at;
+        r.bufferRowLength = p.g.tw * (uint32_t)t.block_w;
+        r.bufferImageHeight = p.g.th * (uint32_t)t.block_h;
+        r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, p.level, t.type == VK_IMAGE_TYPE_3D ? 0 : p.layer, 1};
+        r.imageExtent = {p.g.w, p.g.h, p.g.d};
+        c.push_back(r);
+    }
 }
 /// The image's levels and layers read back, swizzled as the storage lays them out, and written into its memory
 // (keep_cpu: what the CPU wrote into the pages since the GPU last wrote them stays. A 4 KiB page shared by several small
 // textures makes a neighbour's write-back look like a CPU write, and this one is then skipped: RX_VK_READ_TEXELS_OWN=1)
-bool flush_texture(Texture& t, uint64_t clip_lo, uint64_t clip_hi, bool keep_cpu = true) {
+// (staged: the bytes already in `flush_parts`'s layout, from RX_VK_READ_TEXELS_ASYNC's ring: no copy is recorded then, and
+// nothing is waited for. The unswizzle, the pages the CPU keeps and the write-back are the same either way)
+bool flush_texture(Texture& t, uint64_t clip_lo, uint64_t clip_hi, bool keep_cpu = true, const uint8_t* staged = nullptr) {
     // (RX_VK_NOCPU_DEVICE) into a pool held in VRAM: its buffer is that memory (its guest memory holds nothing). Its storage read
     // from there once, written into here, and what changed written back once
     std::vector<uint8_t> dev;
@@ -2577,45 +3370,32 @@ bool flush_texture(Texture& t, uint64_t clip_lo, uint64_t clip_hi, bool keep_cpu
         texture_gpu_wrote(t.gpu + dev_lo, dev_hi - dev_lo);
         return memory_device_io(t.gpu + dev_lo, dev.data() + dev_lo, dev_hi - dev_lo, true);
     };
-    struct Part { uint32_t level, layer; uint64_t at, n; LevelGeo g; };
-    std::vector<Part> parts;
-    uint64_t total = 0;
-    const uint32_t layers = t.type == VK_IMAGE_TYPE_3D ? 1 : t.layers;
-    for (uint32_t level = 0; level < t.levels; level++) {
-        const LevelGeo g = level_geo(t, level);
-        for (uint32_t layer = 0; layer < layers; layer++) {
-            const uint64_t n = (uint64_t)g.tw * g.th * g.td * (uint64_t)t.bpb;
-            parts.push_back({level, layer, total, n, g});
-            total += (n + 15) & ~15ull;
-        }
-    }
+    std::vector<FlushPart> parts;
+    const uint64_t total = flush_parts(t, parts);
     if (!total) return false;
     VkBuffer buf = VK_NULL_HANDLE;
     VmaAllocation alloc = nullptr;
-    void* map = nullptr;
+    void* mapped = nullptr;
     // (cached host memory, which the CPU reads: the sequential-write kind is write-combined, or VRAM behind the BAR, and every read
     // of it by the unswizzle below goes over PCIe uncached. RX_VK_FLUSH_UNCACHED=1: as before)
     static const bool uncached = getenv("RX_VK_FLUSH_UNCACHED") != nullptr;
-    if (!(uncached ? create_buffer(total, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, buf, alloc, &map, false, "vk-readback")
-                   : create_buffer_cached(total, VK_BUFFER_USAGE_TRANSFER_DST_BIT, buf, alloc, &map, false, "vk-readback")) || !map)
-        return false;
-    bool ok = readback_begin();
-    if (ok) {
-        full_barrier(rb_cmd);   // (after what the submissions before wrote)
-        std::vector<VkBufferImageCopy> c;
-        for (const Part& p : parts) {
-            VkBufferImageCopy r{};
-            r.bufferOffset = p.at;
-            r.bufferRowLength = p.g.tw * (uint32_t)t.block_w;
-            r.bufferImageHeight = p.g.th * (uint32_t)t.block_h;
-            r.imageSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, p.level, t.type == VK_IMAGE_TYPE_3D ? 0 : p.layer, 1};
-            r.imageExtent = {p.g.w, p.g.h, p.g.d};
-            c.push_back(r);
+    bool ok = true;
+    if (!staged) {
+        if (!(uncached ? create_buffer(total, VK_BUFFER_USAGE_TRANSFER_DST_BIT, true, buf, alloc, &mapped, false, "vk-readback")
+                       : create_buffer_cached(total, VK_BUFFER_USAGE_TRANSFER_DST_BIT, buf, alloc, &mapped, false, "vk-readback")) ||
+            !mapped)
+            return false;
+        ok = readback_begin();
+        if (ok) {
+            full_barrier(rb_cmd);   // (after what the submissions before wrote)
+            std::vector<VkBufferImageCopy> c;
+            flush_copies(t, parts, 0, c);
+            vkCmdCopyImageToBuffer(rb_cmd, t.image, VK_IMAGE_LAYOUT_GENERAL, buf, (uint32_t)c.size(), c.data());
+            ok = readback_submit_wait();
+            if (ok && !uncached) invalidate_mapped(alloc, total);
         }
-        vkCmdCopyImageToBuffer(rb_cmd, t.image, VK_IMAGE_LAYOUT_GENERAL, buf, (uint32_t)c.size(), c.data());
-        ok = readback_submit_wait();
-        if (ok && !uncached) invalidate_mapped(alloc, total);
     }
+    const uint8_t* map = staged ? staged : (const uint8_t*)mapped;
     if (ok && total <= 64) {   // (RX_VK_LOG_TINY_FLUSH=1: the values of tiny ones, 400 lines: a 1 x 1 luminance)
         static const bool log_tiny = getenv("RX_VK_LOG_TINY_FLUSH") != nullptr;
         static int logged;
@@ -2663,22 +3443,22 @@ bool flush_texture(Texture& t, uint64_t clip_lo, uint64_t clip_hi, bool keep_cpu
     };
     if (ok && nvn_tex_is_linear(&t.d)) {   // (a linear texture: its rows at the stride, one level)
         const uint64_t stride = t.d.stride ? t.d.stride : host->tex_linear_stride(&t.d);
-        for (const Part& p : parts) {
+        for (const FlushPart& p : parts) {
             const uint64_t row = (uint64_t)p.g.tw * (uint64_t)t.bpb;
             const uint64_t base = (uint64_t)p.layer * t.L.layer_size;
             for (uint32_t y = 0; y < p.g.th; y++) {
                 const uint64_t off = base + (uint64_t)y * stride;
                 if (off + row > t.guest_size) break;
-                if (!write_back(t.gpu + off, (const uint8_t*)map + p.at + (uint64_t)y * row, row)) ok = false;
+                if (!write_back(t.gpu + off, map + p.at + (uint64_t)y * row, row)) ok = false;
             }
         }
         log_kept();
-        destroy_buffer(buf, alloc);
+        if (!staged) destroy_buffer(buf, alloc);
         return dev_done(ok);
     }
     if (ok) {
         std::vector<uint8_t> sw;
-        for (const Part& p : parts) {
+        for (const FlushPart& p : parts) {
             const uint64_t at = t.gpu + p.g.offset + (uint64_t)p.layer * t.L.layer_size;
             if (p.g.offset + (uint64_t)p.layer * t.L.layer_size >= t.guest_size) continue;
             const uint64_t span = std::min<uint64_t>(p.g.swizzled, t.guest_size - p.g.offset - (uint64_t)p.layer * t.L.layer_size);
@@ -2686,13 +3466,13 @@ bool flush_texture(Texture& t, uint64_t clip_lo, uint64_t clip_hi, bool keep_cpu
             if (dev_only) std::memcpy(sw.data(), dev.data() + (at - t.gpu), span);   // (what is there: the padding between texels kept)
             else host->gpu_read(at, sw.data(), span);
             Tegra::Texture::SwizzleTexture(std::span<uint8_t>(sw.data(), sw.size()),
-                                           std::span<const uint8_t>((const uint8_t*)map + p.at, p.n), (u32)t.bpb, p.g.tw,
+                                           std::span<const uint8_t>(map + p.at, p.n), (u32)t.bpb, p.g.tw,
                                            p.g.th, p.g.td, p.g.tile_h, p.g.tile_d, 1);
             if (!write_back(at, sw.data(), span)) ok = false;   // (marks the pages written: textures over them upload)
         }
         log_kept();
     }
-    destroy_buffer(buf, alloc);
+    if (!staged) destroy_buffer(buf, alloc);
     return dev_done(ok);
 }
 } // namespace
@@ -2716,6 +3496,19 @@ void texture_describe_written(uint64_t lo, uint64_t size, std::string& out) {
 
 bool texture_gpu_written_in(uint64_t lo, uint64_t size) {
     const uint64_t hi = lo + size;
+    static const bool vw_fast = getenv("RX_VK_VW_FAST") && atoi(getenv("RX_VK_VW_FAST")) != 0;
+    if (vw_fast) {
+        const uint64_t s1 = vw_seq.load(std::memory_order_acquire);
+        if ((s1 & 1) == 0) {
+            const bool emp = vw_empty.load(std::memory_order_relaxed);
+            const uint64_t mn = vw_min.load(std::memory_order_relaxed);
+            const uint64_t mx = vw_max.load(std::memory_order_relaxed);
+            std::atomic_thread_fence(std::memory_order_acquire);
+            if (vw_seq.load(std::memory_order_relaxed) == s1) {
+                if (emp || hi <= mn || lo >= mx) return false;
+            }
+        }
+    }
     std::lock_guard lk(vw_mu);
     for (auto it = vw.lower_bound(lo > kFlushMax ? lo - kFlushMax : 0); it != vw.end() && it->first < hi; ++it)
         if (it->second > lo) return true;
@@ -2728,6 +3521,14 @@ static bool read_texels_own() {
     static const int on = getenv("RX_VK_READ_TEXELS_OWN") ? atoi(getenv("RX_VK_READ_TEXELS_OWN")) != 0 : 0;
     return on != 0;
 }
+
+namespace {
+void async_readback_forget(uint32_t id);
+} // namespace
+
+// (RX_VK_READ_TEXELS_ASYNC: the same write-back with the bytes from the ring's copy of it, no submit and no wait. False:
+// no copy of it is ready, and the caller's flush_texture writes it, as before. Defined below, with the ring)
+bool async_remap_flush(Texture& t, uint64_t lo, uint64_t hi, bool keep_cpu);
 
 int texture_flush_to_guest(uint64_t lo, uint64_t size) {
     const uint64_t hi = lo + size;
@@ -2743,19 +3544,40 @@ int texture_flush_to_guest(uint64_t lo, uint64_t size) {
         std::lock_guard lk(vw_mu);
         for (auto it = vw.lower_bound(lo > kFlushMax ? lo - kFlushMax : 0); it != vw.end() && it->first < hi;)
             it = it->second > lo ? vw.erase(it) : std::next(it);
+        vw_publish_bounds();
     }
     int done = 0;
     uint64_t bytes = 0;
+    int64_t from_ring = 0;
+    double from_ring_ms = 0;
     for (Texture* t : todo) {
         const bool own = read_texels_own() && t->guest_size <= 0x1000;   // (a shared 4 KiB page: not a CPU write)
-        if (!flush_texture(*t, lo, hi, !own)) continue;
+        const auto r0 = std::chrono::steady_clock::now();
+        const bool ring = async_remap_flush(*t, lo, hi, !own);
+        if (!ring && !flush_texture(*t, lo, hi, !own)) continue;
         done++, bytes += t->guest_size;
+        if (ring) {
+            from_ring++;
+            from_ring_ms += std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - r0).count();
+        }
         if (t->gpu < lo || t->gpu + t->guest_size > hi) continue;   // (a part of it: the rest is still only in the image)
         // (its memory is its content now: CPU writes to it count again, and an image made over it uploads it)
         t->gpu_written = false;
         t->uploaded = true;
         t->upload_gen = memory_generation();
         watch_tex(t, "written back into its memory");
+        async_readback_forget(t->id);   // (its copy in the ring is no answer for anything now)
+    }
+    // (RX_VK_READ_TEXELS_ASYNC: how much of this road is the ring's copy and not a submit and a wait, first hits and then
+    // every 300: the "virtual pages ... remapped" line's ms are the stall this replaces)
+    static int64_t ring_hits;
+    static double ring_ms;
+    ring_hits += from_ring, ring_ms += from_ring_ms;
+    static int64_t ring_logged;
+    if (from_ring && (ring_hits % 300 < from_ring || ring_logged < 6)) {
+        ring_logged++;
+        logf("vk: RX_VK_READ_TEXELS_ASYNC: %lld virtual-page write-backs taken from the ring's copy, %.3f ms each (no submit, "
+             "no fence)", (long long)ring_hits, ring_ms / (double)ring_hits);
     }
     static int64_t flushes, all_bytes;
     static double all_ms;
@@ -2774,16 +3596,28 @@ int texture_flush_for_cpu(const nvn_tex* nt, bool flush, bool read) {
     if (!t || !t->gpu_written) return 0;   // (its memory holds what it shows: nothing to do)
     static int logged[2];
     const char* op = read ? "ReadTexels of" : "WriteTexels into";
-    const bool ok_kind = flushable(*t);
+    // (afterglow) the virtual pages' 16 MiB cap is for the small render targets they flush; the text cache WriteTexels
+    // flushes can be larger, and the flush is a correctness path, not a per-frame one. RX_VK_WRITE_TEXELS_FLUSH_MAX_MB=<n>
+    // overrides the 16 MiB (kFlushMax) cap in MiB when set (0 or unset: 16 MiB)
+    static const uint64_t cap_mb = getenv("RX_VK_WRITE_TEXELS_FLUSH_MAX_MB") ? (uint64_t)std::max(0, atoi(getenv("RX_VK_WRITE_TEXELS_FLUSH_MAX_MB"))) : 0;
+    const uint64_t cap = (!read && cap_mb) ? (cap_mb << 20) : kFlushMax;
+    const bool ok_kind = flushable(*t, cap);
     if (!flush || !ok_kind) {
+        char why[200];
+        if (!flush)
+            snprintf(why, sizeof why, "%s",
+                     read ? " (RX_VK_READ_TEXELS_FLUSH=1: they are written into it first)"
+                          : " (RX_VK_WRITE_TEXELS_FLUSH=1: they are written into it first)");
+        else if (read)
+            snprintf(why, sizeof why, " (not flushable: stays so)");
+        else
+            snprintf(why, sizeof why, " (not flushable: stays so; %llu KB against the %llu KB cap, RX_VK_WRITE_TEXELS_FLUSH_MAX_MB)",
+                     (unsigned long long)(t->guest_size >> 10), (unsigned long long)(cap >> 10));
         if (logged[read]++ < 40)
             logf("vk: %s #%u %#llx %ux%u x%u NVN %#x, which the GPU %s%s: %s, which never got the GPU's texels%s", op,
                  t->id, (unsigned long long)t->gpu, t->width, t->height, t->layers, t->nvn_format,
                  t->only_cleared ? "only cleared" : "wrote", t->released ? " (finalized since)" : "",
-                 read ? "the CPU reads its memory" : "the texture is uploaded again from its memory",
-                 !flush ? (read ? " (RX_VK_READ_TEXELS_FLUSH=1: they are written into it first)"
-                                : " (RX_VK_WRITE_TEXELS_FLUSH=1: they are written into it first)")
-                        : " (not flushable: stays so)");
+                 read ? "the CPU reads its memory" : "the texture is uploaded again from its memory", why);
         return 0;
     }
     const auto t0 = std::chrono::steady_clock::now();
@@ -2806,8 +3640,273 @@ int texture_flush_for_cpu(const nvn_tex* nt, bool flush, bool read) {
     return 1;
 }
 
+// ---- (afterglow, RX_VK_READ_TEXELS_ASYNC=1) a small texture's texels into a ring with the submission that wrote them ----
+// The game writes an exposure ring slot on frame N and reads that slot's texels on frame N+3 (nvnTextureReadTexels).
+// RX_VK_READ_TEXELS_FLUSH=1 makes that read the GPU's texels, and its flush_texture recorded a command buffer of its own,
+// submitted it and waited on its fence: 2.2-3.0 ms a frame here. The same texels copied at the end of the submission that
+// wrote them cost nothing then, and by the read that submission is done: the read takes the mapping, memcpy and unswizzle.
+// Not a flush of its own: flush_texture's write-back with the bytes staged, so the same pages, the same content.
+namespace {
+
+bool async_readback_on() {
+    static const bool on = rb::on(getenv("RX_VK_READ_TEXELS_ASYNC"));
+    static const bool said = [] {
+        if (!on) return true;
+        if (rb::parallel(getenv("RX_VK_PARALLEL")))
+            logf("vk: RX_VK_READ_TEXELS_ASYNC=1: RX_VK_PARALLEL=%s records a submission on several threads; the texels of "
+                 "textures of %u KiB and less it wrote are copied into the ring in the recording after its segments, "
+                 "submitted after them, by the replay thread (one thread, before that submit)",
+                 getenv("RX_VK_PARALLEL"), rb::max_texture >> 10);
+        else
+            logf("vk: RX_VK_READ_TEXELS_ASYNC=1: the texels of textures of %u KiB and less the GPU writes are copied into a ring "
+                 "with their submission; a CPU read of one takes that copy, no submit and no fence",
+                 rb::max_texture >> 10);
+        return true;
+    }();
+    (void)said;
+    return on;
+}
+
+VkBuffer ring_buf = VK_NULL_HANDLE;
+VmaAllocation ring_alloc = nullptr;
+uint8_t* ring_map = nullptr;
+bool ring_broken = false;
+rb::Ring ring;
+rb::Table ring_table;
+std::mutex ring_mu;
+thread_local std::vector<Texture*> ring_notes;   // (this recording's: cleared when the next one starts)
+thread_local bool ring_notes_hold;   // (a parallel replay's dry pass: its notes stand until the submission's end)
+
+bool ring_ensure() {
+    if (ring_buf) return true;
+    if (ring_broken) return false;
+    VkBuffer b = VK_NULL_HANDLE;
+    VmaAllocation a = nullptr;
+    void* mapped = nullptr;
+    if (!create_buffer_cached((uint64_t)rb::slots * rb::slot_bytes, VK_BUFFER_USAGE_TRANSFER_DST_BIT, b, a, &mapped, false,
+                              "vk-async-read") ||
+        !mapped) {
+        ring_broken = true;
+        logf("vk: RX_VK_READ_TEXELS_ASYNC: no host memory for its %u slots: every read is the synchronous one", rb::slots);
+        return false;
+    }
+    ring_buf = b, ring_alloc = a, ring_map = (uint8_t*)mapped;
+    return true;
+}
+
+// RX_VK_REMAP_FLUSH_DIAG (diagnostics): where a small texture's copy into the ring is left out
+std::atomic<int64_t> rbd_evicted{0}, rbd_entry{0}, rbd_norec{0}, rbd_unw{0}, rbd_dup{0}, rbd_dropped{0}, rbd_nocmd{0}, rbd_par{0}, rbd_noted{0}, rbd_made{0}, rbd_noslot{0}, rbd_gone{0}, rbd_parts{0}, rbd_ends{0};
+/// RX_VK_READ_TEXELS_RING_EVICT=1 (with RX_VK_READ_TEXELS_ASYNC=1; off by default): a full ring gives up its oldest copy
+/// for a new one (readback_ring.h, evict_oldest). Without it a ring filled by copies nobody reads records nothing more.
+bool ring_evict_on() {
+    static const bool on = [] {
+        const bool v = rb::on(getenv("RX_VK_READ_TEXELS_RING_EVICT"));
+        if (v) logf("vk: RX_VK_READ_TEXELS_RING_EVICT=1: a full read-back ring gives its oldest copy's slot to a new copy");
+        return v;
+    }();
+    return on;
+}
+bool rbd_on() {
+    static const bool on = getenv("RX_VK_REMAP_FLUSH_DIAG") && atoi(getenv("RX_VK_REMAP_FLUSH_DIAG")) != 0;
+    return on;
+}
+/// (texture_written) a small texture the GPU just wrote: a copy of its texels goes into the ring at this recording's end
+void async_readback_note(Texture* tex) {
+    const bool rbd_small = rbd_on() && tex && tex->guest_size && tex->guest_size <= rb::max_texture;
+    if (rbd_small) rbd_entry++;
+    if (rbd_small && !rec_value) rbd_norec++;
+    if (!async_readback_on() || !tex || !rec_value) return;
+    if (rbd_on() && par_like() && tex->guest_size && tex->guest_size <= rb::max_texture) rbd_par++;
+    // (a parallel replay's segments are recorded on worker threads; the copies are not: the dry pass noted what the
+    // submission writes, on the replay thread, in stream order, and the notes those threads took would never be read)
+    if (par_like()) return;
+    if (!tex->guest_size || tex->guest_size > rb::max_texture) return;   // (the cheap test first: texture_written is hot)
+    if (!rb::wanted(tex->guest_size, flushable(*tex))) { rbd_unw++; return; }
+    if (rbd_on()) rbd_noted++;
+    for (Texture* n : ring_notes)
+        if (n == tex) { rbd_dup++; return; }   // (once a recording: the copy at its end has the last of its writes)
+    if (ring_notes.size() < rb::slots) ring_notes.push_back(tex);
+}
+
+void async_readback_forget(uint32_t id) {
+    if (!async_readback_on()) return;
+    std::lock_guard lk(ring_mu);
+    ring_table.erase(id);
+}
+
+} // namespace
+
+void texture_async_readback_hold(bool on) {
+    if (!async_readback_on()) return;
+    ring_notes_hold = on;
+}
+
+void texture_async_readback_begin() {
+    if (ring_notes_hold) return;   // (a parallel replay's dry pass: this submission's end records them, not this recording)
+    if (!ring_notes.empty()) rbd_dropped += (int64_t)ring_notes.size();
+    if (!ring_notes.empty()) ring_notes.clear();
+}
+
+void texture_async_readback_end(VkCommandBuffer cmd, uint64_t value) {
+    std::vector<Texture*> notes;
+    notes.swap(ring_notes);
+    ring_notes_hold = false;   // (the submission ends here: the next recording's notes are its own again)
+    if (rbd_on() && rbd_ends++ % 2000 == 0) {
+        int held = 0;
+        for (uint32_t i = 0; i < rb::slots; i++) held += ring_table.referenced((int)i) ? 1 : 0;
+        logf("vk: ring diag2: small writes %lld: no recording %lld, not wanted %lld, already noted %lld; notes dropped at a "
+             "recording's start %lld; evicted %lld", (long long)rbd_entry.load(), (long long)rbd_norec.load(), (long long)rbd_unw.load(),
+             (long long)rbd_dup.load(), (long long)rbd_dropped.load(), (long long)rbd_evicted.load());
+        logf("vk: ring diag: writes seen while a parallel replay records (not noted) %lld, noted %lld; at a recording's end: "
+             "copied %lld, no slot free %lld, texture gone or not wanted %lld, parts do not fit %lld; slots in use %u of %u, "
+             "held by the table %d",
+             (long long)rbd_par.load(), (long long)rbd_noted.load(), (long long)rbd_made.load(), (long long)rbd_noslot.load(),
+             (long long)rbd_gone.load(), (long long)rbd_parts.load(), ring.live(), rb::slots, held);
+    }
+    if (notes.empty() || !cmd || !async_readback_on()) return;
+    std::lock_guard lk(ring_mu);
+    if (!ring_ensure()) return;
+    ring.reclaim(completed_value, ring_table);
+    std::vector<FlushPart> parts;
+    std::vector<VkBufferImageCopy> c;
+    int made = 0;
+    for (Texture* t : notes) {
+        if (!t || !t->gpu_written || !t->image) { rbd_gone++; continue; }   // (written back into its memory in this recording: nothing to copy)
+        if (!rb::wanted(t->guest_size, flushable(*t))) { rbd_gone++; continue; }
+        const uint64_t total = flush_parts(*t, parts);
+        if (!total || total > rb::slot_bytes) { rbd_parts++; continue; }
+        int slot = ring.acquire(completed_value, ring_table);
+        if (slot < 0 && ring_evict_on() && ring_table.evict_oldest(completed_value) >= 0) {
+            slot = ring.acquire(completed_value, ring_table);
+            rbd_evicted++;
+        }
+        if (slot < 0) rbd_noslot++;
+        else rbd_made++;
+        if (slot < 0) break;   // (every slot is a read's answer still: the synchronous read-back does those)
+        flush_copies(*t, parts, (uint64_t)slot * rb::slot_bytes, c);
+        vkCmdCopyImageToBuffer(cmd, t->image, VK_IMAGE_LAYOUT_GENERAL, ring_buf, (uint32_t)c.size(), c.data());
+        ring.took(slot, t->id, t->write_seq, value);
+        ring_table.put(t->id, slot, value, t->write_seq);
+        made++;
+    }
+    if (!made) return;
+    // (the mapping for the CPU, once this submission is done: the read of it waits for nothing)
+    VkMemoryBarrier2 hb{VK_STRUCTURE_TYPE_MEMORY_BARRIER_2};
+    hb.srcStageMask = VK_PIPELINE_STAGE_2_TRANSFER_BIT;
+    hb.srcAccessMask = VK_ACCESS_2_TRANSFER_WRITE_BIT;
+    hb.dstStageMask = VK_PIPELINE_STAGE_2_HOST_BIT;
+    hb.dstAccessMask = VK_ACCESS_2_HOST_READ_BIT;
+    VkDependencyInfo hd{VK_STRUCTURE_TYPE_DEPENDENCY_INFO};
+    hd.memoryBarrierCount = 1;
+    hd.pMemoryBarriers = &hb;
+    vkCmdPipelineBarrier2(cmd, &hd);
+}
+
+int texture_flush_from_ring(const nvn_tex* nt) {
+    if (!async_readback_on()) return 0;
+    Texture* t = nt ? texture_find(nt) : nullptr;
+    if (!t || !t->gpu_written) return 0;
+    if (!rb::wanted(t->guest_size, flushable(*t))) return 0;
+    int slot = -1;
+    VmaAllocation alloc = nullptr;
+    {
+        std::lock_guard lk(ring_mu);
+        const rb::Table::Ent* e = ring_table.find(t->id);
+        if (!e || !ring.ready(e->slot, t->id, t->write_seq, vk_timeline_completed())) return 0;
+        slot = e->slot, alloc = ring_alloc;
+    }
+    invalidate_mapped(alloc, (uint64_t)(slot + 1) * rb::slot_bytes);
+    const auto t0 = std::chrono::steady_clock::now();
+    // (the same write-back, and the same pages the CPU keeps, as the synchronous one: only the bytes' way in differs)
+    if (!flush_texture(*t, t->gpu, t->gpu + t->guest_size, !read_texels_own(), ring_map + (uint64_t)slot * rb::slot_bytes)) {
+        static int failed;
+        if (failed++ < 8)
+            logf("vk: ReadTexels of #%u %#llx: its texels in the ring could not be written into its memory", t->id,
+                 (unsigned long long)t->gpu);
+        return -1;
+    }
+    t->gpu_written = false;
+    t->uploaded = true;
+    t->upload_gen = memory_generation();
+    watch_tex(t, "written back into its memory (from its copy in the ring)");
+    {
+        std::lock_guard lk(ring_mu);
+        ring_table.erase(t->id);   // (its slot is the ring's again once its copy's submission is done)
+    }
+    const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+    static int64_t n;
+    static double all_ms;
+    all_ms += ms;
+    if (++n % 600 == 0)
+        logf("vk: RX_VK_READ_TEXELS_ASYNC: %lld ReadTexels taken from the ring's copy, %.3f ms each", (long long)n,
+             all_ms / (double)n);
+    return 1;
+}
+
+/// (RX_VK_READ_TEXELS_ASYNC=1, texture_flush_to_guest) the write-back of [lo, hi) of a texture the GPU wrote, with the
+/// bytes from the ring's copy of it: no submit, no fence, and the same pages kept and written as flush_texture's own
+bool async_remap_flush(Texture& t, uint64_t lo, uint64_t hi, bool keep_cpu) {
+    if (!async_readback_on()) return false;
+    if (!rb::wanted(t.guest_size, flushable(t))) return false;   // (not one the ring records: the synchronous read-back)
+    int slot = -1;
+    VmaAllocation alloc = nullptr;
+    {
+        std::lock_guard lk(ring_mu);
+        const rb::Table::Ent* e = ring_table.find(t.id);
+        // (a copy of this texture, after its last write, whose submission is done: the mapping is its content now)
+        if (!e || !ring.ready(e->slot, t.id, t.write_seq, vk_timeline_completed())) {
+            // RX_VK_REMAP_FLUSH_DIAG (diagnostics): why the ring had no answer, the first 24 and then every 200th
+            if (rbd_on()) {
+                static int64_t n, why[4];
+                const uint64_t done = vk_timeline_completed();
+                const int r = !e ? 0 : e->seq != t.write_seq ? 1 : e->value > done ? 2 : 3;
+                why[r]++;
+                if (n++ < 24 || n % 200 == 0)
+                    logf("vk: remap flush diag: #%u %#llx %ux%u nvn %#x %llu B: %s (texture write %llu, copy of write %llu in "
+                         "submission %llu, GPU done %llu); so far: no copy %lld, copy older than its last write %lld, copy's "
+                         "submission not done %lld, other %lld",
+                         t.id, (unsigned long long)t.gpu, t.width, t.height, (unsigned)t.nvn_format,
+                         (unsigned long long)t.guest_size,
+                         r == 0 ? "no copy" : r == 1 ? "copy older than its last write" : r == 2 ? "submission not done" : "other",
+                         (unsigned long long)t.write_seq, (unsigned long long)(e ? e->seq : 0),
+                         (unsigned long long)(e ? e->value : 0), (unsigned long long)done, (long long)why[0],
+                         (long long)why[1], (long long)why[2], (long long)why[3]);
+            }
+            return false;
+        }
+        slot = e->slot, alloc = ring_alloc;
+    }
+    invalidate_mapped(alloc, (uint64_t)(slot + 1) * rb::slot_bytes);
+    if (!flush_texture(t, lo, hi, keep_cpu, ring_map + (uint64_t)slot * rb::slot_bytes)) {
+        static int failed;
+        if (failed++ < 8)
+            logf("vk: virtual pages %#llx..%#llx: #%u's texels in the ring could not be written into its memory",
+                 (unsigned long long)lo, (unsigned long long)hi, t.id);
+        return false;   // (the synchronous one writes it: both write the same bytes)
+    }
+    return true;
+}
+
+void texture_mark_only_cleared(Texture* t) {
+    if (t && unit_effect({UnitEffect::ClearedWhole, 0, t})) return;
+    if (!t || !t->gpu_written || t->only_cleared) return;
+    // (as texture_written leaves a first clear; a draw or copy into it after clears it again)
+    t->only_cleared = t->aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+    if (!t->only_cleared) return;
+    static int logged;
+    if (logged++ < 20)
+        logf("vk: #%u %#llx %ux%u cleared whole again after the GPU drew it: the CPU's writes into it are taken "
+             "(RX_VK_RECLEAR_TAKE)", t->id, (unsigned long long)t->gpu, t->width, t->height);
+}
+
+void texture_cleared(Texture* tex) {
+    if (unit_effect({UnitEffect::Cleared, 0, tex})) return;
+    const bool fresh = !tex->gpu_written || tex->released || tex->only_cleared;
+    texture_written(tex);
+    tex->only_cleared = fresh && tex->aspect == VK_IMAGE_ASPECT_COLOR_BIT;
+}
 void texture_written(Texture* tex) {
-    if (!tex) return;
+    if (!tex || unit_effect({UnitEffect::Written, 0, tex})) return;
     if (tex->upload_value == rec_value && tex->upload_seg > tl_seg) {   // (a parallel replay's order broken: see dry_mark_written)
         static int64_t n;
         if (n++ < 40 || n % 500 == 0)
@@ -2828,6 +3927,8 @@ void texture_written(Texture* tex) {
     tex->gpu_gen = memory_generation();
     tex->released = false;
     tex->uploaded = true;
+    tex->write_seq++;
+    async_readback_note(tex);
 }
 
 
@@ -2840,7 +3941,7 @@ bool texture_touch_quick(Texture* tex, bool for_sampling) {
     return tex->uploaded && tex->checked_epoch == epoch;
 }
 void texture_gpu_wrote(uint64_t gpu, uint64_t size) {
-    if (!gpu || !size) return;
+    if (!gpu || !size || unit_effect({UnitEffect::Wrote, 0, nullptr, gpu, size})) return;
     const uint64_t lo = gpu, hi = gpu + size;
     {   // (RX_VK_WATCH_GPU_WRITE=<lo hex>[:<hi hex>]: the GPU buffer writes reaching that range, by program, 60 lines)
         static uint64_t wlo = 0, whi = 0;
@@ -3044,6 +4145,7 @@ void texture_resident_flush(Texture* tex) {
 bool texture_resident(Texture* tex, uint32_t level, uint32_t first, uint32_t count, uint32_t x, uint32_t y, uint32_t w,
                       uint32_t h) {
     if (!tex || !tex->sparse) return true;
+    if (tl_unit) unit_abandon("a sparse texture");   // (its blocks are bound on the queue, in submit order)
     std::lock_guard lk(sparse_mu);
     bool ok = true;
     for (uint32_t layer = first; layer < std::min(tex->layers, first + std::max(1u, count)); layer++)
@@ -3053,6 +4155,7 @@ bool texture_resident(Texture* tex, uint32_t level, uint32_t first, uint32_t cou
 
 bool texture_resident(Texture* tex, uint32_t first, uint32_t count) {
     if (!tex || !tex->sparse) return true;
+    if (tl_unit) unit_abandon("a sparse texture");   // (its blocks are bound on the queue, in submit order)
     std::lock_guard lk(sparse_mu);
     bool ok = true;
     for (uint32_t layer = first; layer < std::min(tex->layers, first + std::max(1u, count)); layer++)
@@ -3062,7 +4165,7 @@ bool texture_resident(Texture* tex, uint32_t first, uint32_t count) {
 }
 
 void texture_rendered(Texture* tex) {
-    if (!tex) return;
+    if (!tex || unit_effect({UnitEffect::Rendered, 0, tex})) return;
     if (tex->sparse && !tex->first_render_frame) texture_resident(tex, 0, tex->layers);   // (rendered into: all of it)
     if (!tex->first_render_frame) tex->first_render_frame = frame_no;
     // (its storage's range as the GPU's, once a frame: render targets only. Copies and storage writes registered it
@@ -3126,16 +4229,15 @@ Texture* texture_for_present(const nvn_tex* t) {
 void texture_frame(uint64_t completed) {
     completed_value = completed;
     frame_no++;
+    pd_frame();       // (RX_VK_TEX_PREDECODE: what this present's recording transformed, queued for the worker)
+    warm_reclaim();   // (RX_VK_TEX_WARM_FREE: a speculative image nothing drew, given back)
+    const uint64_t keep = staging_keep_bytes();
+    staging_presize(keep);   // (RX_VK_STAGING_PRESIZE_MB: the arenas the next scene change's first uploads need)
     {   // (staging arenas the GPU is done with, beyond 256 MB of them, and any over 64 MB: freed. A scene change stages
         // hundreds of MB to over a GB (the course maps, the terrain's ASTC arrays), and that host memory was kept)
         // (afterglow: 64 on a card of 6 GB or less. On one with resizable BAR the arenas are VRAM: VMA puts a host-visible buffer the GPU
         // reads (STORAGE: the ASTC decoder) in DEVICE_LOCAL | HOST_VISIBLE. The RTX 4050 Laptop held 4 idle ones, 256 MB of 5.7 GB, through
         // all of Kokiri gameplay, which stages ~nothing. A scene change makes the ones it needs again. RX_VK_STAGING_KEEP_MB=256: as before)
-        static const uint64_t keep = []() -> uint64_t {
-            if (const char* e = getenv("RX_VK_STAGING_KEEP_MB")) return (uint64_t)atoi(e) << 20;
-            uint64_t used = 0, allowed = 0;
-            return (vram_usage(&used, &allowed) && allowed <= (6ull << 30) + (512ull << 20) ? 64ull : 256ull) << 20;
-        }();
         uint64_t kept = 0;
         for (auto it = arenas.begin(); it != arenas.end();) {
             const bool idle = it->value <= completed && it->value != rec_value;
@@ -3143,7 +4245,7 @@ void texture_frame(uint64_t completed) {
             // behind the BAR. A load makes one again. RX_VK_STAGING_IDLE_S=<n>: that long, 0: kept)
             static const int64_t idle_s = getenv("RX_VK_STAGING_IDLE_S") ? atoll(getenv("RX_VK_STAGING_IDLE_S")) : 30;
             const bool stale = idle_s && std::chrono::steady_clock::now() - it->used_at > std::chrono::seconds(idle_s);
-            if (idle && (it->size > kArena || kept + it->size > keep || stale)) {
+            if (idle && !it->pinned && (it->size > kArena || kept + it->size > keep || stale)) {
                 destroy_buffer(it->buffer, it->allocation);
                 it = arenas.erase(it);
                 continue;
@@ -3511,7 +4613,9 @@ void texture_frame(uint64_t completed) {
         auto g = std::find(gone.begin(), gone.end(), it->second.get());
         if (g != gone.end()) {
             gone.erase(g);
+            const uint32_t id = it->second->id;
             it = textures.erase(it);
+            async_readback_forget(id);   // (RX_VK_READ_TEXELS_ASYNC: its copy is not an answer for anything)
         } else {
             ++it;
         }
@@ -3575,6 +4679,9 @@ uint64_t texture_made() {
 }
 void texture_unswizzle_stats(int64_t* bytes, int64_t* ns) {
     *bytes = st_unswizzle_bytes, *ns = st_unswizzle_ns;
+}
+void texture_predecode_stats(int64_t* used, int64_t* dropped, int64_t* bytes) {
+    *used = st_predecoded, *dropped = st_predecode_dropped, *bytes = st_predecode_bytes;
 }
 size_t texture_count() {
     return textures.size();

@@ -163,10 +163,12 @@ void jobs_notify() {
     done_cv.notify_all();
 }
 void jobs_wait(const std::atomic<bool>& flag) {
+    if (tl_unit && !flag.load(std::memory_order_acquire)) unit_abandon("a program or pipeline not made yet");
     std::unique_lock lk(mu);
     done_cv.wait(lk, [&] { return flag.load(std::memory_order_acquire); });
 }
 void jobs_wait_any(const std::atomic<bool>& flag) {
+    if (tl_unit && !flag.load(std::memory_order_acquire)) unit_abandon("a program or pipeline not made yet");
     std::unique_lock lk(mu);
     const uint64_t seen = jobs_finished;
     done_cv.wait_for(lk, std::chrono::milliseconds(4), [&] { return flag.load(std::memory_order_acquire) || jobs_finished != seen; });

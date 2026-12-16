@@ -50,6 +50,7 @@ struct DrawArgs {
 
 /// A recording starts (its slot's descriptor pool and upload stream are reset); value: the timeline value it signals
 void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value);
+void draw_reserve_recordings(int slots);   // (RX_VK_UNITS: the per-recording resources' table sized once, before its threads)
 /// The recording's stream still holds [at, at + n) in the mapping at base (a reset starts used over)
 bool stream_holds(const uint8_t* base, uint64_t at, uint64_t n);
 /// The open render pass ends (before transfers, clears, barriers and the recording's end)
@@ -108,5 +109,7 @@ void pipeline_cache_exit_save();
 uint64_t ub_overlay(uint64_t addr, uint64_t n, uint8_t* base, const std::function<uint64_t(uint64_t)>& alloc);
 /// Guest memory as the stream's place sees it: as submitted, the stream's uniform updates before it over it
 bool ub_read(uint64_t addr, void* dst, uint64_t n);
+/// (RX_VK_UB_STATS) a draw's descriptors: 0 the last draw's kept, 1 a memo's writes replayed, 2 built
+void ub_stats_desc(int kind);
 
 } // namespace agvk

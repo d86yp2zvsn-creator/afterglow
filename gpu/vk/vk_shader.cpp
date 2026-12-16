@@ -93,6 +93,15 @@ extern thread_local bool g_nvn2_miss_log_this;
 extern thread_local bool g_all_global_this;
 extern thread_local bool g_nvn2_page_first_this;
 extern thread_local bool g_nvn2_lookup_dedup_this;
+extern thread_local bool g_nvn2_global_group_this;
+extern thread_local bool g_nvn2_global_inline_this;
+extern thread_local uint32_t g_nvn2_global_inline_max;
+extern thread_local bool g_nvn2_global_hot_this;
+extern thread_local uint32_t g_nvn2_global_sites;
+extern thread_local uint32_t g_nvn2_global_inlined;
+extern thread_local uint32_t g_nvn2_global_hot;
+extern thread_local bool g_nvn2_depth_less_this;
+extern thread_local uint32_t g_nvn2_depth_less;
 }
 namespace agvk {
 struct NvnState;
@@ -622,6 +631,7 @@ VkShaderModule make_module(const std::vector<uint32_t>& spirv) {
     ci.pCode = spirv.data();
     VkShaderModule m = VK_NULL_HANDLE;
     vkCreateShaderModule(dev.device, &ci, nullptr, &m);
+    inline_later_note(m, ci.pCode, ci.codeSize / 4);   // (RX_VK_INLINE_LATER)
     return m;
 }
 
@@ -646,11 +656,32 @@ uint32_t stage_cbuf_word(const NvnState& s, const Stage& st, uint32_t index, uin
         // (EvilOOT: and a binding of no recorded size read as far as asked, as the storage buffer descriptors had it before)
         if (u.addr && (st.nvn_stage == 5 || !u.size || (uint64_t)offset + 4 <= (uint64_t)u.size)) {
             if (live) host->gpu_read(u.addr + offset, &v, 4);
+            else if (tl_unit && u.size == kUnitObjectBind) unit_object_read(u.addr, offset, &v, 4);
             else ub_read(u.addr + offset, &v, 4);
         }
         return v;
     }
     return 0;
+}
+
+/// Three words in a row (RX_VK_UNITS_FLAT: of a uniform buffer, in one read; else word by word)
+void stage_cbuf_words3(const NvnState& s, const Stage& st, uint32_t index, uint32_t offset, uint32_t out[3]) {
+    const auto each = [&](uint32_t w[3]) {
+        for (uint32_t i = 0; i < 3; i++) w[i] = stage_cbuf_word(s, st, index, offset + 4 * i);
+    };
+    static const bool live = getenv("RX_VK_HANDLES_LIVE") != nullptr;
+    const int sl = tl_unit && unit_flat() && !live && index > 2 ? cbuf_to_ubo_slot(st.nvn_stage, index) : -1;
+    if (sl < 0 || st.nvn_stage < 0 || st.nvn_stage >= kNvnStages) return each(out);
+    const nvn_p_bind_buf& u = s.ubo[st.nvn_stage][sl];
+    const bool whole = st.nvn_stage == 5 || !u.size || (uint64_t)offset + 12 <= (uint64_t)u.size;
+    if (!u.addr || !whole || u.size == kUnitObjectBind || !ub_read(u.addr + offset, out, 12)) return each(out);
+    if (unit_check_on()) {
+        uint32_t w[3];
+        each(w);
+        // (the game's memory read twice: it may have written it in between)
+        unit_memo_check(!std::memcmp(w, out, sizeof w), "words of a uniform buffer (read twice)", u.addr + offset,
+                        (uint64_t)out[1] << 32 | out[0], out[2], (uint64_t)w[1] << 32 | w[0], w[2]);
+    }
 }
 
 uint32_t stage_handle(const NvnState& s, const Stage& st, uint32_t program) {
@@ -1009,7 +1040,8 @@ uint64_t disk_stamp() {
         "EDEN_NX2_UNDEF_ZERO=", "EDEN_NX2_LOCAL_ZERO=", "EDEN_F32_ADD_TRACK=",
         "RX_VK_PTR_SPLIT_FALLBACK", "RX_VK_NO_CBUF_LOAD_RULE", "RX_VK_MISS_LOG", "RX_VK_BLOCK_PROBE", "RX_VK_ALL_GLOBAL_PROGS",
         "RX_VK_NO_DRAW_PARAMS", "RX_VK_TESS_DOMAIN", "RX_VK_GLOBAL_PAGE_FIRST", "RX_VK_GLOBAL_LOOKUP_DEDUP", "RX_VK_STENCIL_VIEW",
-        "RX_VK_DIRECT_BIND",
+        "RX_VK_DIRECT_BIND", "RX_VK_GLOBAL_GROUP", "RX_VK_GLOBAL_INLINE",
+        "RX_VK_DEPTH_LESS",
     };
     for (char** e = _environ; e && *e; e++)
         for (const char* pre : translation_env)
@@ -1405,15 +1437,42 @@ struct ProgramTranslationKnobs {
         if (lookup_dedup) page_first = true;
         Shader::Optimization::g_nvn2_page_first_this = page_first;
         Shader::Optimization::g_nvn2_lookup_dedup_this = lookup_dedup;
+        // (both off by default; the grouping stands on the one-page cache, so it goes where the dedup goes)
+        Shader::Optimization::g_nvn2_global_group_this = lookup_dedup && knob_matches("RX_VK_GLOBAL_GROUP", false);
+        Shader::Optimization::g_nvn2_global_inline_this = knob_matches("RX_VK_GLOBAL_INLINE", false);
+        static const uint32_t inline_max = getenv("RX_VK_GLOBAL_INLINE_MAX") ? (uint32_t)atoi(getenv("RX_VK_GLOBAL_INLINE_MAX")) : 48u;
+        Shader::Optimization::g_nvn2_global_inline_max = inline_max;
+        Shader::Optimization::g_nvn2_global_hot_this = lookup_dedup && knob_matches("RX_VK_GLOBAL_INLINE_HOT", false);
+        Shader::Optimization::g_nvn2_global_sites = 0;
+        Shader::Optimization::g_nvn2_global_inlined = 0;
+        Shader::Optimization::g_nvn2_global_hot = 0;
+        Shader::Optimization::g_nvn2_depth_less_this = knob_matches("RX_VK_DEPTH_LESS", false);
+        Shader::Optimization::g_nvn2_depth_less = 0;
+        key_ = key;
         if (direct_bind) {
             static std::atomic<int> log_bind{0};
             if (log_bind++ < 64)
                 logf("vk: program %s: the bound buffers first, the page table after them (RX_VK_DIRECT_BIND)", hex);
         }
     }
+    uint64_t key_ = 0;
     ~ProgramTranslationKnobs() {
+        // (one line a program that has global loads, while either knob is on: what the limit let through)
+        if ((Shader::Optimization::g_nvn2_global_inline_this || Shader::Optimization::g_nvn2_global_hot_this) &&
+            Shader::Optimization::g_nvn2_global_sites)
+            logf("vk: program %016llx: %u global loads, %u stage(s) with the helpers inline, %u with the cached test inline "
+                 "(RX_VK_GLOBAL_INLINE, limit %u)", (unsigned long long)key_, Shader::Optimization::g_nvn2_global_sites,
+                 Shader::Optimization::g_nvn2_global_inlined, Shader::Optimization::g_nvn2_global_hot,
+                 Shader::Optimization::g_nvn2_global_inline_max);
+        if (Shader::Optimization::g_nvn2_depth_less)
+            logf("vk: program %016llx: its written depth is never nearer than the triangle's, and the driver is told (RX_VK_DEPTH_LESS)",
+                 (unsigned long long)key_);
+        Shader::Optimization::g_nvn2_depth_less_this = false;
+        Shader::Optimization::g_nvn2_global_hot_this = false;
         Shader::Optimization::g_nvn2_page_first_this = false;
         Shader::Optimization::g_nvn2_lookup_dedup_this = false;
+        Shader::Optimization::g_nvn2_global_group_this = false;
+        Shader::Optimization::g_nvn2_global_inline_this = false;
     }
 };
 
@@ -1596,8 +1655,14 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
                         if (frt.color_output_types[i] == Shader::AttributeType::Float) float_targets |= 1u << i;
                     Shader::Optimization::GuardFragmentOutputs(fs->program, float_targets);
                 }
-                const std::vector<uint32_t> fspirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), frt, fs->program, bindings);
+                std::vector<uint32_t> fspirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), frt, fs->program, bindings);
                 dump_ir(p, "fragment", fs->program);
+                // (RX_VK_DUMP_SPV, as for compute above: a graphics program's fragment stage, <key>_fs.spv)
+                if (const char* dir = getenv("RX_VK_DUMP_SPV"); dir && Shader::Optimization::g_nvn2_miss_log_this) {
+                    char path[512];
+                    snprintf(path, sizeof path, "%s/%016llx_fs.spv", dir, (unsigned long long)p.key);
+                    if (FILE* f = fopen(path, "wb")) fwrite(fspirv.data(), 4, fspirv.size(), f), fclose(f);
+                }
                 Stage f;
                 f.nvn_stage = 1;
                 f.info = fs->program.info;
@@ -1960,8 +2025,15 @@ namespace {
 /// Picks by program and inputs (the replay thread's): draws mostly use programs seen a moment ago with the same
 /// inputs; the variant search runs again only when those changed, and a variant chosen for its textures' types is
 /// kept while the handles it was checked against are the same
+struct AnswerAt {   // (where in NvnState an answer's handle words are: c2's textures, samplers or images)
+    uint32_t a = 0, b = 0;
+    uint8_t shift_a = 0, shift_b = 0;
+    bool second = false;
+};
 struct Pick {
     const Program* p = nullptr;
+    const Program* at_of = nullptr;   // (RX_VK_UNITS_FLAT: the program at was made for)
+    std::vector<AnswerAt> at;
     std::vector<uint32_t> handles;   // (at its answers' descriptors: their slots and the slots' versions)
 };
 thread_local std::unordered_map<uint64_t, Pick> picks;   // (each recording thread's: program_pick has its own lock)
@@ -2076,6 +2148,63 @@ struct ProgFast {
 };
 thread_local ProgFast prog_fast[2];
 
+/// The offset in NvnState of the handle a graphics stage's c2 holds at off (driver_bank_word's layout), or -1
+static int64_t c2_field(const NvnState& s, int stage, uint32_t off) {
+    const auto at = [&](const uint64_t& f) { return (int64_t)((const uint8_t*)&f - (const uint8_t*)&s); };
+    if (off & 7) return -1;
+    if (off >= 0x568 && off < 0x568 + 8 * 128) return at(s.samp[stage][(off - 0x568) / 8]);
+    if (off >= 0x168 && off < 0x168 + 8 * 128) return at(s.tex[stage][(off - 0x168) / 8]);
+    if (off >= 0x120 && off < 0x120 + 8 * 9) return at(s.img[stage][(off - 0x120) / 8]);
+    if (off >= 0x20 && off < 0x20 + 8 * 32) return at(s.tex[stage][(off - 0x20) / 8]);
+    return -1;
+}
+/// answer_handles for a pick's program (RX_VK_UNITS_FLAT: from the fields themselves, not through each stage's descriptor lists)
+static void pick_handles(const NvnState& s, const Program& p, Pick& pk, std::vector<uint32_t>& out) {
+    if (!tl_unit || !unit_flat()) return answer_handles(s, p, out);
+    if (pk.at_of != &p) {
+        pk.at_of = &p, pk.at.clear();
+        const bool c2 = answer_stage_mask(p) != ~0u;
+        for (size_t i = 0; c2 && i < p.answers.size(); i++) {
+            const Program::Answer& a = p.answers[i];
+            const Stage& st = p.stages[a.stage];
+            int64_t x, y = 0;
+            AnswerAt w;
+            if (a.image) {
+                x = c2_field(s, st.nvn_stage, st.info.image_descriptors[a.desc].cbuf_offset);
+            } else {
+                const auto& d = st.info.texture_descriptors[a.desc];
+                x = c2_field(s, st.nvn_stage, d.cbuf_offset);
+                if (d.has_secondary)
+                    y = c2_field(s, st.nvn_stage, d.secondary_cbuf_offset), w.second = true, w.shift_a = (uint8_t)d.shift_left,
+                    w.shift_b = (uint8_t)d.secondary_shift_left;
+            }
+            if (x < 0 || y < 0) break;
+            w.a = (uint32_t)x, w.b = (uint32_t)y;
+            pk.at.push_back(w);
+        }
+    }
+    if (pk.at.size() != p.answers.size()) return answer_handles(s, p, out);
+    out.clear();
+    const auto word = [&](uint32_t at) {
+        uint64_t v;
+        std::memcpy(&v, (const uint8_t*)&s + at, 8);
+        return (uint32_t)v;
+    };
+    for (const AnswerAt& w : pk.at) {
+        const uint32_t h = w.second ? word(w.a) << w.shift_a | word(w.b) << w.shift_b : word(w.a);
+        const uint32_t id = h & 0xFFFFF;
+        out.push_back(id);
+        out.push_back(texture_slot_version((int)id));
+    }
+    if (unit_check_on()) {
+        static thread_local std::vector<uint32_t> slow;
+        answer_handles(s, p, slow);
+        bool same = slow.size() == out.size();
+        for (size_t i = 0; same && i < out.size(); i += 2) same = slow[i] == out[i];   // (the versions may move in between)
+        unit_memo_check(same, "a pick's handles (how many)", (uint64_t)&p, out.size(), 0, slow.size(), 0);
+    }
+}
+
 const Program* program_for(const NvnState& s, ProgramKind kind, const uint8_t color_types[8]) {
     if (!s.has_prog) return nullptr;
     if (kind == ProgramKind::Mesh) return mesh_program_for(s, color_types);
@@ -2123,7 +2252,7 @@ const Program* program_for(const NvnState& s, ProgramKind kind, const uint8_t co
     if (pk.p && pk.p->ready.load(std::memory_order_acquire) && !pk.p->failed) {
         if (pk.p->answers.empty()) return st_hit++, keep(pk.p);
         static thread_local std::vector<uint32_t> now;
-        answer_handles(s, *pk.p, now);
+        pick_handles(s, *pk.p, pk, now);
         if (now == pk.handles) return st_hit++, keep(pk.p);
         st_differ++;
         if (still_valid(s, *pk.p)) {   // (other textures of the same types: the same variant)
@@ -2136,7 +2265,7 @@ const Program* program_for(const NvnState& s, ProgramKind kind, const uint8_t co
     const Program* picked = program_pick(s, kind, color_types);
     if (picked && picked->ready.load(std::memory_order_acquire) && !picked->failed) {
         pk.p = picked;
-        answer_handles(s, *picked, pk.handles);
+        pick_handles(s, *picked, pk, pk.handles);
     } else {
         pk.p = nullptr;
     }
@@ -2182,6 +2311,14 @@ const Program* program_pick(const NvnState& s, ProgramKind kind, const uint8_t c
     Program* raw = p.get();
     variants.push_back(std::move(p));
     static const bool sync = getenv("RX_VK_SYNC_SHADERS") != nullptr;
+    if (compute && tl_unit && !sync) {   // (RX_VK_UNITS: not on the game's thread under the units' lock; the unit is given up)
+        auto job = std::make_shared<std::pair<NvnState, Code>>(s, *stage_code[5]);
+        jobs_push([raw, job] {
+            const uint8_t none[8]{};
+            translate_into(*raw, job->first, nullptr, nullptr, &job->second, nullptr, nullptr, none);
+        }, true);
+        return raw;
+    }
     if (compute || sync) {   // (compute: dispatches are never left out, so they are translated where they are)
         translate_into(*raw, s, stage_code[0], stage_code[1], compute ? stage_code[5] : nullptr,
                        stage_code[3], stage_code[4], color_types);
@@ -2217,6 +2354,88 @@ void program_wait(const Program* p) {
     if (p && !p->ready.load(std::memory_order_acquire)) {
         promote_translation(p);
         jobs_wait(p->ready);
+    }
+}
+
+/// (RX_VK_UNITS) the state a draw or dispatch with p reads beyond the fixed-function part, each noted (unit_state_used)
+void program_state_used(const NvnState& s, const Program& p) {
+    // (RX_VK_UNITS_LEAN: the same program with the same attributes, seen before in this unit: its streams are noted or set)
+    struct Attrs { const Program* p; uint64_t unit; int n; uint32_t a[16]; };
+    static thread_local Attrs attrs[64];
+    const bool vertex = !p.mesh && !p.fallback && !p.compute;
+    Attrs* const at = vertex && unit_lean() ? &attrs[((uintptr_t)&p >> 6) & 63] : nullptr;
+    const bool known = at && at->p == &p && at->unit == tl_unit_id && at->n == s.nvattr && !std::memcmp(at->a, s.vattr, sizeof at->a);
+    const size_t deps = known && unit_check_on() ? unit_deps_noted() : 0;
+    if (vertex && (!known || unit_check_on())) {   // (each draw: the attributes may change under one program)
+        for (const Stage& st : p.stages) {
+            if (st.vk_stage != VK_SHADER_STAGE_VERTEX_BIT) continue;
+            unit_state_used(s, &s.nvattr, sizeof s.nvattr);
+            for (int i = 0; i < 16; i++) {
+                if (!st.info.loads.Generic(i)) continue;
+                unit_state_used(s, &s.vattr[i], 4);
+                if (i >= s.nvattr) continue;
+                const uint32_t stream = reinterpret_cast<const nvn_va_st*>(&s.vattr[i])->stream;
+                if (stream >= 15) continue;
+                unit_state_used(s, &s.vstream[stream], sizeof s.vstream[stream]);
+                unit_state_used(s, &s.vbuf[stream], sizeof s.vbuf[stream]);
+            }
+        }
+    }
+    if (known && unit_check_on())
+        unit_memo_check(unit_deps_noted() == deps, "a program's streams (pieces of state noted)", (uint64_t)&p, deps, 0, unit_deps_noted(), 0);
+    if (at && !known) at->p = &p, at->unit = tl_unit_id, at->n = s.nvattr, std::memcpy(at->a, s.vattr, sizeof at->a);
+    // (what is noted once for a unit stays noted or set: a program's resources are walked once a unit)
+    static thread_local struct { const Program* p; uint64_t unit; } walked[64];
+    auto& w = walked[((uintptr_t)&p >> 6) & 63];
+    if (!unit_check_on() && w.p == &p && w.unit == tl_unit_id) return;
+    w = {&p, tl_unit_id};
+    for (const Stage& st : p.stages) {
+        const int ns = st.nvn_stage;
+        const auto words = [&](uint32_t index, uint32_t off, uint32_t n, bool loose = false) {
+            if (index == 1) return;
+            if (index == 0 || index == 2) return bank_state_used(s, (int)index, ns, off, n, loose);
+            if (const int sl = cbuf_to_ubo_slot(ns, index); sl >= 0 && ns >= 0 && ns < kNvnStages)
+                unit_state_used(s, &s.ubo[ns][sl].addr, 16, loose);
+        };
+        if (st.vk_stage == VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT || st.vk_stage == VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT)
+            unit_state_used(s, &s.patch_size, sizeof s.patch_size);
+        const auto& sbs = st.info.storage_buffers_descriptors;
+        const auto handles = [&](const auto& list) {
+            for (const auto& d : list) {
+                if constexpr (requires { d.handle_program; }) {
+                    if (d.handle_program != ~0U) {
+                        if (d.handle_program >= st.info.handle_programs.size()) continue;
+                        (void)Shader::EvaluateHandleProgram(
+                            st.info.handle_programs[d.handle_program],
+                            [&](u32 index, u32 offset) -> u32 { return words(index, offset, 4), stage_cbuf_word(s, st, index, offset); },
+                            [&](u32 binding, u32 offset) -> u32 {
+                                if (binding >= sbs.size()) return 0U;
+                                const auto& b = sbs[binding];
+                                words(b.cbuf_index, b.cbuf_offset, 8);
+                                const uint64_t base = stage_cbuf_word(s, st, b.cbuf_index, b.cbuf_offset) |
+                                                      (uint64_t)stage_cbuf_word(s, st, b.cbuf_index, b.cbuf_offset + 4) << 32;
+                                uint32_t v = 0;
+                                if (base) ub_read(base + offset, &v, 4);
+                                return v;
+                            });
+                        continue;
+                    }
+                }
+                for (uint32_t k = 0; k < d.count; k++) {
+                    words(d.cbuf_index, d.cbuf_offset + (k << d.size_shift), 4);
+                    if constexpr (requires { d.has_secondary; })
+                        if (d.has_secondary) words(d.secondary_cbuf_index, d.secondary_cbuf_offset + (k << d.size_shift), 4);
+                }
+            }
+        };
+        for (const auto& d : sbs) words(d.cbuf_index, d.cbuf_offset, d.count * 16);
+        handles(st.info.texture_buffer_descriptors), handles(st.info.image_buffer_descriptors);
+        handles(st.info.texture_descriptors), handles(st.info.image_descriptors);
+        for (const auto& d : st.info.constant_buffer_descriptors)
+            for (uint32_t i = d.index; i < d.index + d.count; i++) {
+                const uint32_t used = i < Shader::Info::MAX_CBUFS ? st.info.constant_buffer_used_sizes[i] : 0;
+                words(i, 0, used ? used : 0xA00, i == 0 || i == 2);   // (a driver bank is bound whole: which words, not known)
+            }
     }
 }
 
@@ -2276,7 +2495,7 @@ void program_cache_borrow(uint64_t key, const std::function<void(Program&)>& fn)
     for (auto& p : variants) {
         fn(*p);
         for (Stage& st : p->stages)
-            if (st.module) vkDestroyShaderModule(dev.device, st.module, nullptr);
+            if (st.module) inline_later_forget(st.module), vkDestroyShaderModule(dev.device, st.module, nullptr);
         if (p->layout) vkDestroyPipelineLayout(dev.device, p->layout, nullptr);
         if (p->set_layout) vkDestroyDescriptorSetLayout(dev.device, p->set_layout, nullptr);
     }
@@ -2549,7 +2768,7 @@ SeedVariants seed_compute(size_t i, size_t cap, const std::function<void(Program
     };
     const auto drop = [](Try& t) {
         for (Stage& st : t.p->stages)
-            if (st.module) vkDestroyShaderModule(dev.device, st.module, nullptr), st.module = VK_NULL_HANDLE;
+            if (st.module) inline_later_forget(st.module), vkDestroyShaderModule(dev.device, st.module, nullptr), st.module = VK_NULL_HANDLE;
     };
     std::vector<Try> kept;
     kept.push_back(run({}));
@@ -2613,37 +2832,40 @@ SeedVariants seed_compute(size_t i, size_t cap, const std::function<void(Program
 }
 
 
-/// (afterglow) a program of the pipeline state list (vk_draw.cpp): by its stages' code keys (graphics: vertex, fragment; mesh: mesh,
-/// fragment, task), as the seed holds them, and the vertex input and colour output types it was drawn with
-std::unique_ptr<Program> seed_program_of(const uint64_t code[3], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8],
+/// RX_VK_STATE_LIST_TESS=1 (off by default): the state list makes tessellated programs too. Their third and fourth code keys are the
+/// tessellation stages (program_pick); they were taken for a mesh program's task and header-only stage, and the record left for play
+bool state_list_tess_on() {
+    static const bool on = getenv("RX_VK_STATE_LIST_TESS") && atoi(getenv("RX_VK_STATE_LIST_TESS")) != 0;
+    return on;
+}
+/// The seed's stages with these code keys, by NVN stage; false: one is not in the seed, or not what its place says
+static bool seed_stages_of(const uint64_t code[4], bool mesh, const SeedStage* by_stage[8]) {
+    const bool tess = !mesh && state_list_tess_on();
+    const int want[4] = {mesh ? 7 : 0, 1, mesh ? 6 : tess ? 3 : -1, tess ? 4 : -1};
+    for (int k = 0; k < 4; k++) {
+        if (!code[k]) continue;
+        const auto it = seed.index.find(code[k]);
+        if (want[k] < 0 || it == seed.index.end()) return false;
+        const SeedStage& st = seed.stages[it->second];
+        if ((int)(st.stage & 7) != want[k]) return false;
+        by_stage[want[k]] = &st;
+    }
+    return by_stage[want[0]] && !by_stage[3] == !by_stage[4];   // (a patch pipeline needs both tessellation stages)
+}
+
+/// (afterglow) a program of the pipeline state list (vk_draw.cpp): by its stages' code keys (graphics: vertex, fragment, and the
+/// tessellation stages; mesh: mesh, fragment, task), as the seed holds them, and the vertex input and colour output types it was drawn with
+std::unique_ptr<Program> seed_program_of(const uint64_t code[4], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8],
                                          uint64_t* key_out) {
     *key_out = 0;
     const SeedStage* by_stage[8]{};
-    const int want[3] = {mesh ? 7 : 0, 1, mesh ? 6 : -1};
-    for (int k = 0; k < 3; k++) {
-        if (!code[k]) continue;
-        const auto it = seed.index.find(code[k]);
-        if (want[k] < 0 || it == seed.index.end()) return nullptr;
-        const SeedStage& st = seed.stages[it->second];
-        if ((int)(st.stage & 7) != want[k]) return nullptr;
-        by_stage[want[k]] = &st;
-    }
-    if (!by_stage[want[0]]) return nullptr;
+    if (!seed_stages_of(code, mesh, by_stage)) return nullptr;
     return seed_translate(by_stage, attributes, color_types, key_out);
 }
-const Program* seed_variant_of(const uint64_t code[3], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8],
+const Program* seed_variant_of(const uint64_t code[4], bool mesh, const uint32_t attributes[16], const uint8_t color_types[8],
                                const std::vector<uint8_t>& questions, const std::vector<Program::Answer>& answers) {
     const SeedStage* by_stage[8]{};
-    const int want[3] = {mesh ? 7 : 0, 1, mesh ? 6 : -1};
-    for (int k = 0; k < 3; k++) {
-        if (!code[k]) continue;
-        const auto it = seed.index.find(code[k]);
-        if (want[k] < 0 || it == seed.index.end()) return nullptr;
-        const SeedStage& st = seed.stages[it->second];
-        if ((int)(st.stage & 7) != want[k]) return nullptr;
-        by_stage[want[k]] = &st;
-    }
-    if (!by_stage[want[0]]) return nullptr;
+    if (!seed_stages_of(code, mesh, by_stage)) return nullptr;
     Code code_of[8];
     for (int k = 0; k < 8; k++)
         if (by_stage[k]) {
@@ -2662,7 +2884,7 @@ const Program* seed_variant_of(const uint64_t code[3], bool mesh, const uint32_t
     p->mesh = mesh && dev.mesh_shader;   // (as play makes it, mesh_program_locked: a fallback one is an ordinary graphics pipeline)
     p->fallback = mesh && !dev.mesh_shader;
     if (mesh && !dev.mesh_shader && !dev.mesh_fallback) return nullptr;
-    p->codes[0] = code[0], p->codes[1] = code[1], p->codes[2] = code[2];
+    std::memcpy(p->codes, code, sizeof p->codes);
     questions_in = &questions, questions_at = 0, answers_in = &answers;
     struct Reset { ~Reset() { questions_in = nullptr, answers_in = nullptr; } } reset;
     if (mesh) translate_mesh_into(*p, *blank, by_stage[6] ? &code_of[6] : nullptr, code_of[7], nullptr, fs, color_types);
@@ -2674,7 +2896,7 @@ const Program* seed_variant_of(const uint64_t code[3], bool mesh, const uint32_t
         if (v->variant == p->variant && v->mesh == p->mesh && v->fallback == p->fallback && v->ready.load(std::memory_order_acquire) &&
             !v->failed) {
             for (Stage& st : p->stages)
-                if (st.module) vkDestroyShaderModule(dev.device, st.module, nullptr);
+                if (st.module) inline_later_forget(st.module), vkDestroyShaderModule(dev.device, st.module, nullptr);
             return v.get();
         }
     variants.push_back(std::move(p));
