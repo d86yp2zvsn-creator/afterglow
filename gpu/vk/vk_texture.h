@@ -170,7 +170,10 @@ int texture_flush_to_guest(uint64_t gpu, uint64_t size);
 /// `t` the GPU wrote (a clear, a draw, a copy), when `flush`: read back and written into its memory, block linear, as the
 /// console has it there all along, so the upload after the write keeps it (1; -1 when that failed). Without `flush`, or
 /// for one that cannot be (ASTC kept as BC3, sparse, over 16 MB ...): only logged (0, as for one the GPU did not write)
-int texture_flush_for_cpu_write(const nvn_tex* t, bool flush);
+/// (afterglow; WriteTexels / ReadTexels before a CPU access; the replay's lock held, the work that used the texture done)
+/// the image of `t` the GPU wrote, when `flush`: read back and written into its memory first (1; -1 when that failed).
+/// Without `flush`, or for one that cannot be (ASTC kept as BC3, sparse, over 16 MB ...): only logged (0).
+int texture_flush_for_cpu(const nvn_tex* t, bool flush, bool read);
 size_t texture_count();
 uint64_t texture_made();
 void texture_unswizzle_stats(int64_t* bytes, int64_t* ns);

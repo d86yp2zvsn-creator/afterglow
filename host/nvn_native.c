@@ -992,8 +992,24 @@ NV(nvnTextureReadTexels) { texels(c, 0, 0); }
 NV(nvnTextureReadTexelsStrided) { texels(c, 0, 1); }
 NV(nvnTextureWriteTexels) { texels(c, 1, 0); }
 NV(nvnTextureWriteTexelsStrided) { texels(c, 1, 1); }
+/* (RX_VK_READ_TEXELS_FLUSH=1) the CPU is about to read texels the GPU wrote: their memory gets them first, as on the
+   console, where they are there all along (lichii a831d50e; vk_texture.cpp, texture_flush_to_guest) */
+static int read_texels_flush(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("RX_VK_READ_TEXELS_FLUSH") != NULL && atoi(getenv("RX_VK_READ_TEXELS_FLUSH")) != 0;
+    return on;
+}
 NV(nvnTextureFlushTexels) {}
-NV(nvnTextureInvalidateTexels) {}
+NV(nvnTextureInvalidateTexels) {
+    if (!read_texels_flush()) return;
+    const nvn_tex *t = CTX(P(0));
+    if (!t || !t->gpu) return;
+    static int told;   /* (4 lines: whether the game calls it, and where) */
+    if (told++ < 4)
+        hos_log("nvn: InvalidateTexels %#llx +%#llx: the GPU's texels written into that memory first",
+                (unsigned long long)t->gpu, (unsigned long long)t->L.size);
+    rx_nvn_invalidate(t->gpu, t->L.size);
+}
 
 /* ---- samplers ---- */
 #define SB(x) (&((nvn_samp_builder *)(x))->p)
@@ -1422,7 +1438,15 @@ static unsigned rec_bucket(uint64_t ctl) { return (unsigned)(((ctl >> rec_shift)
 static SRWLOCK copy_lock = SRWLOCK_INIT;
 static volatile LONG64 copy_bytes;
 #define COPY_MAGIC 0x59504f43444d43ull   /* "CMDCOPY" */
-typedef struct { uint64_t magic, bytes, cls; } copy_prefix;   /* (cls: its pool class) */
+/* (W41 W3) deferred: the recording has a bind whose handle array is read at submit; resolve_deferred only walks those */
+typedef struct { uint64_t magic, bytes, cls; uint32_t deferred; } copy_prefix;   /* (cls: its pool class) */
+/* (RX_DEFERRED_SKIP=1) walk only a recording that bound a deferred handle array: one without has nothing to resolve.
+   Off: every submitted recording is walked, as before. */
+static int deferred_skip(void) {
+    static int on = -1;
+    if (on < 0) on = getenv("RX_DEFERRED_SKIP") != NULL && atoi(getenv("RX_DEFERRED_SKIP")) != 0;
+    return on;
+}
 /* released copies wait until the replay passed every submit made before their release (the replay runs behind) */
 typedef struct { copy_prefix *p; uint64_t after; } dead_copy;
 static dead_copy *dead;
@@ -1533,6 +1557,7 @@ NV(nvnCommandBufferBeginRecording) {
     nvn_cmd *o = CB(P(0));
     if (o->recording) hos_log("nvn: BeginRecording while recording");
     o->recording = 1;
+    o->deferred = 0;
     o->cur = o->seg;
     o->rec_start = o->cmd_used;
     uint8_t *p = cmd_alloc(o, 8);
@@ -1580,6 +1605,7 @@ NV(nvnCommandBufferEndRecording) {
     o->hw_used -= 8;
     o->recording = 0;
     uint8_t *copy = flatten(o->seg, (size_t)(o->cur - o->seg));
+    ((copy_prefix *)copy - 1)->deferred = o->deferred;
     /* the copy is tied to the control memory position the console driver's descriptor would take */
     const uint64_t at = o->ctl + (o->ctl_used < o->ctl_size ? o->ctl_used : 0);
     o->ctl_used += 64;
@@ -1626,6 +1652,7 @@ static void check_handle(uint64_t h) {
 static void inline_recording(nvn_cmd *o, uint64_t h) {
     check_handle(h);
     const copy_prefix *pre = (const copy_prefix *)(uintptr_t)h - 1;
+    if (pre->deferred) o->deferred = 1;
     const size_t total = (size_t)pre->bytes - sizeof *pre;   /* BEGIN, the records, END: the records in one copy */
     if (total <= 16) return;
     const size_t n = total - 16;
@@ -1997,6 +2024,7 @@ static void bind_bufs_deferred(Ctx *c, int ssbo) {
     const int n = I(3);
     if (n < 0 || n > 16) die("deferred bind of %d buffers", n);
     nvn_p_bind_bufs *r = RECN(CB(P(0)), NOP_BIND_BUFS, nvn_p_bind_bufs, r, n);
+    CB(P(0))->deferred = 1;
     r->ssbo = ssbo, r->stage = I(1), r->first = I(2), r->n = n, r->src = U64(4);
     memcpy(r->r, P(4), sizeof(NVNbufferRange) * (size_t)n);
     hw_fix(CB(P(0)), 16 + 16 * (uint64_t)n);
@@ -2007,6 +2035,7 @@ static void bind_handles(nvn_cmd *o, uint32_t op, int stage, int first, int n, c
                          uint64_t hw) {
     if (n < 0 || n > 32) die("bind of %d handles", n);
     nvn_p_bind_handles *r = RECN(o, op, nvn_p_bind_handles, h, n);
+    if (src) o->deferred = 1;
     r->stage = stage, r->first = first, r->n = n, r->src = src;
     memcpy(r->h, h, 8 * (size_t)n);
     hw_fix(o, hw ? hw : 16 + 4 * (uint64_t)n);
@@ -2404,7 +2433,8 @@ NV(nvnQueueSubmitCommands) {
     }
     for (int i = 0; i < n; i++) {
         check_handle(h[i]);
-        resolve_deferred((uint8_t *)(uintptr_t)h[i]);
+        /* (W41 W3) only a recording that bound a deferred handle array needs the walk: the flag is set at record time */
+        if (!deferred_skip() || ((const copy_prefix *)(uintptr_t)h[i] - 1)->deferred) resolve_deferred((uint8_t *)(uintptr_t)h[i]);
     }
     held_init();
     if (!hold_on) {

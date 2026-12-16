@@ -121,6 +121,7 @@ typedef struct {
     uint64_t cmd_used, ctl_used, rec_start;
     uint64_t hw_used, last_rec, hw_start; /* what the real driver would have used (the game sizes heaps from it) */
     uint32_t rec_mode;                    /* nvnCommandBufferSetRecordingMode's (0 from Initialize): each barrier records it */
+    uint32_t deferred;                    /* (W41 W3) this recording bound a handle array that is read at submit */
 } nvn_cmd;
 /* (the game reserves 0xc0 bytes for a command buffer: dusk-recomp notes/graphics/NVN_R0_2.md "Sizes") */
 _Static_assert(sizeof(nvn_cmd) <= 0xc0, "nvn_cmd fits in the game's NVNcommandBuffer");

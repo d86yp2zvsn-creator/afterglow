@@ -3494,6 +3494,10 @@ void read_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcop
                                                      : "uploaded");
         }
     }
+    // (RX_VK_READ_TEXELS_FLUSH=1) a small texture the GPU wrote (an exposure ring slot the CPU polls): its texels into its
+    // memory first, so the read below returns what the GPU shows and not whatever bytes it held last (lichii a831d50e)
+    static const bool flush_reads = getenv("RX_VK_READ_TEXELS_FLUSH") && atoi(getenv("RX_VK_READ_TEXELS_FLUSH")) != 0;
+    if (flush_reads && t && t->L.size <= 0x1000) texture_flush_for_cpu(t, true, true);
     texture_read_texels(t, level, layer0, r, dst, row, img, false);
 }
 /// (host: virtual pages [gpu, gpu + size) are about to be unmapped or remapped) what the GPU wrote into textures there
@@ -3542,7 +3546,7 @@ void write_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNco
         finish();   // (after the submits before it read the texture)
     }
     std::lock_guard lk(replay_mu);
-    if (flush_first || log_over) texture_flush_for_cpu_write(t, flush_first);
+    if (flush_first || log_over) texture_flush_for_cpu(t, flush_first, false);
     texture_read_texels(t, level, layer0, r, const_cast<uint8_t*>(src), row, img, true);
 }
 void stats(int64_t* draws, int64_t* skipped, int64_t* pipelines) {

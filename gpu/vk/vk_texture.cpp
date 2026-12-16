@@ -2549,7 +2549,9 @@ bool readback_submit_wait() {
     return vkWaitForFences(dev.device, 1, &rb_fence, VK_TRUE, 5000000000ull) == VK_SUCCESS;
 }
 /// The image's levels and layers read back, swizzled as the storage lays them out, and written into its memory
-bool flush_texture(Texture& t, uint64_t clip_lo, uint64_t clip_hi) {
+// (keep_cpu: what the CPU wrote into the pages since the GPU last wrote them stays. A 4 KiB page shared by several small
+// textures makes a neighbour's write-back look like a CPU write, and this one is then skipped: RX_VK_READ_TEXELS_OWN=1)
+bool flush_texture(Texture& t, uint64_t clip_lo, uint64_t clip_hi, bool keep_cpu = true) {
     // (RX_VK_NOCPU_DEVICE) into a pool held in VRAM: its buffer is that memory (its guest memory holds nothing). Its storage read
     // from there once, written into here, and what changed written back once
     std::vector<uint8_t> dev;
@@ -2629,7 +2631,7 @@ bool flush_texture(Texture& t, uint64_t clip_lo, uint64_t clip_hi) {
     // for scene data and then invalidates a range of it: this wrote the whole texture back over that data, and its
     // SceneLowPriority thread read texels as pointers (an access violation at 0xffffffffffffffff)
     std::vector<std::pair<uint64_t, uint64_t>> cpu_runs;   // (offsets from t.gpu)
-    if (ok && t.gpu < (1ull << 40) && !dev_only) memory_written_runs(t.gpu, t.guest_size, t.gpu_gen, cpu_runs);
+    if (ok && keep_cpu && t.gpu < (1ull << 40) && !dev_only) memory_written_runs(t.gpu, t.guest_size, t.gpu_gen, cpu_runs);
     uint64_t kept_cpu = 0;
     // (and only into the pages being remapped: those are what the texture's content would be lost from. The rest of it stays where
     // the game may have put other things since. The watch above does not catch all of those: OoT's SceneLowPriority crash, walking
@@ -2720,6 +2722,13 @@ bool texture_gpu_written_in(uint64_t lo, uint64_t size) {
     return false;
 }
 
+// (RX_VK_READ_TEXELS_OWN=1) a CPU read of the texels is the texture's content: pages a neighbour's write-back marked as
+// CPU-written do not keep their bytes over it
+static bool read_texels_own() {
+    static const int on = getenv("RX_VK_READ_TEXELS_OWN") ? atoi(getenv("RX_VK_READ_TEXELS_OWN")) != 0 : 0;
+    return on != 0;
+}
+
 int texture_flush_to_guest(uint64_t lo, uint64_t size) {
     const uint64_t hi = lo + size;
     const auto t0 = std::chrono::steady_clock::now();
@@ -2738,7 +2747,8 @@ int texture_flush_to_guest(uint64_t lo, uint64_t size) {
     int done = 0;
     uint64_t bytes = 0;
     for (Texture* t : todo) {
-        if (!flush_texture(*t, lo, hi)) continue;
+        const bool own = read_texels_own() && t->guest_size <= 0x1000;   // (a shared 4 KiB page: not a CPU write)
+        if (!flush_texture(*t, lo, hi, !own)) continue;
         done++, bytes += t->guest_size;
         if (t->gpu < lo || t->gpu + t->guest_size > hi) continue;   // (a part of it: the rest is still only in the image)
         // (its memory is its content now: CPU writes to it count again, and an image made over it uploads it)
@@ -2759,34 +2769,39 @@ int texture_flush_to_guest(uint64_t lo, uint64_t size) {
     return done;
 }
 
-int texture_flush_for_cpu_write(const nvn_tex* nt, bool flush) {
+int texture_flush_for_cpu(const nvn_tex* nt, bool flush, bool read) {
     Texture* t = nt ? texture_find(nt) : nullptr;
     if (!t || !t->gpu_written) return 0;   // (its memory holds what it shows: nothing to do)
-    static int logged;
+    static int logged[2];
+    const char* op = read ? "ReadTexels of" : "WriteTexels into";
     const bool ok_kind = flushable(*t);
     if (!flush || !ok_kind) {
-        if (logged++ < 40)
-            logf("vk: WriteTexels into #%u %#llx %ux%u x%u NVN %#x, which the GPU %s%s: the texture is uploaded again from its memory, "
-                 "which never got the GPU's texels%s", t->id, (unsigned long long)t->gpu, t->width, t->height, t->layers,
-                 t->nvn_format, t->only_cleared ? "only cleared" : "wrote", t->released ? " (finalized since)" : "",
-                 !flush ? " (RX_VK_WRITE_TEXELS_FLUSH=1: they are written into it first)" : " (not flushable: stays so)");
+        if (logged[read]++ < 40)
+            logf("vk: %s #%u %#llx %ux%u x%u NVN %#x, which the GPU %s%s: %s, which never got the GPU's texels%s", op,
+                 t->id, (unsigned long long)t->gpu, t->width, t->height, t->layers, t->nvn_format,
+                 t->only_cleared ? "only cleared" : "wrote", t->released ? " (finalized since)" : "",
+                 read ? "the CPU reads its memory" : "the texture is uploaded again from its memory",
+                 !flush ? (read ? " (RX_VK_READ_TEXELS_FLUSH=1: they are written into it first)"
+                                : " (RX_VK_WRITE_TEXELS_FLUSH=1: they are written into it first)")
+                        : " (not flushable: stays so)");
         return 0;
     }
     const auto t0 = std::chrono::steady_clock::now();
-    if (!flush_texture(*t, t->gpu, t->gpu + t->guest_size)) {
-        if (logged++ < 40) logf("vk: WriteTexels into #%u %#llx: its GPU texels could not be written into its memory", t->id, (unsigned long long)t->gpu);
+    if (!flush_texture(*t, t->gpu, t->gpu + t->guest_size, read ? !read_texels_own() : true)) {
+        if (logged[read]++ < 40) logf("vk: %s #%u %#llx: its GPU texels could not be written into its memory", op, t->id, (unsigned long long)t->gpu);
         return -1;
     }
     // (its memory is its content now, as texture_flush_to_guest leaves one)
     t->gpu_written = false;
     t->uploaded = true;
     t->upload_gen = memory_generation();
-    watch_tex(t, "written back into its memory (a CPU write into it follows)");
+    watch_tex(t, read ? "written back into its memory (a CPU read of it follows)"
+                      : "written back into its memory (a CPU write into it follows)");
     const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
-    static int64_t n;
-    if (logged++ < 40 || ++n % 500 == 0)
-        logf("vk: WriteTexels into #%u %#llx %ux%u x%u NVN %#x, which the GPU %s: its texels written into its memory first (%llu KB, "
-             "%.1f ms)", t->id, (unsigned long long)t->gpu, t->width, t->height, t->layers, t->nvn_format,
+    static int64_t n[2];
+    if (logged[read]++ < 40 || ++n[read] % 500 == 0)
+        logf("vk: %s #%u %#llx %ux%u x%u NVN %#x, which the GPU %s: its texels written into its memory first (%llu KB, "
+             "%.1f ms)", op, t->id, (unsigned long long)t->gpu, t->width, t->height, t->layers, t->nvn_format,
              t->only_cleared ? "only cleared" : "wrote", (unsigned long long)(t->guest_size >> 10), ms);
     return 1;
 }

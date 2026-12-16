@@ -59,6 +59,7 @@ struct Pool {
     enum : uint8_t { MIRROR_NONE, MIRROR_WANTED, MIRROR_ON, MIRROR_REFUSED } mstate = MIRROR_NONE;
     VkBuffer mirror = VK_NULL_HANDLE;
     VmaAllocation mirror_alloc = nullptr;
+    VkDeviceAddress mirror_address = 0;
     uint32_t synced_gen = 0;     // every page stamped up to this generation is in the mirror
     uint32_t sync_gen = 0;       // gen_now when the mirror was last synced: a capture taken later is not in it
     uint64_t synced_epoch = 0;   // the submission that last brought it up to date
@@ -441,6 +442,15 @@ bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
     return true;
 }
 
+// (RX_VK_MIRROR_TABLE=1: the page table points at a mirrored pool's mirror, not at its guest memory)
+bool mirror_table_on() {
+    static const bool on = getenv("RX_VK_MIRROR_TABLE") && atoi(getenv("RX_VK_MIRROR_TABLE")) != 0;
+    return on;
+}
+VkDeviceAddress pool_table_address(const Pool& p) {
+    return mirror_table_on() && p.mstate == Pool::MIRROR_ON && p.mirror_address ? p.mirror_address : p.address;
+}
+
 } // namespace
 
 // (afterglow) guest memory's page table, for the pointers shaders follow (spirv_emit_context.cpp): a page's device address, 0 for none. Written as
@@ -521,7 +531,8 @@ void sync_vmap_pages_locked() {
             uint64_t dev_addr = 0;
             if (g) {
                 Pool* p = pool_of(g, 0x10000);
-                if (p && p->address && g >= p->lo && g < p->hi) dev_addr = p->address + (g - p->lo);
+                const VkDeviceAddress base = p ? pool_table_address(*p) : 0;
+                if (base && g >= p->lo && g < p->hi) dev_addr = base + (g - p->lo);
             }
             if (run_vhi == vlo && ((run_dev == 0 && dev_addr == 0) || (run_dev != 0 && dev_addr == run_dev + (vlo - run_vlo)))) {
                 run_vhi = vhi;
@@ -534,6 +545,7 @@ void sync_vmap_pages_locked() {
     }
 }
 void sync_vmap_pages() {
+    if (mirror_table_on() && par_active.load(std::memory_order_relaxed)) return;   // (a replay thread's table is its own)
     std::lock_guard pk(pools_mu);
     sync_vmap_pages_locked();
 }
@@ -600,7 +612,7 @@ uint64_t memory_guest_pages() {
     guest_pages_buffer = b;
     std::lock_guard pk(pools_mu);
     guest_pages = (uint64_t*)mapped;
-    for (auto& kv : imported) guest_pages_set(kv.second.lo, kv.second.hi, kv.second.address);
+    for (auto& kv : imported) guest_pages_set(kv.second.lo, kv.second.hi, pool_table_address(kv.second));
     sync_vmap_pages_locked();
     logf("vk: page table of guest memory at %#llx (%zu pools, table size %llu MB, first window %llu GB from %#llx)",
          (unsigned long long)guest_pages_address, imported.size(), (unsigned long long)(bytes >> 20),
@@ -697,7 +709,46 @@ void stamp_page(uint64_t p, uint32_t g) {
 
 namespace { void cap_view_bump(); }   // (defined with cap_view_gen below, in this file's anonymous namespace)
 const std::vector<std::pair<uint64_t, uint64_t>>& capture_ranges_merged();
+// RX_VK_COLLECT_LOCK=1 (off by default; for the replay on its own thread, RX_VK_ASYNC). The replay's collection reads
+// and clears the write marks of every GPU range and sets the captured ranges' ones again, for the next capture. A
+// capture the game's thread makes between the two finds such a page unmarked and leaves it out: its submit's draws read
+// the mirror's older page (a draw with the values of an earlier one, for a frame: white frames on the loading screens,
+// one-frame triangles in the hub), and the page comes with the next capture. Inline, the capture and the collection are
+// one thread's. With it a capture's scan and a collection (or a write-back's cut, which does the same) exclude each
+// other. A line every 600 collections: their time, and the captures that waited
+struct CollectLock {
+    static bool on() {
+        static const bool v = getenv("RX_VK_COLLECT_LOCK") && atoi(getenv("RX_VK_COLLECT_LOCK")) != 0;
+        return v;
+    }
+    static std::mutex& mu() {
+        static std::mutex m;
+        return m;
+    }
+    std::unique_lock<std::mutex> lk;
+    CollectLock() {
+        if (on()) lk = std::unique_lock<std::mutex>(mu());
+    }
+};
+std::atomic<int64_t> st_collect_waits{0}, st_collect_wait_us{0};
 void memory_collect_written() {
+    CollectLock collect_lock;
+    struct Timed {   // (the collection's time with the lock held, as a capture may wait that long)
+        std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
+        ~Timed() {
+            if (!CollectLock::on()) return;
+            static int64_t n;
+            static double ms, worst;
+            const double d = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
+            ms += d, worst = std::max(worst, d);
+            if (++n % 600 == 0) {
+                const int64_t w = st_collect_waits.exchange(0), us = st_collect_wait_us.exchange(0);
+                logf("vk: collect lock (600 collections): a collection %.3f ms (worst %.2f); %lld captures waited for one, %.3f ms each",
+                     ms / 600, worst, (long long)w, w ? us / 1000.0 / w : 0.0);
+                ms = worst = 0;
+            }
+        }
+    } timed;
     uint32_t* pages = nullptr;
     const int64_t n = host->collect_written(&pages);
     if (n > 0) {
@@ -1455,8 +1506,21 @@ std::unique_ptr<Capture> capture_make() {
     captures_seen.store(true, std::memory_order_relaxed);
     const auto t_lock = std::chrono::steady_clock::now();
     uint32_t* pages = nullptr;
-    const int64_t n = mirrored.empty() || !host->collect_written_in ? 0
-                    : host->collect_written_in(reinterpret_cast<const uint64_t(*)[2]>(mirrored.data()), (int)mirrored.size(), &pages);
+    int64_t n = 0;
+    {   // (RX_VK_COLLECT_LOCK: not while the replay holds marks it read and has not set again)
+        std::unique_lock<std::mutex> collect_lock;
+        if (CollectLock::on()) {
+            collect_lock = std::unique_lock<std::mutex>(CollectLock::mu(), std::try_to_lock);
+            if (!collect_lock.owns_lock()) {
+                const auto w0 = std::chrono::steady_clock::now();
+                collect_lock.lock();
+                st_collect_waits++;
+                st_collect_wait_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - w0).count();
+            }
+        }
+        n = mirrored.empty() || !host->collect_written_in ? 0
+          : host->collect_written_in(reinterpret_cast<const uint64_t(*)[2]>(mirrored.data()), (int)mirrored.size(), &pages);
+    }
     const auto t_scan = std::chrono::steady_clock::now();
     // (afterglow) A page the CPU wrote that a submission still on the GPU writes back: the copy waits for that write-back.
     // OoT's exposure meter page is written by both: the GPU adds the frame's light into it and the CPU sets the sums back to
@@ -2586,6 +2650,7 @@ void cut_submission_cpu_pages(const Pool& p, std::vector<VkBufferCopy>& runs) {
     ranges.reserve(runs.size());
     for (const VkBufferCopy& r : runs) ranges.push_back({p.lo + r.srcOffset, p.lo + r.srcOffset + r.size});
     uint32_t* pages = nullptr;
+    CollectLock collect_lock;   // (its marks are read and set again below: see CollectLock)
     const int64_t n = host->collect_written_in(reinterpret_cast<const uint64_t(*)[2]>(ranges.data()), (int)ranges.size(), &pages);
     std::vector<uint32_t> skip;
     if (n > 0) {
@@ -3037,10 +3102,17 @@ BufferRef gpu_buffer_bind_kind(uint64_t gpu, uint64_t size, bool written, int ki
     (void)par;
     if (p->last_value < mem_rec_value) p->last_value = mem_rec_value;
     const uint64_t off = guest - p->lo;
+    auto note_direct_write = [&](bool always) {
+        if (!written || !mirror_upload || (!always && !mirror_table_on())) return;
+        p->direct_write_epoch = mirror_epoch;
+        if ((always || !p->device_only) && size <= (1u << 20))   // (EvilBoyce: GPU results written in place; small ones: the readbacks are)
+            wb_pages_note(p->lo + off, p->lo + std::min(off + size, p->hi - p->lo), mem_rec_value);
+    };
     if (ro) {   // (read-only draw inputs: the pool is mirrored once every binding seen is one of them)
         const mirror2::Choice c = mirror2::choose(p->mstate == Pool::MIRROR_ON, kind, written);
         if (c.refuse) {   // (also outside a recording: the refusal is for the pool's life)
             m2_refuse(*p);
+            note_direct_write(false);
             return remember({p->buffer, off, size, 0}, p);
         }
         p->m2_input = true;
@@ -3058,6 +3130,7 @@ BufferRef gpu_buffer_bind_kind(uint64_t gpu, uint64_t size, bool written, int ki
     }
     if (!mirror_on() || !mirror_upload || p->mstate == Pool::MIRROR_REFUSED) {
         if (mirror_on()) { auto& e = direct_by_pool[p->lo]; e.first++, e.second = mirror_upload ? (int)p->mstate : 9; direct_bytes_by_pool[p->lo] += size; }
+        note_direct_write(false);
         return remember({p->buffer, off, size, 0}, p);
     }
     // (a pool's mirror is made at its first binding, in this part's uploads: bound in guest memory until the next
@@ -3081,9 +3154,7 @@ BufferRef gpu_buffer_bind_kind(uint64_t gpu, uint64_t size, bool written, int ki
         auto& e = direct_by_pool[p->lo];
         e.first++, e.second = (int)p->mstate;
         direct_bytes_by_pool[p->lo] += size;
-        if (written) p->direct_write_epoch = mirror_epoch;
-        if (written && size <= (1u << 20))   // (EvilBoyce: GPU results written in place; small ones: the readbacks are)
-            wb_pages_note(p->lo + off, p->lo + std::min(off + size, p->hi - p->lo), mem_rec_value);
+        note_direct_write(true);
         return remember({p->buffer, off, size, 0}, p);
     }
     if (p->synced_epoch != mirror_epoch || p->sync_seg > texture_segment()) mirror_sync(*p);
@@ -3185,12 +3256,13 @@ void mirror_free(Pool& p) {
         if (live != imported.end() && &live->second == &p) guest_pages_set(p.lo, p.hi, p.address);
     }
     dead_mirrors.push_back({p.mirror, p.mirror_alloc, std::max(mem_rec_value, p.last_value)});
-    p.mirror = VK_NULL_HANDLE, p.mirror_alloc = nullptr;
+    p.mirror = VK_NULL_HANDLE, p.mirror_alloc = nullptr, p.mirror_address = 0;
     mirror_bytes -= p.hi - p.lo;
     st_mirror_bytes_freed += p.hi - p.lo;
     st_mirrors_freed++;
     p.mstate = Pool::MIRROR_NONE;
     pools_gen++;   // (a parallel replay thread's pool cache: looked up again)
+    if (mirror_table_on()) guest_pools_gen.fetch_add(1, std::memory_order_relaxed);
 }
 void mirrors_give_back(uint64_t want_bytes) {   // (pools_mu held)
     static const bool keep = getenv("RX_VK_MIRROR_KEEP") != nullptr;   // (A/B: mirrors kept, as before)
@@ -3291,6 +3363,7 @@ void imports_give_back() {   // (pools_mu held)
         return;
     }
     pools_gen++;
+    if (mirror_table_on()) guest_pools_gen.fetch_add(1, std::memory_order_relaxed);
     last_pool = nullptr;
     std::fill(std::begin(pool_cache), std::end(pool_cache), nullptr);
     if (mirror_on()) publish_cap_ranges();
@@ -3401,6 +3474,7 @@ bool mirror_make(Pool& pool) {
             VkBufferDeviceAddressInfo da{VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO};
             da.buffer = p->mirror;
             const uint64_t ma = vkGetBufferDeviceAddress(dev.device, &da);
+            p->mirror_address = ma;
             guest_pages_set(p->lo, p->hi, ma);
             if (getenv("RX_VK_LOG_ADDR"))
                 logf("vk: addr mirror %#llx..%#llx at gpu %#llx..%#llx", (unsigned long long)p->lo, (unsigned long long)p->hi,
@@ -3470,6 +3544,7 @@ bool mirror_make(Pool& pool) {
         }
         p->mstate = Pool::MIRROR_ON;
         pools_gen.fetch_add(1, std::memory_order_relaxed);   // (the binding's buffer changes: guest memory, then this mirror)
+        if (mirror_table_on() && !ro) guest_pools_gen.fetch_add(1, std::memory_order_relaxed);
         p->synced_gen = gen_now;
         p->sync_gen = gen_now;
         p->synced_epoch = mirror_epoch;
