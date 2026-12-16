@@ -209,6 +209,19 @@ int hos_gpu_guest_ranges(uint64_t (*out)[2], int max) {
     return n;
 }
 
+/* (hos_marks.c) the same memory unmerged: each mapping and pool as it is, without the heap between neighbours */
+int hos_gpu_guest_ranges_exact(uint64_t (*out)[2], int max) {
+    int n = 0;
+    LOCK();
+    for (int i = 0; i < nmaps && n < max; i++, n++) {
+        out[n][0] = maps[i].guest & ~0xFFFULL;
+        out[n][1] = (maps[i].guest + maps[i].size + 0xFFF) & ~0xFFFULL;
+    }
+    for (int i = 0; i < ntracked && n < max; i++, n++) out[n][0] = tracked[i].lo, out[n][1] = tracked[i].hi;
+    UNLOCK();
+    return n;
+}
+
 /* GPU VA -> guest address. Returns 0 if unmapped. */
 uint8_t *hos_gpu_ptr(uint64_t va, uint64_t *avail);
 uint64_t nvn_gpu_guest(uint64_t gpu);

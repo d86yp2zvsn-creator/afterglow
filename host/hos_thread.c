@@ -652,6 +652,66 @@ void hos_thread_dump(void) {
     ReleaseSRWLockShared(&threads_lock);
 }
 
+#if defined(_WIN32)
+/* (dt17) for the crash report (win/crash.c, HOS_CRASH_REPORT=1): every guest thread as text: name, what it waits in, its guest
+   registers as of its last call out of lifted code, and the return addresses of its frame chain. Report only.
+   It must not hang a crash handler: the list's lock is only tried (a crash may hold it; then the list is read without it), the
+   threads are not stopped (a stopped thread may hold a lock the report needs), every read of a thread or of guest memory is inside
+   a guard, and the work is bounded: 256 threads, 16 frames each, the caller's buffer. No strings from memory, no memory contents. */
+static size_t ct_put(char *out, size_t cap, size_t len, const char *fmt, ...) {
+    if (len + 1 >= cap) return len;
+    va_list ap;
+    va_start(ap, fmt);
+    const int n = vsnprintf(out + len, cap - len, fmt, ap);
+    va_end(ap);
+    if (n <= 0) return len;
+    return (size_t)n < cap - len ? len + (size_t)n : cap - 1;
+}
+static size_t ct_one(char *out, size_t cap, size_t len, int i, const HosThread *crashing) {
+    const size_t len0 = len;
+    __try {
+        const HosThread *t = threads[i];
+        if (t) {
+            const Ctx *c = t->run_ctx ? t->run_ctx : &t->ctx;
+            const char *w = t->current_wait;
+            len = ct_put(out, cap, len, "thread %.47s%s: %s%.60s (object %#llx)\n", t->name, t == crashing ? " (the crashing thread)" : "",
+                         w ? "waits in " : "running", w ? w : "", (unsigned long long)t->wait_obj);
+            for (int r = 0; r < 31; r++)
+                len = ct_put(out, cap, len, "%sx%d %#llx%s", r % 4 ? " " : "  ", r, (unsigned long long)c->x[r],
+                             r % 4 == 3 || r == 30 ? "\n" : "");
+            len = ct_put(out, cap, len, "  sp %#llx; return addresses from the frame chain:", (unsigned long long)c->x[31]);
+            uint64_t fp = c->x[29];
+            for (int k = 0; k < 16 && fp && !(fp & 15) && ((fp >= 0x01000000 && fp < 0x07000000) || (fp >= 0x80000000 && fp < HOS_GUEST_SPACE - 16)); k++) {
+                MEMORY_BASIC_INFORMATION mbi;
+                if (!VirtualQuery(GP(fp), &mbi, sizeof mbi) || mbi.State != MEM_COMMIT) break;
+                len = ct_put(out, cap, len, " %#llx", (unsigned long long)G64(fp + 8));
+                const uint64_t next = G64(fp);
+                if (next <= fp) break;
+                fp = next;
+            }
+            len = ct_put(out, cap, len, "\n");
+        }
+    } __except (EXCEPTION_EXECUTE_HANDLER) {
+        len = ct_put(out, cap, len0, "thread %d: could not be read\n", i);
+    }
+    return len;
+}
+size_t hos_thread_crash_text(char *out, size_t cap, const HosThread *crashing) {
+    size_t len = 0;
+    if (!cap) return 0;
+    out[0] = 0;
+    const int locked = TryAcquireSRWLockShared(&threads_lock) != 0;
+    int n = nthreads;
+    if (n < 0) n = 0;
+    if (n > 256) n = 256;
+    if (!locked) len = ct_put(out, cap, len, "(the thread list's lock was held: read without it)\n");
+    for (int i = 0; i < n && len + 1500 < cap; i++) len = ct_one(out, cap, len, i, crashing);
+    if (nthreads > n) len = ct_put(out, cap, len, "(%d more threads not listed)\n", nthreads - n);
+    if (locked) ReleaseSRWLockShared(&threads_lock);
+    return len;
+}
+#endif
+
 /* HOS_FP_REPORT=1 (debugging): the FPCR / FPSR of the busiest game threads, with the thread stats */
 int hos_thread_fp_report(char *out, int cap) {
     int len = 0;
@@ -946,24 +1006,24 @@ uint64_t a64_cntpct_host(void);
    a host tick that is a whole number of ns (100 on Windows' 10 MHz counter) makes ns = ticks * rate exactly, and the
    tick conversion below is the same integer either way, so hos_now_ns and its conversion of the absolute count are
    not on this path. A counter whose tick is not whole ns keeps that path, exact to the ns. */
-uint64_t a64_cntpct_host(void) {
-    static int64_t base_q;   /* (host ticks at the first read; 0: not set) */
-    static uint64_t ns_tick; /* (ns in one host tick; 0: not read yet, ~0: not a whole number) */
-    uint64_t nt = __atomic_load_n(&ns_tick, __ATOMIC_ACQUIRE);
+static int64_t  hos_cntpct_base_q;    /* (host ticks at the first read; 0: not set) */
+static uint64_t hos_cntpct_ns_tick;   /* (ns in one host tick; 0: not read yet, ~0: not a whole number) */
+static uint64_t cntpct_qpc(void) {
+    uint64_t nt = __atomic_load_n(&hos_cntpct_ns_tick, __ATOMIC_ACQUIRE);
     if (__builtin_expect(!nt, 0)) {
         LARGE_INTEGER f;
         QueryPerformanceFrequency(&f);
         const uint64_t freq = (uint64_t)f.QuadPart;
         nt = freq && 1000000000ULL % freq == 0 ? 1000000000ULL / freq : ~0ULL;
-        __atomic_store_n(&ns_tick, nt, __ATOMIC_RELEASE);
+        __atomic_store_n(&hos_cntpct_ns_tick, nt, __ATOMIC_RELEASE);
     }
     if (__builtin_expect(nt != ~0ULL, 1)) {
         LARGE_INTEGER now;
         QueryPerformanceCounter(&now);
         const uint64_t q = (uint64_t)now.QuadPart;
-        int64_t b = __atomic_load_n(&base_q, __ATOMIC_ACQUIRE), zero = 0;
+        int64_t b = __atomic_load_n(&hos_cntpct_base_q, __ATOMIC_ACQUIRE), zero = 0;
         if (__builtin_expect(!b, 0)) {
-            if (!__atomic_compare_exchange_n(&base_q, &zero, (int64_t)q, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+            if (!__atomic_compare_exchange_n(&hos_cntpct_base_q, &zero, (int64_t)q, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
                 b = zero;
             else
                 b = (int64_t)q;
@@ -980,6 +1040,27 @@ uint64_t a64_cntpct_host(void) {
     const uint64_t d = b && ns > b ? (uint64_t)(ns - b) : 0;
     return tick_31m() ? d / (1000000000ULL / HOS_TICK_HZ) : d * 192ULL / 10000ULL;
 }
+
+/* (afterglow) HOS_TICK_TSC=1: the same count from the CPU's own counter (hos_tick_tsc.h: when it is used, and why it
+   never runs backwards). Not with a lift made with AG_LIFT_CNTPCT_INLINE, which reads Windows' counter itself. */
+#if defined(_WIN32) && defined(__x86_64__)
+#include "hos_tick_tsc.h"
+static void tick_tsc_log(const char *text, double a, double b) { hos_log("HOS_TICK_TSC: %s %.6g %.6g", text, a, b); }
+uint64_t a64_cntpct_host(void) {
+    static volatile LONG on = -1;
+    LONG v = on;
+    if (__builtin_expect(v < 0, 0)) {
+        const char *e = getenv("HOS_TICK_TSC");
+        on = v = e && atoi(e) != 0;
+    }
+    if (__builtin_expect(!v, 1)) return cntpct_qpc();
+    if (__builtin_expect(tsc_state != 2, 0) && !tsc_start(cntpct_qpc, tick_31m() ? HOS_TICK_HZ : 19200000, tick_tsc_log))
+        return cntpct_qpc();
+    return tsc_ticks();
+}
+#else
+uint64_t a64_cntpct_host(void) { return cntpct_qpc(); }
+#endif
 
 int64_t hos_now_ns(void) {
     static LARGE_INTEGER freq;

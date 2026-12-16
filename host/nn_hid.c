@@ -52,9 +52,22 @@ int rx_option(int id, int otherwise);
 /* (the Insert menu takes the keyboard while it is open; HOS_KEYS_BY_POSITION: hid_key_at_position) */
 static volatile uint8_t script_vk[256];   /* HOS_INPUT_KEYS=1: the keys input.live's VK<n> tokens hold down */
 static __thread int real_keys_off;   /* (HOS_INPUT_KEYS=1 where the script alone counts: only script_vk) */
+/* (afterglow) HOS_KEYS_ONCE=1: Windows is asked for a key once a frame (keys_frame, at the start of a read), however often
+   the frame's reads look at it; without frames (a loading screen) again after 8 ms */
+static volatile LONG keys_once = -1, keys_epoch = 1;
+static volatile LONG key_seen[256];   /* (the epoch it was asked in) * 2 + down */
+static int key_down(int vk) {
+    const LONG e = keys_epoch;
+    if (keys_once <= 0 || vk < 0 || vk > 255) return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    const LONG s = key_seen[vk];
+    if ((s >> 1) == e) return s & 1;
+    const int down = (GetAsyncKeyState(vk) & 0x8000) != 0;
+    key_seen[vk] = e * 2 + down;
+    return down;
+}
 static int key(int vk) {
     if (script_vk[vk & 255]) return 1;
-    return !real_keys_off && !rx_option(1, 0) && (GetAsyncKeyState(hid_key_at_position(vk)) & 0x8000) != 0;
+    return !real_keys_off && !rx_option(1, 0) && key_down(hid_key_at_position(vk));
 }
 static int input_keys_on(void) {
     static int v = -1;
@@ -674,7 +687,21 @@ static void script_keys(uint64_t *buttons, int32_t stick[4]) {
     real_keys_off = 0;
 }
 
+static void keys_frame(void) {
+    static volatile LONG64 frame = -1, at;
+    if (keys_once < 0) {
+        const char *e = getenv("HOS_KEYS_ONCE");
+        keys_once = e && atoi(e) != 0;
+        if (keys_once) hos_log("hid: key states once a frame (HOS_KEYS_ONCE)");
+    }
+    if (!keys_once) return;
+    const LONG64 f = hos_present_count, now = hos_now_ns();
+    if (f == frame && now - at < 8000000) return;
+    frame = f, at = now;
+    keys_epoch = (keys_epoch + 1) & 0x3fffffff;
+}
 static void read_input(uint64_t *buttons, int32_t stick[4]) {
+    keys_frame();
     *buttons = 0;
     memset(stick, 0, 4 * sizeof *stick);
     uint64_t sb = 0;

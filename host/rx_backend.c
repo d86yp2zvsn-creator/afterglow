@@ -144,14 +144,25 @@ static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **p
     *pages = out;
     return (int64_t)n;
 }
+/* (build.py AFTERGLOW_MARKS=count|audit, hos_marks.c: told of every scan before it runs; nothing in other builds) */
+#if (defined(A64_MARK_COUNT) || defined(A64_MARK_AUDIT)) && defined(A64_DIRTY_AT) && defined(_WIN32)
+void hos_marks_scan(const uint64_t (*ranges)[2], int n, int full);
+#else
+#define hos_marks_scan(ranges, n, full) ((void)0)
+#endif
 static int64_t host_collect(uint32_t **pages) {
     static uint64_t (*ranges)[2];
     if (!ranges) ranges = malloc(sizeof *ranges * 4096);
-    return collect_in(ranges, hos_gpu_guest_ranges(ranges, 4096), pages);
+    const int n = hos_gpu_guest_ranges(ranges, 4096);
+    hos_marks_scan(ranges, n, 1);
+    return collect_in(ranges, n, pages);
 }
 /* (only within the given guest ranges: the submit-time capture of the mirrored pools, a small part of the 20 ms the
    whole collection takes) */
-static int64_t host_collect_in(const uint64_t (*ranges)[2], int n, uint32_t **pages) { return collect_in(ranges, n, pages); }
+static int64_t host_collect_in(const uint64_t (*ranges)[2], int n, uint32_t **pages) {
+    hos_marks_scan(ranges, n, 0);
+    return collect_in(ranges, n, pages);
+}
 #else
 static int64_t host_collect(uint32_t **pages) {
     int64_t n = -1;

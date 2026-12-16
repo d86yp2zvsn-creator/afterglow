@@ -26,10 +26,10 @@ def _compiler():
 
 
 def _function(text):
-    a = text.find("\nuint64_t a64_cntpct_host(void) {")
+    a = text.find("\nstatic uint64_t cntpct_qpc(void) {")
     b = text.find("\n}\n", a + 1) if a >= 0 else -1
     if a < 0 or b < 0:
-        raise AssertionError("host/hos_thread.c: a64_cntpct_host's definition not found")
+        raise AssertionError("host/hos_thread.c: cntpct_qpc's definition not found")
     return text[a + 1:b + 3]
 
 
@@ -44,8 +44,11 @@ static int fake_31m = 1;
 static int QueryPerformanceFrequency(LARGE_INTEGER *f) { f->QuadPart = fake_freq; return 1; }
 static int QueryPerformanceCounter(LARGE_INTEGER *c) { c->QuadPart = fake_q; return 1; }
 static int tick_31m(void) { return fake_31m; }
+static int64_t hos_cntpct_base_q;
+static uint64_t hos_cntpct_ns_tick;
 int64_t hos_now_ns(void);
 """ + _function(open(SRC, encoding="utf-8").read()) + r"""
+static uint64_t a64_cntpct_host(void) { return cntpct_qpc(); }
 int64_t hos_now_ns(void) {   /* (hos_thread.c's: the whole-tick path, else two divisions) */
     if (1000000000LL % fake_freq == 0) return (int64_t)fake_q * (1000000000LL / fake_freq);
     return (int64_t)(fake_q / fake_freq) * 1000000000LL + (int64_t)(fake_q % fake_freq) * 1000000000LL / fake_freq;

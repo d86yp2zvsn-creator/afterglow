@@ -15,7 +15,8 @@ extern char **_environ;
 
 int hos_crash_on;   /* (hos_log: one branch when off) */
 
-enum { RING = 200, LINE = 1100, REPORT_CAP = 1 << 20, HIDE = 64, HIDE_LEN = 160, FRAMES = 32 };
+enum { RING = 200, LINE = 1100, REPORT_CAP = 1 << 20, HIDE = 64, HIDE_LEN = 160, FRAMES = 32, THREADS_CAP = 192 << 10 };
+size_t hos_thread_crash_text(char *out, size_t cap, const HosThread *crashing);   /* (dt17, hos_thread.c) */
 static char ring[RING][LINE];
 static uint64_t ring_n;   /* (lines kept so far; the newest is ring[(ring_n - 1) % RING]) */
 static SRWLOCK ring_lock = SRWLOCK_INIT;
@@ -229,10 +230,35 @@ static void write_report(const char *what, const EXCEPTION_RECORD *er, const CON
             (unsigned long long)c->x[31], (unsigned long long)c->x[29]);
         static char bt[1024];
         if (self) hos_thread_backtrace(self, bt, sizeof bt), put("guest backtrace: %s\n", bt);
+        /* (dt17) the lifted code keeps guest registers in host registers and locals between calls: the saved ones are older */
+        put("guest registers, as this thread saved them at its last call out of lifted code (not at the faulting instruction):\n");
+        for (int r = 0; r < 31; r++)
+            put("%sx%d %#llx%s", r % 4 ? " " : "  ", r, (unsigned long long)c->x[r], r % 4 == 3 || r == 30 ? "\n" : "");
+    }
+    if (er && ctx) {   /* (dt17) at the fault itself: the host registers, which hold guest values inside lifted code */
+        put("host registers at the exception:\n  rax %#llx rbx %#llx rcx %#llx rdx %#llx\n  rsi %#llx rdi %#llx rbp %#llx rsp %#llx\n"
+            "  r8 %#llx r9 %#llx r10 %#llx r11 %#llx\n  r12 %#llx r13 %#llx r14 %#llx r15 %#llx\n",
+            (unsigned long long)ctx->Rax, (unsigned long long)ctx->Rbx, (unsigned long long)ctx->Rcx, (unsigned long long)ctx->Rdx,
+            (unsigned long long)ctx->Rsi, (unsigned long long)ctx->Rdi, (unsigned long long)ctx->Rbp, (unsigned long long)ctx->Rsp,
+            (unsigned long long)ctx->R8, (unsigned long long)ctx->R9, (unsigned long long)ctx->R10, (unsigned long long)ctx->R11,
+            (unsigned long long)ctx->R12, (unsigned long long)ctx->R13, (unsigned long long)ctx->R14, (unsigned long long)ctx->R15);
     }
     put("host stack, innermost first:\n");
     walk = *ctx;
     put_stack();
+    {   /* (dt17) every game thread. Bounded and without waiting on a lock: see hos_thread_crash_text */
+        static char tt[THREADS_CAP];
+        size_t tn = 0;
+        __try {
+            tn = hos_thread_crash_text(tt, sizeof tt, self);
+        } __except (EXCEPTION_EXECUTE_HANDLER) {
+            tn = 0;
+        }
+        put("every game thread (not stopped for this, so a running thread's values may be a moment old; registers are those saved at "
+            "the thread's last call out of lifted code):\n");
+        if (tn) put("%.*s", (int)tn, tt);
+        else put("(the threads could not be read)\n");
+    }
     put("settings:");
     int any = 0;
     static const char *const prefixes[] = {"HOS_", "AG_", "RX_", "DUSK_", "EDEN_NX2_", "AFTERGLOW_", "SDL_"};
