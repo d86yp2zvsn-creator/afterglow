@@ -35,6 +35,7 @@
 #include "vk_dump.h"
 #include "vk_gprof.h"
 #include "vk_jobs.h"
+#include "vk_live.h"
 #include "vk_shader.h"
 #include "vk_texture.h"
 #include "vk_draw_fast.h"
@@ -1732,7 +1733,7 @@ VkSampler sampler_make(int id, bool compare, bool clamp_edge = false);
 // ~48000 times a frame at 3000 draws. Now a thread's table by id and compare, good while no sampler registration's contents
 // changed (sampler_registrations_generation). RX_VK_SAMPLER_CACHE=0: off)
 VkSampler sampler_for(int id, bool compare) {
-    static const bool on = !getenv("RX_VK_SAMPLER_CACHE") || atoi(getenv("RX_VK_SAMPLER_CACHE")) != 0;
+    const bool on = live_knob(LIVE_SAMPLER_CACHE) != 0;
     if (!on || id < 0 || id >= 4096) return sampler_make(id, compare);
     struct Entry { uint64_t gen; VkSampler s; };
     static thread_local Entry table[2][4096];   // (gen 0: never filled; the generation starts at 1)
@@ -1748,7 +1749,7 @@ VkSampler sampler_make(int id, bool compare, bool clamp_edge) {
     if (!sampler_of(id, &p)) {
         p.minf = NVN_MIN_FILTER_LINEAR, p.magf = NVN_MAG_FILTER_LINEAR, p.lod_max = 1000.0f;
         // compute handles name slot 0, which is never registered; its zero pool bytes are a TSC that wraps (RX_VK_SLOT0_ZERO_TSC=0: clamp as before)
-        static const bool zero_tsc = !getenv("RX_VK_SLOT0_ZERO_TSC") || atoi(getenv("RX_VK_SLOT0_ZERO_TSC")) != 0;
+        const bool zero_tsc = live_knob(LIVE_SLOT0_ZERO_TSC) != 0;
         if (zero_tsc && id == 0) p.ws = p.wt = p.wr = NVN_WRAP_MODE_REPEAT, p.lod_max = 0.0f;
     }
     if (clamp_edge) p.ws = p.wt = p.wr = NVN_WRAP_MODE_CLAMP_TO_EDGE;   // (the widened UI composite's own samplers)
@@ -2740,7 +2741,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 // descriptor's own range is marked written (copied back to guest memory): the rest stays the GPU's.
                 uint64_t wide_n = 0;
                 {
-                    static const uint64_t wide = getenv("RX_VK_SSBO_WIDE") ? (uint64_t)atoll(getenv("RX_VK_SSBO_WIDE")) << 20 : 0;
+                    const uint64_t wide = (uint64_t)std::max(0, live_knob(LIVE_SSBO_WIDE)) << 20;
                     if (wide && d.count == 1 && addr)
                         if (const uint64_t end = gpu_pool_end(base); end > base + n) wide_n = std::min(end - base, wide) & ~3ull;
                 }

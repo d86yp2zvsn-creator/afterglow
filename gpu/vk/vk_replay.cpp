@@ -33,6 +33,7 @@
 #include "vk_gprof.h"
 #include "vk_held_submits.h"
 #include "vk_framegen.h"
+#include "vk_live.h"
 #include "vk_menu.h"
 #include "vk_jobs.h"
 #include "vk_shader.h"
@@ -47,6 +48,7 @@
 namespace agvk {
 extern std::atomic<bool> movie_networks_slow;   // (vk_draw.cpp: the movie networks left out, issue 109)
 int64_t presents_now;   // (the presents so far, for SlowWatch)
+void sampler_registrations_changed();   // (vk_bank.cpp)
 void hang_watch_start();   // (EvilOOT, vk_hangdump.cpp: RX_VK_HANG_DUMP)
 struct CondNote { int64_t present; uint64_t addr, x, y; int mode; bool on; };   // (the last render conditions, for a dark frame)
 CondNote cond_ring[1 << 15];
@@ -221,8 +223,8 @@ uint64_t completed() {
 // present, a sparse bind, another submit (queue_flush_locked under dev.present_mu).
 // (afterglow) on by default with Mesa's RADV, where it was measured (issue 413: a Radeon 8060S on Bazzite, ~10 -> 30-50 fps, the
 // replay's queue submit ~70 -> ~6 ms a frame); elsewhere as before. RX_VK_BATCH=0 / 1: off / on on any driver
-bool batch_on() {
-    static const bool on = [] {
+std::atomic<bool>& batch_state() {
+    static std::atomic<bool> on = [] {
         bool radv = false;
         VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
@@ -236,8 +238,9 @@ bool batch_on() {
              !worker && !e && radv ? ", on with RADV" : "");
         return v;
     }();
-    return on && batch_tl != VK_NULL_HANDLE;
+    return on;
 }
+bool batch_on() { return batch_state().load(std::memory_order_relaxed) && batch_tl != VK_NULL_HANDLE; }
 // (afterglow, test) RX_VK_SUBMIT_WORKER=1: the batch path on any driver, its held submits sent by a thread of their own as soon
 // as there are any (THREADS.md 19, P6b). Recording stays on the submitting thread; only vkQueueSubmit2 moves
 bool submit_worker_on() {
@@ -4312,7 +4315,7 @@ void invalidate(uint64_t gpu, uint64_t size) {
     // RX_VK_INVALIDATE_WAIT=1: every range, as before)
     // (decided by the live textures' storage, not by what the replay has listed: a region guessed to hold buffers
     // only, after probes that found no texture, left MKW's Grand Prix waiting at its map for a texture's texels)
-    static const bool always = getenv("RX_VK_INVALIDATE_WAIT") != nullptr;
+    const bool always = live_knob(LIVE_INVALIDATE_WAIT) != 0;
     if (!size) return;
     // (afterglow) and on the submitting thread's replay, the catch-up lets on what may go without forcing anything past its wait
     // (once the exposure readback above no longer did, this one forced OoT's presentation work on, every frame or two)
@@ -4730,7 +4733,20 @@ void log_frame_stats() {
 }
 
 uint64_t present_value = 0;   // (the present job's value, handed out as it came; 0: the next one)
+/// (RX_LIVE_KNOBS) the knob file's changes, applied between two frames
+void live_knobs_apply() {
+    if (!live_knob_poll(presents)) return;
+    sampler_registrations_changed();   // (samplers, descriptors and units made under the old values)
+    static const bool worker = getenv("RX_VK_SUBMIT_WORKER") && atoi(getenv("RX_VK_SUBMIT_WORKER")) != 0;
+    const int batch = live_knob(LIVE_BATCH);
+    if (worker || batch < 0) return;   // (the submit worker needs the batch path)
+    std::lock_guard rk(replay_mu);
+    std::lock_guard qk(dev.present_mu);
+    if (!batch) queue_flush_locked();   // (held submits first: with batching off, nothing looks for them)
+    batch_state() = batch != 0;
+}
 void do_present(const nvn_tex* t, const int crop[4]) {
+    live_knobs_apply();
     {   // (afterglow, RX_VK_PASS_TRACE_AT=<frames>: the passes of the frames around these frame numbers, for finding what a frame is made of)
         static std::atomic<int64_t> seen{0};
         static const int64_t at = getenv("RX_VK_PASS_TRACE_AT") ? atoll(getenv("RX_VK_PASS_TRACE_AT")) : 0;
@@ -4902,7 +4918,7 @@ void do_present(const nvn_tex* t, const int crop[4]) {
         if (interpolated) framegen_queue(value);
         else menu_note_frame(true);   // (the FPS counter's, as frame generation's thread counts what it shows)
         {   // (RX_VK_WAIT_GPU=<frames>: the replay no further ahead of the GPU than that)
-            static const int ahead = getenv("RX_VK_WAIT_GPU") ? atoi(getenv("RX_VK_WAIT_GPU")) : 0;
+            const int ahead = std::clamp(live_knob(LIVE_WAIT_GPU), 0, 8);
             static uint64_t values[8];
             if (ahead > 0) {
                 const uint64_t old = values[presents % ahead];

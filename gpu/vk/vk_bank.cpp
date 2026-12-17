@@ -319,6 +319,9 @@ void register_sampler_copy(int id, const nvn_samp_par& par) {
 uint64_t sampler_registrations_generation() {
     return samp_gen.load(std::memory_order_acquire);
 }
+void sampler_registrations_changed() {   // (RX_LIVE_KNOBS: what caches keyed on the generation hold is made again)
+    samp_gen.fetch_add(1, std::memory_order_acq_rel);
+}
 void texture_released(uint64_t serial) {
     std::lock_guard lk(reg_mu);
     auto it = regs_by_serial.find(serial);
