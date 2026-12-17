@@ -6,10 +6,10 @@ extra_entries.txt   one address per line (hex; '#' starts a comment): functions 
                     in code (adr) or a tail branch, e.g. main's hand-written OpenSSL asm (no unwind info, no symbol)
 extra_tables.txt    `<br address> <target>,<target>,...` per line: cases of a switch the table reader missed or cut
 
-and, with AG_LIFT_ASM_ENTRIES=1, from the modules alone (no map: what a tester's converter can do): in code that no
-.eh_frame FDE covers (hand-written asm), every PACIASP / PACIBSP / BTI c after a block end; every ADR target after a
-block end whose register is not a constant table's or a switch's base; every B target after a block end whose B
-crosses one of those starts or an entry (a tail call).
+and, with AG_LIFT_ASM_ENTRIES=1 (the default when extra_entries.txt is missing or empty), from the modules alone (no
+map: what a tester's converter can do): in code that no .eh_frame FDE covers (hand-written asm), every PACIASP /
+PACIBSP / BTI c after a block end; every ADR target after a block end whose register is not a constant table's or a
+switch's base; every B target after a block end whose B crosses one of those starts or an entry (a tail call).
 
 lift.py adds them after the discovery (or its cache), walks the new entries and re-walks the functions they cut or
 whose switch gained cases. An extra entry only splits a body into tail calls. Addresses the host emulates on a call
@@ -80,8 +80,12 @@ def apply(L, img, entries, tables):
 
 
 # ---- AG_LIFT_ASM_ENTRIES: entries of hand-written asm from the modules alone -----------------------------------------
-def asm_entries_on():
-    return os.environ.get("AG_LIFT_ASM_ENTRIES", "").strip().lower() not in ("", "0", "off", "no")
+def asm_entries_on(have_map):
+    value = os.environ.get("AG_LIFT_ASM_ENTRIES", "").strip().lower()
+    if not value:
+        # Without a map, main's OpenSSL asm has no entries and the first TLS call after the terms screen ends the game.
+        return not have_map
+    return value not in ("0", "off", "no")
 
 
 def _uleb(b, p):

@@ -325,7 +325,8 @@ def main():
     # (and the seeds of lifter/seeds.py: entries the discovery cannot see, switch cases its table reader missed)
     seed_entries = seeds.load_entries(args.entries or os.path.join(args.work, "extra_entries.txt"))
     seed_tables = seeds.load_tables(args.tables or os.path.join(args.work, "extra_tables.txt"))
-    if seeds.asm_entries_on():
+    asm_on = seeds.asm_entries_on(have_map=bool(seed_entries))
+    if asm_on:
         asm = seeds.asm_entries(L, img, v8=[v8_range(img)])
         print(f"Asm entries (AG_LIFT_ASM_ENTRIES): {len(asm)} ({len(asm - seed_entries)} not in the seed file)")
         with open(os.path.join(args.work, "asm_entries.txt"), "w", newline="\n") as f:   # (the converter hashes it)
@@ -402,7 +403,8 @@ def main():
     with open(a64_h_path, "w") as f:
         f.write(a64_h_text)
     with open(os.path.join(gen_dir, "lift_knobs.txt"), "w") as f:   # (build.py puts it into <exe>.build.json)
-        f.write("%s, dirty summary %s\n" % (codegen.summary(), "on" if rtgen.dirtysum() else "off"))
+        f.write("%s, dirty summary %s%s\n" % (codegen.summary(), "on" if rtgen.dirtysum() else "off",
+                                              ", asm entries on" if asm_on else ""))
 
     if scan is not None:
         scan.add(1, count=1)
