@@ -341,8 +341,7 @@ void memory_note_readback(uint64_t guest, uint64_t size);   // (PR 430) a CPU re
 bool memory_rb_refresh(VkCommandBuffer up);
 /// (vk_replay.cpp) The GPU's progress on the recordings' timeline, and a wait for it to reach v
 uint64_t vk_timeline_completed();
-/// (vk_memory.cpp) Bumped whenever a mirror or import is queued to be freed; the newest value any thread is recording
-uint32_t memory_buffers_leaving();
+/// (vk_memory.cpp) The newest value any thread is recording
 uint64_t memory_newest_recording();
 void vk_timeline_wait(uint64_t v);
 uint32_t memory_generation();

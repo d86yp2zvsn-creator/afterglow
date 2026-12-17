@@ -4196,11 +4196,11 @@ VkBufferView texel_buffer_view(const nvn_tex* t, const nvn_view* v, bool storage
     const uint64_t size = (uint64_t)std::max(1u, t->d.width) * bpb;
     // (a formatted store into it: textures over that memory are uploaded again once the GPU is done)
     if (storage) texture_gpu_wrote(t->gpu, size);
-    // (a view outlived its buffer when a pool merged or a mirror was freed: remade once any buffer has left since)
-    struct TexelView { VkBufferView view; uint32_t gen; };
+    // (a view outlived its buffer when a pool was merged, evicted or given back: remade once the pools have changed since)
+    struct TexelView { VkBufferView view; uint64_t gen; };
     static std::unordered_map<uint64_t, TexelView> views;
     static std::deque<std::pair<VkBufferView, uint64_t>> old_views;
-    const uint32_t gen = memory_buffers_leaving();
+    const uint64_t gen = memory_pools_generation();
     const uint64_t key = mix(mix(t->gpu, (uint64_t)f << 1 | storage), size);
     auto it = views.find(key);
     if (it != views.end()) {

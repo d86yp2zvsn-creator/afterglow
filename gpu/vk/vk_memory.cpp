@@ -3431,14 +3431,11 @@ uint64_t st_mirror_bytes_freed = 0;
 struct DeadMirror { VkBuffer buffer; VmaAllocation alloc; uint64_t value; };
 std::deque<DeadMirror> dead_mirrors;
 // (RX_VK_FREE_LATE=0/1, on by default on MoltenVK: a freed mirror or import waits for the newest recording of any thread,
-// which may still reach it through the page table, and texel buffer views over it are remade, vk_texture.cpp)
-static std::atomic<uint32_t> buffers_leaving_gen{1};
-uint32_t memory_buffers_leaving() { return buffers_leaving_gen.load(std::memory_order_relaxed); }
+// which may still reach it through the page table)
 uint64_t memory_newest_recording() { return std::max(mem_rec_value, mem_rec_newest.load(std::memory_order_relaxed)); }
 static uint64_t free_after(uint64_t last_value) {
     static const bool on = getenv("RX_VK_FREE_LATE") ? atoi(getenv("RX_VK_FREE_LATE")) != 0 : dev.portability;
     if (!on) return std::max(mem_rec_value, last_value);
-    buffers_leaving_gen.fetch_add(1, std::memory_order_relaxed);
     const uint64_t rec = memo_stamp_on() ? std::max(mem_rec_value, mem_rec_newest.load(std::memory_order_relaxed)) : mem_rec_value;
     return std::max(rec, last_value);
 }
