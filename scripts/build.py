@@ -922,6 +922,8 @@ def main():
             "-I" + os.path.join(os.path.dirname(args.host), "third_party", "stb"),
             "-D_WIN32_WINNT=0x0A00" if win_mingw else "-D_GNU_SOURCE",
         ] + (["-D_DARWIN_C_SOURCE", "-ffp-contract=off"] if MAC else []) + wt_flags + ic_flags + speed.host_flags() + pkg_cflags
+        if ooz_srcs and not win_msvc:   # (win_msvc: win_build.deps adds it, only when it has built ooz.lib)
+            host_flags.append("-DHOS_HAVE_OOZ")
         cmd = host_flags + [
             "-MD", "-MF", o + ".d",
             "-c", s, "-o", o

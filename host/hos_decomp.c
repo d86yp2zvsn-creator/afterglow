@@ -7,7 +7,7 @@
        [sp] decBufSize, [sp+8] fpCallback, [sp+16] callbackUserData, [sp+24] decoderMemory,
        [sp+32] decoderMemorySize, [sp+40] threadPhase (w); result x0 = raw bytes decoded, 0 = failed.
    With a lift that has scripts/hooks/speed.txt's two lines for it (BEFORE hos_oodle_before, AFTER hos_oodle_after):
-       HOS_NATIVE_DECOMP=1       a Kraken stream is decoded by ooz (host/win/hos_kraken.cpp) and copied into rawBuf;
+       HOS_NATIVE_DECOMP=1       a Kraken stream is decoded by ooz (hos_kraken_decode) and copied into rawBuf;
                                  anything else runs the lifted body as before: another codec, a callback, a window
                                  that starts before rawBuf, a thread phase other than "all", a CRC check, a stream
                                  ooz refuses (then the lifted decoder gives the game its own answer)
@@ -16,15 +16,16 @@
        HOS_NATIVE_DECOMP_CAPTURE=<folder>  (with verify) each call's compressed bytes, sizes and the lifted output's
                                  hash, for the no-game test (tests\win\native_decomp.cmd --calls <folder>). It is game
                                  data: keep the folder in the work folder, never in git
-   Windows only (ooz is built from AG_OOZ_SRC by scripts/win_build.py); elsewhere the knob says so once and the lifted
-   body runs. ooz is not fuzz safe; the game's own call passes fuzzSafe 0 too: the inputs are its own files. */
+   The MSVC build takes ooz from AG_OOZ_SRC (scripts/win_build.py), the others from third_party/ooz
+   (host/gparam_fx_ooz.cpp). Without ooz the knob says so once and the lifted body runs. ooz is not fuzz safe; the
+   game's own call passes fuzzSafe 0 too: the inputs are its own files. */
 #include "hos.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
 #if defined(HOS_HAVE_OOZ)
-int64_t hos_kraken_decode(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len);   /* hos_kraken.cpp */
+int64_t hos_kraken_decode(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len);
 #endif
 
 enum { MODE_OFF = 0, MODE_ON = 1, MODE_VERIFY = 2 };
@@ -47,7 +48,7 @@ static int knob(void) {
     const char *v = getenv("HOS_NATIVE_DECOMP");
     int want = !v ? MODE_ON : !strcmp(v, "1") ? MODE_ON : !strcmp(v, "verify") ? MODE_VERIFY : MODE_OFF;
 #if !defined(HOS_HAVE_OOZ)
-    if (want) hos_log("decomp: HOS_NATIVE_DECOMP=%s ignored: this build has no ooz (Windows builds with AG_OOZ_SRC)", v);
+    if (want) hos_log("decomp: HOS_NATIVE_DECOMP=%s ignored: this build has no ooz (MSVC builds need AG_OOZ_SRC)", v ? v : "unset");
     want = MODE_OFF;
 #endif
     int was = -1;
