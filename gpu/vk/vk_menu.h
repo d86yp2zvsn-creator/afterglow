@@ -17,7 +17,7 @@ struct Options {
     int ultrawide = -1;   // -1 Auto (host/uw_defaults.c), 0 off, 1 wide UI, 2 centred 16:9 HUD
     int show_fps = 0;
     int display_mode = 0;  // (afterglow) index into the display's own modes, largest first; the ini keeps it as WxH
-    int fps_limit = 2;    // (afterglow) index into the FPS limit's steps: 0 Off (uncapped), 2 60 Hz, 3 90 ... 7 240
+    int fps_limit = 60;   // (afterglow) FPS limit in Hz: 0 Off (uncapped), 10..500, default 60
     int reverb = 1;       // (afterglow) 1: the audio's reverb is mixed, 0: dry (host/nn_audio.c)
     int fx_vignette = 1;    // (afterglow) the effect keys (HOS_GPARAM_FX): 1 the game's own value, 0 off
     int fx_ca = 1;          // (afterglow) host/gparam_fx_cache.c reads them back from the ini
@@ -34,7 +34,7 @@ struct Options {
     int invert_cam_x = 0; // right-stick camera horizontal inversion: 0 normal, 1 inverted
     int invert_cam_y = 0; // right-stick camera vertical inversion: 0 normal, 1 inverted
     int pad_layout = 0;   // 0 Nintendo (default), 1 Xbox / PC, 2 Swap Face Buttons, 3 Custom
-    int pad_glyphs = 0;   // (U13) the menu's button hints as the game draws them: 0 the plain ring, 1 ring + disc + mark
+    int pad_glyphs = 1;   // (U13) the menu's button hints as the game draws them: 0 the plain ring, 1 ring + disc + mark (HOS_PAD_GLYPHS=0 turns it off)
     int pad_type = 0;     // (U13) which pad those marks are for: 0 Auto (the controller's own family), 1 Xbox, 2 PlayStation, 3 Switch
     int robust = 0;       // bounds-checked buffer access: 0 Auto (on), 1 Off, 2 On (gpu/vk/vk_main.cpp; RX_VK_ROBUST)
     int preset = 0;       // quality preset: 0 Custom, 1 Minimum (4GB), 2 Low (6GB), 3 Balanced (8GB), 4 High (12GB), 5 Ultra (16GB+)

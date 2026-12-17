@@ -1,0 +1,1221 @@
+//! (afterglow) The launcher's command-line interface, log relay orchestration, and launch preparation: what
+//! --help lists, what a start does before it, the start itself and the game's end. The window (src/main.rs) is not in this
+//! port; the options that need it say so and return 1.
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Condvar, Mutex};
+
+use crate::envfile::{apply_env_file, passed_name};
+use crate::gamelog::{self, Relay};
+use crate::layout::{crash_notice, find_layout, redact_for, Layout, HIDDEN_LABELS};
+use crate::util::{env, full, is_dir, read_text, show, trim, write_text};
+use crate::ways::{pick_way, standin_dir, Way};
+
+/// The online settings a log must not hold (`online::HIDDEN`).
+pub use crate::online::HIDDEN;
+
+#[derive(Clone, Default)]
+pub struct Args {
+    pub root: Option<String>,
+    pub game: Option<String>,
+    pub romfs: Option<String>,
+    pub user: Option<String>,
+    pub build_mod: Option<String>,
+    pub botmatch: Option<String>,
+    pub dump: Option<String>,
+    pub converter: Option<String>,
+    pub march: Option<String>,
+    pub play: bool,
+    pub simulate: bool,
+    pub help: bool,
+    pub convert: bool,
+    pub test_click: bool,
+    pub collect: bool,
+    pub test_collect: bool,
+    pub test_controller: bool,
+    pub test_pads: bool,
+    pub seconds: Option<String>,
+    pub online_package: Option<String>,
+    pub online_plugin: Option<String>,
+    pub online_bridge: Option<String>,
+    pub online_client: Option<String>,
+    pub online_switches: Option<String>,
+    pub standin: Option<String>,
+    pub test_online: Option<String>,
+    pub online_real: bool,
+    pub bad: String,
+}
+
+fn value(args: &[String], i: &mut usize, bad: &mut String, flag: &str) -> Option<String> {
+    if *i + 1 < args.len() {
+        *i += 1;
+        Some(args[*i].clone())
+    } else {
+        *bad = format!("missing value after {}", flag);
+        None
+    }
+}
+
+/// Parses CLI options in any order; the first error goes into `bad`.
+pub fn parse(args: &[String]) -> Args {
+    let mut a = Args::default();
+    let mut i = 0;
+    while i < args.len() {
+        let s = args[i].clone();
+        match s.as_str() {
+            "--play" => a.play = true,
+            "--simulate" => a.simulate = true,
+            "--convert" => a.convert = true,
+            "--test-click" => a.test_click = true,
+            "--collect-logs" => a.collect = true,
+            "--test-collect" => {
+                a.test_click = true;
+                a.test_collect = true;
+            }
+            "--test-controller" => a.test_controller = true,
+            "--test-pads" => {
+                a.test_click = true;
+                a.test_pads = true;
+            }
+            "--seconds" => a.seconds = value(args, &mut i, &mut a.bad, &s),
+            "--help" | "-h" | "/?" => a.help = true,
+            "--root" => a.root = value(args, &mut i, &mut a.bad, &s),
+            "--game" => a.game = value(args, &mut i, &mut a.bad, &s),
+            "--romfs" => a.romfs = value(args, &mut i, &mut a.bad, &s),
+            "--user" => a.user = value(args, &mut i, &mut a.bad, &s),
+            "--build-mod" => a.build_mod = value(args, &mut i, &mut a.bad, &s),
+            "--botmatch" => a.botmatch = value(args, &mut i, &mut a.bad, &s),
+            "--dump" => a.dump = value(args, &mut i, &mut a.bad, &s),
+            "--converter" => a.converter = value(args, &mut i, &mut a.bad, &s),
+            "--march" => a.march = value(args, &mut i, &mut a.bad, &s),
+            "--online-package" => a.online_package = value(args, &mut i, &mut a.bad, &s),
+            "--online-plugin" => a.online_plugin = value(args, &mut i, &mut a.bad, &s),
+            "--online-bridge" => a.online_bridge = value(args, &mut i, &mut a.bad, &s),
+            "--online-real" => a.online_real = true,
+            "--online-client" => a.online_client = value(args, &mut i, &mut a.bad, &s),
+            "--online-switches" => a.online_switches = value(args, &mut i, &mut a.bad, &s),
+            "--standin" => a.standin = value(args, &mut i, &mut a.bad, &s),
+            "--test-online" => {
+                a.test_click = true;
+                a.test_online = value(args, &mut i, &mut a.bad, &s);
+            }
+            _ => a.bad = format!("unknown option {}", s),
+        }
+        i += 1;
+    }
+    let given = |v: &Option<String>| v.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    if let Some(b) = a.botmatch.as_deref() {
+        if !b.is_empty() && b != "on" && b != "off" {
+            a.bad = "--botmatch takes on or off".to_string();
+        }
+    }
+    if let Some(m) = a.march.as_deref() {
+        if !m.is_empty() && m != "v2" && m != "v3" {
+            a.bad = "--march takes v2 or v3".to_string();
+        }
+    }
+    if let Some(s) = a.online_switches.as_deref() {
+        if !s.is_empty() && s != "on" && s != "off" {
+            a.bad = "--online-switches takes on or off".to_string();
+        }
+    }
+    if given(&a.seconds) {
+        let n = a.seconds.as_deref().unwrap_or_default();
+        if !n.trim_start().parse::<f64>().map(|v| v > 0.0).unwrap_or(false) {
+            a.bad = "--seconds takes a number of seconds".to_string();
+        }
+    }
+    if let Some(t) = a.test_online.as_deref() {
+        if !t.is_empty() && t != "standin" && t != "package" {
+            a.bad = "--test-online takes standin or package".to_string();
+        }
+    }
+    a
+}
+
+/// Help lines printed after the version banner.
+pub const USAGE_LINES: &[&str] = &[
+    "  (no option)            the window: Bot Match box and Play (\"Convert my game\" while there is no converted game)",
+    "  --play                 start at once, no window",
+    "  --simulate             print what a start would do; nothing is written or started",
+    "  --botmatch on|off      set the Bot Match switch and quit",
+    "  --build-mod <folder>   write the Bot Match text into <folder> (a check)",
+    "  --convert              convert your game without a window (exit code: the converter's); with --play then start it",
+    "  --convert --simulate   check your game and print the conversion's steps (the converter's --dry-run); nothing is written",
+    "  --dump <folder>        your unpacked game (exefs and romfs) for the conversion, instead of the one found",
+    "  --march v2             convert for older processors",
+    "  --converter <exe>      the converter, instead of converter/agconvert/agconvert",
+    "  --collect-logs         put the logs into \"Duskbloods PC logs.zip\" in <game>/logs, this PC's details hidden in them;",
+    "                         nothing is uploaded (the window's \"Collect my logs\")",
+    "  --test-click           (tests) the window is never shown: it presses its button once, logs what it says and closes;",
+    "                         it never opens the folder picker",
+    "  --test-collect         (tests) the same with the \"Collect my logs\" button",
+    "  --test-controller      \"Test my controller\": the controllers and keys as the game reads them; the log gets what was",
+    "                         found and the first presses (the window's own comes with the window)",
+    "  --seconds <n>          with --test-controller: it ends by itself after n seconds",
+    "  --test-pads            (tests) the window presses \"Test my controller\" once; with --test-click the check is never shown",
+    "  --root <bundle>  --game <folder>  --romfs <folder>  --user <folder>   instead of the folders found",
+    "  --online-package <tester package>   online with that package's sign-in (values are never shown or written)",
+    "  --online-real          also when the package's servers are off this PC (owner gate G-real)",
+    "  --online-plugin <dll>  --online-bridge <exe>   instead of <game>/online/libdusk_plugin.so and ag_bridge",
+    "  --online-client v<n>   the package's test client v<n>: the game gets its nx2_switches.txt (default: the normal client)",
+    "  --online-switches off  no nx2_switches.txt for the game (default on)",
+    "  The window's online package row keeps its choice as AG_ONLINE in config/launcher_env.txt (AG_ONLINE=off: none);",
+    "  without one, --online-package decides",
+    "  AG_LAUNCHER_NO_CONSOLE=1   (tests; the launcher's own environment, not launcher_env.txt) the sign-in and the game start",
+    "                         without a console window; the sign-in's lines go to <game>/logs/launcher_signin.txt",
+    "  AG_PYTHON=<python>     the Python that Lift and Build run (one with lz4, such as a venv's); default python3 on PATH",
+    "  AG_LAUNCH_ARGS=<cmd>   wrapper/env/arguments applied to the game command (also in Settings -> Advanced -> Preferences)",
+    "  The Bot Match switch is user/beta/botmatch.txt, the tester launcher's (the package's when this folder sits in one)",
+];
+
+pub fn usage() -> String {
+    format!("Duskbloods PC launcher {}\n{}", crate::VERSION, USAGE_LINES.join("\n"))
+}
+
+// ---- log and output ----
+static NO_LOG: AtomicBool = AtomicBool::new(false); // (--simulate: the log file is left alone too)
+static NO_CONSOLE: AtomicBool = AtomicBool::new(false); // (AG_LAUNCHER_NO_CONSOLE=1)
+static DUMP: Mutex<Option<PathBuf>> = Mutex::new(None); // (--dump: a folder the log must not name)
+static RELAY: Mutex<Option<Relay>> = Mutex::new(None); // (active game log relay waited on until exit)
+static STANDIN: Mutex<Option<crate::standin::Plan>> = Mutex::new(None); // (--standin / AG_STANDIN_DIR: what prepare() read)
+static ONLINE: Mutex<Option<crate::online::Plan>> = Mutex::new(None); // (--online-package: what prepare() read; start() uses it)
+
+/// The game a start left running when no log relay owns it: wait_game waits on this instead of dropping the child.
+enum GameProcess {
+    Plain(std::process::Child),
+    Online(crate::online::Started),
+}
+static GAME: Mutex<Option<GameProcess>> = Mutex::new(None);
+static ACTIVE_GAME: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+static ACTIVE_GAME_DONE: Condvar = Condvar::new();
+
+fn set_active_game(pids: Vec<u32>) {
+    if let Ok(mut g) = ACTIVE_GAME.lock() {
+        *g = pids;
+    }
+}
+
+struct ClearActiveGame;
+impl Drop for ClearActiveGame {
+    fn drop(&mut self) {
+        if let Ok(mut g) = ACTIVE_GAME.lock() {
+            g.clear();
+            ACTIVE_GAME_DONE.notify_all();
+        }
+    }
+}
+
+pub fn no_console() -> bool {
+    NO_CONSOLE.load(Ordering::Relaxed)
+}
+
+/// A start's local date/time stamp for log lines.
+fn stamp() -> String {
+    let out = std::process::Command::new("date").arg("+%Y-%m-%d %H:%M:%S").output();
+    match out {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => String::new(),
+    }
+}
+
+fn standin_of(l: &Layout) -> Option<PathBuf> {
+    let mut by_env = false;
+    let d = standin_dir(l, &mut by_env);
+    if d.as_os_str().is_empty() {
+        None
+    } else {
+        Some(d)
+    }
+}
+
+/// A folder the log must not name (--dump, or the one the conversion found): set once, hidden in every line after.
+pub fn set_dump(p: &Path) {
+    if let Ok(mut g) = DUMP.lock() {
+        *g = Some(p.to_path_buf());
+    }
+}
+
+/// The redactor this launcher's log uses: this PC, its folders, the dump and the stand-in.
+pub fn redactor(l: &Layout) -> crate::redact::Redact {
+    let dump = DUMP.lock().ok().and_then(|g| g.clone());
+    let standin = standin_of(l);
+    redact_for(l, dump.as_deref(), standin.as_deref())
+}
+
+/// The environment as online/standin read it: absent names as None, empty values as Some("").
+pub(crate) fn env_of(name: &str) -> Option<String> {
+    std::env::var(name).ok()
+}
+
+/// The package's values a log must not hold: `online::Plan` secrets and stand-in addresses.
+fn online_secrets() -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    if let Ok(g) = ONLINE.lock() {
+        if let Some(p) = g.as_ref() {
+            for v in [
+                p.pass.clone(),
+                p.name.clone(),
+                p.room.clone(),
+                p.console.clone(),
+                p.server_id.clone(),
+                p.npln_code.clone(),
+                p.npln_secret.clone(),
+                p.nsa_id.clone(),
+                p.fd_host.clone(),
+                p.relay_host.clone(),
+            ] {
+                out.push(v);
+            }
+            out.push(show(&p.ca));
+            out.push(show(&p.plugin));
+            out.push(show(&p.appdata));
+        }
+    }
+    if let Ok(g) = STANDIN.lock() {
+        if let Some(p) = g.as_ref() {
+            out.extend(p.secrets.iter().cloned());
+        }
+    }
+    out
+}
+
+/// The layout's online options as online::Options.
+pub(crate) fn online_options(l: &Layout) -> crate::online::Options {
+    match l.online.as_ref() {
+        Some(o) => crate::online::Options {
+            package: o.package.clone(),
+            plugin: o.plugin.clone(),
+            bridge: o.bridge.clone(),
+            user: o.user.clone(),
+            logs: o.logs.clone(),
+            real: o.real,
+            client: o.client.clone(),
+            switches: o.switches,
+            roaming: std::path::PathBuf::new(),
+        },
+        None => crate::online::Options::default(),
+    }
+}
+
+/// Resolves the stand-in plan into `STANDIN` and environment; false leaves why in `status`.
+fn use_standin(l: &Layout, status: &mut String) -> bool {
+    if let Ok(mut g) = STANDIN.lock() {
+        *g = None;
+    }
+    let mut by_env = false;
+    let dir = standin_dir(l, &mut by_env);
+    if dir.as_os_str().is_empty() {
+        return true;
+    }
+    say(l, &crate::ways::standin_label(&dir, by_env));
+    match crate::standin::plan(&dir, &l.game, &env_of) {
+        Ok(p) => {
+            for s in &p.lines {
+                say(l, s);
+            }
+            for (k, v) in &p.vars {
+                if v.is_empty() {
+                    std::env::remove_var(k);
+                } else {
+                    std::env::set_var(k, v);
+                }
+            }
+            let hide = env("HOS_CRASH_HIDE");
+            std::env::set_var(
+                "HOS_CRASH_HIDE",
+                format!(
+                    "{}{}",
+                    if hide.is_empty() { String::new() } else { format!("{},", hide) },
+                    crate::online::HIDDEN
+                ),
+            );
+            if let Ok(mut g) = STANDIN.lock() {
+                *g = Some(p);
+            }
+            true
+        }
+        Err(problem) => {
+            *status = problem;
+            say(l, status);
+            false
+        }
+    }
+}
+
+/// Writes one timestamped, redacted line to console and `<game>/logs/launcher_log.txt` (skipped when `--simulate`).
+/// PC's details hidden (the console shows it as it is).
+/// Append one timestamped, redacted line to `<user>/launcher_log.txt` without echoing to stdout.
+pub fn write_log(l: &Layout, line: &str) {
+    if l.log_file.as_os_str().is_empty() || NO_LOG.load(Ordering::Relaxed) {
+        return;
+    }
+    let dir = crate::util::parent(&l.log_file);
+    if !dir.as_os_str().is_empty() {
+        crate::util::make_dirs(&dir);
+    }
+    let r = redactor(l);
+    let text = format!("{} {}\r\n", stamp(), r.apply(line));
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&l.log_file) {
+        let _ = f.write_all(text.as_bytes());
+    }
+}
+
+pub fn say(l: &Layout, line: &str) {
+    println!("{}", line);
+    write_log(l, line);
+}
+
+// ---- the switch, the settings, the start ----
+/// (the tester launcher's rule: "off" turns it off, missing = on; the switch file, else an older one; from = the file read)
+pub fn botmatch_on(l: &Layout, from: &mut Option<PathBuf>) -> bool {
+    let mut files: Vec<PathBuf> = vec![l.switch_file.clone()];
+    files.extend(l.switch_old.iter().cloned());
+    for f in files {
+        let Some(text) = read_text(&f) else { continue };
+        *from = Some(f);
+        return !trim(&text).to_lowercase().starts_with("off");
+    }
+    *from = None;
+    true
+}
+
+/// (one file: the older ones go once it is written)
+pub fn set_botmatch(l: &Layout, on: bool) -> bool {
+    if !write_text(&l.switch_file, if on { "on\r\n" } else { "off\r\n" }) {
+        return false;
+    }
+    for f in &l.switch_old {
+        let _ = std::fs::remove_file(f);
+    }
+    true
+}
+
+/// (the file the log names)
+pub fn switch_note(l: &Layout, from: Option<&Path>) -> String {
+    match from {
+        None => format!("{}, not there: on", show(&l.switch_file)),
+        Some(f) if show(f) != show(&l.switch_file) => {
+            format!("{}; the switch is now {}", show(f), show(&l.switch_file))
+        }
+        Some(f) => show(f),
+    }
+}
+
+/// Resolved command invocation after applying optional wrapper/env tokens from `AG_LAUNCH_ARGS`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchSpec {
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub envs: Vec<(String, String)>,
+}
+
+fn parse_env_assign(tok: &str) -> Option<(&str, &str)> {
+    let eq = tok.find('=')?;
+    let key = &tok[..eq];
+    let mut chars = key.chars();
+    let first = chars.next()?;
+    if !(first.is_ascii_alphabetic() || first == '_') {
+        return None;
+    }
+    if !chars.all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        return None;
+    }
+    Some((key, &tok[eq + 1..]))
+}
+
+/// Splits shell-like launch arguments supporting `'...'`, `"..."`, and Unix backslash escapes.
+pub fn split_launch_args(raw: &str) -> Result<Vec<String>, String> {
+    let mut out = Vec::new();
+    let mut cur = String::new();
+    let mut in_tok = false;
+    let mut quote: Option<char> = None;
+    let mut chars = raw.trim().chars().peekable();
+    while let Some(c) = chars.next() {
+        if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if q == '"' && c == '\\' && matches!(chars.peek(), Some('"' | '\\')) {
+                cur.push(chars.next().unwrap());
+            } else {
+                cur.push(c);
+            }
+            continue;
+        }
+        if c.is_whitespace() {
+            if in_tok {
+                out.push(std::mem::take(&mut cur));
+                in_tok = false;
+            }
+        } else if c == '\'' || c == '"' {
+            in_tok = true;
+            quote = Some(c);
+        } else {
+            in_tok = true;
+            #[cfg(unix)]
+            if c == '\\' {
+                if let Some(next) = chars.next() {
+                    cur.push(next);
+                }
+                continue;
+            }
+            cur.push(c);
+        }
+    }
+    if quote.is_some() {
+        return Err("Launch arguments has an unclosed quote.".to_string());
+    }
+    if in_tok {
+        out.push(cur);
+    }
+    Ok(out)
+}
+
+/// Builds the executable, args, and extra env vars (`wrapper`, `VAR=val`, optional `%command%` placeholder).
+pub fn build_launch_spec(game: &Path, game_args: &[String], raw: &str) -> Result<LaunchSpec, String> {
+    let tokens = split_launch_args(raw)?;
+    let mut envs = Vec::new();
+    let mut idx = 0;
+    while idx < tokens.len() {
+        if let Some((k, v)) = parse_env_assign(&tokens[idx]) {
+            envs.push((k.to_string(), v.to_string()));
+            idx += 1;
+        } else {
+            break;
+        }
+    }
+    let rest = &tokens[idx..];
+    let game_str = game.to_string_lossy().into_owned();
+    let mut full = Vec::new();
+    if let Some(pos) = rest.iter().position(|t| t == "%command%") {
+        full.extend(rest[..pos].iter().cloned());
+        full.push(game_str);
+        full.extend(game_args.iter().cloned());
+        full.extend(rest[pos + 1..].iter().cloned());
+    } else {
+        full.extend(rest.iter().cloned());
+        full.push(game_str);
+        full.extend(game_args.iter().cloned());
+    }
+    let program = PathBuf::from(full.remove(0));
+    Ok(LaunchSpec { program, args: full, envs })
+}
+
+fn format_cmd_token(s: &str) -> String {
+    if s.starts_with("--") && !s.chars().any(char::is_whitespace) && !s.contains('"') {
+        s.to_string()
+    } else {
+        format!("\"{}\"", s.replace('"', "\\\""))
+    }
+}
+
+/// The game's command line: the wrapper (if any), the exe, the image, then the folders quoted.
+pub fn command_line(l: &Layout) -> String {
+    let launch_raw = crate::envfile::setting(l, "AG_LAUNCH_ARGS");
+    let game_args = vec![
+        show(&l.image),
+        "--romfs".to_string(),
+        show(&l.romfs),
+        "--user".to_string(),
+        show(&l.user),
+    ];
+    let spec = match build_launch_spec(&l.exe, &game_args, &launch_raw) {
+        Ok(s) => s,
+        Err(_) => LaunchSpec { program: l.exe.clone(), args: game_args, envs: Vec::new() },
+    };
+    let mut parts: Vec<String> = spec.envs.iter().map(|(k, v)| format!("{k}={}", format_cmd_token(v))).collect();
+    parts.push(format_cmd_token(&show(&spec.program)));
+    parts.extend(spec.args.iter().map(|a| format_cmd_token(a)));
+    parts.join(" ")
+}
+
+/// Everything before the start; simulate = write nothing (the text mod and the switch stay as they are).
+pub fn prepare(l: &Layout, simulate: bool, status: &mut String) -> bool {
+    prepare_with_way(l, simulate, status, None)
+}
+
+/// Like `prepare`, with the window's online selection overriding saved `AG_ONLINE`:
+/// the choice wins over AG_ONLINE, which wins over the two flags.
+pub fn prepare_with_way(l: &Layout, simulate: bool, status: &mut String, window_choice: Option<&str>) -> bool {
+    say(
+        l,
+        &format!(
+            "Duskbloods PC launcher {}{}",
+            crate::VERSION,
+            if simulate { " (simulate: nothing is written or started)" } else { "" }
+        ),
+    );
+    if no_console() {
+        say(l, "AG_LAUNCHER_NO_CONSOLE=1 (test switch): the sign-in and the game start without a console window");
+    }
+    if !l.problem.is_empty() {
+        *status = l.problem.clone();
+        say(l, status);
+        return false;
+    }
+    if !l.warning.is_empty() {
+        say(l, &format!("warning: {}", l.warning)); // (the game starts: most of its files may still open)
+    }
+    if l.crash.is_some() {
+        say(l, &crash_notice(l));
+    }
+    apply_env_file(l);
+    if let Err(problem) = split_launch_args(&crate::envfile::setting(l, "AG_LAUNCH_ARGS")) {
+        *status = problem;
+        say(l, status);
+        return false;
+    }
+    if env("HOS_CRASH_REPORT").is_empty() {
+        std::env::set_var("HOS_CRASH_REPORT", "1"); // (afterglow_crash.txt on a crash)
+    }
+    say(l, &format!("HOS_CRASH_REPORT={}", env("HOS_CRASH_REPORT")));
+    let mut way_note = String::new();
+    let way = pick_way(l, window_choice, &mut way_note, status);
+    if !way_note.is_empty() {
+        say(l, &way_note);
+    }
+    if way == Way::None && !status.is_empty() {
+        say(l, status);
+        return false;
+    }
+    let package = way == Way::Package;
+    if package && standin_of(l).is_some() {
+        say(l, "online: the stand-in is left out (the start signs in with --online-package)");
+    }
+    if way == Way::Standin && l.online.is_some() {
+        say(l, "online package: left out (the start goes to the stand-in on this PC)");
+    }
+    if let Ok(mut g) = STANDIN.lock() {
+        *g = None;
+    }
+    if way == Way::Standin && !use_standin(l, status) {
+        return false;
+    }
+    let mut from: Option<PathBuf> = None;
+    let mut on = botmatch_on(l, &mut from);
+    say(l, &format!("Bot Match: {} ({})", if on { "on" } else { "off" }, switch_note(l, from.as_deref())));
+    if on && simulate {
+        say(l, &format!("would write the Bot Match text into {}", show(&l.mods)));
+    } else if on {
+        let (ok, msg) = crate::botmatch::install(&l.romfs, &l.mods);
+        if ok {
+            say(l, &msg);
+        } else {
+            // (as the tester launcher: a problem never blocks a start, the game is started as it is)
+            on = false;
+            say(l, &format!("Bot Match could not be added this time ({}): the game starts without it", msg));
+            let (ok, why) = crate::botmatch::remove(&l.mods);
+            if !ok {
+                say(l, &why);
+            }
+        }
+    } else if simulate {
+        if is_dir(&l.mods) {
+            say(l, &format!("would remove {}", show(&l.mods)));
+        } else {
+            say(l, "no Bot Match text to remove");
+        }
+    } else {
+        let (ok, why) = crate::botmatch::remove(&l.mods);
+        if !ok {
+            say(l, &why);
+        }
+    }
+    let mode = env("HOS_DUSK_FULLMAP");
+    if on && mode != "1" && mode != "2" {
+        std::env::set_var("HOS_DUSK_FULLMAP", "2");
+    }
+    if !on {
+        std::env::remove_var("HOS_DUSK_FULLMAP");
+    }
+    say(
+        l,
+        &format!(
+            "HOS_DUSK_FULLMAP={}",
+            if on { env("HOS_DUSK_FULLMAP") } else { "(unset)".to_string() }
+        ),
+    );
+    let online = env("HOS_FORCE_ONLINE");
+    if package {
+        say(l, "HOS_FORCE_ONLINE=1 (with the online package's settings at the start)");
+    } else {
+        say(
+            l,
+            &format!("HOS_FORCE_ONLINE={}", if online.is_empty() { "(unset)".to_string() } else { online.clone() }),
+        );
+    }
+    if online != "1" && !package {
+        say(
+            l,
+            &format!(
+                "note: the game signs in before the hub{}: start with --online-package <tester package>",
+                if on { ", and Bot Match comes with the regulation it reads online" } else { "" }
+            ),
+        );
+    }
+    {   // (names of what the game gets from the launcher's environment; values are not shown)
+        let mut names = String::new();
+        for (name, _) in std::env::vars() {
+            if passed_name(&name) {
+                if !names.is_empty() {
+                    names.push(' ');
+                }
+                names.push_str(&name);
+            }
+        }
+        say(l, &format!("game settings passed on: {}", if names.is_empty() { "(none)".to_string() } else { names }));
+    }
+    if let Ok(mut g) = ONLINE.lock() {
+        *g = None;
+    }
+    if package {
+        let opts = online_options(l);
+        let mut lines: Vec<String> = Vec::new();
+        let mut why: Option<String> = None;
+        if simulate {
+            say(
+                l,
+                &format!(
+                    "online package: would run its sign-in first (beta\\beta_signin.ps1 {})",
+                    if no_console() {
+                        "without a window, its lines into launcher_signin.txt)"
+                    } else {
+                        "in a window of its own)"
+                    }
+                ),
+            );
+        } else {
+            let (got, problem) = crate::online::checkin(&opts, &env_of);
+            lines.extend(got);
+            why = problem;
+        }
+        if let Some(w) = why {
+            for s in &lines {
+                say(l, s);
+            }
+            *status = w;
+            say(l, status);
+            return false;
+        }
+        let p = crate::online::plan(&opts, &env_of);
+        lines.extend(p.lines.iter().cloned());
+        for s in &lines {
+            say(l, s);
+        }
+        if !p.on || !p.problem.is_empty() {
+            *status = if p.problem.is_empty() {
+                "Online: the package could not be read.".to_string()
+            } else {
+                p.problem.clone()
+            };
+            say(l, status);
+            return false;
+        }
+        if let Ok(mut g) = ONLINE.lock() {
+            *g = Some(p);
+        }
+    }
+    say(l, &format!("start: {} (in {})", command_line(l), show(&l.game)));
+    *status = if on {
+        "Bot Match on: Battle Remembrance > Tutorials lists Bot Match (Solo) and (Duo).".to_string()
+    } else {
+        "Bot Match off.".to_string()
+    };
+    true
+}
+
+/// Starts the game with its output captured through `gamelog::Relay`; false leaves why in `status`.
+pub fn start(l: &Layout, status: &mut String) -> bool {
+    start_for_play(l, status, false)
+}
+
+/// Like [`start`], but when `detach_log` is true writes game output straight to the rotated log file so quitting the launcher cannot break a pipe.
+pub fn start_for_play(l: &Layout, status: &mut String, detach_log: bool) -> bool {
+    let mut relay: Option<Relay> = None;
+    let mut detached_log: Option<(PathBuf, std::fs::File)> = None;
+    if gamelog::enabled() {
+        let header = format!(
+            "afterglow game log through Duskbloods PC launcher {}. Hidden: {}.",
+            crate::VERSION,
+            HIDDEN_LABELS
+        );
+        let log_dir = if l.logs_dir.as_os_str().is_empty() { &l.game } else { &l.logs_dir };
+        if detach_log {
+            match gamelog::open_detached(log_dir, &header) {
+                Ok(x) => detached_log = Some(x),
+                Err(problem) => say(l, &problem),
+            }
+        } else {
+            let mut r = redactor(l);
+            for v in online_secrets() {
+                r.value(&v, "<hidden>");
+            }
+            match Relay::open(log_dir, r, &header) {
+                Ok(x) => relay = Some(x),
+                Err(problem) => say(l, &problem),
+            }
+        }
+    }
+    let game_args: Vec<String> = vec![
+        show(&l.image),
+        "--romfs".to_string(),
+        show(&l.romfs),
+        "--user".to_string(),
+        show(&l.user),
+    ];
+    let launch_raw = crate::envfile::setting(l, "AG_LAUNCH_ARGS");
+    let spec = match build_launch_spec(&l.exe, &game_args, &launch_raw) {
+        Ok(s) => s,
+        Err(problem) => {
+            if let Some(mut r) = relay.take() {
+                r.abandon();
+            }
+            *status = problem;
+            say(l, status);
+            return false;
+        }
+    };
+    let plan = ONLINE.lock().ok().and_then(|g| g.clone()).filter(|p| p.on);
+    if let Some(p) = plan {
+        let stdio = if detach_log {
+            #[cfg(windows)]
+            {
+                detached_log.as_ref().and_then(|(_, out)| {
+                    let nul = std::fs::OpenOptions::new().read(true).write(true).open("NUL").ok()?;
+                    Some((nul, out.try_clone().ok()?))
+                })
+            }
+            #[cfg(not(windows))]
+            { None }
+        } else {
+            relay.as_ref().and_then(|r| r.child_files())
+        };
+        let play_env = |k: &str| {
+            if k == "AG_LAUNCH_ARGS" {
+                (!launch_raw.is_empty()).then(|| launch_raw.clone())
+            } else {
+                env_of(k)
+            }
+        };
+        let res = crate::online::start_game(
+            &p,
+            &l.exe,
+            &game_args,
+            &l.game,
+            &play_env,
+            stdio.as_ref().map(|(i, o)| (i, o)),
+        );
+        drop(stdio);
+        return match res {
+            Ok(mut st) => {
+                for s in &st.lines {
+                    say(l, s);
+                }
+                say(l, &format!("started, process {}", st.game_pid));
+                if detach_log {
+                    if let Some((path, _)) = detached_log.take() {
+                        say(l, &format!("the game's log: {}", show(&path)));
+                    }
+                    return true;
+                }
+                let mut pids = vec![st.game_pid];
+                if st.bridge_pid > 0 {
+                    pids.push(st.bridge_pid);
+                }
+                if let Some(mut r) = relay.take() {
+                    let path = r.path().to_path_buf();
+                    if let Some(b) = st.bridge.take() {
+                        r.keep(b);
+                    }
+                    r.started(st.game);
+                    set_active_game(r.pids());
+                    say(
+                        l,
+                        &format!(
+                            "the game's log: {}{}",
+                            show(&path),
+                            if no_console() { "" } else { " (and its window)" }
+                        ),
+                    );
+                    if let Ok(mut g) = RELAY.lock() {
+                        *g = Some(r);
+                    }
+                } else {
+                    set_active_game(pids);
+                    if let Ok(mut g) = GAME.lock() {
+                        *g = Some(GameProcess::Online(st));
+                    }
+                }
+                true
+            }
+            Err(problem) => {
+                if let Some(mut r) = relay.take() {
+                    r.abandon();
+                }
+                *status = problem;
+                say(l, status);
+                false
+            }
+        };
+    }
+    let mut cmd = std::process::Command::new(&spec.program);
+    cmd.args(&spec.args)
+        .envs(spec.envs)
+        .current_dir(&l.game);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        cmd.process_group(0);
+    }
+    let spawned = if detach_log {
+        if let Some((_, ref f)) = detached_log {
+            match (f.try_clone(), f.try_clone()) {
+                (Ok(out), Ok(err)) => {
+                    cmd.stdin(std::process::Stdio::null())
+                        .stdout(std::process::Stdio::from(out))
+                        .stderr(std::process::Stdio::from(err));
+                }
+                _ => {
+                    cmd.stdin(std::process::Stdio::null());
+                }
+            }
+        } else {
+            cmd.stdin(std::process::Stdio::null());
+        }
+        cmd.spawn()
+    } else {
+        match relay.as_ref() {
+            Some(r) => r.spawn(&mut cmd),
+            None => cmd.spawn(),
+        }
+    };
+    match spawned {
+        Ok(child) => {
+            say(l, &format!("started, process {}", child.id()));
+            if detach_log {
+                if let Some((path, _)) = detached_log.take() {
+                    say(l, &format!("the game's log: {}", show(&path)));
+                }
+                return true;
+            }
+            set_active_game(vec![child.id()]);
+            if let Some(mut r) = relay.take() {
+                let path = r.path().to_path_buf();
+                r.started(child);
+                say(
+                    l,
+                    &format!(
+                        "the game's log: {}{}",
+                        show(&path),
+                        if no_console() { "" } else { " (and its window)" }
+                    ),
+                );
+                if let Ok(mut g) = RELAY.lock() {
+                    *g = Some(r);
+                }
+            } else if let Ok(mut g) = GAME.lock() {
+                *g = Some(GameProcess::Plain(child));
+            }
+            true
+        }
+        Err(e) => {
+            if let Some(mut r) = relay.take() {
+                r.abandon();
+            }
+            *status = match e.raw_os_error() {
+                Some(n) => format!("The game could not be started (error {}: {}).", n, e),
+                None => format!("The game could not be started ({}).", e),
+            };
+            say(l, status);
+            false
+        }
+    }
+}
+
+/// The launcher stays while the game runs (its lines go to the file through the launcher); the end in the launcher's log.
+pub fn wait_game(l: &Layout) {
+    let _clear_game = ClearActiveGame;
+    if let Some(mut r) = RELAY.lock().ok().and_then(|mut g| g.take()) {
+        let code = r.finish();
+        say(l, &format!("the game ended, exit code 0x{:08x}", code));
+        return;
+    }
+    let Some(mut game) = GAME.lock().ok().and_then(|mut g| g.take()) else { return };
+    let code = match &mut game {
+        GameProcess::Plain(child) => child.wait().map(|s| s.code().unwrap_or(1) as u32).unwrap_or(1),
+        GameProcess::Online(started) => started.wait().map(|s| s.code().unwrap_or(1) as u32).unwrap_or(1),
+    };
+    say(l, &format!("the game ended, exit code 0x{:08x}", code));
+}
+
+/// Stops the running game started from this launcher process; false when none is active.
+pub fn stop_game(l: &Layout) -> bool {
+    let pids = ACTIVE_GAME.lock().map(|g| g.clone()).unwrap_or_default();
+    if pids.is_empty() {
+        return false;
+    }
+    say(l, "stopping the running game");
+    #[cfg(unix)]
+    {
+        for &pid in &pids {
+            crate::rebuild::signal_group(pid, 15);
+        }
+        if let Ok(mut guard) = ACTIVE_GAME.lock() {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
+            while !guard.is_empty() {
+                let rem = deadline.saturating_duration_since(std::time::Instant::now());
+                if rem.is_zero() {
+                    break;
+                }
+                let res = ACTIVE_GAME_DONE.wait_timeout(guard, rem);
+                guard = match res {
+                    Ok((g, _)) => g,
+                    Err(_) => return true,
+                };
+            }
+            for &pid in guard.iter() {
+                crate::rebuild::signal_group(pid, 9);
+            }
+        }
+    }
+    #[cfg(windows)]
+    for &pid in &pids {
+        crate::rebuild::terminate_process(pid);
+    }
+    true
+}
+
+/// Entry point for standalone CLI invocations; opens the GUI window if no batch subcommand ran.
+pub fn run() -> i32 {
+    run_args(std::env::args().skip(1).collect())
+}
+
+pub fn run_args(args: Vec<String>) -> i32 {
+    NO_CONSOLE.store(env("AG_LAUNCHER_NO_CONSOLE") == "1", Ordering::Relaxed); // (before launcher_env.txt)
+    std::env::remove_var("AG_LAUNCHER_NO_CONSOLE");
+    let a = parse(&args);
+    NO_LOG.store(a.simulate && !a.test_click, Ordering::Relaxed); // (--test-click: the log is the test's answer)
+    let l = find_layout(&a);
+    if let Some(d) = a.dump.as_deref() {
+        if let Ok(mut g) = DUMP.lock() {
+            *g = Some(full(d));
+        }
+    }
+    if !a.bad.is_empty() || a.help {
+        say(
+            &Layout::default(),
+            &if a.bad.is_empty() { usage() } else { format!("{}\n{}", a.bad, usage()) },
+        );
+        return if a.bad.is_empty() { 0 } else { 2 };
+    }
+    if a.test_controller {
+        say(&l, &format!("Duskbloods PC launcher {} (controller check)", crate::VERSION));
+        // (the window's "Test my controller" without the window: the reading and the first presses go to the log)
+        let lay = l.clone();
+        let mut check = crate::padcheck::Check::new(&l.game, Box::new(move |s: &str| say(&lay, s)));
+        let seconds = a.seconds.as_deref().and_then(|s| s.trim().parse::<f64>().ok()).unwrap_or(0.0);
+        check.run_hidden(seconds);
+        return 0;
+    }
+    if a.collect && !a.test_click {
+        return crate::ops::collect_logs(&l);
+    }
+    if let Some(b) = a.botmatch.as_deref().filter(|b| !b.is_empty()) {
+        if !a.test_click {
+            let ok = set_botmatch(&l, b == "on");
+            say(
+                &l,
+                &if ok {
+                    format!("Bot Match {} ({})", b, show(&l.switch_file))
+                } else {
+                    format!("could not write {}", show(&l.switch_file))
+                },
+            );
+            if !ok || !(a.play || a.simulate || a.convert) {
+                return if ok { 0 } else { 1 };
+            }
+        }
+    }
+    if let Some(dir) = a.build_mod.as_deref().filter(|d| !d.is_empty()) {
+        if !a.test_click {
+            if l.romfs.as_os_str().is_empty() {
+                say(&l, "the game's romfs was not found: give --romfs");
+                return 1;
+            }
+            let (ok, message) = crate::botmatch::install(&l.romfs, &full(dir));
+            say(&l, &format!("{}{}", if ok { "" } else { "failed: " }, message));
+            return if ok { 0 } else { 1 };
+        }
+    }
+    if a.convert && !a.test_click {
+        return crate::ops::convert(&l, &a);
+    }
+    if (a.play || a.simulate) && !a.test_click {
+        let mut status = String::new();
+        let mut ok = prepare(&l, a.simulate, &mut status);
+        if ok && a.play {
+            ok = start(&l, &mut status);
+        }
+        if ok {
+            say(&l, &status); // (a problem was said where it was found)
+        }
+        wait_game(&l);
+        return if ok { 0 } else { 1 };
+    }
+    crate::ops::window(&l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn args(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| s.to_string()).collect()
+    }
+
+    #[test]
+    fn parse_reads_the_options() {
+        let a = parse(&args(&["--play", "--simulate", "--botmatch", "on", "--root", "/b", "--seconds", "2.5"]));
+        assert!(a.play && a.simulate && a.bad.is_empty());
+        assert_eq!(a.botmatch.as_deref(), Some("on"));
+        assert_eq!(a.root.as_deref(), Some("/b"));
+        assert_eq!(a.seconds.as_deref(), Some("2.5"));
+        assert_eq!(parse(&args(&["--test-pads"])).test_click, true);
+        assert_eq!(parse(&args(&["-h"])).help, true);
+        assert_eq!(parse(&args(&["/?"])).help, true);
+        assert_eq!(parse(&args(&["--online-real"])).online_real, true);
+    }
+
+    #[test]
+    fn parse_checks_the_values() {
+        assert_eq!(parse(&args(&["--botmatch", "yes"])).bad, "--botmatch takes on or off");
+        assert_eq!(parse(&args(&["--march", "v1"])).bad, "--march takes v2 or v3");
+        assert_eq!(parse(&args(&["--online-switches", "no"])).bad, "--online-switches takes on or off");
+        assert_eq!(parse(&args(&["--seconds", "0"])).bad, "--seconds takes a number of seconds");
+        assert_eq!(parse(&args(&["--seconds", "x"])).bad, "--seconds takes a number of seconds");
+        assert_eq!(parse(&args(&["--test-online", "both"])).bad, "--test-online takes standin or package");
+        assert_eq!(parse(&args(&["--nope"])).bad, "unknown option --nope");
+        assert_eq!(parse(&args(&["--root"])).bad, "missing value after --root");
+    }
+
+    #[test]
+    fn usage_names_every_option() {
+        let u = usage();
+        assert!(u.starts_with("Duskbloods PC launcher 0.3.6\n  (no option)"), "{:?}", &u[..40]);
+        for line in [
+            "  --play                 start at once, no window",
+            "  --simulate             print what a start would do; nothing is written or started",
+            "  --botmatch on|off      set the Bot Match switch and quit",
+            "  --build-mod <folder>   write the Bot Match text into <folder> (a check)",
+            "  --root <bundle>  --game <folder>  --romfs <folder>  --user <folder>   instead of the folders found",
+            "  --online-switches off  no nx2_switches.txt for the game (default on)",
+        ] {
+            assert!(u.contains(line), "{:?}", line);
+        }
+        assert!(u.ends_with(
+            "  The Bot Match switch is user/beta/botmatch.txt, the tester launcher's (the package's when this folder sits in one)"
+        ));
+    }
+
+    #[test]
+    fn command_line_quotes_the_folders() {
+        let mut l = Layout::default();
+        l.exe = PathBuf::from("/b/game/duskbloods_game");
+        l.image = PathBuf::from("/b/game/sa/image/image.bin");
+        l.romfs = PathBuf::from("/b/romfs");
+        l.user = PathBuf::from("/b/user");
+        assert_eq!(
+            command_line(&l),
+            "\"/b/game/duskbloods_game\" \"/b/game/sa/image/image.bin\" --romfs \"/b/romfs\" --user \"/b/user\""
+        );
+    }
+
+    fn layout(tag: &str) -> Layout {
+        let keep = crate::util::TestDir::new(&format!("cli_{}", tag)); // (under the target dir, not /tmp)
+        let dir = keep.path().to_path_buf();
+        std::mem::forget(keep); // (the test's layout points into it: it goes with the test's own remove_dir_all)
+        std::fs::create_dir_all(dir.join("user")).unwrap();
+        let mut l = Layout::default();
+        l.root = dir.clone();
+        l.game = dir.join("game");
+        l.user = dir.join("user");
+        l.config_dir = l.game.join("config");
+        l.logs_dir = l.game.join("logs");
+        l.env_file = l.config_dir.join("launcher_env.txt");
+        l.log_file = l.logs_dir.join("launcher_log.txt");
+        l.switch_file = l.user.join("beta").join("botmatch.txt");
+        l.switch_old = vec![l.user.join("botmatch.txt")];
+        l
+    }
+
+    #[test]
+    fn the_switch_is_on_unless_off() {
+        let l = layout("switch");
+        let mut from = None;
+        assert!(botmatch_on(&l, &mut from)); // (not there: on)
+        assert!(from.is_none());
+        assert_eq!(switch_note(&l, None), format!("{}, not there: on", show(&l.switch_file)));
+        assert!(set_botmatch(&l, false));
+        let mut from = None;
+        assert!(!botmatch_on(&l, &mut from));
+        assert_eq!(from.as_deref(), Some(l.switch_file.as_path()));
+        assert_eq!(switch_note(&l, from.as_deref()), show(&l.switch_file));
+        assert!(set_botmatch(&l, true));
+        std::fs::remove_file(&l.switch_file).unwrap();
+        std::fs::write(l.user.join("botmatch.txt"), "off\r\n").unwrap();
+        let mut from = None;
+        assert!(!botmatch_on(&l, &mut from)); // (the older switch)
+        assert_eq!(
+            switch_note(&l, from.as_deref()),
+            format!("{}; the switch is now {}", show(&l.user.join("botmatch.txt")), show(&l.switch_file))
+        );
+        std::fs::remove_dir_all(&l.root).unwrap();
+    }
+
+    #[test]
+    fn say_writes_the_date_and_hides_the_folder() {
+        let l = layout("say");
+        say(&l, &format!("open {}", show(&l.root)));
+        let text = std::fs::read_to_string(&l.log_file).unwrap();
+        assert!(text.ends_with("open <Duskbloods PC>\r\n"), "{:?}", text);
+        assert!(text.len() > 20 && text.as_bytes()[4] == b'-', "{:?}", text); // (2026-...)
+        std::fs::remove_dir_all(&l.root).unwrap();
+    }
+
+    #[test]
+    fn launch_args_parse_wrap_env_and_placeholder() {
+        let exe = Path::new("/b/duskbloods_game");
+        let base = vec!["img.bin".to_string(), "--romfs".to_string(), "r".to_string()];
+
+        let s1 = build_launch_spec(exe, &base, "gamemoderun").unwrap();
+        assert_eq!(s1.program, PathBuf::from("gamemoderun"));
+        assert_eq!(s1.args, vec!["/b/duskbloods_game", "img.bin", "--romfs", "r"]);
+        assert!(s1.envs.is_empty());
+
+        let s2 = build_launch_spec(exe, &base, r#"DXVK_HUD=fps MANGOHUD_CONFIG="a b" gamemoderun %command% --windowed"#).unwrap();
+        assert_eq!(s2.envs, vec![("DXVK_HUD".into(), "fps".into()), ("MANGOHUD_CONFIG".into(), "a b".into())]);
+        assert_eq!(s2.program, PathBuf::from("gamemoderun"));
+        assert_eq!(s2.args, vec!["/b/duskbloods_game", "img.bin", "--romfs", "r", "--windowed"]);
+
+        let s3 = build_launch_spec(exe, &base, "FOO=1").unwrap();
+        assert_eq!(s3.program, exe);
+        assert_eq!(s3.args, base);
+        assert_eq!(s3.envs, vec![("FOO".into(), "1".into())]);
+
+        assert!(split_launch_args("wrapper \"unclosed").is_err());
+
+        let mut l = layout("launch_args");
+        l.exe = exe.to_path_buf();
+        l.image = PathBuf::from("/b/img.bin");
+        l.romfs = PathBuf::from("/b/romfs");
+        std::fs::create_dir_all(&l.config_dir).unwrap();
+        std::fs::write(&l.env_file, "AG_LAUNCH_ARGS=wrapper --wait\n").unwrap();
+        assert_eq!(
+            command_line(&l),
+            "\"wrapper\" --wait \"/b/duskbloods_game\" \"/b/img.bin\" --romfs \"/b/romfs\" --user \""
+                .to_string() + &show(&l.user) + "\""
+        );
+        std::fs::remove_dir_all(&l.root).unwrap();
+    }
+}

@@ -29,7 +29,7 @@ MODULES = ("main", "subsdk0", "sdk")     # what lift.py loads
 STATE = "converter_state.json"
 BELOW_NORMAL, NO_WINDOW = 0x4000, 0x08000000
 GB = 1 << 30
-COMPILE_LINE = "[%3d/%3d] %3d%%  %s  (compiler memory %.1f GB)"   # (tools/launcher/convert.cpp:157 scans the first 3)
+COMPILE_LINE = "[%3d/%3d] %3d%%  %s  (compiler memory %.1f GB)"   # (tools/launcher/src/convert.rs:66 scans the first 3)
 
 
 class Refused(Exception):
@@ -158,9 +158,16 @@ def load_state(out):
 
 def save_state(out, st):
     tmp = os.path.join(out, STATE + ".tmp")
-    with open(tmp, "w", encoding="utf-8") as f:
-        json.dump(st, f, indent=1)
-    os.replace(tmp, os.path.join(out, STATE))
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(st, f, indent=1)
+        os.replace(tmp, os.path.join(out, STATE))
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 class _Mem(ctypes.Structure):

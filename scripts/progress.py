@@ -8,7 +8,9 @@ it counts as done but is never a rate sample, or its 0 s would read as an infini
 import collections
 import json
 import os
+import signal
 import sys
+import threading
 import time
 
 WINDOW = 150.0               # (seconds of completions the rate averages over: longer than one 60-170 s chunk wave,
@@ -37,7 +39,7 @@ def fmt_time(seconds):
 class Compile:
     """One compile phase: what it has done, how fast, what is left. add() returns the line head to print."""
 
-    def __init__(self, count, weight_total, target=None, jobs=0, path=None, clock=time.monotonic):
+    def __init__(self, count, weight_total, target=None, jobs=0, path=None, clock=time.monotonic, step="compile"):
         self.count = count
         self.weight_total = float(weight_total) or float(count) or 1.0
         self.weight_done = 0.0
@@ -46,7 +48,7 @@ class Compile:
         self.seeded = 0
         self.rate = 0.0
         self.eta = None
-        self.step = "compile"
+        self.step = step
         self.finished = False
         self.target = target
         self.jobs = jobs
@@ -71,9 +73,9 @@ class Compile:
             return 100 if self.finished else 0
         return min(100, int(round(100.0 * self.weight_done / self.weight_total)))
 
-    def add(self, weight, seeded=False):
-        """Record one finished target; returns `[ 12/85  14% ETA 4m02s]` for the caller's own line."""
-        self.done += 1
+    def add(self, weight, seeded=False, count=1):
+        """Record finished target(s); returns `[ 12/85  14% ETA 4m02s]` for the caller's own line."""
+        self.done += count
         self.weight_done += weight
         if seeded:
             self.seeded += 1
@@ -129,9 +131,55 @@ class Compile:
 def dump(path, state):
     """By rename, so a reader never sees half a file."""
     tmp = "%s.tmp%d" % (path, os.getpid())
-    with open(tmp, "w") as f:
-        json.dump(state, f)
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w") as f:
+            json.dump(state, f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def cleanup_tmp(directory):
+    """Remove interrupted temp staging files inside directory without touching valid build artifacts."""
+    if not directory or not os.path.isdir(directory):
+        return
+    try:
+        for name in os.listdir(directory):
+            if ".tmp" in name:
+                # only delete *.tmp or *.tmp<digits> staging files
+                head, _, tail = name.rpartition(".tmp")
+                if head and (tail == "" or tail.isdigit()):
+                    try:
+                        os.remove(os.path.join(directory, name))
+                    except OSError:
+                        pass
+    except OSError:
+        pass
+
+
+def cleanup(path):
+    """Remove transient progress JSON and its temp files without removing any build artifacts."""
+    if not path:
+        return
+    try:
+        os.remove(path)
+    except OSError:
+        pass
+    d, base = os.path.split(path)
+    if base:
+        try:
+            for name in os.listdir(d or "."):
+                if name.startswith(base + ".tmp"):
+                    try:
+                        os.remove(os.path.join(d or ".", name))
+                    except OSError:
+                        pass
+        except OSError:
+            pass
 
 
 def reset(path):
@@ -158,3 +206,42 @@ def fail(path, code):
         dump(path, state)
     except OSError:
         pass
+
+
+def watch_parent(get_path=None):
+    """Stop this process group on stdin EOF (launcher close, crash, or SIGKILL)."""
+    if os.environ.get("AFTERGLOW_WATCH_STDIN") != "1":
+        return
+    try:
+        watch_fd = os.dup(0)
+        devnull = os.open(os.devnull, os.O_RDONLY)
+        try:
+            os.dup2(devnull, 0)
+        finally:
+            os.close(devnull)
+    except OSError:
+        return
+
+    def _wait():
+        try:
+            while os.read(watch_fd, 64):
+                pass
+        except OSError:
+            pass
+        try:
+            os.close(watch_fd)
+        except OSError:
+            pass
+        if get_path is not None:
+            cleanup(get_path())
+        if os.name != "nt":
+            for sig in (signal.SIGTERM, signal.SIGKILL):
+                try:
+                    os.killpg(0, sig)
+                except OSError:
+                    pass
+                if sig == signal.SIGTERM:
+                    time.sleep(0.15)
+        os._exit(1)
+
+    threading.Thread(target=_wait, name="parent-watch", daemon=True).start()

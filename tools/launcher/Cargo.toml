@@ -1,0 +1,47 @@
+[package]
+name = "afterglow-launcher"
+version = "0.3.6"
+edition = "2021"
+license = "GPL-3.0-only"
+description = "Duskbloods PC launcher (afterglow): the game's folders, the Bot Match text mod, and the start"
+
+[lib]
+name = "afterglow_launcher"
+path = "src/lib.rs"
+
+[[bin]]
+name = "afterglow-launcher"
+path = "src/main.rs"
+
+[[bin]]
+name = "ag_launcher"
+path = "src/bin/cli.rs"
+
+[[bin]]
+name = "online_package_test"
+path = "src/bin/online_test.rs"
+
+[dependencies]
+gpui = "=0.3.0"
+gpui-component = "=1.0.0"
+# platform backends live in their own crate; the windows need wayland and x11 enabled
+gpui_platform = { version = "=0.3.0", features = ["wayland", "x11"] }
+# X11 window icon: reuses gpui's image crate and ico feature with no new dependency.
+image = { version = "0.25.1", default-features = false, features = ["ico"] }
+# the Bot Match text mod's DCX files are zlib: the same zlib the Windows build compiles in, static
+libz-sys = { version = "1.1", features = ["static"] }
+# logs, the converter and the online package (L8); flate2 stays on miniz_oxide
+flate2 = "1"
+crc32fast = "1"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+serde_json = "1"
+
+# macOS: text is drawn only with font-kit, and runtime_shaders compiles the Metal shaders at start-up (no Xcode needed)
+[target.'cfg(target_os = "macos")'.dependencies]
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+
+[build-dependencies]
+cc = "1"
+libz-sys = { version = "1.1", features = ["static"] }

@@ -1,5 +1,5 @@
 /* (afterglow) How the controls are read, one copy for the game (host/nn_hid.c) and the launcher's "Test my controller"
-   (tools/launcher/pad_check.cpp): what the check shows is what the game reads. C and C++.
+   (tools/launcher/src/padcheck.rs): what the check shows is what the game reads. C and C++.
    The controls: pad_<button>=<HOS_PAD_* position, -1 none> and key_<button>=<key code>,<key code> in
    afterglow_options.ini beside the game (Windows key codes, 0 none; <button> one of hid_bind_names). */
 #pragma once
@@ -52,7 +52,7 @@ static inline int hid_binds_read(FILE *f, volatile LONG *pad, volatile LONG (*ke
         for (int i = 0; (is_pad || is_key) && i < HOS_KEY_N; i++) {
             if (strcmp(line + 4, hid_bind_names[i]) || (is_pad && i >= HOS_SW_N)) continue;
 #ifdef PAD_CTX_H   /* (HOS_PAD_SPLIT owns the four face buttons: only these lines conflict, so pad_ls=, pad_zl=
-                      and the rest stay usable beside the knob; pad_check.cpp has no pad_ctx.h) */
+                      and the rest stay usable beside the knob; the Rust padcheck has no pad_ctx.h) */
             if (is_pad && i <= HOS_SW_Y) pad_ctx_ini_pad();
 #endif
             changed++;

@@ -12,7 +12,10 @@
 /* nifm under HOS_FORCE_ONLINE=1 reports a connected network on 127.0.0.1; without it the game stays offline. */
 int hos_force_online(void) {
     static int v = -1;
-    if (v < 0) { const char *e = getenv("HOS_FORCE_ONLINE"); v = e && *e == '1'; }
+    if (v < 0) {
+        const char *e = getenv("HOS_FORCE_ONLINE");
+        v = (e && *e) ? (*e == '1') : hos_local_online_active();
+    }
     return v;
 }
 

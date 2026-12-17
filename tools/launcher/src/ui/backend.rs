@@ -1,0 +1,1984 @@
+//! The window's live backends: the folders L7 finds, the build jobs L8 runs and
+//! the start L9 owns. The view never blocks on one of these: a job runs on its
+//! own thread and reports `Event`s back to the GPUI thread.
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use crate::cli::{self, Args};
+use crate::layout::{find_layout, Layout};
+use crate::ops;
+use crate::rebuild::{self, BuildPaths, BuildPoll, BuildRun};
+use crate::util::{env, is_dir, is_file};
+use crate::ways;
+
+use super::state::{adv_knob, BuildStep, CheckBadge, FolderCheck, LauncherChanges, PadSnapshot, PadsBackend};
+
+/// One thing a live job reports to the view. Everything is owned so a worker
+/// thread can send it without borrowing the view.
+#[derive(Clone, Debug)]
+pub enum Event {
+    /// A startup or post-build check finished.
+    Checked(CheckBadge, Vec<String>),
+    Log(String),
+    Progress { step: BuildStep, done: u64, total: u64, percent: Option<u8>, eta_seconds: Option<f64>, elapsed: Duration },
+    Done { ok: bool, heading: String, detail: String },
+    LogsCollected(PathBuf),
+    Cancelled { what: String, badge: CheckBadge, lines: Vec<String> },
+    Running(bool),
+    GameLaunchedClose,
+    Notice(String),
+    /// The settings editor saved the launcher's own settings: the files the
+    /// next start reads changed, so the view re-reads them.
+    OptionsSaved,
+    /// Open the controller check window from the Settings Controls tab.
+    OpenPads,
+}
+
+/// The live model behind the window: the layout the command line found and the
+/// source tree its build scripts live in (None: no source tree was found).
+#[derive(Clone, Default)]
+pub struct LiveBackend {
+    pub args: Args,
+    pub layout: Layout,
+    pub paths: Option<BuildPaths>,
+    pub cancelled: Arc<AtomicBool>,
+    pub active_stop: Arc<Mutex<Option<rebuild::BuildStopper>>>,
+}
+
+impl LiveBackend {
+    pub fn new(mut args: Args) -> Self {
+        // Take WORK_DIR and GAME_DIR from --flags, env, user-saved launcher paths,
+        // or the source tree's scripts/.env before layout discovery runs.
+        let root = args.root.as_deref().map(Path::new).map(Path::to_path_buf);
+        let repo = find_repo(root.as_deref());
+        let load_saved = args.root.is_none() || !env("AFTERGLOW_CONFIG_DIR").trim().is_empty();
+        let saved = if load_saved {
+            paths_file().as_deref().map(load_saved_paths).unwrap_or_default()
+        } else {
+            SavedPaths::default()
+        };
+        seed_args_from(&mut args, repo.as_deref(), &saved, &env("WORK_DIR"), &env("GAME_DIR"));
+        let mut backend = LiveBackend { args, ..Default::default() };
+        backend.refresh();
+        backend
+    }
+
+    /// Recompute the layout and the build paths (a folder was picked).
+    pub fn refresh(&mut self) {
+        self.layout = find_layout(&self.args);
+        self.paths = build_paths(&self.layout, &self.args);
+    }
+
+    /// Set the unpacked Switch 2 dump folder (`GAME_DIR` / `romfs`).
+    pub fn set_dump_folder(&mut self, folder: PathBuf) {
+        self.args.dump = Some(folder.to_string_lossy().into_owned());
+        let base_romfs = folder.join("base").join("romfs");
+        let romfs = if is_dir(&base_romfs) { base_romfs } else { folder.join("romfs") };
+        self.args.romfs = Some(romfs.to_string_lossy().into_owned());
+        self.refresh();
+    }
+
+    /// Set the native build/install folder (`WORK_DIR`).
+    pub fn set_work_folder(&mut self, folder: PathBuf) {
+        self.args.game = Some(folder.to_string_lossy().into_owned());
+        self.refresh();
+    }
+
+    /// Use a folder the `--test-click` stub picked, routing dumps vs work dirs.
+    pub fn set_game_folder(&mut self, folder: PathBuf) {
+        if is_dir(&folder.join("exefs")) && is_dir(&folder.join("romfs")) {
+            if self.args.game.as_deref().map(|g| g.trim().is_empty()).unwrap_or(true) {
+                let work = env("WORK_DIR");
+                if !work.trim().is_empty() {
+                    self.args.game = Some(work);
+                }
+            }
+            self.set_dump_folder(folder);
+        } else {
+            self.set_work_folder(folder);
+        }
+    }
+
+    /// Persist picked dump/work folders to the launcher's user config file.
+    pub fn remember_paths(&self, dump: Option<&Path>, work: Option<&Path>) -> bool {
+        let Some(file) = paths_file() else { return false };
+        let mut saved = load_saved_paths(&file);
+        if let Some(d) = dump {
+            saved.dump = Some(d.to_path_buf());
+        }
+        if let Some(w) = work {
+            saved.work = Some(w.to_path_buf());
+        }
+        save_saved_paths(&file, &saved)
+    }
+
+    /// The stage the files on disk say the player is on. This is cheap except
+    /// for `build.py --check`, which runs only once the files look built.
+    pub fn has_work_location(&self) -> bool {
+        self.args.game.as_deref().is_some_and(|s| !s.trim().is_empty())
+            || self.args.root.is_some()
+            || self.layout.convert
+            || is_file(&self.layout.exe)
+            || is_file(&self.layout.image)
+    }
+
+    pub fn dump_path(&self) -> Option<PathBuf> {
+        if let Some(d) = self.args.dump.as_deref().filter(|s| !s.trim().is_empty()) {
+            return Some(PathBuf::from(d));
+        }
+        let paths = self.paths.as_ref()?;
+        let g = paths.game_dir.as_deref()?;
+        // A converted game without args.dump uses work/romfs once already lifted.
+        if is_dir(&g.join("exefs")) || is_dir(&g.join("base").join("exefs")) || paths.inspect().needs_lift {
+            return Some(g.to_path_buf());
+        }
+        None
+    }
+
+    pub fn dump_check(&self) -> FolderCheck {
+        match self.dump_path() {
+            Some(d) => check_dump_dir(&d),
+            None if !self.layout.romfs.as_os_str().is_empty() && is_dir(&self.layout.romfs) => check_romfs_only(&self.layout.romfs),
+            None => FolderCheck::Unset,
+        }
+    }
+
+    pub fn work_check(&self) -> FolderCheck {
+        if !self.has_work_location() {
+            return FolderCheck::Unset;
+        }
+        let dump = self.dump_path();
+        check_work_dir(&self.layout.game, dump.as_deref())
+    }
+
+    pub fn cancel_active(&self) {
+        self.cancelled.store(true, Ordering::SeqCst);
+        if let Ok(mut guard) = self.active_stop.lock() {
+            if let Some(stopper) = guard.take() {
+                stopper.stop();
+            }
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancelled.load(Ordering::SeqCst)
+    }
+
+    fn reset_cancel(&self) {
+        self.cancelled.store(false, Ordering::SeqCst);
+    }
+
+    pub fn can_play_existing(&self) -> bool {
+        if !self.dump_check().is_good() || !self.work_check().is_good() || !self.has_work_location() {
+            return false;
+        }
+        let st = self
+            .paths
+            .as_ref()
+            .map(|p| p.inspect())
+            .unwrap_or_else(|| BuildPaths::new(&self.layout.game, &self.layout.game).inspect());
+        !st.needs_lift && !st.needs_vk && !st.needs_build
+    }
+
+    /// Immediate filesystem-only badge shown before async `build.py --check` returns.
+    pub fn quick_badge(&self) -> CheckBadge {
+        if !self.dump_check().is_good() || !self.work_check().is_good() || !self.has_work_location() {
+            return CheckBadge::NeedsDump;
+        }
+        let st = self
+            .paths
+            .as_ref()
+            .map(|p| p.inspect())
+            .unwrap_or_else(|| BuildPaths::new(&self.layout.game, &self.layout.game).inspect());
+        if st.needs_lift {
+            CheckBadge::NeedsLift
+        } else if st.needs_vk {
+            CheckBadge::NeedsRenderer
+        } else if st.needs_build {
+            CheckBadge::NeedsGame
+        } else if self.paths.is_some() {
+            CheckBadge::Checking
+        } else {
+            CheckBadge::Ready
+        }
+    }
+
+    pub fn has_dump_files(&self) -> bool {
+        self.paths
+            .as_ref()
+            .map(|p| self.has_dump(p))
+            .unwrap_or_else(|| self.dump_check().is_good())
+    }
+
+    pub fn check(&self) -> (CheckBadge, Vec<String>) {
+        let mut lines = Vec::new();
+        if let FolderCheck::Bad(why) = self.dump_check() {
+            lines.push(format!("game dump check: bad ({why})"));
+            return (CheckBadge::NeedsDump, lines);
+        }
+        if let FolderCheck::Bad(why) = self.work_check() {
+            lines.push(format!("native game check: bad ({why})"));
+            return (CheckBadge::NeedsDump, lines);
+        }
+        if let Some(paths) = self.paths.as_ref() {
+            if !self.has_dump(paths) {
+                lines.push("no game folder yet: choose the folder that holds exefs and romfs".to_string());
+                return (CheckBadge::NeedsDump, lines);
+            }
+            if !self.has_work_location() {
+                lines.push("no build location yet: choose the native game folder".to_string());
+                return (CheckBadge::NeedsDump, lines);
+            }
+            // The cheap filesystem facts come before layout.problem: a cold tree
+            // has no converted game yet, which is exactly what lift fixes.
+            if !self.active_stop.lock().map(|g| g.is_some()).unwrap_or(false) {
+                rebuild::cleanup_progress_file(&paths.progress_file);
+            }
+            let state = paths.inspect();
+            if state.needs_lift {
+                lines.push("the lift has not run: sa/gen/code_*.c or sa/image/image.bin is missing".to_string());
+                return (CheckBadge::NeedsLift, lines);
+            }
+            if state.needs_vk {
+                lines.push("afterglow_vk is missing".to_string());
+                return (CheckBadge::NeedsRenderer, lines);
+            }
+            if state.needs_build {
+                lines.push("the game executable or its build.json is missing".to_string());
+                return (CheckBadge::NeedsGame, lines);
+            }
+            return match paths.check() {
+                Ok(c) => {
+                    lines.push(format!(
+                        "build.py --check: compile={} gen_changed={} relink={}",
+                        c.compile, c.gen_changed, c.relink
+                    ));
+                    if c.needs_build() {
+                        (CheckBadge::NeedsRebuild, lines)
+                    } else {
+                        (CheckBadge::Ready, lines)
+                    }
+                }
+                Err(e) => {
+                    lines.push(format!("build.py --check failed: {e}"));
+                    (CheckBadge::Unknown, lines)
+                }
+            };
+        }
+        if !self.layout.problem.is_empty() {
+            lines.push(self.layout.problem.clone());
+            return (CheckBadge::NeedsDump, lines);
+        }
+        if self.layout.game.as_os_str().is_empty() || !is_dir(&self.layout.game) {
+            lines.push("no game folder yet: choose the folder that holds exefs and romfs".to_string());
+            return (CheckBadge::NeedsDump, lines);
+        }
+        if self.dump_check().is_good() && self.work_check().is_good() {
+            let st = BuildPaths::new(&self.layout.game, &self.layout.game).inspect();
+            if !st.needs_lift && !st.needs_vk && !st.needs_build {
+                lines.push("no source tree found for build scripts; game executable is ready".to_string());
+                return (CheckBadge::Ready, lines);
+            }
+        }
+        lines.push("no source tree found for the build scripts (set AFTERGLOW_REPO)".to_string());
+        (CheckBadge::Unknown, lines)
+    }
+
+    /// Is there a dump or romfs the lift can read? A dump has both folders; a
+    /// converted game only needs its romfs.
+    fn has_dump(&self, paths: &BuildPaths) -> bool {
+        if let Some(d) = self.dump_path() {
+            return check_dump_dir(&d).is_good();
+        }
+        !paths.inspect().needs_lift && !self.layout.romfs.as_os_str().is_empty() && check_romfs_only(&self.layout.romfs).is_good()
+    }
+
+    /// The build job's steps, in order: lift, renderer, game. A ready tree with
+    /// a stale source or knob gets one `build.py` run, as the launcher's Rebuild.
+    pub fn start_build(&self, tx: Sender<Event>) {
+        self.reset_cancel();
+        let backend = self.clone();
+        thread::spawn(move || backend.run_build(tx));
+    }
+
+    pub fn start_lift(&self, tx: Sender<Event>) {
+        self.reset_cancel();
+        let backend = self.clone();
+        thread::spawn(move || backend.run_lift(tx));
+    }
+
+    pub fn start_convert(&self, tx: Sender<Event>) {
+        self.reset_cancel();
+        let backend = self.clone();
+        thread::spawn(move || {
+            let code = ops::convert_with_stop(&backend.layout, &backend.args, Some(&backend.active_stop));
+            if backend.is_cancelled() {
+                backend.send_cancelled(&tx, "Conversion");
+                return;
+            }
+            let ok = code == 0;
+            backend.send_done(&tx, ok, "Conversion", if ok { String::new() } else { format!("the converter exited with code {code}") });
+        });
+    }
+
+    pub fn start_logs(&self, tx: Sender<Event>) {
+        let mut backend = self.clone();
+        thread::spawn(move || {
+            backend.refresh();
+            let code = ops::collect_logs(&backend.layout);
+            if code == 0 {
+                let zip = ops::logs_zip_path(&backend.layout);
+                let _ = tx.send(Event::LogsCollected(zip));
+            } else {
+                backend.send_done(&tx, false, "Collect my logs", format!("collecting the logs failed (code {code})"));
+            }
+        });
+    }
+
+    /// Prepare, start and wait for the game. The wait keeps this worker alive,
+    /// so the view's button stays disabled for exactly as long as the game runs.
+    /// `way` is the window's selected online mode.
+    pub fn close_on_play(&self) -> bool {
+        adv_knob("AG_CLOSE_ON_PLAY")
+            .is_some_and(|k| k.is_active(&crate::envfile::setting(&self.layout, k.key)))
+    }
+
+    pub fn stop_game(&self) -> bool {
+        cli::stop_game(&self.layout)
+    }
+
+    pub fn start_play(&self, tx: Sender<Event>, way: Option<&str>) {
+        let mut backend = self.clone();
+        let way = way.map(str::to_string);
+        thread::spawn(move || {
+            backend.refresh();
+            let close_after = backend.close_on_play();
+            let mut status = String::new();
+            let prepared = cli::prepare_with_way(&backend.layout, false, &mut status, way.as_deref());
+            if !status.is_empty() {
+                let _ = tx.send(Event::Log(status));
+            }
+            if !prepared {
+                backend.send_done(&tx, false, "The game was not started", "prepare failed; see the log".to_string());
+                return;
+            }
+            let mut why = String::new();
+            if !cli::start_for_play(&backend.layout, &mut why, close_after) {
+                backend.send_done(&tx, false, "The game was not started", why);
+                return;
+            }
+            if close_after {
+                let _ = tx.send(Event::GameLaunchedClose);
+                return;
+            }
+            let _ = tx.send(Event::Running(true));
+            cli::wait_game(&backend.layout);
+            let _ = tx.send(Event::Running(false));
+        });
+    }
+
+    /// The bot-match switch file, as the checkbox says. False: the file could
+    /// not be written and the checkbox is put back by the view.
+    pub fn set_bot_match(&self, on: bool) -> bool {
+        cli::set_botmatch(&self.layout, on)
+    }
+
+    /// The online package the player picked: user/launcher_env.txt keeps it as
+    /// AG_ONLINE_PACKAGE, with AG_ONLINE=package so the next start signs in with
+    /// it. False: the file could not be written.
+    pub fn set_online_package(&mut self, package: &std::path::Path) -> bool {
+        if !crate::envfile::remember(&self.layout, "AG_ONLINE_PACKAGE", &package.to_string_lossy()) {
+            return false;
+        }
+        self.args.online_package = Some(package.to_string_lossy().into_owned());
+        let ok = crate::envfile::remember(&self.layout, "AG_ONLINE", "package");
+        self.refresh();
+        ok
+    }
+
+    /// Forget the picked package (both settings): the next start is offline.
+    pub fn clear_online_package(&mut self) -> bool {
+        let a = crate::envfile::forget(&self.layout, "AG_ONLINE_PACKAGE");
+        let b = crate::envfile::forget(&self.layout, "AG_ONLINE");
+        if a {
+            std::env::remove_var("AG_ONLINE_PACKAGE");
+        }
+        if b {
+            std::env::remove_var("AG_ONLINE");
+        }
+        self.args.online_package = None;
+        self.refresh();
+        a && b
+    }
+
+    /// Use the picked package (AG_ONLINE=package), or leave it alone for the next
+    /// starts (AG_ONLINE=off). False: the file could not be written.
+    pub fn set_online_use(&mut self, on: bool) -> bool {
+        let ok = crate::envfile::remember(&self.layout, "AG_ONLINE", if on { "package" } else { "off" });
+        self.refresh();
+        ok
+    }
+
+    /// One Advanced tab switch, written to user/launcher_env.txt: its `on` value
+    /// when the switch is on, its line removed when it is off. False: the file
+    /// could not be written.
+    pub fn set_knob(&self, key: &str, on: bool) -> bool {
+        match adv_knob(key) {
+            Some(knob) if on => crate::envfile::remember(&self.layout, knob.key, knob.on_value),
+            Some(knob) => {
+                let ok = crate::envfile::forget(&self.layout, knob.key);
+                if ok {
+                    std::env::remove_var(knob.key);
+                }
+                ok
+            }
+            None => false,
+        }
+    }
+
+    /// A save's launcher half: Bot Match's switch file, the online package and
+    /// its use, and the Advanced switches. The first file that cannot be
+    /// written names itself in the error; the rest are left as they were.
+    pub fn save_launcher(&mut self, changes: &LauncherChanges) -> Result<(), String> {
+        if let Some(on) = changes.bot_match {
+            if !self.set_bot_match(on) {
+                return Err("Bot Match's switch file could not be written.".to_string());
+            }
+        }
+        if let Some((package, use_it)) = &changes.online {
+            let ok = match package {
+                Some(path) if self.args.online_package.as_deref() != Some(path.to_string_lossy().as_ref()) => {
+                    self.set_online_package(path)
+                }
+                Some(_) => true,
+                None => self.clear_online_package(),
+            };
+            if !ok {
+                return Err("the online package could not be written to config/launcher_env.txt.".to_string());
+            }
+            if !self.set_online_use(*use_it) {
+                return Err("AG_ONLINE could not be written to config/launcher_env.txt.".to_string());
+            }
+        }
+        if let Some(on) = changes.local_server {
+            let ok = if on {
+                let rm = crate::envfile::forget(&self.layout, "HOS_LOCAL_SERVER");
+                if rm {
+                    std::env::remove_var("HOS_LOCAL_SERVER");
+                }
+                rm
+            } else {
+                crate::envfile::remember(&self.layout, "HOS_LOCAL_SERVER", "0")
+            };
+            if !ok {
+                return Err("HOS_LOCAL_SERVER could not be written to config/launcher_env.txt.".to_string());
+            }
+        }
+        if let Some(args) = &changes.launch_args {
+            let clean = args.replace(['\r', '\n'], " ");
+            let clean = clean.trim();
+            let ok = if clean.is_empty() {
+                let rm = crate::envfile::forget(&self.layout, "AG_LAUNCH_ARGS");
+                if rm {
+                    std::env::remove_var("AG_LAUNCH_ARGS");
+                }
+                rm
+            } else {
+                crate::envfile::remember(&self.layout, "AG_LAUNCH_ARGS", clean)
+            };
+            if !ok {
+                return Err("AG_LAUNCH_ARGS could not be written to config/launcher_env.txt.".to_string());
+            }
+        }
+        for (key, on) in &changes.knobs {
+            if !self.set_knob(key, *on) {
+                return Err(format!("{key} could not be written to config/launcher_env.txt."));
+            }
+        }
+        self.refresh();
+        Ok(())
+    }
+
+    /// Remember the player's online choice in config/launcher_env.txt.
+    pub fn remember_way(&self, way: super::state::Way) -> bool {
+        let value = match way {
+            super::state::Way::Standin => "standin",
+            super::state::Way::Package => "package",
+            super::state::Way::None => return true,
+        };
+        crate::envfile::remember(&self.layout, "AG_ONLINE", value)
+    }
+
+    fn emit_log(&self, tx: &Sender<Event>, line: impl Into<String>) {
+        let line = line.into();
+        cli::write_log(&self.layout, &line);
+        let _ = tx.send(Event::Log(line));
+    }
+
+    fn send_done(&self, tx: &Sender<Event>, ok: bool, heading: impl Into<String>, detail: impl Into<String>) {
+        let heading = heading.into();
+        let detail = detail.into();
+        cli::write_log(
+            &self.layout,
+            &if detail.is_empty() { heading.clone() } else { format!("{heading}: {detail}") },
+        );
+        let _ = tx.send(Event::Done { ok, heading, detail });
+    }
+
+    /// A run's end: Done first, then the fresh badge. `LauncherModel::finish`
+    /// clears the badge on failure, so a `Checked` sent before it would be wiped
+    /// and the window would show "Not checked" for a tree that needs work.
+    fn send_result(&self, tx: &Sender<Event>, ok: bool, heading: &str, detail: String, badge: CheckBadge, lines: Vec<String>) {
+        self.send_done(tx, ok, heading, detail);
+        for line in lines {
+            self.emit_log(tx, line);
+        }
+        let _ = tx.send(Event::Checked(badge, Vec::new()));
+    }
+
+    fn send_cancelled(&self, tx: &Sender<Event>, what: &str) {
+        cli::write_log(&self.layout, &format!("{what} cancelled."));
+        let (badge, lines) = self.check();
+        for line in &lines {
+            cli::write_log(&self.layout, line);
+        }
+        let _ = tx.send(Event::Cancelled { what: what.to_string(), badge, lines });
+    }
+
+    fn run_lift(&self, tx: Sender<Event>) {
+        let Some(paths) = self.paths.as_ref() else {
+            self.send_done(&tx, false, "Lift", "no source tree found for scripts/lift.py".to_string());
+            return;
+        };
+        if self.is_cancelled() {
+            self.send_cancelled(&tx, "Lift");
+            return;
+        }
+        match paths.spawn_lift() {
+            Ok(run) => {
+                let ok = self.drive(run, &tx, "lift");
+                if self.is_cancelled() {
+                    self.send_cancelled(&tx, "Lift");
+                    return;
+                }
+                let (badge, lines) = self.check();
+                self.send_result(&tx, ok, "Lift", if ok { String::new() } else { "lift.py failed; see the log".to_string() }, badge, lines);
+            }
+            Err(e) => self.send_done(&tx, false, "Lift", e.to_string()),
+        }
+    }
+
+    fn run_build(&self, tx: Sender<Event>) {
+        let Some(paths) = self.paths.as_ref() else {
+            self.send_done(&tx, false, "Build", "no source tree found for scripts/build.py".to_string());
+            return;
+        };
+        for _ in 0..4 {
+            if self.is_cancelled() {
+                self.send_cancelled(&tx, "Build");
+                return;
+            }
+            let state = paths.inspect();
+            let (kind, run) = if state.needs_lift {
+                ("lift", paths.spawn_lift())
+            } else if state.needs_vk && install_packaged_vk(paths, &tx) {
+                continue;
+            } else if state.needs_vk {
+                ("renderer", paths.spawn_vk())
+            } else if state.needs_build {
+                ("game", paths.spawn_build())
+            } else {
+                break;
+            };
+            let run = match run {
+                Ok(r) => r,
+                Err(e) => {
+                    self.send_done(&tx, false, "Build", format!("{kind}: {e}"));
+                    return;
+                }
+            };
+            if !self.drive(run, &tx, kind) {
+                if self.is_cancelled() {
+                    self.send_cancelled(&tx, "Build");
+                } else {
+                    self.send_done(&tx, false, "Build", format!("{kind} failed; see the log"));
+                }
+                return;
+            }
+        }
+        if self.is_cancelled() {
+            self.send_cancelled(&tx, "Build");
+            return;
+        }
+        // A tree that looked built can still need a rebuild (a changed source or knob).
+        if let Ok(check) = paths.check() {
+            if !self.is_cancelled() && check.needs_build() {
+                match paths.spawn_build() {
+                    Ok(run) => {
+                        if !self.drive(run, &tx, "build.py") {
+                            if self.is_cancelled() {
+                                self.send_cancelled(&tx, "Build");
+                            } else {
+                                self.send_done(&tx, false, "Build", "build.py failed; see the log".to_string());
+                            }
+                            return;
+                        }
+                    }
+                    Err(e) => {
+                        self.send_done(&tx, false, "Build", e.to_string());
+                        return;
+                    }
+                }
+            }
+        }
+        if self.is_cancelled() {
+            self.send_cancelled(&tx, "Build");
+            return;
+        }
+        // One check: Done first, then Checked, because finish(..) clears the badge.
+        let (badge, lines) = self.check();
+        let ok = badge == CheckBadge::Ready;
+        self.send_result(&tx, ok, "Build", if ok { String::new() } else { "the build finished but the tree is not ready; see the check".to_string() }, badge, lines);
+    }
+
+    /// Poll one child without blocking the view; mirror its lines and progress,
+    /// and return whether its exit code was zero.
+    fn drive(&self, mut run: BuildRun, tx: &Sender<Event>, what: &str) -> bool {
+        let pid = run.id();
+        if let Ok(mut guard) = self.active_stop.lock() {
+            *guard = Some(run.stopper());
+        }
+        if self.is_cancelled() {
+            self.cancel_active();
+            self.emit_log(tx, format!("{what}: cancelled before start"));
+            return false;
+        }
+        self.emit_log(tx, format!("{what}: started (pid {pid})"));
+        let mut last_progress: Option<rebuild::Progress> = None;
+        let mut last_elapsed_sec: Option<u64> = None;
+        let ok = loop {
+            let poll: BuildPoll = match run.poll() {
+                Ok(p) => p,
+                Err(e) => {
+                    let _ = tx.send(Event::Log(format!("{what}: poll failed: {e}")));
+                    break false;
+                }
+            };
+            let sec = poll.elapsed.as_secs();
+            if let Some(p) = poll.progress.clone() {
+                let elapsed = poll.elapsed.max(Duration::from_secs_f64(p.elapsed.max(0.0)));
+                let sec = elapsed.as_secs();
+                if last_progress.as_ref() != Some(&p) || last_elapsed_sec != Some(sec) {
+                    last_progress = Some(p.clone());
+                    last_elapsed_sec = Some(sec);
+                    let _ = tx.send(Event::Progress {
+                        step: ui_step(&p.step),
+                        done: p.done,
+                        total: p.total,
+                        percent: Some(p.percent),
+                        eta_seconds: p.eta_seconds,
+                        elapsed,
+                    });
+                }
+            } else if last_elapsed_sec != Some(sec) {
+                last_elapsed_sec = Some(sec);
+                let _ = tx.send(Event::Progress {
+                    step: BuildStep::Scan,
+                    done: 0,
+                    total: 0,
+                    percent: Some(0),
+                    eta_seconds: None,
+                    elapsed: poll.elapsed,
+                });
+            }
+            for line in run.drain_stdout() {
+                self.emit_log(tx, format!("{what}: {line}"));
+            }
+            for line in run.drain_stderr() {
+                self.emit_log(tx, format!("{what}: {line}"));
+            }
+            if poll.finished {
+                let ok = poll.success == Some(true);
+                self.emit_log(tx, format!(
+                    "{what}: finished with exit code {}",
+                    poll.exit_code.map(|c| c.to_string()).unwrap_or_else(|| "?".to_string())
+                ));
+                break ok;
+            }
+            thread::sleep(Duration::from_millis(120));
+        };
+        if let Ok(mut guard) = self.active_stop.lock() {
+            *guard = None;
+        }
+        ok
+    }
+}
+
+fn ui_step(step: &rebuild::BuildStep) -> BuildStep {
+    match step {
+        rebuild::BuildStep::Scan => BuildStep::Scan,
+        rebuild::BuildStep::Lift => BuildStep::Lift,
+        rebuild::BuildStep::Compile => BuildStep::Compile,
+        rebuild::BuildStep::Link => BuildStep::Link,
+        rebuild::BuildStep::Finished => BuildStep::Done,
+        rebuild::BuildStep::Failed => BuildStep::Failed,
+        rebuild::BuildStep::Unknown(_) => BuildStep::Scan,
+    }
+}
+
+/// Resolve `<dir>/base` when present (agconvert.py:54-67).
+fn dump_base(dir: &Path) -> PathBuf {
+    let base = dir.join("base");
+    if is_dir(&base.join("exefs")) || is_dir(&base.join("romfs")) {
+        base
+    } else {
+        dir.to_path_buf()
+    }
+}
+
+fn check_romfs_dir(romfs: &Path) -> FolderCheck {
+    if !is_dir(romfs) {
+        return FolderCheck::Bad("missing romfs".to_string());
+    }
+    let Ok(mut rd) = std::fs::read_dir(romfs) else {
+        return FolderCheck::Bad("unreadable romfs".to_string());
+    };
+    if rd.next().is_none() {
+        return FolderCheck::Bad("empty romfs".to_string());
+    }
+    if !is_file(&romfs.join("regulation_nt.bin")) && !is_dir(&romfs.join("msg")) {
+        return FolderCheck::Bad("not Duskbloods romfs".to_string());
+    }
+    FolderCheck::Good("Valid".to_string())
+}
+
+fn check_romfs_only(romfs: &Path) -> FolderCheck {
+    let found = crate::layout::romfs_of(romfs);
+    if found.as_os_str().is_empty() {
+        check_romfs_dir(romfs)
+    } else {
+        check_romfs_dir(&found)
+    }
+}
+
+/// Validate an unpacked Switch 2 dump (NSO modules + Duskbloods romfs).
+pub fn check_dump_dir(dir: &Path) -> FolderCheck {
+    if dir.as_os_str().is_empty() {
+        return FolderCheck::Unset;
+    }
+    if is_file(dir) {
+        let ext = dir.extension().and_then(|e| e.to_str()).unwrap_or("").to_ascii_lowercase();
+        return if matches!(ext.as_str(), "nsp" | "xci" | "nup" | "nca") {
+            FolderCheck::Bad("packed file (unpack first)".to_string())
+        } else {
+            FolderCheck::Bad("not a folder".to_string())
+        };
+    }
+    if !is_dir(dir) {
+        return FolderCheck::Bad("folder not found".to_string());
+    }
+    if std::fs::read_dir(dir).is_err() {
+        return FolderCheck::Bad("not readable".to_string());
+    }
+    let base = dump_base(dir);
+    let exefs = base.join("exefs");
+    if !is_dir(&exefs) {
+        return FolderCheck::Bad("missing exefs".to_string());
+    }
+    for m in ["main", "subsdk0", "sdk"] {
+        let p = exefs.join(m);
+        if !is_file(&p) {
+            return FolderCheck::Bad(format!("missing exefs/{m}"));
+        }
+        let mut magic = [0u8; 4];
+        let ok = std::fs::File::open(&p).and_then(|mut f| f.read_exact(&mut magic)).is_ok();
+        if !ok || &magic != b"NSO0" {
+            return FolderCheck::Bad(format!("bad exefs/{m} (not NSO)"));
+        }
+    }
+    check_romfs_dir(&base.join("romfs"))
+}
+
+fn norm_path(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).unwrap_or_else(|_| crate::util::full(p))
+}
+
+fn probe_read_write(dir: &Path) -> Result<(), &'static str> {
+    let readable_dir = std::fs::read_dir(dir).is_ok();
+    let probe = dir.join(format!(".ag-rw-check-{}", std::process::id()));
+    let mut wrote = false;
+    let mut read_back = false;
+    if let Ok(mut f) = std::fs::OpenOptions::new().write(true).read(true).create_new(true).open(&probe) {
+        if f.write_all(b"ok").and_then(|_| f.flush()).is_ok() {
+            wrote = true;
+            let mut buf = Vec::new();
+            if std::fs::File::open(&probe).and_then(|mut rf| rf.read_to_end(&mut buf)).is_ok() && buf == b"ok" {
+                read_back = true;
+            }
+        }
+        let _ = std::fs::remove_file(&probe);
+    }
+    match (readable_dir && (!wrote || read_back), wrote) {
+        (true, true) => Ok(()),
+        (false, false) => Err("not readable/writable"),
+        (false, true) => Err("not readable"),
+        (true, false) => Err("not writable"),
+    }
+}
+
+/// Validate the native build/game directory for user read and write access.
+pub fn check_work_dir(dir: &Path, dump: Option<&Path>) -> FolderCheck {
+    if dir.as_os_str().is_empty() {
+        return FolderCheck::Unset;
+    }
+    if crate::layout::under_store(dir) {
+        return FolderCheck::Bad("read-only store path".to_string());
+    }
+    if is_file(dir) {
+        return FolderCheck::Bad("not a folder".to_string());
+    }
+    if let Some(d) = dump.filter(|d| !d.as_os_str().is_empty()) {
+        let w = norm_path(dir);
+        let b = norm_path(&dump_base(d));
+        let dn = norm_path(d);
+        if w == dn || w == b || w.starts_with(b.join("exefs")) || w.starts_with(b.join("romfs")) {
+            return FolderCheck::Bad("same as dump".to_string());
+        }
+    }
+    if is_dir(dir) {
+        if let Err(why) = probe_read_write(dir) {
+            return FolderCheck::Bad(why.to_string());
+        }
+        let user_dir = dir.join("user");
+        if is_dir(&user_dir) {
+            if let Err(why) = probe_read_write(&user_dir) {
+                return FolderCheck::Bad(why.to_string());
+            }
+        }
+    } else if let Some(parent) = dir.parent().filter(|p| is_dir(p)) {
+        if let Err(why) = probe_read_write(parent) {
+            return FolderCheck::Bad(why.to_string());
+        }
+    } else {
+        return FolderCheck::Bad("folder not found".to_string());
+    }
+    FolderCheck::Good("Valid".to_string())
+}
+
+/// Copy the Nix-packaged afterglow_vk.so when the share tree has headers only.
+fn install_packaged_vk(paths: &BuildPaths, tx: &Sender<Event>) -> bool {
+    let repo = paths.host_dir.parent().unwrap_or(&paths.host_dir);
+    if is_file(&repo.join("gpu").join("vk").join("vk_main.cpp")) {
+        return false;
+    }
+    let vk_src = env("AFTERGLOW_PACKAGED_VK");
+    if vk_src.trim().is_empty() {
+        return false;
+    }
+    let src = Path::new(vk_src.trim());
+    if !is_file(src) {
+        return false;
+    }
+    let dst = paths.vk_lib();
+    if let Some(parent) = dst.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if std::fs::copy(src, &dst).is_err() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&dst, std::fs::Permissions::from_mode(0o755));
+    }
+    let _ = tx.send(Event::Log(format!("renderer: installed {}", dst.display())));
+    true
+}
+
+/// The launcher's source tree: AFTERGLOW_REPO, bundle, exe/cwd ancestors, or packaged share.
+pub fn find_repo_with(
+    root: Option<&Path>,
+    repo_env: &str,
+    packaged_env: &str,
+    exe: Option<&Path>,
+    cwd: Option<&Path>,
+) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !repo_env.trim().is_empty() {
+        candidates.push(PathBuf::from(repo_env.trim()));
+    }
+    if let Some(root) = root.filter(|r| !r.as_os_str().is_empty()) {
+        candidates.push(root.join("converter").join("src"));
+        candidates.push(root.to_path_buf());
+    }
+    for start in [exe.and_then(Path::parent).map(Path::to_path_buf), cwd.map(Path::to_path_buf)].into_iter().flatten() {
+        let mut p: Option<&Path> = Some(&start);
+        while let Some(dir) = p {
+            candidates.push(dir.to_path_buf());
+            p = dir.parent();
+        }
+    }
+    if let Some(exe_dir) = exe.and_then(Path::parent) {
+        if let Some(prefix) = exe_dir.parent() {
+            candidates.push(prefix.join("share").join("afterglow"));
+        }
+    }
+    if !packaged_env.trim().is_empty() {
+        candidates.push(PathBuf::from(packaged_env.trim()));
+    }
+    candidates.into_iter().find(|c| is_file(&c.join("scripts").join("build.py")) && is_dir(&c.join("host")))
+}
+
+pub fn find_repo(root: Option<&Path>) -> Option<PathBuf> {
+    find_repo_with(
+        root,
+        &env("AFTERGLOW_REPO"),
+        &env("AFTERGLOW_PACKAGED_REPO"),
+        std::env::current_exe().ok().as_deref(),
+        std::env::current_dir().ok().as_deref(),
+    )
+}
+
+/// The launcher's source tree for a layout already found.
+pub fn resolve_repo(layout: &Layout) -> Option<PathBuf> {
+    let root = if layout.root.as_os_str().is_empty() { None } else { Some(layout.root.as_path()) };
+    find_repo(root)
+}
+
+/// scripts/.env as scripts/env.py reads it: NAME=VALUE lines, `~` expanded, the
+/// environment winning over the file.
+pub fn dot_env(repo: &Path) -> Vec<(String, String)> {
+    let mut out = Vec::new();
+    let Ok(text) = std::fs::read_to_string(repo.join("scripts").join(".env")) else {
+        return out;
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((name, value)) = line.split_once('=') else {
+            continue;
+        };
+        let name = name.trim();
+        if name.is_empty() {
+            continue;
+        }
+        let value = value.trim().trim_matches('"').trim_matches('\'');
+        out.push((name.to_string(), expand_home(value)));
+    }
+    out
+}
+
+/// `~/x` as the absolute path scripts/env.py's expanduser gives it.
+pub fn expand_home(value: &str) -> String {
+    let value = value.trim();
+    if let Some(rest) = value.strip_prefix("~/") {
+        let home = env("HOME");
+        if !home.trim().is_empty() {
+            return format!("{}/{}", home.trim_end_matches('/'), rest);
+        }
+    }
+    value.to_string()
+}
+
+/// One setting for the launcher's own start: the environment first (as
+/// scripts/env.py's setdefault), then the last line of scripts/.env naming it.
+/// `current` is the environment's value, "" when it is unset.
+pub fn env_setting(dot: &[(String, String)], name: &str, current: &str) -> Option<String> {
+    if !current.trim().is_empty() {
+        return Some(expand_home(current));
+    }
+    dot.iter().rev().find(|(k, _)| k == name).map(|(_, v)| v.clone()).filter(|v| !v.trim().is_empty())
+}
+
+/// User-picked paths remembered across launcher starts.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SavedPaths {
+    pub dump: Option<PathBuf>,
+    pub work: Option<PathBuf>,
+}
+
+/// Config file storing picked `dump=` / `work=` folders across launches.
+pub fn paths_file() -> Option<PathBuf> {
+    let override_dir = env("AFTERGLOW_CONFIG_DIR");
+    if !override_dir.trim().is_empty() {
+        return Some(PathBuf::from(override_dir.trim()).join("launcher_paths.ini"));
+    }
+    if cfg!(windows) {
+        for var in ["APPDATA", "LOCALAPPDATA"] {
+            let v = env(var);
+            if !v.trim().is_empty() {
+                return Some(PathBuf::from(v.trim()).join("Afterglow").join("launcher_paths.ini"));
+            }
+        }
+        let home = env("USERPROFILE");
+        return (!home.trim().is_empty())
+            .then(|| PathBuf::from(home.trim()).join(".config").join("afterglow").join("launcher_paths.ini"));
+    }
+    if cfg!(target_os = "macos") {
+        let home = env("HOME");
+        return (!home.trim().is_empty()).then(|| {
+            PathBuf::from(home.trim())
+                .join("Library")
+                .join("Application Support")
+                .join("afterglow")
+                .join("launcher_paths.ini")
+        });
+    }
+    let xdg = env("XDG_CONFIG_HOME");
+    let base = if !xdg.trim().is_empty() {
+        PathBuf::from(xdg.trim())
+    } else {
+        let home = env("HOME");
+        if home.trim().is_empty() {
+            return None;
+        }
+        PathBuf::from(home.trim()).join(".config")
+    };
+    Some(base.join("afterglow").join("launcher_paths.ini"))
+}
+
+pub fn load_saved_paths(file: &Path) -> SavedPaths {
+    let mut out = SavedPaths::default();
+    let Ok(text) = std::fs::read_to_string(file) else {
+        return out;
+    };
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else { continue };
+        let val = v.trim();
+        if val.is_empty() {
+            continue;
+        }
+        match k.trim() {
+            "dump" => out.dump = Some(PathBuf::from(val)),
+            "work" => out.work = Some(PathBuf::from(val)),
+            _ => {}
+        }
+    }
+    out
+}
+
+pub fn save_saved_paths(file: &Path, saved: &SavedPaths) -> bool {
+    let mut text = String::new();
+    if let Some(d) = &saved.dump {
+        text.push_str(&format!("dump={}
+", d.display()));
+    }
+    if let Some(w) = &saved.work {
+        text.push_str(&format!("work={}
+", w.display()));
+    }
+    crate::util::write_text(file, &text)
+}
+
+/// Fill unset args by priority: flags > env > saved UI picks > scripts/.env.
+pub fn seed_args_from(args: &mut Args, repo: Option<&Path>, saved: &SavedPaths, work_env: &str, game_env: &str) {
+    let dot = repo.map(dot_env).unwrap_or_default();
+    let unset = |v: &Option<String>| v.as_deref().map(str::trim).unwrap_or("").is_empty();
+    if unset(&args.game) {
+        let work = if !work_env.trim().is_empty() {
+            Some(expand_home(work_env))
+        } else {
+            saved
+                .work
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned())
+                .or_else(|| env_setting(&dot, "WORK_DIR", ""))
+        };
+        if let Some(w) = work {
+            args.game = Some(w);
+        }
+    }
+    let dump = if !game_env.trim().is_empty() {
+        Some(expand_home(game_env))
+    } else {
+        saved
+            .dump
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned())
+            .or_else(|| env_setting(&dot, "GAME_DIR", ""))
+    };
+    if unset(&args.dump) {
+        args.dump = dump.clone();
+    }
+    if unset(&args.romfs) {
+        if let Some(d) = dump {
+            let dp = Path::new(&d);
+            let base = dp.join("base").join("romfs");
+            let romfs = if is_dir(&base) { base } else { dp.join("romfs") };
+            args.romfs = Some(romfs.to_string_lossy().into_owned());
+        }
+    }
+}
+
+pub fn seed_args_with(args: &mut Args, repo: Option<&Path>, work_env: &str, game_env: &str) {
+    seed_args_from(args, repo, &SavedPaths::default(), work_env, game_env);
+}
+
+/// `seed_args_with` from the launcher's own environment.
+pub fn seed_args(args: &mut Args, repo: Option<&Path>) {
+    seed_args_with(args, repo, &env("WORK_DIR"), &env("GAME_DIR"));
+}
+
+/// The lift's GAME_DIR: the unpacked dump (or the converted game), never WORK_DIR.
+fn game_dir(layout: &Layout, args: &Args) -> Option<PathBuf> {
+    args.dump
+        .as_deref()
+        .filter(|d| !d.trim().is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            if layout.romfs.as_os_str().is_empty() {
+                None
+            } else {
+                layout.romfs.parent().map(Path::to_path_buf)
+            }
+        })
+        .or_else(|| {
+            let game = env("GAME_DIR");
+            if game.trim().is_empty() { None } else { Some(PathBuf::from(game)) }
+        })
+}
+
+/// BuildPaths for a layout: the game is WORK_DIR, the source tree supplies the scripts and host/.
+pub fn build_paths(layout: &Layout, args: &Args) -> Option<BuildPaths> {
+    let repo = resolve_repo(layout)?;
+    let mut p = BuildPaths::new(layout.game.clone(), repo.join("host"));
+    p.build_script = repo.join("scripts").join("build.py");
+    p.lift_script = repo.join("scripts").join("lift.py");
+    p.build_vk_script = repo.join("scripts").join("build_vk.py");
+    p.game_dir = game_dir(layout, args);
+    let afterglow = repo.join("scripts").join("afterglow.sh");
+    p.afterglow = if is_file(&afterglow) { Some(afterglow) } else { None };
+    let cache = env("AFTERGLOW_OBJCACHE");
+    if !cache.trim().is_empty() {
+        p.objcache = Some(PathBuf::from(cache));
+    }
+    Some(p)
+}
+
+/// A channel and the receiver for one live job.
+pub fn channel() -> (Sender<Event>, Receiver<Event>) {
+    mpsc::channel()
+}
+
+/// The initial model values (folder, ways, bot-match) from the layout.
+pub fn seed_model(model: &mut super::state::LauncherModel, backend: &LiveBackend, start: CheckBadge) {
+    let l = &backend.layout;
+    if is_dir(&l.game) {
+        model.set_game_folder(l.game.clone(), super::state::FolderFrom::Found);
+    }
+    let mut by_env = false;
+    let standin = ways::standin_dir(l, &mut by_env);
+    if !standin.as_os_str().is_empty() {
+        // The window offers the online package only; the stand-in still resolves
+        // behind AG_ONLINE=standin, and no line here names it.
+        model.standin.available = true;
+        model.standin.usable = true;
+    }
+    if let Some(o) = l.online.as_ref() {
+        model.package.available = true;
+        let (usable, detail) = package_readiness(l);
+        model.package.usable = usable;
+        model.package.detail = detail;
+        if !o.package.as_os_str().is_empty() {
+            model.package.note = crate::util::show(&o.package);
+        }
+    }
+    let mut note = String::new();
+    let way = ways::pick_way(l, None, &mut note, &mut String::new());
+    model.way = match way {
+        ways::Way::Standin => super::state::Way::Standin,
+        ways::Way::Package => super::state::Way::Package,
+        ways::Way::None => super::state::Way::None,
+    };
+    if !note.is_empty() {
+        model.log.push(note);
+    }
+    let mut from = None;
+    model.bot_match = cli::botmatch_on(l, &mut from);
+    model.convert_offered = l.convert;
+    model.dump_check = backend.dump_check();
+    model.work_check = backend.work_check();
+    model.can_play = backend.can_play_existing();
+    // Initial badge before the asynchronous check returns.
+    model.check = start;
+    model.stage = start.stage();
+}
+
+/// What a start with the picked package would do, as `online::plan` reads it: the
+/// folder's files, the key, and the G-real gate. Values never enter the line.
+pub fn package_readiness(l: &Layout) -> (bool, String) {
+    if l.online.is_none() {
+        return (false, String::new());
+    }
+    let plan = crate::online::plan(&crate::cli::online_options(l), &crate::cli::env_of);
+    if !plan.on || !plan.problem.is_empty() {
+        let why = if plan.problem.is_empty() {
+            "Online: the package could not be read.".to_string()
+        } else {
+            plan.problem.clone()
+        };
+        return (false, why);
+    }
+    let detail = if plan.off_pc {
+        "Ready: its sign-in runs here first, with its servers off this PC (--online-real).".to_string()
+    } else {
+        "Ready: the next start signs in with it.".to_string()
+    };
+    (true, detail)
+}
+
+/// The controller check's live backend: `padcheck::Check`'s reading mapped to
+/// the window's own snapshot.
+pub struct LivePads {
+    check: crate::padcheck::Check,
+    lines: std::sync::Arc<std::sync::Mutex<Vec<String>>>,
+    layout: Layout,
+}
+
+impl LivePads {
+    pub fn new(layout: &Layout) -> Self {
+        let lines = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = lines.clone();
+        let logged = layout.clone();
+        let check = crate::padcheck::Check::new(&layout.game, Box::new(move |s| {
+            // The check's own lines go to the launcher's log (and its console), as
+            // controller check already writes its own lines; `say` prints them once.
+            crate::cli::say(&logged, s);
+            if let Ok(mut l) = sink.lock() {
+                if l.len() >= 200 { l.remove(0); }
+                l.push(s.to_string());
+            }
+        }));
+        LivePads { check, lines, layout: layout.clone() }
+    }
+
+    pub fn take_lines(&self) -> Vec<String> {
+        self.lines.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default()
+    }
+}
+
+impl PadsBackend for LivePads {
+    fn from_file(&self) -> bool {
+        self.check.opts.from_file > 0
+    }
+
+    fn owns_log(&self) -> bool {
+        true // (the check's `say` already writes the launcher's log)
+    }
+
+    fn take_lines(&mut self) -> Vec<String> {
+        LivePads::take_lines(self)
+    }
+
+    fn log_line(&mut self, line: &str) {
+        crate::cli::say(&self.layout, line);
+    }
+
+    fn snapshot(&mut self) -> PadSnapshot {
+        let r = self.check.poll();
+        let mut xinput = Vec::new();
+        for p in 0..4 {
+            if r.connected & (1 << p) != 0 { xinput.push(p as u8); }
+        }
+        let sdl_pads = if r.sdl_n > 0 {
+            let n = r.sdl_n as usize;
+            let mut names = crate::padcheck::sdl_names();
+            if names.len() < n {
+                names.extend((names.len()..n).map(|i| format!("SDL pad {i}")));
+            }
+            names.truncate(n);
+            names
+        } else {
+            Vec::new()
+        };
+        PadSnapshot {
+            xinput,
+            sdl_pads,
+            sdl: self.check.sdl_summary(&r),
+            buttons: if r.all_sw == 0 {
+                Vec::new()
+            } else {
+                crate::padcheck::sw_list(r.all_sw)
+                    .split(", ")
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .collect()
+            },
+            left: (r.all_st[0] as f32 / 32767.0, r.all_st[1] as f32 / 32767.0),
+            right: (r.all_st[2] as f32 / 32767.0, r.all_st[3] as f32 / 32767.0),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(name: &str) -> PathBuf {
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("afterglow-backend-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&p);
+        std::fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn a_dump_folder_is_not_the_work_dir() {
+        let dump = temp_dir("dump");
+        std::fs::create_dir_all(dump.join("exefs")).unwrap();
+        std::fs::create_dir_all(dump.join("romfs")).unwrap();
+        let mut backend = LiveBackend::default();
+        backend.args.game = Some("/work/game".into());
+        backend.set_game_folder(dump.clone());
+        assert_eq!(backend.args.dump.as_deref(), Some(dump.to_str().unwrap()));
+        assert_eq!(
+            backend.args.romfs.as_deref(),
+            Some(dump.join("romfs").to_str().unwrap())
+        );
+        assert_eq!(backend.args.game.as_deref(), Some("/work/game"));
+        let _ = std::fs::remove_dir_all(&dump);
+    }
+
+    #[test]
+    fn build_paths_prefer_the_dump_then_the_romfs_parent() {
+        let mut layout = Layout::default();
+        layout.game = PathBuf::from("/work/game");
+        layout.romfs = PathBuf::from("/converted/romfs");
+        let mut args = Args::default();
+        args.dump = Some("/unpacked".into());
+        assert_eq!(game_dir(&layout, &args), Some(PathBuf::from("/unpacked")));
+        args.dump = None;
+        assert_eq!(game_dir(&layout, &args), Some(PathBuf::from("/converted")));
+    }
+
+    #[test]
+    fn a_lift_is_offered_before_the_no_game_problem() {
+        let dump = temp_dir("cold");
+        std::fs::create_dir_all(dump.join("exefs")).unwrap();
+        for m in ["main", "subsdk0", "sdk"] {
+            std::fs::write(dump.join("exefs").join(m), b"NSO0").unwrap();
+        }
+        std::fs::create_dir_all(dump.join("romfs").join("msg")).unwrap();
+        let work = temp_dir("cold-work");
+        let mut layout = Layout::default();
+        layout.game = work.clone();
+        layout.romfs = dump.join("romfs");
+        layout.problem = "Your game is not converted yet.".into();
+        let mut paths = BuildPaths::new(&work, &work);
+        paths.game_dir = Some(dump.clone());
+        let mut args = Args::default();
+        args.game = Some(work.to_string_lossy().into_owned());
+        let mut backend = LiveBackend { args, layout, paths: Some(paths), ..Default::default() };
+        assert_eq!(backend.check().0, CheckBadge::NeedsLift);
+        let saved_game = backend.args.game.take();
+        assert_eq!(backend.check().0, CheckBadge::NeedsDump);
+        backend.args.game = saved_game;
+        backend.layout.romfs = PathBuf::new();
+        backend.paths.as_mut().unwrap().game_dir = None;
+        assert_eq!(backend.check().0, CheckBadge::NeedsDump);
+        let _ = std::fs::remove_dir_all(&dump);
+        let _ = std::fs::remove_dir_all(&work);
+    }
+    #[test]
+    fn scripts_dot_env_seeds_the_work_and_dump_folders() {
+        let repo = temp_dir("dotenv");
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(repo.join("host")).unwrap();
+        std::fs::write(repo.join("scripts").join("build.py"), "").unwrap();
+        std::fs::write(
+            repo.join("scripts").join(".env"),
+            "# local paths\nWORK_DIR=~/afterglow-work\nGAME_DIR=\"/dumps/my game\"\n",
+        )
+        .unwrap();
+        let home = env("HOME");
+        assert!(!home.trim().is_empty());
+        let mut args = Args::default();
+        seed_args_with(&mut args, Some(&repo), "", "");
+        assert_eq!(args.game.as_deref(), Some(format!("{}/afterglow-work", home.trim_end_matches('/')).as_str()));
+        assert_eq!(args.dump.as_deref(), Some("/dumps/my game"));
+        assert_eq!(args.romfs.as_deref(), Some("/dumps/my game/romfs"));
+
+        // --game/--dump/--romfs win over everything.
+        let mut flags = Args {
+            game: Some("/flag/work".into()),
+            dump: Some("/flag/dump".into()),
+            romfs: Some("/flag/romfs".into()),
+            ..Args::default()
+        };
+        seed_args_with(&mut flags, Some(&repo), "/env/work", "/env/dump");
+        assert_eq!(flags.game.as_deref(), Some("/flag/work"));
+        assert_eq!(flags.dump.as_deref(), Some("/flag/dump"));
+        assert_eq!(flags.romfs.as_deref(), Some("/flag/romfs"));
+
+        // The environment wins over scripts/.env, as scripts/env.py's setdefault.
+        let mut from_env = Args::default();
+        seed_args_with(&mut from_env, Some(&repo), "/env/work", "/env/dump");
+        assert_eq!(from_env.game.as_deref(), Some("/env/work"));
+        assert_eq!(from_env.dump.as_deref(), Some("/env/dump"));
+        assert_eq!(from_env.romfs.as_deref(), Some("/env/dump/romfs"));
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn dot_env_keeps_the_last_line_and_drops_the_quotes() {
+        let repo = temp_dir("dotenv-parse");
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::write(repo.join("scripts").join(".env"), "WORK_DIR=/one\n# stop\nWORK_DIR = /two \nGAME_DIR=''/games/my dump'\nnot a line\n").unwrap();
+        let dot = dot_env(&repo);
+        assert_eq!(dot, vec![
+            ("WORK_DIR".to_string(), "/one".to_string()),
+            ("WORK_DIR".to_string(), "/two".to_string()),
+            ("GAME_DIR".to_string(), "/games/my dump".to_string()),
+        ]);
+        assert_eq!(env_setting(&dot, "WORK_DIR", ""), Some("/two".to_string()));
+        assert_eq!(env_setting(&dot, "WORK_DIR", "/from/env"), Some("/from/env".to_string()));
+        assert_eq!(env_setting(&dot, "NONE", ""), None);
+        let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn the_badge_lands_after_the_failed_run() {
+        let backend = LiveBackend::default();
+        let (tx, rx) = mpsc::channel();
+        backend.send_result(&tx, false, "Lift", "lift.py failed; see the log".to_string(), CheckBadge::NeedsLift, Vec::new());
+        drop(backend);
+        let events: Vec<Event> = rx.try_iter().collect();
+        assert_eq!(events.len(), 2);
+        assert!(matches!(events[0], Event::Done { ok: false, .. }));
+        assert!(matches!(events[1], Event::Checked(CheckBadge::NeedsLift, _)));
+
+        // In this order the model keeps the fresh badge, not "Not checked".
+        let mut model = super::super::state::LauncherModel::new();
+        for e in events {
+            match e {
+                Event::Done { ok, heading, detail } => model.finish(ok, &heading, &detail),
+                Event::Checked(badge, _) => model.apply_check(badge),
+                _ => {}
+            }
+        }
+        assert_eq!(model.check, CheckBadge::NeedsLift);
+        assert_eq!(model.stage, super::super::state::SetupStage::Lift);
+
+        // The old order is the bug: finish(false, ..) clears the badge.
+        let mut wiped = super::super::state::LauncherModel::new();
+        wiped.apply_check(CheckBadge::NeedsLift);
+        wiped.finish(false, "Lift", "lift.py failed");
+        assert_eq!(wiped.check, CheckBadge::Unknown);
+    }
+
+    #[test]
+    fn a_package_that_cannot_be_read_is_not_usable() {
+        let dir = temp_dir("online-bad");
+        let pkg = dir.join("package");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let mut layout = Layout::default();
+        layout.online = Some(crate::layout::Online { package: pkg.clone(), ..Default::default() });
+        let (usable, detail) = package_readiness(&layout);
+        assert!(!usable);
+        assert!(detail.contains("user") && detail.contains("beta"), "{}", detail);
+        // No package at all: nothing to say.
+        let (usable, detail) = package_readiness(&Layout::default());
+        assert!(!usable && detail.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_online_settings_keep_the_argument_in_step() {
+        let dir = temp_dir("online-args");
+        let user = dir.join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("launcher_env.txt"), "").unwrap();
+        let pkg = dir.join("package");
+        std::fs::create_dir_all(&pkg).unwrap();
+        let mut args = Args::default();
+        args.game = Some(dir.to_string_lossy().into_owned());
+        args.user = Some(user.to_string_lossy().into_owned());
+        let mut backend = LiveBackend { args, ..Default::default() };
+        backend.refresh();
+        assert!(backend.set_online_package(&pkg));
+        assert_eq!(backend.args.online_package.as_deref(), Some(pkg.to_str().unwrap()));
+        assert_eq!(backend.layout.online.as_ref().map(|o| o.package.clone()), Some(pkg.clone()));
+        assert!(backend.set_online_use(false));
+        assert_eq!(crate::envfile::setting(&backend.layout, "AG_ONLINE"), "off");
+        // The row's own off: no way at all, and no line about it, though the package stays.
+        let (mut n, mut p) = (String::new(), String::new());
+        assert_eq!(crate::ways::pick_way(&backend.layout, None, &mut n, &mut p), crate::ways::Way::None);
+        assert!(n.is_empty() && p.is_empty());
+        assert!(backend.clear_online_package());
+        assert_eq!(backend.args.online_package, None);
+        assert!(backend.layout.online.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn live_pads_show_sdl_own_the_log_and_read_the_ini() {
+        let _k = crate::padcheck::PAD_ENV.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("AG_PADTEST_XINPUT", "off");
+        std::env::set_var("HOS_NO_SDL", "1");
+        let dir = crate::util::TestDir::new("backend-live-pads");
+        crate::util::write_text(&dir.join(crate::ini::FILE_NAME), "options_version=5\npad_b=-1\n");
+        let mut layout = Layout::default();
+        layout.game = dir.to_path_buf();
+        let mut pads = LivePads::new(&layout);
+        let snap = pads.snapshot();
+        assert!(pads.owns_log(), "LivePads writes the check's lines itself");
+        assert!(pads.from_file(), "afterglow_options.ini sets pad_b=");
+        assert_eq!(snap.sdl, "SDL: off (HOS_NO_SDL)");
+        assert!(!snap.summary().contains(", )."), "{}", snap.summary());
+        assert_eq!(snap.pad_names(), Vec::<String>::new());
+        let mut plain = LivePads::new(&Layout::default());
+        assert!(!plain.from_file(), "no afterglow_options.ini: the defaults");
+        assert_eq!(plain.snapshot().sdl, "SDL: off (HOS_NO_SDL)");
+        std::env::remove_var("AG_PADTEST_XINPUT");
+        std::env::remove_var("HOS_NO_SDL");
+    }
+
+    #[test]
+    fn turning_off_a_knob_clears_a_started_env_var() {
+        let dir = temp_dir("knob-clear-env");
+        let user = dir.join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("launcher_env.txt"), "").unwrap();
+        let mut args = Args::default();
+        args.game = Some(dir.to_string_lossy().into_owned());
+        args.user = Some(user.to_string_lossy().into_owned());
+        let mut backend = LiveBackend { args, ..Default::default() };
+        backend.refresh();
+        assert!(backend.set_knob("RX_VK_RECLEAR_TAKE", true));
+        // Simulate prepare_with_way applying launcher_env.txt to the process env.
+        crate::envfile::apply_env_file(&backend.layout);
+        assert_eq!(crate::envfile::setting(&backend.layout, "RX_VK_RECLEAR_TAKE"), "1");
+        assert!(backend.set_knob("RX_VK_RECLEAR_TAKE", false));
+        assert_eq!(crate::envfile::setting(&backend.layout, "RX_VK_RECLEAR_TAKE"), "");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn saved_paths_round_trip_and_seed_priority() {
+        let dir = temp_dir("saved-paths");
+        let file = dir.join("launcher_paths.ini");
+        save_saved_paths(&file, &SavedPaths { dump: Some(PathBuf::from("/saved/dump")), work: None });
+        let loaded = load_saved_paths(&file);
+        assert_eq!(loaded.dump, Some(PathBuf::from("/saved/dump")));
+        assert_eq!(loaded.work, None);
+        // Saved UI picks override scripts/.env, while env vars and flags win.
+        let repo = dir.join("repo");
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::write(repo.join("scripts").join(".env"), "WORK_DIR=/repo/work
+GAME_DIR=/repo/dump
+").unwrap();
+        let saved = SavedPaths { dump: Some(PathBuf::from("/saved/dump")), work: Some(PathBuf::from("/saved/work")) };
+        let mut args = Args::default();
+        seed_args_from(&mut args, Some(&repo), &saved, "", "");
+        assert_eq!(args.dump.as_deref(), Some("/saved/dump"));
+        assert_eq!(args.game.as_deref(), Some("/saved/work"));
+        assert_eq!(args.romfs.as_deref(), Some("/saved/dump/romfs"));
+        let mut from_env = Args::default();
+        seed_args_from(&mut from_env, Some(&repo), &saved, "/env/work", "/env/dump");
+        assert_eq!(from_env.dump.as_deref(), Some("/env/dump"));
+        assert_eq!(from_env.game.as_deref(), Some("/env/work"));
+        // Separate setters leave the other folder intact.
+        let mut backend = LiveBackend::default();
+        backend.set_dump_folder(PathBuf::from("/a/dump"));
+        backend.set_work_folder(PathBuf::from("/b/work"));
+        assert_eq!(backend.args.dump.as_deref(), Some("/a/dump"));
+        assert_eq!(backend.args.game.as_deref(), Some("/b/work"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn game_and_work_folder_checker_marks_good_and_bad() {
+        let dir = temp_dir("folder-check");
+        let empty = dir.join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(matches!(check_dump_dir(&empty), FolderCheck::Bad(ref s) if s == "missing exefs"));
+        let nsp = dir.join("game.nsp");
+        std::fs::write(&nsp, b"x").unwrap();
+        assert!(check_dump_dir(&nsp).is_bad());
+
+        let missing_sdk = dir.join("missing-sdk");
+        std::fs::create_dir_all(missing_sdk.join("exefs")).unwrap();
+        std::fs::write(missing_sdk.join("exefs/main"), b"NSO0").unwrap();
+        std::fs::write(missing_sdk.join("exefs/subsdk0"), b"NSO0").unwrap();
+        assert!(matches!(check_dump_dir(&missing_sdk), FolderCheck::Bad(ref s) if s == "missing exefs/sdk"));
+
+        let bad_magic = dir.join("bad-magic");
+        std::fs::create_dir_all(bad_magic.join("exefs")).unwrap();
+        std::fs::write(bad_magic.join("exefs/main"), b"XXXX").unwrap();
+        std::fs::write(bad_magic.join("exefs/subsdk0"), b"NSO0").unwrap();
+        std::fs::write(bad_magic.join("exefs/sdk"), b"NSO0").unwrap();
+        assert!(matches!(check_dump_dir(&bad_magic), FolderCheck::Bad(ref s) if s.contains("not NSO")));
+
+        let good = dir.join("good-dump");
+        std::fs::create_dir_all(good.join("base/exefs")).unwrap();
+        for m in ["main", "subsdk0", "sdk"] {
+            std::fs::write(good.join("base/exefs").join(m), b"NSO0").unwrap();
+        }
+        let romfs = good.join("base/romfs");
+        std::fs::create_dir_all(&romfs).unwrap();
+        assert!(matches!(check_dump_dir(&good), FolderCheck::Bad(ref s) if s == "empty romfs"));
+        std::fs::write(romfs.join("other.bin"), b"x").unwrap();
+        assert!(matches!(check_dump_dir(&good), FolderCheck::Bad(ref s) if s == "not Duskbloods romfs"));
+        std::fs::create_dir_all(romfs.join("msg")).unwrap();
+        assert!(check_dump_dir(&good).is_good());
+
+        assert!(matches!(check_work_dir(Path::new("/nix/store/x"), Some(&good)), FolderCheck::Bad(_)));
+        assert!(matches!(check_work_dir(&good.join("base"), Some(&good)), FolderCheck::Bad(ref s) if s == "same as dump"));
+        let work = dir.join("work");
+        std::fs::create_dir_all(&work).unwrap();
+        assert!(check_work_dir(&work, Some(&good)).is_good());
+
+        let mut backend = LiveBackend::default();
+        backend.set_dump_folder(missing_sdk.clone());
+        backend.set_work_folder(work.clone());
+        assert_eq!(backend.check().0, CheckBadge::NeedsDump);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn drive_forwards_weighted_percent_eta_and_elapsed_ticks() {
+        let dir = temp_dir("drive-progress");
+        let pjson = dir.join("prog.json");
+        let mut spec = rebuild::CommandSpec::new("sh");
+        spec.args.push("-c".into());
+        spec.args.push(
+            format!(
+                "printf '%s' '{{\"step\":\"compile\",\"done\":0,\"total\":10,\"percent\":0,\"eta_seconds\":null,\"elapsed\":0.0,\"finished\":false,\"failed\":false}}' > {p}; sleep 1.15; \
+                 printf '%s' '{{\"step\":\"compile\",\"done\":2,\"total\":10,\"percent\":45,\"eta_seconds\":65.0,\"elapsed\":1.2,\"finished\":false,\"failed\":false}}' > {p}; sleep 0.2",
+                p = pjson.display()
+            )
+            .into(),
+        );
+        let run = BuildRun::spawn_spec(spec, pjson.clone()).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let backend = LiveBackend::default();
+        assert!(backend.drive(run, &tx, "test"));
+        let progresses: Vec<_> = rx
+            .try_iter()
+            .filter_map(|e| match e {
+                Event::Progress { step, done, total, percent, eta_seconds, elapsed } => Some((step, done, total, percent, eta_seconds, elapsed)),
+                _ => None,
+            })
+            .collect();
+        assert!(progresses.iter().any(|p| p.1 == 0 && p.5.as_secs() >= 1), "expected 1s elapsed tick: {progresses:?}");
+        assert!(progresses.iter().any(|p| p.1 == 2 && p.3 == Some(45) && p.4 == Some(65.0)), "expected weighted % and eta: {progresses:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn work_dir_check_enforces_user_read_and_write_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        extern "C" { fn geteuid() -> u32; }
+        if unsafe { geteuid() } == 0 { return; }
+        let dir = temp_dir("work-perms");
+        let target = dir.join("work");
+        std::fs::create_dir_all(&target).unwrap();
+        assert!(check_work_dir(&target, None).is_good());
+
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o500)).unwrap();
+        assert!(matches!(check_work_dir(&target, None), FolderCheck::Bad(ref s) if s == "not writable"));
+
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o300)).unwrap();
+        assert!(matches!(check_work_dir(&target, None), FolderCheck::Bad(ref s) if s == "not readable"));
+
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o000)).unwrap();
+        assert!(matches!(check_work_dir(&target, None), FolderCheck::Bad(ref s) if s == "not readable/writable"));
+
+        std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn refresh_clears_missing_exe_problem_after_build() {
+        let dir = temp_dir("refresh_after_build");
+        let work = dir.join("work");
+        let romfs = dir.join("dump").join("romfs");
+        std::fs::create_dir_all(work.join("sa").join("image")).unwrap();
+        std::fs::create_dir_all(romfs.join("msg")).unwrap();
+        std::fs::write(work.join("sa").join("image").join("image.bin"), b"img").unwrap();
+        let mut backend = LiveBackend::new(Args {
+            game: Some(work.to_string_lossy().into_owned()),
+            romfs: Some(romfs.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        assert!(!backend.layout.problem.is_empty());
+
+        std::fs::write(work.join(crate::layout::con_name()), b"exe").unwrap();
+        backend.refresh();
+        assert!(backend.layout.problem.is_empty(), "problem remained: {}", backend.layout.problem);
+
+        let mut status = String::new();
+        assert!(cli::prepare_with_way(&backend.layout, true, &mut status, None), "status: {status}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn emit_log_persists_build_output_to_launcher_log_file() {
+        let dir = temp_dir("log-persist");
+        let mut backend = LiveBackend::default();
+        backend.layout.user = dir.join("user");
+        backend.layout.log_file = backend.layout.user.join("launcher_log.txt");
+        let (tx, rx) = mpsc::channel();
+        backend.emit_log(&tx, "build.py: ld.lld: error: undefined symbol");
+        let evs: Vec<_> = rx.try_iter().collect();
+        assert_eq!(evs.len(), 1);
+        let written = std::fs::read_to_string(&backend.layout.log_file).unwrap();
+        assert!(written.contains("build.py: ld.lld: error: undefined symbol"), "{written}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn cancel_active_stops_driven_child_and_marks_cancelled() {
+        let dir = temp_dir("backend-cancel");
+        let pjson = dir.join("prog.json");
+        let mut spec = rebuild::CommandSpec::new("sh");
+        spec.args.push("-c".into());
+        spec.args.push("sleep 30".into());
+        let run = BuildRun::spawn_spec(spec, pjson).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let backend = LiveBackend::default();
+        let stopper = backend.clone();
+        let jh = thread::spawn(move || {
+            thread::sleep(Duration::from_millis(120));
+            stopper.cancel_active();
+        });
+        assert!(!backend.drive(run, &tx, "sleep"));
+        assert!(backend.is_cancelled());
+        let _ = jh.join();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn find_repo_prefers_cwd_checkout_over_packaged_fallback_and_quick_badge_skips_setup() {
+        let dir = std::env::temp_dir().join(format!("afterglow-repo-order-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dev = dir.join("dev");
+        let pkg = dir.join("pkg/share/afterglow");
+        for d in [&dev, &pkg] {
+            std::fs::create_dir_all(d.join("scripts")).unwrap();
+            std::fs::create_dir_all(d.join("host")).unwrap();
+            std::fs::write(d.join("scripts/build.py"), "").unwrap();
+        }
+        assert_eq!(find_repo_with(None, "", pkg.to_str().unwrap(), None, Some(&dir)), Some(pkg.clone()));
+        assert_eq!(find_repo_with(None, "", pkg.to_str().unwrap(), None, Some(&dev)), Some(dev.clone()));
+
+        let dump = dir.join("dump");
+        std::fs::create_dir_all(dump.join("exefs")).unwrap();
+        for m in ["main", "subsdk0", "sdk"] {
+            std::fs::write(dump.join("exefs").join(m), b"NSO0").unwrap();
+        }
+        std::fs::create_dir_all(dump.join("romfs/msg")).unwrap();
+        let work = dir.join("work");
+        std::fs::create_dir_all(work.join("sa/gen")).unwrap();
+        std::fs::create_dir_all(work.join("sa/image")).unwrap();
+        std::fs::write(work.join("sa/gen/code_000.c"), "void f(void){}\n").unwrap();
+        std::fs::write(work.join("sa/image/image.bin"), b"x").unwrap();
+        std::fs::write(work.join("afterglow_vk.so"), b"x").unwrap();
+        std::fs::write(work.join("duskbloods_game"), b"x").unwrap();
+        std::fs::write(work.join("duskbloods_game.build.json"), "{}").unwrap();
+
+        let mut backend = LiveBackend::default();
+        backend.set_dump_folder(dump);
+        backend.set_work_folder(work.clone());
+        backend.paths = Some(BuildPaths::new(&work, &dev.join("host")));
+        assert_eq!(backend.quick_badge(), CheckBadge::Checking);
+        backend.paths = None;
+        assert_eq!(backend.quick_badge(), CheckBadge::Ready);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn standalone_work_folder_puts_user_config_logs_inside_chosen_folder() {
+        let dir = temp_dir("backend-standalone-layout");
+        let native = dir.join("my_native_game");
+        std::fs::create_dir_all(&native).unwrap();
+        let mut backend = LiveBackend::default();
+        backend.set_work_folder(native.clone());
+        assert_eq!(backend.layout.root, native);
+        assert_eq!(backend.layout.game, native);
+        assert_eq!(backend.layout.user, native.join("user"));
+        assert_eq!(backend.layout.config_dir, native.join("config"));
+        assert_eq!(backend.layout.logs_dir, native.join("logs"));
+        assert_eq!(ops::logs_zip_path(&backend.layout), native.join("logs").join(crate::collect::ZIP_NAME));
+
+        let bundle = dir.join("bundle");
+        let bgame = bundle.join("game");
+        std::fs::create_dir_all(&bgame).unwrap();
+        std::fs::create_dir_all(bundle.join("converter")).unwrap();
+        backend.set_work_folder(bgame.clone());
+        assert_eq!(backend.layout.root, bundle);
+        assert_eq!(backend.layout.game, bgame);
+        assert_eq!(backend.layout.user, bundle.join("user"));
+        assert_eq!(backend.layout.config_dir, bgame.join("config"));
+        assert_eq!(backend.layout.logs_dir, bgame.join("logs"));
+        assert_eq!(ops::logs_zip_path(&backend.layout), bgame.join("logs").join(crate::collect::ZIP_NAME));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn start_play_supports_stop_and_close_on_play() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir("backend-play-stop-close");
+        let work = dir.join("work");
+        let romfs = dir.join("romfs");
+        let image = work.join("sa/image/image.bin");
+        let config_dir = work.join("config");
+        let logs_dir = work.join("logs");
+        let user = work.join("user");
+        for d in [work.join("sa/image"), romfs.clone(), config_dir.clone(), logs_dir.clone(), user.clone()] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        std::fs::write(&image, b"img").unwrap();
+        let pid_file = dir.join("child.pid");
+        let mock_exe = work.join("duskbloods_game");
+        std::fs::write(
+            &mock_exe,
+            format!("#!/bin/sh\necho $$ > {}\necho game_boot_line\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n", pid_file.display()),
+        )
+        .unwrap();
+        std::fs::set_permissions(&mock_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+        std::fs::write(romfs.join("regulation_nt.bin"), b"reg").unwrap();
+        let mut backend = LiveBackend::default();
+        backend.args.game = Some(work.to_string_lossy().into_owned());
+        backend.args.romfs = Some(romfs.to_string_lossy().into_owned());
+        backend.args.user = Some(user.to_string_lossy().into_owned());
+        backend.refresh();
+
+        assert!(!backend.close_on_play());
+        let (tx, rx) = mpsc::channel();
+        backend.start_play(tx, None);
+        let mut got_run = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+            if matches!(ev, Event::Running(true)) {
+                got_run = true;
+                break;
+            }
+        }
+        assert!(got_run);
+        assert!(backend.stop_game());
+        let mut saw_end = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+            if matches!(ev, Event::Running(false)) {
+                saw_end = true;
+                break;
+            }
+        }
+        assert!(saw_end);
+        let gl = std::fs::read_to_string(logs_dir.join("afterglow_log.txt")).unwrap();
+        assert!(gl.contains("game_boot_line"), "{gl}");
+
+        let _ = std::fs::remove_file(&pid_file);
+        std::fs::write(&backend.layout.env_file, "AG_CLOSE_ON_PLAY=1\n").unwrap();
+        assert!(backend.close_on_play());
+        let (tx2, rx2) = mpsc::channel();
+        backend.start_play(tx2, None);
+        let mut saw_close = false;
+        while let Ok(ev) = rx2.recv_timeout(Duration::from_secs(5)) {
+            if matches!(ev, Event::GameLaunchedClose) {
+                saw_close = true;
+                break;
+            }
+        }
+        assert!(saw_close);
+        for _ in 0..40 {
+            let pid_ok = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<i32>().ok()).is_some();
+            let log_ok = std::fs::read_to_string(logs_dir.join("afterglow_log.txt")).unwrap_or_default().contains("game_boot_line");
+            if pid_ok && log_ok {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
+        extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+        assert_eq!(unsafe { kill(pid, 0) }, 0, "detached child should stay alive after launcher closes");
+        unsafe { kill(-pid, 9); kill(pid, 9); }
+        let gl2 = std::fs::read_to_string(logs_dir.join("afterglow_log.txt")).unwrap();
+        assert!(gl2.contains("game_boot_line"), "{gl2}");
+
+        // AG_LAUNCH_ARGS wraps the game executable before Play executes it.
+        let wrapper = dir.join("wrapper.sh");
+        let trace = dir.join("wrapped.txt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let wbody = format!(
+                "#!/bin/sh\nprintf '%s|%s\n' \"$WRAP_MARK\" \"$*\" > \"{}\"\nexec \"$@\"\n",
+                trace.display()
+            );
+            std::fs::write(&wrapper, wbody).unwrap();
+            let mut perms = std::fs::metadata(&wrapper).unwrap().permissions();
+            perms.set_mode(0o755);
+            std::fs::set_permissions(&wrapper, perms).unwrap();
+            let off_local = LauncherChanges {
+                local_server: Some(false),
+                ..Default::default()
+            };
+            backend.save_launcher(&off_local).unwrap();
+            assert_eq!(crate::envfile::setting(&backend.layout, "HOS_LOCAL_SERVER"), "0");
+            let on_local = LauncherChanges {
+                local_server: Some(true),
+                ..Default::default()
+            };
+            backend.save_launcher(&on_local).unwrap();
+            assert_eq!(crate::envfile::setting(&backend.layout, "HOS_LOCAL_SERVER"), "");
+
+            let changes = LauncherChanges {
+                launch_args: Some(format!("WRAP_MARK=ok \"{}\"", wrapper.display())),
+                ..Default::default()
+            };
+            backend.save_launcher(&changes).unwrap();
+            assert!(!crate::envfile::setting(&backend.layout, "AG_LAUNCH_ARGS").is_empty());
+
+            let _ = std::fs::remove_file(&pid_file);
+            struct KillPidOnDrop(PathBuf);
+            impl Drop for KillPidOnDrop {
+                fn drop(&mut self) {
+                    extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
+                    if let Ok(p) = std::fs::read_to_string(&self.0).unwrap_or_default().trim().parse::<i32>() {
+                        unsafe { kill(-p, 9); kill(p, 9); }
+                    }
+                }
+            }
+            let _guard = KillPidOnDrop(pid_file.clone());
+            let (tx3, rx3) = mpsc::channel();
+            backend.start_play(tx3, None);
+            while let Ok(ev) = rx3.recv_timeout(Duration::from_secs(5)) {
+                if matches!(ev, Event::GameLaunchedClose) {
+                    break;
+                }
+            }
+            for _ in 0..40 {
+                let trace_ok = std::fs::metadata(&trace).map(|m| m.len() > 0).unwrap_or(false);
+                let pid_ok = std::fs::read_to_string(&pid_file).ok().and_then(|s| s.trim().parse::<i32>().ok()).is_some();
+                if trace_ok && pid_ok {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            let got = std::fs::read_to_string(&trace).unwrap();
+            assert!(got.starts_with("ok|"), "{got}");
+            assert!(got.contains("duskbloods_game"), "{got}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+}

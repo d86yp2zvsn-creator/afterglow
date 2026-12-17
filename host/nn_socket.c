@@ -28,11 +28,7 @@
 
 uint64_t hos_sys_alloc(uint64_t size, uint64_t align);
 
-static int force_online(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("HOS_FORCE_ONLINE"); v = e && *e == '1'; }
-    return v;
-}
+
 
 static __thread int last_errno = 0;
 static __thread int last_host_errno = 0;
@@ -110,7 +106,8 @@ int hos_frontdoor_port(void) {
         char *end = NULL;
         const long n = e && *e ? strtol(e, &end, 10) : 0;
         const int ok = end && end != e && !*end && n >= 1 && n <= 65535;
-        v = ok ? (int)n : 18443;
+        const int lp = (!e || !*e) ? hos_local_frontdoor_port() : 0;
+        v = ok ? (int)n : (lp > 0 ? lp : 18443);
         if (e && *e && !__atomic_exchange_n(&said, 1, __ATOMIC_RELAXED)) {
             if (ok) hos_log("net: 443 -> 127.0.0.1:%d (HOS_FRONTDOOR_PORT)", v);
             else hos_log("net: HOS_FRONTDOOR_PORT=%s is not a port 1..65535: 443 -> 127.0.0.1:18443", e);
@@ -356,7 +353,7 @@ static void hle_socket_impl(Ctx *c) {
     int raw_type = (int)ARG(1);
     int proto = (int)ARG(2);
     long long r;
-    if (!force_online()) {
+    if (!hos_force_online()) {
         set_err(ENETDOWN);
         r = -1;
     } else {

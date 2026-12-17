@@ -1,6 +1,6 @@
 /* The game's stand-in for tests/win/launcher_convert.py: a GUI-subsystem program (no console, no window) that writes its
    command line and folder into stub_game_ran.txt where it was started, then ends. Given a stderr (the launcher's game log,
-   tools/launcher/game_log.cpp) it writes log lines there with what the log file must hide; STUB_GAME_EXIT=<hex>: its exit code. */
+   tools/launcher/src/gamelog.rs) it writes log lines there with what the log file must hide; STUB_GAME_EXIT=<hex>: its exit code. */
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <stdio.h>

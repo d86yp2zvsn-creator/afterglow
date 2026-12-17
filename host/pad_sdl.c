@@ -38,6 +38,8 @@ static int32_t stick_value(int16_t v, int flip) {
     return (a > 7849 || a < -7849) ? a : 0;   /* XInput's dead zone, as nn_hid.c uses */
 }
 
+int hos_display_owns_sdl(void);   /* host/posix/display_sdl.c */
+
 /* SDL's controller support started; 0 when it could not be */
 static int pads_start(void) {
     /* poll in the background, whatever window is in front (nn_hid.c decides when input counts) */
@@ -51,7 +53,7 @@ static int pads_start(void) {
     hos_sdl_hint("SDL_GAMECONTROLLER_USE_BUTTON_LABELS", "0");
     /* (with no window nothing reads SDL's quit event: SDL's own SIGINT/SIGTERM handlers turned a timeout's or a service
        manager's SIGTERM into that event, and the run went on until SIGKILL. Without them the signals end it as usual) */
-    if (getenv("HOS_HEADLESS")) hos_sdl_hint("SDL_NO_SIGNAL_HANDLERS", "1");
+    if (getenv("HOS_HEADLESS") || !hos_display_owns_sdl()) hos_sdl_hint("SDL_NO_SIGNAL_HANDLERS", "1");
     if (!hos_sdl_init(HOS_SDL_GAMEPAD)) {
         hos_log("hid: SDL could not start its controller support: %s", hos_sdl_error());
         return 0;
@@ -150,11 +152,12 @@ static DWORD WINAPI pad_main(void *arg) {
     hos_host_thread_register_self("gamepads (SDL)");
     if (!pads_start()) return 0;
     for (;;) {
+        HosSdlEvent ev;
+        while (hos_sdl_poll_event(&ev)) {} /* drain SDL events so udev hotplug runs without an SDL window */
         pads_poll();
         Sleep(4);
     }
 }
-int hos_display_owns_sdl(void);   /* host/posix/display_sdl.c */
 /* (linux, and windows since it has the same SDL window) SDL also runs the window (host/posix/display_sdl.c), and its event queue is not for two threads. Polled
    from the window's thread, between its events. Two threads pumping it corrupted the heap once a controller was
    attached. */

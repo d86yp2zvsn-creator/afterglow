@@ -11,7 +11,7 @@
    the .dcx files it finds there first.
 
    Knobs (afterglow_options.ini beside the game): fx_vignette, fx_ca, fx_dof, fx_motion_blur, each
-   1 = the game's own value (the default) and 0 = off. HOS_GPARAM_FX=1 turns the feature on. */
+   1 = the game's own value (the default) and 0 = off. HOS_GPARAM_FX=0 turns the feature off. */
 #include "hos.h"
 #include "hos_paths.h"
 #include "gparam_fx.h"
@@ -32,12 +32,15 @@ static unsigned fx_keys(void) {
     static int done;
     if (done) return keys;
     done = 1;
-    if (!getenv("HOS_GPARAM_FX") || atoi(getenv("HOS_GPARAM_FX")) == 0) return 0;   /* (T86) 0 or empty: off */
+    {   /* (T86) on by default; HOS_GPARAM_FX=0 turns the feature off */
+        const char *e = getenv("HOS_GPARAM_FX");
+        if (e && *e && atoi(e) == 0) return 0;
+    }
     if (!hos_ini_option("fx_vignette", 1)) keys |= GPARAM_FX_VIGNETTE;
     if (!hos_ini_option("fx_ca", 1)) keys |= GPARAM_FX_CA;
     if (!hos_ini_option("fx_dof", 1)) keys |= GPARAM_FX_DOF;
     if (!hos_ini_option("fx_motion_blur", 1)) keys |= GPARAM_FX_MOTION_BLUR;
-    hos_log("gparam_fx: HOS_GPARAM_FX=1: vignette %s, ca %s, dof %s, motion blur %s",
+    hos_log("gparam_fx: on by default: vignette %s, ca %s, dof %s, motion blur %s",
             keys & GPARAM_FX_VIGNETTE ? "off" : "game", keys & GPARAM_FX_CA ? "off" : "game",
             keys & GPARAM_FX_DOF ? "off" : "game", keys & GPARAM_FX_MOTION_BLUR ? "off" : "game");
     return keys;

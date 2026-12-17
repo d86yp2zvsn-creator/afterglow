@@ -62,23 +62,23 @@ int hos_posix_display_modes(int *wh, int max);   /* (M4a) the same list, cached 
 int hos_posix_window_resize(int width, int height);   /* (M4a) the Insert menu's size rows (HOS_LIVE_RESIZE) */
 /* (afterglow) the Insert menu's Reverb row, read by nn_audio.c every frame: 1 dry */
 volatile int hos_no_reverb = 0;
-/* (T86) both setters are off by default, like the rest of the menu's features: HOS_FPS_LIMIT_OPT=1 and
-   HOS_REVERB_OPT=1 turn them on, so a build keeps the old fixed 60 Hz pacing and the reverb whatever an ini says. */
+/* (T86) both setters are on by default, like the menu's feature rows: HOS_FPS_LIMIT_OPT=0 and HOS_REVERB_OPT=0
+   turn them off, so a build follows the ini's pacing and reverb unless asked not to. */
 static int opt_knob(void) {
     static int on = -1;
-    if (on < 0) on = getenv("HOS_FPS_LIMIT_OPT") ? atoi(getenv("HOS_FPS_LIMIT_OPT")) != 0 : 0;
+    if (on < 0) { const char *e = getenv("HOS_FPS_LIMIT_OPT"); on = !e || !*e || atoi(e) != 0; }
     return on;
 }
-/* (M7) the same decision for nn_vi.c's pacing, so the limit's writer and its reader agree: (T86) on only when
-   HOS_FPS_LIMIT_OPT is 1, the same value the menu row reads */
+/* (M7) the same decision for nn_vi.c's pacing, so the limit's writer and its reader agree: (T86) off only when
+   HOS_FPS_LIMIT_OPT is 0, the same value the menu row reads */
 int hos_fps_limit_opt_on(void) { return opt_knob(); }
 static int reverb_knob(void) {
     static int on = -1;
-    if (on < 0) on = getenv("HOS_REVERB_OPT") ? atoi(getenv("HOS_REVERB_OPT")) != 0 : 0;
+    if (on < 0) { const char *e = getenv("HOS_REVERB_OPT"); on = !e || !*e || atoi(e) != 0; }
     return on;
 }
 static void hos_set_no_reverb(int on) { if (!reverb_knob()) return; hos_no_reverb = on ? 1 : 0; }
-static void hos_set_fps_limit(int hz) { if (!opt_knob()) return; hos_fps_limit = hz < 0 ? 0 : (hz > 240 ? 240 : hz); }
+static void hos_set_fps_limit(int hz) { if (!opt_knob()) return; hos_fps_limit = hz <= 0 ? 0 : (hz < 10 ? 10 : (hz > 500 ? 500 : hz)); }
 int hos_binding(int set, int button, int slot);
 void hos_bind(int set, int button, int slot, int code);
 #if defined(A64_WRITE_TRACK) && !defined(__EMSCRIPTEN__)

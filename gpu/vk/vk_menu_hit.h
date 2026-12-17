@@ -163,4 +163,10 @@ inline Hit controls(int x, int y, int s, int w, int h, int count) {
 
 
 
+inline int dropdown_index(int my, int y, int pad, int item_h, int shown) {
+    if (item_h <= 0 || shown <= 0 || my - y < pad) return -1;
+    const int idx = (my - y - pad) / item_h;
+    return idx < shown ? idx : -1;
+}
+
 } // namespace agvk::menu_hit

@@ -420,7 +420,7 @@ class Run:
         open(os.path.join(self.dir, "live_input.txt"), "w").close()
         self.game_log = os.path.join(self.dir, "game.log")
         if args.no_std:   # (the game's own log file; copied into the run as game.log at the end)
-            self.game_log = os.path.join(args.work, "afterglow_log.txt")
+            self.game_log = os.path.join(args.work, "logs", "afterglow_log.txt")
         self.runner_log = open(os.path.join(self.dir, "runner.log"), "a", encoding="utf-8")
         self.desk = self.job = self.out = self.nul = None
         self.pi = PROCESS_INFORMATION()
@@ -674,7 +674,9 @@ class Run:
 
     def finish(self):
         el = time.monotonic() - self.t0 if self.t0 else 0.0
-        if self.args.no_std and os.path.exists(self.game_log):   # (the game's afterglow_log.txt, into the run)
+        if self.args.no_std and not os.path.exists(self.game_log):
+            self.game_log = os.path.join(self.args.work, "afterglow_log.txt")
+        if self.args.no_std and os.path.exists(self.game_log):   # (the game's logs/afterglow_log.txt, into the run)
             shutil.copyfile(self.game_log, os.path.join(self.dir, "game.log"))
             self.game_log = os.path.join(self.dir, "game.log")
         frames = sorted(f for f in os.listdir(self.frames) if f.endswith(".png"))

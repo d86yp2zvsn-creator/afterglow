@@ -9,6 +9,9 @@ import struct
 import sys
 import time
 import env
+import progress
+
+PROGRESS = None
 
 def parse_args():
     p = argparse.ArgumentParser(description="Lift Duskbloods modules into C")
@@ -23,6 +26,8 @@ def parse_args():
     p.add_argument("--entries", default=None, help="extra function entries (default <work>/extra_entries.txt if present)")
     p.add_argument("--tables", default=None, help="extra switch cases (default <work>/extra_tables.txt if present)")
     p.add_argument("--out", default="sa", help="output folder under --work (default sa)")
+    p.add_argument("--progress-json", metavar="PATH", default=os.environ.get(progress.ENV) or None,
+                   help="also write lift progress to PATH as JSON (also " + progress.ENV + ")")
     p.add_argument("--only", default=None,
                    help="(knob tests, scripts/knob_diff.py) lift only these functions into <work>/<out>/gen: a file of hex "
                         "addresses, or sample:<n>:<seed> = n compiler-made functions at random (listed in <out>/only.txt), "
@@ -38,9 +43,17 @@ ONLY_MAX_INSNS = 1500   # (sample: functions up to this size, so the test's C co
 
 def save_cache(path, L):
     """the discovery cache, written beside it and renamed over it: a lift stopped while writing leaves the old one whole"""
-    with open(path + ".tmp", "wb") as f:
-        pickle.dump({"funcs": L.funcs, "jt": L.jt, "plt": L.plt, "stats": L.stats}, f)
-    os.replace(path + ".tmp", path)
+    tmp = path + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            pickle.dump({"funcs": L.funcs, "jt": L.jt, "plt": L.plt, "stats": L.stats}, f)
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def mem_note(what):
@@ -129,7 +142,15 @@ def v8_range(img):
         last, p = off, p + 16
 
 def main():
+    global PROGRESS
     args = parse_args()
+    scan = None
+    if not args.only:
+        PROGRESS = args.progress_json
+        progress.reset(PROGRESS)
+        if PROGRESS:
+            scan = progress.Compile(5, 5, path=PROGRESS, step="scan")
+    progress.watch_parent(lambda: PROGRESS)
     repo_root = str(env.REPO)
     sys.path[:0] = env.LIFTER_PATHS
 
@@ -220,6 +241,7 @@ def main():
     img_dir = os.path.join(out_dir, "image")
     gen_dir = os.path.join(out_dir, "gen")
     os.makedirs(gen_dir, exist_ok=True)
+    progress.cleanup_tmp(out_dir)
 
     if not args.only:   # (--only writes no image: the knob test needs only the C)
         os.makedirs(img_dir, exist_ok=True)
@@ -227,6 +249,8 @@ def main():
         layout_str = ", ".join(f"{m['name']}@{m['base']:#x}+{m['size']:#x}" for m in meta["modules"])
         print(f"Image layout: {layout_str}")
         print(f"Skipped modules: {img.skipped}")
+        if scan is not None:
+            scan.add(1, count=1)
 
     L = a64_lift.Lifter(img)
     cache_path = os.path.join(args.work, "discovered_funcs.pkl")
@@ -258,10 +282,41 @@ def main():
         print(f"Loaded {len(L.funcs)} functions from cache in {time.time() - t0:.2f}s; "
               f"setjmp owners {L.stats['setjmp_owners']}")
         mem_note("the cache load")
+        if scan is not None:
+            scan.add(1, count=1)
     else:
         print("Discovering functions across all 3 modules...")
         t_disc = time.time()
-        L.discover()
+        if scan is not None:
+            walk_est = max(1, len(L.entries) - len(img.hooks))
+            scan.plan(scan.done + walk_est + 3, scan.weight_done + walk_est + 3)
+            orig_walk = L.walk
+            walk_batch = 0
+
+            def _tracked_walk(e):
+                nonlocal walk_batch
+                walk_batch += 1
+                if walk_batch >= 200:
+                    if scan.done + walk_batch > scan.count - 3:
+                        scan.plan(scan.done + walk_batch + 3, scan.weight_done + walk_batch + 3)
+                    scan.add(walk_batch, count=walk_batch)
+                    walk_batch = 0
+                return orig_walk(e)
+
+            L.walk = _tracked_walk
+            try:
+                L.discover()
+            finally:
+                L.walk = orig_walk
+                if walk_batch:
+                    if scan.done + walk_batch > scan.count - 3:
+                        scan.plan(scan.done + walk_batch + 3, scan.weight_done + walk_batch + 3)
+                    scan.add(walk_batch, count=walk_batch)
+                if scan.done < scan.count - 3:
+                    rest = (scan.count - 3) - scan.done
+                    scan.add(rest, count=rest)
+        else:
+            L.discover()
         print(f"Discovered {len(L.funcs)} functions in {time.time() - t_disc:.2f}s")
         print(f"Saving discovery cache to {cache_path}...")
         save_cache(cache_path, L)
@@ -311,6 +366,8 @@ def main():
         print(f"Removing {len(overlap)} hooked functions from lifted functions set...")
         for a in overlap:
             del L.funcs[a]
+    if scan is not None:
+        scan.add(1, count=1)
     codegen.prepare(L)
     mem_note("codegen.prepare")
 
@@ -347,6 +404,8 @@ def main():
     with open(os.path.join(gen_dir, "lift_knobs.txt"), "w") as f:   # (build.py puts it into <exe>.build.json)
         f.write("%s, dirty summary %s\n" % (codegen.summary(), "on" if rtgen.dirtysum() else "off"))
 
+    if scan is not None:
+        scan.add(1, count=1)
     if args.only:
         return lift_only(L, args.only, out_dir, gen_dir)
 
@@ -361,10 +420,19 @@ def main():
     addr_hooks.write_c(gen_dir, img, meta, hooked)
     print(f"Generated a64_plugin.c ({len(hooked.sites)} plugin sites)")
 
+    if scan is not None:
+        rest = max(0, scan.count - scan.done)
+        if rest:
+            scan.add(rest, count=rest)
     # Parallel chunk emission
     print("Emitting C chunks in parallel...")
     t_chunks = time.time()
-    files = chunks.write(L, gen_dir, img_dir, rechunk=args.rechunk, counters=[codegen.stats])
+    emit_jobs = chunks.emit_jobs()
+    prog = progress.Compile(len(L.funcs), len(L.funcs), target=os.path.join(img_dir, "image.bin"),
+                            jobs=emit_jobs, path=PROGRESS, step="lift")
+    files = chunks.write(L, gen_dir, img_dir, rechunk=args.rechunk, counters=[codegen.stats],
+                         jobs=emit_jobs, on_emit=lambda delta: prog.add(delta, count=delta))
+    prog.finish()
     c_bytes = sum(os.path.getsize(f) for f in files)
     print(f"Wrote {len(files)} chunk files ({c_bytes / (1024*1024):.1f} MB) in {time.time() - t_chunks:.2f}s")
     if codegen.stats:
@@ -372,4 +440,12 @@ def main():
     print(f"Lift complete in {time.time() - t0:.2f}s")
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as e:
+        if e.code not in (None, 0):
+            progress.fail(PROGRESS, e.code if isinstance(e.code, int) else 1)
+        raise
+    except BaseException:
+        progress.fail(PROGRESS, 1)
+        raise

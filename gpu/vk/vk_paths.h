@@ -13,6 +13,7 @@
 #undef min
 #undef max
 #include <cstring>
+#include <string>
 
 namespace agvk {
 inline DWORD game_module_path(char* buf, DWORD size) {
@@ -33,5 +34,28 @@ inline DWORD game_module_path(char* buf, DWORD size) {
     if (GetFileAttributesA(probe) == INVALID_FILE_ATTRIBUTES) return n;
     std::memmove(buf + root, name, std::strlen(name) + 1);
     return (DWORD)std::strlen(buf);
+}
+
+inline std::string game_dir() {
+    char exe[MAX_PATH];
+    const DWORD n = game_module_path(exe, MAX_PATH);
+    std::string dir(exe, n);
+    const size_t slash = dir.find_last_of("\\/");
+    return slash == std::string::npos ? std::string() : dir.substr(0, slash + 1);
+}
+
+inline std::string ini_read_path() {
+    const std::string dir = game_dir();
+    const std::string cfg = dir + "config" + (dir.find('\\') != std::string::npos ? '\\' : '/') + "afterglow_options.ini";
+    if (GetFileAttributesA(cfg.c_str()) != INVALID_FILE_ATTRIBUTES) return cfg;
+    const std::string legacy = dir + "afterglow_options.ini";
+    return GetFileAttributesA(legacy.c_str()) != INVALID_FILE_ATTRIBUTES ? legacy : cfg;
+}
+
+inline std::string ini_write_path() {
+    const std::string dir = game_dir();
+    const std::string sub = dir + "config";
+    CreateDirectoryA(sub.c_str(), nullptr);
+    return sub + (dir.find('\\') != std::string::npos ? '\\' : '/') + "afterglow_options.ini";
 }
 }  // namespace agvk

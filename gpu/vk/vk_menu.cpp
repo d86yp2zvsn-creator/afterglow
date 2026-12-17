@@ -9,6 +9,7 @@
 // half changes it down or up, on a toggle flips it, on a slider's track sets it (or drag it); the wheel changes the value
 // under the cursor, else moves the selection; a right click is Esc. On the options and controls pages a click is Enter (on a
 // choice's or an amount's left or right half, Left or Right) and a right click goes back. vk_menu_hit.h has the layout.
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -219,17 +220,34 @@ void apply_preset(int p) {
     sync_preset_budgets(p);
 }
 
-// (afterglow) the FPS limit: the row keeps an index, the host is told Hz; index 0 is uncapped.
-const char* tx_fps_limit(int v) {
-    static const char* t[] = {"Off", "30", "60", "90", "120", "144", "165", "240"};
-    return t[std::min(std::max(v, 0), 7)];
+static const int fps_presets[8] = {0, 30, 60, 90, 120, 144, 165, 240};
+static std::vector<int> fps_customs;
+static int clamp_fps_hz(int hz) { return hz <= 0 ? 0 : (hz < 10 ? 10 : (hz > 500 ? 500 : hz)); }
+static void remember_fps_custom(int hz) {
+    if (hz <= 0) return;
+    for (int p : fps_presets) if (p == hz) return;
+    for (int c : fps_customs) if (c == hz) return;
+    fps_customs.push_back(hz);
+    std::sort(fps_customs.begin(), fps_customs.end());
 }
-static const int fps_limit_hz[8] = {0, 30, 60, 90, 120, 144, 165, 240};   /* (afterglow) 0: uncapped */
+static std::vector<int> fps_menu_list(void) {
+    std::vector<int> out(fps_presets, fps_presets + 8);
+    out.insert(out.end(), fps_customs.begin(), fps_customs.end());
+    std::sort(out.begin(), out.end());
+    out.erase(std::unique(out.begin(), out.end()), out.end());
+    return out;
+}
+const char* tx_fps_limit(int v) {
+    static char b[16];
+    if (v <= 0) return "Off";
+    snprintf(b, sizeof b, "%d", v);
+    return b;
+}
 void apply_reverb(void) { if (host && host->set_no_reverb) host->set_no_reverb(!opts.reverb); }
 void apply_fps_limit(void) {
-    if (host && host->set_fps_limit) host->set_fps_limit(fps_limit_hz[std::min(std::max(opts.fps_limit, 0), 7)]);
+    if (host && host->set_fps_limit) host->set_fps_limit(clamp_fps_hz(opts.fps_limit));
 }
-// (afterglow) the display's own modes, largest first: the host lists them (HOS_DISPLAY_MODES=1), the row picks one and
+// (afterglow) the display's own modes, largest first: the host lists them (HOS_DISPLAY_MODES, on by default), the row picks one and
 // the ini keeps it as display_mode=WxH because that is what host/posix/display_sdl.c parses.
 static int disp_modes[64][2];
 static int disp_count = -1;
@@ -268,8 +286,8 @@ Row rows[] = {
      nullptr, &opts.framegen},
     {TAB_GRAPHICS, "Present mode", &opts.present_mode, 0, 2, 1, tx_present_mode,
      "Auto picks mailbox when available. VSync waits for the display. Uncapped presents frames immediately."},
-    {TAB_GRAPHICS, "FPS limit", &opts.fps_limit, 0, 7, 1, tx_fps_limit,
-     "The frame rate the game is paced at. Off leaves it uncapped; the steps pace vsync at their rate."},
+    {TAB_GRAPHICS, "FPS limit", &opts.fps_limit, 0, 500, 1, tx_fps_limit,
+     "The frame rate the game is paced at. Off leaves it uncapped; pick a preset or type any rate (10-500)."},
     {TAB_GRAPHICS, "Resolution", &opts.display_mode, 0, 63, 1, tx_display_mode,
      "The display mode the game runs in, from the display's own list. Applies after a restart."},
     {TAB_GRAPHICS, "Reverb", &opts.reverb, 0, 1, 1, tx_onoff,
@@ -379,12 +397,7 @@ bool mouse_read = false;   // (the menu has read the mouse since it opened)
 // (the options page's record of each shown row's value's left edge: the menu's width, none)
 int list_value_l[24];
 bool is_slider(const Row& r) { return r.value == &opts.sharpness || r.value == &opts.mouse_sens; }
-std::string ini_path() {
-    char exe[MAX_PATH];
-    const DWORD n = game_module_path(exe, MAX_PATH);
-    std::string dir(exe, n);
-    return dir.substr(0, dir.find_last_of("\\/") + 1) + "afterglow_options.ini";
-}
+std::string ini_path() { return ini_read_path(); }
 const char* ini_key(const Row& r) {
     if (r.key) return r.key;   // (afterglow) a row whose key is not its name: the fx_ ones keep the host's names
     static char k[32];
@@ -463,32 +476,36 @@ int detect_pad_layout() {
     return 3;
 }
 // (afterglow) the rows that only exist under a knob: a hidden row sits in no tab, so the ini never sees it
+/// (T86) on by default: the knob's row is off only when it is set non-empty to 0 (HOS_...=0)
+bool opt_default_on(const char* name) {
+    const char* e = getenv(name);
+    return !e || !*e || atoi(e) != 0;
+}
 // (M4a) the Window size row (and the Resolution row, when HOS_DISPLAY_MODES lists the modes) resizes the window at
-// once, not at the next start; (T86) off by default, HOS_LIVE_RESIZE=1 turns that on.
+// once, not at the next start; (T86) on by default, HOS_LIVE_RESIZE=0 turns that off.
 static bool live_resize() {
     static int on = -1;
-    if (on < 0) { const char* v = getenv("HOS_LIVE_RESIZE"); on = v && atoi(v) != 0; }
+    if (on < 0) on = opt_default_on("HOS_LIVE_RESIZE");
     return on != 0;
 }
-/// (M4c) on only when the environment sets it, off by default: HOS_HANDHELD_OPT shows the Handheld profile row,
-/// and HOS_FPS_LIMIT_OPT and HOS_REVERB_OPT gate their rows the same way
+/// (M4c) on only when the environment sets it, off by default: HOS_HANDHELD_OPT shows the Handheld profile row
 bool opt_on(const char* name) {
     const char* e = getenv(name);
     return e && atoi(e) != 0;
 }
 void sync_row_tabs(void) {
-    for (Row& r : rows) if (r.value == &opts.fps_limit) r.tab = opt_on("HOS_FPS_LIMIT_OPT") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
-    for (Row& r : rows) if (r.value == &opts.reverb) r.tab = opt_on("HOS_REVERB_OPT") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
+    for (Row& r : rows) if (r.value == &opts.fps_limit) r.tab = opt_default_on("HOS_FPS_LIMIT_OPT") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
+    for (Row& r : rows) if (r.value == &opts.reverb) r.tab = opt_default_on("HOS_REVERB_OPT") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
     // (M4c) the Handheld profile row is hidden unless HOS_HANDHELD_OPT=1: this game renders the same size docked and
     // handheld (its size table is 30/30 and nothing reads the mode it sets), so the row changes nothing a player sees
     for (Row& r : rows) if (r.value == &opts.handheld) r.tab = opt_on("HOS_HANDHELD_OPT") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
-    // (afterglow) the effect rows show only with HOS_GPARAM_FX on, the knob that builds the cache they feed
+    // (afterglow) the effect rows show unless HOS_GPARAM_FX=0 turns the cache they feed off
     for (Row& r : rows) if (r.value == &opts.fx_vignette || r.value == &opts.fx_ca || r.value == &opts.fx_dof ||
                             r.value == &opts.fx_motion_blur)
-        r.tab = opt_on("HOS_GPARAM_FX") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
-    // (afterglow) the Resolution row shows only under HOS_DISPLAY_MODES, and its range is the modes that exist
+        r.tab = opt_default_on("HOS_GPARAM_FX") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
+    // (afterglow) the Resolution row shows unless HOS_DISPLAY_MODES=0, and its range is the modes that exist
     for (Row& r : rows) if (r.value == &opts.display_mode) {
-        r.tab = getenv("HOS_DISPLAY_MODES") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
+        r.tab = opt_default_on("HOS_DISPLAY_MODES") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
         r.hi = std::max(display_mode_count() - 1, 0);
     }
     // (M4a) the two size rows say when they apply, as the row that applies them reads it
@@ -514,9 +531,9 @@ bool sync_to_disk(FILE* f) {
 }
 // A key this save() writes itself; any other line of the ini (knob-hidden rows, kbm_prompts, a launcher's) is kept
 bool save_owns(const char* key) {
-    if (!strcmp(key, "options_version") || !strcmp(key, "render_scale")) return true;   // (render_scale: migrated)
+    if (!strcmp(key, "options_version") || !strcmp(key, "render_scale") || !strcmp(key, "fps_limit")) return true;
     if (can_bind() && (!strncmp(key, "pad_", 4) || !strncmp(key, "key_", 4))) return true;
-    if (!strcmp(key, "display_mode")) return display_mode_count() > 0 && disp_mode_known && getenv("HOS_DISPLAY_MODES");
+    if (!strcmp(key, "display_mode")) return display_mode_count() > 0 && disp_mode_known && opt_default_on("HOS_DISPLAY_MODES");
     for (const Row& r : rows)
         if (r.value && r.tab < TAB_COUNT && r.value != &opts.display_mode && !strcmp(key, ini_key(r))) return true;
     return false;
@@ -539,20 +556,20 @@ void save() {
         }
         fclose(f);
     }
-    const std::string path = ini_path(), tmp = path + ".tmp";
+    const std::string path = ini_write_path(), tmp = path + ".tmp";
     if (FILE* f = fopen((options_atomic() ? tmp : path).c_str(), "w")) {
         for (const Row& r : rows) {
-            if (r.tab >= TAB_COUNT) continue;   /* (afterglow) a hidden row never writes the ini */
+            if (r.tab >= TAB_COUNT && r.value != &opts.fps_limit) continue;   // hidden rows stay out of the ini except migrated fps_limit
             if (r.value == &opts.ultrawide && *r.value < 0) continue;   /* Auto writes no key: an absent ultrawide= is Auto */
             if (r.value == &opts.display_mode) {   /* (afterglow) the host parses WxH; written only for a known mode,
                                                       so a menu save never invents one (index 0 is the largest) */
                 const int n = display_mode_count(), i = std::min(std::max(opts.display_mode, 0), n > 0 ? n - 1 : 0);
-                if (n > 0 && disp_mode_known && getenv("HOS_DISPLAY_MODES")) fprintf(f, "display_mode=%dx%d\n", disp_modes[i][0], disp_modes[i][1]);
+                if (n > 0 && disp_mode_known && opt_default_on("HOS_DISPLAY_MODES")) fprintf(f, "display_mode=%dx%d\n", disp_modes[i][0], disp_modes[i][1]);
             } else if (r.value) fprintf(f, "%s=%d\n", ini_key(r), *r.value);
         }
         // (2: game_speed below 2 was only ever the old default, see menu_init; 3: the mouse's buttons are bindings, see
         // host/nn_hid.c binds_load)
-        fprintf(f, "options_version=5\n");
+        fprintf(f, "options_version=6\n");
         fputs(kept.c_str(), f);
         for (int i = 0; i < HOS_KEY_N && can_bind(); i++) {   // (the keys-only controls, HOS_KEY_*, have no pad_ line)
             if (i < HOS_SW_N) fprintf(f, "pad_%s=%d\n", bind_names[i], host->binding(HOS_BIND_PAD, i, 0));
@@ -595,6 +612,21 @@ void set_row(Row& r, int v, int dir, bool keep = true) {
     } else if (r.value == &opts.preset) {
         *r.value = v > r.hi ? r.lo : v < r.lo ? r.hi : v;
         apply_preset(*r.value);
+    } else if (r.value == &opts.fps_limit) {
+        int nv = clamp_fps_hz(v);
+        if (dir != 0) {
+            const std::vector<int> list = fps_menu_list();
+            const int n = (int)list.size();
+            int idx = 0;
+            for (int i = 0; i < n; i++) if (list[i] == *r.value) { idx = i; break; }
+            nv = list[(idx + dir + n) % n];
+        }
+        if (nv != *r.value) {
+            *r.value = nv;
+            opts.preset = 0;
+            sync_preset_budgets(0);
+        }
+        remember_fps_custom(*r.value);
     } else {
         const int nv = menu_hit::step_value(v, r.lo, r.hi, stops_at_ends(r));
         if (nv != *r.value) {   // (an arrow past the end of a number leaves everything alone, the preset included)
@@ -722,6 +754,54 @@ int csel = 0, ccol = 0;   // the controls' row (kControls: reset) and column (0 
 int listening = 0;     // waiting for the new input: 1 a gamepad's, 2 a key
 bool listen_armed = false;   // (once what started it was let go)
 int64_t listen_end = 0;
+bool fps_edit = false, fps_drop = false, fps_replace = false;
+char fps_buf[8] = {};
+int fps_drop_sel = 0;
+struct FpsDropRect { int x, y, w, h, item_h, pad, first, shown, count; bool valid; } fps_drop_rect = {};
+Row* fps_row(void) {
+    for (Row& r : rows) if (r.value == &opts.fps_limit && r.tab < TAB_COUNT) return &r;
+    return nullptr;
+}
+bool fps_row_selected(void) {
+    if (page != 0 || cur_tab != TAB_GRAPHICS) return false;
+    const Row& r = rows[tab_row_to_global(cur_tab, tab_selected[cur_tab])];
+    return r.value == &opts.fps_limit && !row_off(r);
+}
+void fps_commit_buf(bool keep) {
+    if (!fps_edit) return;
+    fps_edit = false;
+    fps_replace = false;
+    if (Row* r = fps_row()) {
+        if (fps_buf[0]) set_row(*r, clamp_fps_hz(atoi(fps_buf)), 0, keep);
+    }
+    fps_buf[0] = 0;
+}
+void fps_start_edit(char first_digit) {
+    fps_edit = true;
+    fps_drop = false;
+    if (first_digit) {
+        fps_buf[0] = first_digit, fps_buf[1] = 0, fps_replace = false;
+    } else {
+        if (opts.fps_limit > 0) snprintf(fps_buf, sizeof fps_buf, "%d", opts.fps_limit);
+        else fps_buf[0] = 0;
+        fps_replace = true;
+    }
+}
+void fps_handle_digit(int d) {
+    if (!fps_edit) { fps_start_edit((char)('0' + d)); return; }
+    if (fps_replace) { fps_buf[0] = (char)('0' + d), fps_buf[1] = 0, fps_replace = false; return; }
+    const size_t n = strlen(fps_buf);
+    if (n < 3) fps_buf[n] = (char)('0' + d), fps_buf[n + 1] = 0;
+}
+void fps_open_drop(void) {
+    fps_commit_buf(true);
+    fps_drop = !fps_drop;
+    if (fps_drop) {
+        const std::vector<int> list = fps_menu_list();
+        fps_drop_sel = 0;
+        for (int i = 0; i < (int)list.size(); i++) if (list[i] == opts.fps_limit) { fps_drop_sel = i; break; }
+    }
+}
 std::string keys_text(int button) {
     const int a = host->binding(HOS_BIND_KEY, button, 0), b = host->binding(HOS_BIND_KEY, button, 1);
     std::string t = a ? key_name(a) : "";
@@ -1023,7 +1103,7 @@ struct Hint {
 };
 /// A hint line as the game's own menus draw it ("(B) Close   (A) OK"), right-aligned at right, y its top: a one-letter
 /// glyph in a thin ring, a key's name in parentheses; returns its width, the gap after its leftmost hint included.
-/// (U13) With HOS_PAD_GLYPHS set, the ring is the game's own prompt: a dark disc inside it and the mark of the button
+/// (U13) With pad glyphs on (the default, HOS_PAD_GLYPHS=0 turns it off), the ring is the game's own prompt: a dark disc inside it and the mark of the button
 /// the thumb presses (pad_glyph). The ring's box is the same either way, so the line's width does not change with it.
 int hint_line(HDC dc, int right, int y, const Hint* hints, int n, int s, bool dry = false) {
     HFONT f = font(13 * s, FW_NORMAL);
@@ -1271,20 +1351,24 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
             }
         }
     }
+    int fps_popup_y = -1, fps_popup_h = 0;
+    fps_drop_rect.valid = false;
     for (int k = 0; k < shown; k++) {
         const int i = first + k;
         const Row& r = rows[tab_row_to_global(cur_tab, i)];
         const int y = top + k * rh;
         const bool sel = i == tab_selected[cur_tab];
+        const bool is_fps = r.value == &opts.fps_limit;
         const std::string label = r.value ? r.text(*r.value) : ">";   // (">": a page)
-        const bool arrows = r.value && sel && !row_off(r);   // (a dimmed row does not offer the arrows it cannot use)
+        const bool arrows = r.value && sel && !row_off(r) && !is_fps;   // (a dimmed row does not offer the arrows it cannot use)
         SelectObject(dc, body);         // (M1d: the slider's fit test below is the sans's, as it was before the serif)
         SetTextCharacterExtra(dc, s);   // (M1b: the game's face is tracked out a little; the values stay plain, so that the
         SIZE nsz{};                     // longest of them still fits the field)
         GetTextExtentPoint32A(dc, r.name, (int)strlen(r.name), &nsz);
         SetTextCharacterExtra(dc, 0);
-        const int room = field_w - 16 * s;
-        std::string v = arrows ? "<  " + label + "  >" : label;
+        const int drop_w = is_fps ? 22 * s : 0;
+        const int room = field_w - drop_w - 16 * s;
+        std::string v = is_fps && fps_edit ? (std::string(fps_buf) + "|") : (arrows ? "<  " + label + "  >" : label);
         if (width(v) > room && arrows) {   // (slides: the longest piece from marquee_pos that fits)
             size_t start = label.size();   // (the last start that still shows the value's end)
             while (start > 0 && width("<  " + label.substr(start - 1) + "  >") <= room) start--;
@@ -1314,12 +1398,22 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
         const int fy = y + 4 * s, fh = rh - 8 * s;
         if (field_w > 8 * s) {
             fill(dc, field_l, fy, field_w, fh, kFieldFill);
-            frame(dc, field_l, fy, field_w, fh, std::max(1, s), kFieldEdge);
+            const COLORREF fedge = is_fps && (fps_edit || fps_drop) ? kAmber : kFieldEdge;
+            frame(dc, field_l, fy, field_w, fh, std::max(1, s), fedge);
+            if (is_fps) {
+                fill(dc, field_r - drop_w, fy + std::max(1, s), std::max(1, s), fh - 2 * std::max(1, s), kFieldEdge);
+                if (fps_edit && fps_replace && fps_buf[0])
+                    fill(dc, field_l + 6 * s, fy + 2 * s, field_w - drop_w - 12 * s, fh - 4 * s, RGB(78, 45, 36));
+                SetTextColor(dc, row_off(r) ? kRowOffText : fps_drop ? kAmber : kTextMuted);
+                const char* arrow_g = fps_drop ? "^" : "v";
+                TextOutA(dc, field_r - drop_w + (drop_w - width(arrow_g)) / 2, y + (rh - text_h) / 2, arrow_g, 1);
+                fps_popup_y = fy, fps_popup_h = fh;
+            }
         }
         // (the value: centred in the field, or for a slider just above its track)
         const bool track = is_slider(r) && 18 * s + (int)nsz.cx + 8 * s <= tr_l;
         SetTextColor(dc, row_off(r) ? kRowOffText : kTextWarm);
-        TextOutA(dc, field_l + (field_w - width(v)) / 2, track ? fy + s : y + (rh - text_h) / 2, v.c_str(), (int)v.size());
+        TextOutA(dc, field_l + (field_w - drop_w - width(v)) / 2, track ? fy + s : y + (rh - text_h) / 2, v.c_str(), (int)v.size());
         // (the mouse's: the whole field is the value's, so that a click's half does not move as the row is selected; a
         // slider's track is the row's, inside that field)
         row_value_l[i] = field_l;
@@ -1363,6 +1457,31 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
         logged_at = s;
     }
     hint_line(dc, hint_right, hint_y, last_pad ? pad_hints : key_hints, last_pad ? 4 : 3, s);
+    if (fps_drop && cur_tab == TAB_GRAPHICS && fps_popup_y >= 0) {
+        const std::vector<int> list = fps_menu_list();
+        const int n = (int)list.size(), item_h = 20 * s, pad = 2 * s;
+        const int below = (int)h - (fps_popup_y + fps_popup_h + std::max(1, s)) - 6 * s;
+        const int above = fps_popup_y - std::max(1, s) - 6 * s;
+        const int max_vis = std::max(1, (std::max(below, above) - 2 * pad) / item_h);
+        const int shown_n = std::min(n, max_vis);
+        const int first_i = std::min(std::max(fps_drop_sel - shown_n / 2, 0), std::max(0, n - shown_n));
+        const int pop_h = shown_n * item_h + 2 * pad;
+        const bool go_up = shown_n * item_h + 2 * pad > below && above > below;
+        const int pop_y = go_up ? std::max(4 * s, fps_popup_y - std::max(1, s) - pop_h)
+                                : (fps_popup_y + fps_popup_h + std::max(1, s));
+        fill(dc, field_l, pop_y, field_w, pop_h, RGB(24, 13, 14));
+        frame(dc, field_l, pop_y, field_w, pop_h, std::max(1, s), kAmber);
+        SelectObject(dc, body);
+        for (int idx = 0; idx < shown_n; idx++) {
+            const int li = first_i + idx, iy = pop_y + pad + idx * item_h;
+            if (li == fps_drop_sel) fill(dc, field_l + 2 * s, iy, field_w - 4 * s, item_h, kSelMid);
+            SetTextColor(dc, list[li] == opts.fps_limit ? kAmber : kTextWarm);
+            const std::string t = tx_fps_limit(list[li]);
+            if (list[li] == opts.fps_limit) TextOutA(dc, field_l + 10 * s, iy + (item_h - text_h) / 2, "*", 1);
+            TextOutA(dc, field_l + (field_w - width(t)) / 2, iy + (item_h - text_h) / 2, t.c_str(), (int)t.size());
+        }
+        fps_drop_rect = {field_l, pop_y, field_w, pop_h, item_h, pad, first_i, shown_n, n, true};
+    }
     SelectObject(dc, old);
     DeleteObject(title);
     DeleteObject(body);
@@ -1498,18 +1617,22 @@ void menu_init() {
         has_options = true;
         char line[80];
         bool v2 = false, pct_seen = false;
-        int old_rs = -1;
+        int old_rs = -1, ini_ver = 0;
         while (fgets(line, sizeof line, f)) {
             char* eq = strchr(line, '=');
             if (!eq) continue;
             *eq = 0;
             for (Row& r : rows)
                 if (r.value && r.tab < TAB_COUNT && !strcmp(line, ini_key(r))) *r.value = std::min(std::max(atoi(eq + 1), r.lo), r.hi);
-            if (!strcmp(line, "options_version")) v2 = true;
+            if (!strcmp(line, "fps_limit")) opts.fps_limit = atoi(eq + 1);
+            if (!strcmp(line, "options_version")) v2 = true, ini_ver = atoi(eq + 1);
             pct_seen |= !strcmp(line, "render_pct");
             if (!strcmp(line, "render_scale")) old_rs = atoi(eq + 1);   /* (E23c) the key this row wrote before */
         }
         fclose(f);
+        if (ini_ver < 6 && opts.fps_limit >= 0 && opts.fps_limit < 8) opts.fps_limit = fps_presets[opts.fps_limit];
+        opts.fps_limit = clamp_fps_hz(opts.fps_limit);
+        remember_fps_custom(opts.fps_limit);
         if (!pct_seen && old_rs >= 0) opts.render_pct = old_rs == 1 ? 80 : old_rs == 2 ? 65 : 100;
         if (!v2) opts.realtime = 1;
         opts.ultrawide = uw_ini_row(opts.ultrawide);   /* Auto/upgraded ini mode when exported, else keep parsed ini row */
@@ -1551,7 +1674,7 @@ void menu_init() {
     if (const char* e = getenv("RX_VK_PRESENT_MODE")) opts.present_mode = std::min(std::max(atoi(e), 0), 2);
     if (getenv("RX_VK_FIFO")) opts.present_mode = 1;
     if (getenv("RX_VK_IMMEDIATE")) opts.present_mode = 2;
-    // (U13) HOS_PAD_GLYPHS=1 draws the hints as the game's prompts; HOS_PAD_TYPE=0|1|2|3 forces the row's family
+    // (U13) HOS_PAD_GLYPHS draws the hints as the game's prompts (on by default, =0 turns it off); HOS_PAD_TYPE=0|1|2|3 forces the row's family
     if (const char* e = getenv("HOS_PAD_GLYPHS")) opts.pad_glyphs = atoi(e) != 0;
     if (const char* e = getenv("HOS_PAD_TYPE")) opts.pad_type = std::min(std::max(atoi(e), 0), 3);
     logf("vk: menu: controller glyphs %s, controller type %s", opts.pad_glyphs ? "on" : "off",
@@ -1750,7 +1873,17 @@ void menu_tick() {
         last_x = mx, last_y = my, mouse_read = true;                                  // cursor is not a move)
         if (!mouse) ptr.pressed = 0, ptr.wheel = 0;
     }
+    static bool digit_held[10] = {};
+    int digit_hit = -1;
+    for (int d = 0; d < 10; d++) {
+        const int vk_top = '0' + d, vk_pad = VK_NUMPAD0 + d;
+        const bool down = mine && (((GetAsyncKeyState(vk_top) & 0x8000) != 0) || ((GetAsyncKeyState(vk_pad) & 0x8000) != 0));
+        const bool queued = host && host->take_key_press && (host->take_key_press(vk_top) || host->take_key_press(vk_pad));
+        if (mine && (queued || (down && !digit_held[d]))) digit_hit = d;
+        digit_held[d] = down;
+    }
     if (press[0] || press[6]) {
+        if (open_now.load()) fps_commit_buf(true), fps_drop = false;
         open_now = !open_now.load(), changed = true;
         page = 0, listening = 0;
         // (the layout row shows the controls as they are: host/nn_hid.c keeps them, the ini's pad_ lines, and a saved
@@ -1831,7 +1964,37 @@ void menu_tick() {
         }
         if (changed) redraw_menu(scale, win_h);
     } else if (open_now.load()) {
-        if (mouse) {   // (the mouse: see the top of this file)
+        bool swallow_fps = false, just_closed_fps_drop = false;
+        if (fps_drop && fps_drop_rect.valid && mouse) {
+            const bool inside = mx >= fps_drop_rect.x && mx < fps_drop_rect.x + fps_drop_rect.w &&
+                                my >= fps_drop_rect.y && my < fps_drop_rect.y + fps_drop_rect.h;
+            if (inside) {
+                swallow_fps = true;
+                const int idx = agvk::menu_hit::dropdown_index(
+                    my, fps_drop_rect.y, fps_drop_rect.pad, fps_drop_rect.item_h, fps_drop_rect.shown);
+                if (idx >= 0 && (moved || ptr.pressed)) {
+                    const int li = fps_drop_rect.first + idx;
+                    if (li != fps_drop_sel) fps_drop_sel = li, changed = true;
+                }
+                if ((ptr.pressed & HOS_MOUSE_LEFT) && idx >= 0) {
+                    const std::vector<int> list = fps_menu_list();
+                    const int li = fps_drop_rect.first + idx;
+                    if (Row* r = fps_row(); r && li >= 0 && li < (int)list.size()) set_row(*r, list[li], 0);
+                    fps_drop = false, changed = true;
+                }
+                if (ptr.wheel) {
+                    fps_drop_sel = (fps_drop_sel - ptr.wheel % fps_drop_rect.count + fps_drop_rect.count) % fps_drop_rect.count;
+                    changed = true;
+                }
+            } else if (ptr.pressed & (HOS_MOUSE_LEFT | HOS_MOUSE_RIGHT)) {
+                fps_drop = false, just_closed_fps_drop = true, changed = true;
+                if (ptr.pressed & HOS_MOUSE_RIGHT) swallow_fps = true;
+            }
+        }
+        if (fps_edit && mouse && (ptr.pressed & HOS_MOUSE_RIGHT)) {
+            fps_edit = false, fps_replace = false, fps_buf[0] = 0, swallow_fps = true, changed = true;
+        }
+        if (mouse && !swallow_fps) {   // (the mouse: see the top of this file)
             const int count = tab_row_count(cur_tab);
             const ShownRows sr = rows_now();
             const menu_hit::Hit hit = menu_hit::options(mx, my, scale, mw, mh, TAB_COUNT,
@@ -1865,12 +2028,22 @@ void menu_tick() {
                     changed = true;
                 } else if (hit.part == menu_hit::kRow) {
                     Row& d = rows[tab_row_to_global(cur_tab, hit.index)];
-                    if (!d.value) press[7] = true;   // (a page: as Enter)
+                    if (d.value != &opts.fps_limit) fps_commit_buf(true);
+                    if (d.value == &opts.fps_limit && !row_off(d)) {
+                        const int field_r = mw - menu_hit::kValueRight * scale;
+                        const int drop_x = field_r - 22 * scale;
+                        if (mx >= menu_hit::kFieldL * scale && mx < drop_x) {
+                            if (!fps_edit) fps_start_edit(0);
+                        } else if (!just_closed_fps_drop) {
+                            fps_open_drop();
+                        }
+                        changed = true;
+                    } else if (!d.value) press[7] = true;   // (a page: as Enter)
                     else if (d.hi - d.lo == d.step || hit.side >= 0) press[4] = true;   // (a toggle flips; the right half, or the name, as Right)
                     else press[3] = true;                                               // (the left half as Left)
                 }
             }
-            if (ptr.pressed & HOS_MOUSE_RIGHT) press[5] = true;   // (as Esc)
+            if (!swallow_fps && (ptr.pressed & HOS_MOUSE_RIGHT)) press[5] = true;   // (as Esc)
             if (ptr.wheel && drag_row < 0) {
                 Row& d = rows[tab_row_to_global(cur_tab, sel)];
                 const bool on_value = on_row && hit.index == sel && d.value &&
@@ -1891,12 +2064,45 @@ void menu_tick() {
                 }
             }
         }
+        if (fps_drop) {
+            const std::vector<int> list = fps_menu_list();
+            const int n = (int)list.size();
+            if (press[5]) fps_drop = false, press[5] = false, changed = true;
+            if (press[1] && n) fps_drop_sel = (fps_drop_sel + n - 1) % n, press[1] = false, changed = true;
+            if (press[2] && n) fps_drop_sel = (fps_drop_sel + 1) % n, press[2] = false, changed = true;
+            if (press[7] && n) {
+                if (Row* r = fps_row()) set_row(*r, list[fps_drop_sel], 0);
+                fps_drop = false, press[7] = false, changed = true;
+            }
+            if (digit_hit >= 0) fps_start_edit((char)('0' + digit_hit)), changed = true;
+            press[3] = press[4] = false;
+        } else if (fps_edit) {
+            if (press[5] || (mouse && (ptr.pressed & HOS_MOUSE_RIGHT)))
+                fps_edit = false, fps_replace = false, fps_buf[0] = 0, press[5] = false, changed = true;
+            if (press[7]) fps_commit_buf(true), press[7] = false, changed = true;
+            if (digit_hit >= 0) fps_handle_digit(digit_hit), changed = true;
+            if (press[9]) {
+                if (fps_replace) fps_buf[0] = 0, fps_replace = false;
+                else if (const size_t n = strlen(fps_buf)) fps_buf[n - 1] = 0;
+                changed = true;
+            }
+            press[3] = press[4] = false;
+        } else if (fps_row_selected()) {
+            if (digit_hit >= 0) fps_handle_digit(digit_hit), changed = true;
+            else if (press[9]) {
+                fps_start_edit(0);
+                if (const size_t n = strlen(fps_buf)) fps_buf[n - 1] = 0;
+                fps_replace = false, changed = true;
+            }
+        }
         if (press[5]) {   // (Esc, and Home through press[5]: the log names the key that closed it)
+            fps_commit_buf(true), fps_drop = false;
             open_now = false;
             logf("menu: closed (%s)", pad(HOS_PAD_EAST) ? "pad B" : press[15] ? "home" : "esc");
         }
         // (the tabs: LB and RB, Q and E, or Tab)
         static const char* const kTabNames[TAB_COUNT] = {"GRAPHICS", "GAMEPLAY", "CONTROLS"};
+        if (tab_left || tab_right || press[1] || press[2]) fps_commit_buf(true), fps_drop = false;
         if (tab_left) cur_tab = (cur_tab + TAB_COUNT - 1) % TAB_COUNT, changed = true;
         else if (tab_right) cur_tab = (cur_tab + 1) % TAB_COUNT, changed = true;
         if (tab_left || tab_right) logf("menu: tab %s (row %d/%d)", kTabNames[cur_tab], tab_selected[cur_tab] + 1, tab_row_count(cur_tab));
@@ -1909,6 +2115,11 @@ void menu_tick() {
         Row& r = rows[tab_row_to_global(cur_tab, selected)];
         if (press[1] || press[2]) logf("menu: row %s", r.name);
         if (press[7] && !r.value && can_bind()) page = 1, csel = 0, ccol = 0, changed = true;
+        if (press[7] && r.value == &opts.fps_limit && !row_off(r)) {
+            fps_open_drop();
+            changed = true;
+            press[7] = false;
+        }
         if ((press[3] || press[4] || press[7]) && r.value) {   // (Enter, or the bottom face button, as Right)
             if (press[7]) press[4] = true;
             /* (M4a) a pick is a mode the user wants kept, and set_row's save() must not read the ini back over it:
@@ -1933,6 +2144,8 @@ void menu_tick() {
         const bool now_open = open_now.load();
         if (!now_open) {
             if (drag_row >= 0) save();   // (a slider let go off the window: kept now)
+            fps_commit_buf(true);
+            fps_drop = false, fps_drop_rect.valid = false;
             hover_tab = -1, drag_row = -1, mouse_read = false;
         }
         if (now_open != told && app_window()) {

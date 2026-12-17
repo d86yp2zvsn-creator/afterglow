@@ -82,9 +82,19 @@ static int s_logged_size, s_logged_served;
 
 static void ssl_ca_load(void) {
     const char *path = getenv("HOS_NPLN_CA");
-    if (!path || !*path) path = SSL_CA_DEFAULT;
-    FILE *f = fopen(path, "rb");
     s_ca_tried = 1;
+    if (!path || !*path) {
+        size_t lca_len = 0;
+        const uint8_t *lca = hos_local_server_ca(&lca_len);
+        if (lca && lca_len > 0 && lca_len <= sizeof s_ca) {
+            memcpy(s_ca, lca, lca_len);
+            s_ca_len = lca_len;
+            hos_log("ssl: loaded local offline CA (%zu bytes)", s_ca_len);
+            return;
+        }
+        path = SSL_CA_DEFAULT;
+    }
+    FILE *f = fopen(path, "rb");
     if (!f) {
         hos_log("ssl: no CA at %s", path);
         return;

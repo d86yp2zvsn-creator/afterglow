@@ -55,7 +55,7 @@ import os
 import re
 import sys
 
-LOGS = ("game.log", "afterglow_log.txt")
+LOGS = ("game.log", os.path.join("logs", "afterglow_log.txt"), "afterglow_log.txt")
 
 R = {
     "loaded": re.compile(r"Plugin: loaded (\S+) .*\(ABI (\d+)\.(\d+), emulator ABI (\d+)\.(\d+)"),

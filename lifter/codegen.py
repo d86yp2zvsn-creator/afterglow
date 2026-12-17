@@ -915,7 +915,7 @@ def install():
         import chunks
         base_parallel = chunks.parallel_emit
 
-        def parallel_emit(emit, order, texts, counters, jobs, run=2000):
+        def parallel_emit(emit, order, texts, counters, jobs, run=500, on_emit=None):
             # (the summaries before chunks.py forks its emit workers: made once, not in each worker)
             L = getattr(emit, "__self__", None) or _lifter
             if L is not None and dfl and getattr(L, "_ag_flag_live", None) is None:
@@ -924,7 +924,7 @@ def install():
                 L._ag_callabi = call_summaries(L, texts)
             if L is not None and hle:
                 _lifter_hle(L)
-            return base_parallel(emit, order, texts, counters, jobs, run)
+            return base_parallel(emit, order, texts, counters, jobs, run, on_emit=on_emit)
         chunks.parallel_emit = parallel_emit
     if hle:
         import rtgen

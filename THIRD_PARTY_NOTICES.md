@@ -66,7 +66,7 @@ This project is licensed under the GNU General Public License, version 3 or (at 
 - Source: https://github.com/powzix/ooz, the "Kraken decompressor for Windows" by Powzix (0503806)
 - License: GNU General Public License v3.0 (GPL-3.0); compatible with this project's GPL-3.0-or-later
 - Components vendored: `third_party/ooz/kraken.cpp`, `bitknit.cpp` and `lzna.cpp`, unmodified. `third_party/ooz/stdafx.h` is this project's own stand-in for the MSVC precompiled header they expect (Windows types, SSE2 include, the MSVC intrinsics and the timing calls its command-line half mentions).
-- Use: decoding the game's KRAK-compressed `param/drawparam` gparams at startup when `HOS_GPARAM_FX` asks for an effect toggle, then re-wrapping the patched payload as a stored-block Kraken stream (`host/gparam_fx.c`). It also decodes the Controller Settings pad sprite's blocks on the first open when `HOS_PAD_ART=1` (`host/pad_art.c`). The decoder's own `main()` is compiled but unused (renamed at build time); `host/gparam_fx_ooz.cpp` and `host/pad_bc7.cpp` are the C++ in the host.
+- Use: decoding the game's KRAK-compressed `param/drawparam` gparams at startup when `HOS_GPARAM_FX` asks for an effect toggle, then re-wrapping the patched payload as a stored-block Kraken stream (`host/gparam_fx.c`). It also decodes the Controller Settings pad sprite's blocks on the first open when `HOS_PAD_ART=1` (`host/pad_art.c`). The decoder's own `main()` is compiled but unused (renamed at build time); `host/gparam_fx_ooz.cpp` and `host/pad_bc7.cpp` are the C++ in the host. The launcher's Cargo build links the same decoder through `tools/launcher/build.rs` (the `cc` crate compiles `third_party/ooz/kraken.cpp`, `bitknit.cpp` and `lzna.cpp`, unmodified, into `afterglow-launcher`).
 - Notice: Linking ooz subjects the resulting binary to GPL-3.0 terms, which this project already is.
 
 ## sse2neon
@@ -75,6 +75,14 @@ This project is licensed under the GNU General Public License, version 3 or (at 
 - License: MIT License (`third_party/ooz/sse2neon-LICENSE`)
 - Components vendored: `third_party/ooz/sse2neon.h`, unmodified.
 - Use: the macOS build on Apple silicon (arm64), where ooz's SSE2 intrinsics are translated to NEON (`third_party/ooz/stdafx.h`).
+
+## zlib
+- Source: https://github.com/madler/zlib; the Rust launcher links `libz-sys` 1.1.33 (`MIT OR Apache-2.0`, verified from its crate manifest) with the `static` feature (Cargo.lock checksum `fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045`), which builds zlib from its bundled C sources.
+- License: zlib License
+- Components used: zlib's `adler32.c`, `compress.c`, `crc32.c`, `deflate.c`, `inffast.c`, `inflate.c`, `inftrees.c`, `trees.c`, `uncompr.c`, `zutil.c`, compiled unmodified and linked statically into the launcher (`tools/launcher/build.rs` via `libz-sys`).
+- Use: inflating the game's DFLT DCX files and writing the Bot Match text mod as a zlib level 9 DCX (`tools/launcher/botmatch_text.cpp:94,105`); deflating the files in "Duskbloods PC logs.zip" (`tools/launcher/src/collect.rs`).
+- Rust build: `tools/launcher/build.rs` compiles `botmatch_text.cpp` against that static zlib and names the archive (`cargo:rustc-link-lib=static=z`); `flate2` (1.1.11 in `tools/launcher/Cargo.lock`) stays on the pure-Rust `miniz_oxide` backend because its `zlib` feature is not enabled, so exactly one zlib is linked. `libz-sys`'s `vcpkg` 0.2.15 build dependency (`MIT/Apache-2.0`, verified from its crate manifest) only runs when a system zlib is requested, which this build does not do. All 715 Cargo registry crates were verified from local crate manifests: 0 missing licenses, 0 GPL-3.0 conflicts.
+- Notice: the zlib licence is permissive and compatible with this project's GPL-3.0-or-later.
 
 ## bc7decomp (BC7 block decoder)
 - Source: https://github.com/richgel999/bc7enc_rdo (`bc7decomp.cpp` and `bc7decomp.h` at the repository root)
@@ -96,3 +104,30 @@ This project is licensed under the GNU General Public License, version 3 or (at 
 - Components referenced / adapted:
   - The menu's serif (title bar, tab strip, row names) in `gpu/vk/vk_menu.cpp`, drawn from the embedded bytes by `host/posix/gdi_posix.c`; nothing is installed and no font file ships beside the game.
 - Notice: The font stays under the OFL-1.1, not the GPL; it is embedded as data, and its license text travels with it.
+
+## gpui (GPUI)
+- Source: https://github.com/zed-industries/gpui (crates.io `gpui` 0.3.0, `crates/gpui`)
+- Pinned Commit: `531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`; Cargo.lock checksum `92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c`
+- License: Apache License 2.0 (Apache-2.0); copyright 2022-2025 Zed Industries, Inc.
+- Components used: the GPUI UI framework as a Cargo dependency of `tools/launcher` (`afterglow-launcher`), not vendored or modified.
+- Notice: Apache-2.0 is compatible with GPL-3.0; the combined launcher binary is distributed under GPL-3.0-or-later.
+
+## gpui-component (GPUI Kit components)
+- Source: https://github.com/longbridge/gpui-kit (crates.io `gpui-component` 1.0.0, `crates/component`)
+- Pinned Commit: `9c586e3a6ee147841a75aed97a33dcc8f47a870f`; Cargo.lock checksum `9f7120d6584a1008974c4cd47085dc7e3a418db22dc499fa2fac062961300339`
+- License: Apache License 2.0 (Apache-2.0); copyright 2024-2026 Longbridge <https://longbridge.com>
+- Components used: the GPUI Kit widget library as a Cargo dependency of `tools/launcher` (`afterglow-launcher`), not vendored or modified.
+- Notice: Apache-2.0 is compatible with GPL-3.0; the combined launcher binary is distributed under GPL-3.0-or-later.
+
+## gpui_platform (GPUI platform selector)
+- Source: https://github.com/zed-industries/gpui (crates.io `gpui_platform` 0.3.0, `crates/gpui_platform`)
+- Pinned Commit: `531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`; Cargo.lock checksum `7efcdfacb024cdf0e542353fb81900d74208ccf616cae844d9e7442a106d42d1`
+- License: Apache License 2.0 (Apache-2.0); copyright 2022-2025 Zed Industries, Inc.
+- Components used: selecting the GPUI platform backend as a Cargo dependency of `tools/launcher` (`afterglow-launcher`), not vendored or modified.
+- Notice: Apache-2.0 is compatible with GPL-3.0; the combined launcher binary is distributed under GPL-3.0-or-later.
+
+## Cargo dependencies (Rust launcher)
+- Source: crates.io, resolved in `tools/launcher/Cargo.lock`; nothing is vendored into the tree.
+- Scope: 715 registry crates, each crate's SPDX expression read from its own `Cargo.toml` in the local registry/vendor cache; 0 crates without a license, 0 under a GPL-3.0-incompatible license.
+- License families: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC and 0BSD make up the bulk; the non-MIT/Apache families are `Unicode-3.0` (the `icu_*` crates), `Zlib` (`zlib-rs`, `miniz_oxide`, `foldhash`, `slotmap`, `bytemuck` and others), `MPL-2.0` (`cbindgen`, `dwrote`, `option-ext`), `BSL-1.0` (`ryu`, `xxhash-rust`), `CC0-1.0` (`dunce`, `imgref`, `notify`, `tiny-keccak`) and one `(MIT OR Apache-2.0) AND NCSA` case (`libfuzzer-sys`, build/dev only; NCSA is permissive and GPL-compatible).
+- Notice: MPL-2.0 files are consumed unmodified and their sources remain available from crates.io; every family above is compatible with this project's GPL-3.0-or-later.

@@ -130,14 +130,21 @@ def emit_jobs():
     return n
 
 
-def parallel_emit(emit, order, texts, counters, jobs, run=2000):
+def parallel_emit(emit, order, texts, counters, jobs, run=500, on_emit=None):
     """(e, text, refs) for every function of order, in order, emitted by `jobs` forked processes. A worker that dies
     (stopped for memory) ends the pool with an error instead of a wait forever (multiprocessing.Pool's imap never
     returns then); the runs not done yet are emitted here, one process."""
     global _job
     if jobs <= 1 or len(order) < 2 * run:
+        batch = 0
         for e in order:
             yield (e,) + tuple(emit(e, texts))
+            batch += 1
+            if on_emit is not None and batch >= 200:
+                on_emit(batch)
+                batch = 0
+        if on_emit is not None and batch:
+            on_emit(batch)
         return
     import gc
     from concurrent.futures import ProcessPoolExecutor
@@ -156,6 +163,8 @@ def parallel_emit(emit, order, texts, counters, jobs, run=2000):
                         c[k] = c.get(k, 0) + v
                 done += 1
                 emitted += len(out)
+                if on_emit is not None:
+                    on_emit(len(out))
                 print("emit: %d/%d functions (%.0f%%)" % (emitted, len(order), 100.0 * emitted / len(order)),
                       flush=True)
                 yield from out
@@ -168,9 +177,11 @@ def parallel_emit(emit, order, texts, counters, jobs, run=2000):
     for es in runs[done:]:
         for e in es:
             yield (e,) + tuple(emit(e, texts))
+        if on_emit is not None:
+            on_emit(len(es))
 
 
-def write(L, gen_dir, img_dir, rechunk=False, counters=(), jobs=None):
+def write(L, gen_dir, img_dir, rechunk=False, counters=(), jobs=None, on_emit=None):
     """L.write(gen_dir) with stable boundaries; returns its files. counters: dicts the emit adds to besides the
     lifter's own (poll.stats); jobs: emit processes (emit_jobs())"""
     starts = [] if rechunk else load(img_dir)
@@ -186,7 +197,7 @@ def write(L, gen_dir, img_dir, rechunk=False, counters=(), jobs=None):
         b.current = e
         if made is None:   # (the first call: write() has its texts now, and asks for the functions in sorted order)
             made = parallel_emit(base_emit, sorted(L.funcs), texts,
-                                       [L.stats, L.unhandled, L.ijump] + list(counters), jobs)
+                                       [L.stats, L.unhandled, L.ijump] + list(counters), jobs, on_emit=on_emit)
         got = next(made, None)
         if got is None or got[0] != e:
             raise SystemExit("chunks: write() asked for f_%08x, the emit made %s" % (e, "f_%08x" % got[0] if got else "nothing"))

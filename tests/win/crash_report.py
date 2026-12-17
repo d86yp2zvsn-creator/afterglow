@@ -71,13 +71,12 @@ def test_env(knob):
 
 
 def run(out, step, knob="1"):
-    for f in ("afterglow_crash.txt",):
-        p = os.path.join(out, f)
+    for p in (os.path.join(out, "logs", "afterglow_crash.txt"), os.path.join(out, "afterglow_crash.txt")):
         if os.path.exists(p):
             os.remove(p)
     r = subprocess.run([os.path.join(out, "crash_report_test.exe"), step], cwd=out, env=test_env(knob), capture_output=True,
                        timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
-    p = os.path.join(out, "afterglow_crash.txt")
+    p = os.path.join(out, "logs", "afterglow_crash.txt")
     report = open(p, encoding="utf-8", errors="replace").read() if os.path.exists(p) else None
     return r.returncode & 0xFFFFFFFF, report, r.stderr.decode("utf-8", "replace")
 
@@ -120,7 +119,8 @@ def launcher_tests(launcher):
         expect("launcher: no crash notice without a report", "crashed" not in o, o)
         o = simulate({"HOS_CRASH_REPORT": "0"})
         expect("launcher: HOS_CRASH_REPORT=0 from the player stays", "HOS_CRASH_REPORT=0" in o, o)
-        report = os.path.join(game, "afterglow_crash.txt")
+        report = os.path.join(game, "logs", "afterglow_crash.txt")
+        os.makedirs(os.path.dirname(report), exist_ok=True)
         open(report, "w").write("a report\n")
         o = simulate()
         expect("launcher: tells of the last crash and where its report is",
@@ -128,6 +128,14 @@ def launcher_tests(launcher):
     finally:
         shutil.rmtree(base, ignore_errors=True)
 
+
+def default_launcher(work):
+    """(the Rust port's cargo output first, then the C++ build_launcher.cmd's)"""
+    for p in (os.path.join(REPO, "tools", "launcher", "target", "x86_64-pc-windows-gnu", "debug", "ag_launcher.exe"),
+              os.path.join(work, "launcher", "ag_launcher.exe")):
+        if os.path.isfile(p):
+            return p
+    return os.path.join(work, "launcher", "ag_launcher.exe")
 
 def main():
     ap = argparse.ArgumentParser()
@@ -182,15 +190,17 @@ def main():
         expect("HOS_CRASH_REPORT %s: no report" % ("unset" if knob is None else "=" + knob),
                report is None and code == 0xC0000005, "exit %#x, report %s" % (code, report is not None))
 
-    open(os.path.join(out, "afterglow_crash.txt"), "w").write("the run before's report\n")
+    crash_file = os.path.join(out, "logs", "afterglow_crash.txt")
+    os.makedirs(os.path.dirname(crash_file), exist_ok=True)
+    open(crash_file, "w").write("the run before's report\n")
     r = subprocess.run([os.path.join(out, "crash_report_test.exe"), "clean"], cwd=out, env=test_env("1"), capture_output=True,
                        timeout=60, creationflags=subprocess.CREATE_NO_WINDOW)
-    before = os.path.join(out, "afterglow_crash.1.txt")
+    before = os.path.join(out, "logs", "afterglow_crash.1.txt")
     expect("a run without a crash: the report before is kept as afterglow_crash.1.txt, none new",
-           r.returncode == 0 and not os.path.exists(os.path.join(out, "afterglow_crash.txt")) and os.path.exists(before) and
+           r.returncode == 0 and not os.path.exists(crash_file) and os.path.exists(before) and
            open(before).read() == "the run before's report\n", "exit %d" % r.returncode)
 
-    launcher = os.path.join(a.work, "launcher", "ag_launcher.exe")
+    launcher = default_launcher(a.work)
     if os.path.isfile(launcher):
         launcher_tests(launcher)
     else:

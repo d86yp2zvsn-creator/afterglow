@@ -2,12 +2,14 @@
 """Packs the tester converter (agconvert) into a folder: the frozen tool, clang + lld-link, the prebuilt host, our source.
 
   scripts\\converter\\make_bundle.cmd --out <bundle folder> --deps <work dir>\\deps --runtime-from <folder>
+                                     [--launcher-from <work dir>\\launcher]
 
 Reads no game file: the host objects are compiled here against the lifter's game-independent runtime headers
 (rtgen / a64_rtgen output), with build.py's own flags (taken from `build.py --dry-run`). --runtime-from names the
 folder holding the built SDL3.dll and afterglow_vk.dll; --deps the work dir's deps (opus.lib). --sysroot-msvc copies
 the MSVC / Windows SDK libraries the static link needs: a local prototype only, never to be handed out (see
-notes/afterglow/TESTER_CONVERTER.md).
+notes/afterglow/TESTER_CONVERTER.md). --launcher-from names the folder build_launcher.cmd wrote ("Duskbloods PC.exe",
+the window, and "Collect my logs.cmd"): they go at the bundle's top, beside Convert.
 """
 import argparse
 import concurrent.futures
@@ -23,6 +25,7 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path[:0] = [os.path.join(REPO, "scripts")]
 GEN_GAME = ["a64_table.c", "a64_hooks.c", "a64_stubs.c", "hos_image.c", "nvn2_exports.c"]   # (made from the game)
 GEN_RUNTIME = {"a64.h", "a64_rt.c", "a64_suyu.h", "a64_suyu.c", "a64_fpx.h"}   # (made from the lifter alone)
+LAUNCHER_FILES = ("Duskbloods PC.exe", "Collect my logs.cmd")   # (tools\launcher\build_launcher.cmd's %WORK_DIR%\launcher)
 BELOW_NORMAL, NO_WINDOW = 0x4000, 0x08000000
 
 
@@ -54,6 +57,16 @@ def place_tree(src, dst, keep=lambda rel: True, link=True):
                 place(os.path.join(d, f), os.path.join(dst, rel), link)
                 n += 1
     return n
+
+
+def place_launcher(root, src):
+    """the bundle's top: the launcher (the window) and the .cmd that runs it for "Collect my logs" """
+    for f in LAUNCHER_FILES:
+        if not os.path.isfile(os.path.join(src, f)):
+            raise SystemExit("launcher: %s has no %s (tools\\launcher\\build_launcher.cmd makes it)" % (src, f))
+    for f in LAUNCHER_FILES:
+        place(os.path.join(src, f), os.path.join(root, f), link=False)   # (a copy: a rebuild must not change the bundle)
+    print("launcher: %s at the bundle's top (%s)" % (", ".join(LAUNCHER_FILES), src))
 
 
 def sha_files(paths):
@@ -120,6 +133,7 @@ def main():
     p.add_argument("--out", required=True, help="bundle folder (made or refreshed)")
     p.add_argument("--deps", required=True, help="a work dir's deps folder (opus)")
     p.add_argument("--runtime-from", required=True, help="folder with the built SDL3.dll and afterglow_vk.dll")
+    p.add_argument("--launcher-from", help="folder with the built Duskbloods PC.exe and Collect my logs.cmd")
     p.add_argument("--sysroot-msvc", action="store_true", help="copy the MSVC / SDK libraries (local prototype only)")
     p.add_argument("--jobs", type=int, default=2)
     a = p.parse_args()
@@ -240,6 +254,8 @@ def main():
         text = f.read().replace("\r\n", "\n")
     with open(os.path.join(root, "Convert Duskbloods (your own game).cmd"), "w", newline="\r\n") as f:
         f.write(text)
+    if a.launcher_from:   # (beside Convert: the window, and the .cmd that runs it for "Collect my logs")
+        place_launcher(root, os.path.abspath(a.launcher_from))
     r = subprocess.run([os.path.join(conv, "agconvert", "agconvert.exe"), "--selftest"], capture_output=True, text=True)
     print(r.stdout.strip() or r.stderr.strip())
     if r.returncode:

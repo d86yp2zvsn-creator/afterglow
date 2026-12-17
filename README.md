@@ -26,6 +26,7 @@ Known issues:
 | Host runtime | `host/` | HLE of the Switch 2 OS services: memory, threads, filesystem, audio, input, network |
 | Renderer | `gpu/vk/` | NVN2 to Vulkan, with Eden's shader recompiler for Maxwell/Ampere shaders to SPIR-V |
 | Build scripts | `scripts/` | Lifting, compiling and linking |
+| Launcher | `tools/launcher/` | The Rust launcher: converts and builds the game, starts it, edits the options, collects the logs |
 
 ## Requirements
 
@@ -116,12 +117,28 @@ python3 scripts/build.py         # -> $WORK_DIR/duskbloods_game.exe, icon from b
 
 Ship `afterglow_vk.dll` next to the exe with the eight DLLs the game links: `SDL2`, `avcodec-63`, `avutil-61`, `swscale-10`, `swresample-7`, `libcrypto-4-x64`, `libssl-4-x64`, `libopus-0` (the names the sysroot's `bin/` uses). `vulkan-1.dll` comes from the graphics driver, and no Visual C++ redistributable is needed.
 
-Running is the same as on Linux: with no arguments the exe looks for `image.bin`, `romfs\` and `user\` beside itself, and the overlay (`Insert` or `F1`) writes `afterglow_options.ini` beside it. A run started from the exe's icon logs to `afterglow_log.txt` beside the exe.
+Running is the same as on Linux: with no arguments the exe looks for `image.bin`, `romfs\` and `user\` beside itself, and the overlay (`Insert` or `F1`) writes `config\afterglow_options.ini` inside the game folder. A run started from the exe's icon logs to `logs\afterglow_log.txt`.
 
 ```bat
 duskbloods_game.exe D:\dump\sa\image\image.bin --romfs D:\dump\romfs --user D:\saves
 duskbloods_game.exe --prepare-shaders
 ```
+
+## Launcher
+
+`tools/launcher/` is the port's launcher, a Rust program with a GPUI window (`afterglow-launcher`) and a console twin (`ag_launcher`) that prints the same lines. It runs the build steps above from one window: "Convert my game" runs the converter when there is no converted game, "Play" starts it, and Build and Rebuild ask `scripts/build.py --check` what is stale, then runs only what is needed -- `scripts/lift.py`, `scripts/build_vk.py` and `scripts/build.py` -- with their `--progress-json` driving the progress bar. The command line does the same without a window: `ag_launcher --play`, `--convert`, `--simulate` (what a start would do; nothing is written or started), `--collect-logs`, `--build-mod <folder>`, `--botmatch on|off`.
+
+The Settings window edits `config/afterglow_options.ini` the way the overlay does: the known keys in place, every other line (comments, blanks, keys of a later version) as it was, `options_version=6` written on save, and nothing written while the game runs. A start reads the folder layout, the last run's `logs/afterglow_crash.txt` (as a notice), `config/launcher_env.txt`, the Bot Match switch (`user/beta/botmatch.txt`) and the online way, and writes the game's log into `logs/afterglow_log.txt` through the launcher with this PC's details hidden.
+
+Online play is optional: the window's **Online package** row takes the folder of a tester package and keeps the choice in `config/launcher_env.txt` (`--online-package <tester package>` does the same from the command line; `--online-real` allows servers off this PC, owner gate G-real). The values a package supplies are never shown or written. `--test-controller` reads the controllers and keys as the game does, and `--collect-logs` puts the logs into `logs/Duskbloods PC logs.zip` inside the game folder with this PC's details hidden; nothing is uploaded.
+
+### With Nix
+
+`nix build .#afterglow-launcher` packages the launcher, and `packages.default` ships it beside the game, so a plain `nix build` installs `bin/afterglow-launcher` next to `bin/afterglow`. The window links Wayland, X11, Vulkan, fontconfig and freetype at run time, and the packaged wrapper puts them on `LD_LIBRARY_PATH`. It needs Rust 1.100.0 (`gpui` 0.3.0 uses `trim_prefix_suffix` and `drop_guard`, stable since then), which the flake pins with rust-overlay; `nix develop` has the same toolchain and the mingw linker for the Windows target.
+
+### On Windows
+
+`tools/launcher/` is the Windows launcher too: `tools/launcher/build_launcher.cmd` builds it with `cargo` into `%WORK_DIR%\launcher`, staging the window as `Duskbloods PC.exe` with its console twin `ag_launcher.exe` and `Collect my logs.cmd`. It also cross-builds on Linux for `x86_64-pc-windows-gnu`, like the game's own Windows build.
 
 ## Running
 
@@ -132,13 +149,15 @@ $WORK_DIR/duskbloods_game $WORK_DIR/sa/image/image.bin \
 
 Set `HOS_AUDIO=0` to run without sound, and `HOS_VSYNC_HZ` (30-240, default 60) to match a high refresh rate display.
 
-Online play needs `HOS_FORCE_ONLINE=1`, a server on `127.0.0.1:18443` and its CA at `pki/ca.der` in the working directory (or `HOS_NPLN_CA=/path/to/ca.der`). All connections stay on loopback, and port 443 maps to 18443. Without a server the title screen reports a network error.
+Online play needs `HOS_FORCE_ONLINE=1`, a server on `127.0.0.1:18443` and its CA at `pki/ca.der` in the working directory (or `HOS_NPLN_CA=/path/to/ca.der`). All connections stay on loopback, and port 443 maps to 18443.
+
+By default when no external online settings are active, the game starts a local loopback responder on `127.0.0.1` so offline boots clear title-screen checks; set `HOS_LOCAL_SERVER=0` (or turn **Built-in offline server** off in the launcher's Settings) to disable it.
 
 The overlay opens with `Insert`, `F1`, or `Select` and `Start` together (`MINUS` and `PLUS` on a Nintendo-layout pad), and closes with `Esc`, `Insert`, `F1`, `Home`, the pad's `B`, or that chord. It sets display, graphics and control options (presets, frame generation, upscaling, mouse camera and more) in `afterglow_options.ini`. Environment variables override some of them:
 - `HOS_RENDER_PCT=1..400`: internal render resolution as a percentage of the game's own size (100 default). The Render scale row offers 25-100 in steps of 5 and applies at once. `HOS_RENDER_SCALE=0|1|2` still works (0 = 100%, 1 = 80%, 2 = 67%).
 - `HOS_WINDOW_MODE=0|1|2`: window mode (0 = windowed default, 1 = borderless fullscreen, 2 = exclusive fullscreen; `HOS_FULLSCREEN=1` maps to borderless).
 - `HOS_WINDOW_SIZE=0|1|2|3`: windowed mode resolution (0 = 1280x720 default, 1 = 1920x1080, 2 = 2560x1440, 3 = 3840x2160; applies on restart).
-- `HOS_LIVE_RESIZE=1`: the Window size and Resolution rows then apply while the game runs; without it they apply on restart.
+- `HOS_LIVE_RESIZE=0`: the Window size and Resolution rows then apply on restart; by default they apply while the game runs.
 - `HOS_UW_KEEP_RSW=1|2`: with the ultrawide scene on, keep the UI band at the game's own width (=1) or widen only the picture band to the scene width (=2, the UI page stays inside the 16:9 band); `2` by default in either ultrawide mode (an explicit `0` turns it off), `HOS_RENDER_SIZE_W` still wins.
 - `RX_VK_PRESENT_MODE=0|1|2`: presentation mode (0 = Auto/mailbox default, 1 = VSync/FIFO, 2 = Uncapped/immediate; `RX_VK_FIFO` and `RX_VK_IMMEDIATE` override). On macOS, MoltenVK has no mailbox and every window is composited, so Auto in a window is immediate (FIFO held a 23 fps game to every third 60 Hz refresh, 20 fps); `RX_VK_PRESENT_WINDOWED_SYNC=1` restores FIFO.
 - `RX_VK_UPSCALE=0|1|2`: upscaling filter (0 = off, 1 = Catmull-Rom, 2 = Lanczos).
@@ -146,18 +165,18 @@ The overlay opens with `Insert`, `F1`, or `Select` and `Start` together (`MINUS`
 - `RX_VK_PRECOMPILE=1`: builds the noted shader programs and pipelines before the game starts (off by default; boot takes about a second longer, and the first corridor and save loads no longer stall).
 - `RX_VK_EXIT_IDLE=0`: turns off the bounded wait for queued GPU work on window close, which stops submitting first so a mid-frame exit cannot cut the GPU off (on by default).
 - `RX_VK_PIPE_SKIP=1`: leaves a draw out of the frame while its pipeline is still building, when its targets already hold the last frame's picture; the draw waits for the pipeline by default, which is what the title press needs (left out, it showed as a black bar over the prompt).
-- `HOS_FPS_LIMIT_OPT=1`: shows the FPS limit row, hidden by default (Off, 30, 60, 90, 120, 144, 165, 240); the limit paces the game and applies at once, with no environment variable needed.
-- `HOS_DISPLAY_MODES=1`: lists the display's own modes and shows the Resolution row; the pick is kept as `display_mode=WxH` in `afterglow_options.ini` and applies on restart.
-- `HOS_REVERB_OPT=1`: shows the Reverb row, hidden by default; off leaves the audio dry.
+- `HOS_FPS_LIMIT_OPT=0`: hides the FPS limit row, shown by default (Off, 30, 60, 90, 120, 144, 165, 240); the limit paces the game and applies at once, with no environment variable needed.
+- `HOS_DISPLAY_MODES=0`: hides the Resolution row and uses the four preset window sizes instead of the display's own modes, which are listed by default; the pick is kept as `display_mode=WxH` in `afterglow_options.ini` and applies on restart.
+- `HOS_REVERB_OPT=0`: hides the Reverb row, shown by default; off leaves the audio dry.
 - `HOS_INPUT_BACKGROUND=0|1` decides whether the controllers count while another window is in front, overriding the overlay's Controller in background row (`0` off, `1` on, unset follows the row); the keyboard and mouse stay with the window in front either way.
 - `HOS_INPUT_SCRIPT="<s>:<buttons>[/<ms held>],..."` adds timed presses: seconds, then `A B X Y L R ZL ZR PLUS MINUS LS RS` and `LEFT RIGHT UP DOWN` (or `LUP LDOWN LLEFT LRIGHT` and `RUP RDOWN RLEFT RRIGHT` for the sticks) joined with `+`, held 200 ms unless given (`50:A,52:A,80:LUP/4000`); `HOS_INPUT_EXCLUSIVE` set to any value keeps the player's devices out until 5 s after the last scripted press.
 - `HOS_INPUT_LIVE=<file>` adds presses appended to that file while the game runs, in the script's syntax, timed from when each line is read; a line starting with `!` is a command (`!dump`, `!synclog`, `!shots <ms>`, `!rdoc [frames]`, `!flasharm`).
 - `HOS_INPUT_FRAME_CLOCK=1` advances the script's seconds and holds at 60 present frames per second instead of wall time (`0`, empty or unset keeps the wall clock).
 - `HOS_INPUT_SCRIPT_BACKGROUND` set to any value lets scripted presses count while the game's window is behind another one (the pads still follow `HOS_INPUT_BACKGROUND`).
 - `HOS_MENU_REPEAT_GAP=1`: a held arrow or D-pad in the overlay restarts its repeat after a frame longer than 150 ms, so one tap during a slow frame steps once instead of twice (off by default).
-- `HOS_PAD_GLYPHS=1`: the menu's button hints are drawn as the game's own menus draw them, a thin ring around a dark disc with the pad's mark in it, instead of the plain ring and letter. Off unless it is set.
+- `HOS_PAD_GLYPHS=0`: the menu's button hints are drawn as the plain ring and letter instead of the game's own prompts, a thin ring around a dark disc with the pad's mark in it. On by default.
 - `HOS_PAD_TYPE=0|1|2|3`: which pad's marks those hints use: 0 = Auto (follows the controller), 1 = Xbox / PC, 2 = PlayStation, 3 = Switch. It is the Controls page's Controller type row, which keeps a player's pick in `afterglow_options.ini`.
-- `HOS_PAD_KBM=1` (or `kbm_prompts=1` in `afterglow_options.ini`; the variable wins when it is set): once a bound key or mouse button is pressed, or the captured mouse moves (not with the native mouse camera), the key guide's button prompts show the bound keys and mouse buttons. A pad button, or a stick pushed past half way, switches them back to the pad's marks. Off by default; the paragraph after `HOS_PAD_ART` below has the details.
+- `HOS_PAD_KBM=0` (or `kbm_prompts=0` in `afterglow_options.ini`; the variable wins when it is set) turns off the keyboard and mouse prompts, which are on by default: once a bound key or mouse button is pressed, or the captured mouse moves (not with the native mouse camera), the key guide's button prompts show the bound keys and mouse buttons. A pad button, or a stick pushed past half way, switches them back to the pad's marks. The paragraph after `HOS_PAD_ART` below has the details.
 - `HOS_PAD_LASTDEV=kbm|pad` pins the device that counts as used last, for tests, so input no longer switches it: `kbm` keeps the key prompts, `pad` keeps the pad's marks (as an Xbox pad). It only matters with `HOS_PAD_KBM` on.
 - `HOS_INPUT_KEYS=1` lets `HOS_INPUT_SCRIPT` and `HOS_INPUT_LIVE` press keyboard keys. A `VK<n>` token, with `n` the Windows key code in decimal, joins the button names: `10:VK87/2000` holds W for two seconds, and `12:VK69+A` presses E and A together. The key goes through the player's bindings like a real one.
 - `HOS_PAD_KGMAP=<site:from:to;...>` remaps the key guide's icon id, the integer behind `MENU_Icon_%05d`: a matching row remaps every call and logs its first hit, `site` and `from` also take `any` or `*`, up to 32 rows, and the numbers are decimal or `0x` hex; it needs `HOS_PAD_SPLIT` and a value under 512 bytes, and a token that is not `site:from:to` is logged and skipped.
@@ -172,7 +191,7 @@ The overlay opens with `Insert`, `F1`, or `Select` and `Start` together (`MINUS`
 - `HOS_CUT_MOVIE_SYNC=<0|1>`: while a cutscene is playing, clears the movie-act real-delta bypass byte (`+21`) so the movie act uses the engine's smoothed `+612` delta and follows the raised cap; unset or empty follows `HOS_MOVIE_CATCHUP` (on by default), and `0` turns it off.
 - `HOS_FIX_C1=1`: returns empty-payload defaults (`0`/`1`) when a refcounted wrapper sees a NULL payload (off by default).
 - `HOS_FIX_C8=1`: skips calls on two worker paths when a child pointer is NULL (off by default).
-- `RX_VK_LIVE_ROBUST=1`: the Robust buffers row then applies without a restart, on a device with `VK_EXT_pipeline_robustness` and robust buffer access 2; off, it applies on restart (a device without them keeps the restart either way).
+- `RX_VK_LIVE_ROBUST=0`: the Robust buffers row then applies on restart; by default it applies without one, on a device with `VK_EXT_pipeline_robustness` and robust buffer access 2 (a device without them keeps the restart either way).
 - `HOS_UW_MODE1=1`: the third Ultrawide mode. Re-wraps the in-game HUD (`menugf/01_000_fe_worlditem`), the tutorial modal
   (`menugf/02_130_tutorial_modal`), the two-line tutorial toast (`menugf/02_131_tutorial_toast`, both modes), the log front end
   (`menugf/01_002_logfe`, mode 1 only) and the talk caption (`menugf/01_061_talk`, mode 1 only) so their elements keep the 16:9
@@ -216,7 +235,7 @@ Both knobs grow into the same 592 MiB tail behind the last pool, and are refused
 
 `RX_VK_UI_EDGE_FILL=2` widens only while a 3D scene is up: the per-present draw count tells a scene (about 500 draws) from the title menu (about 43) and its film, and either state must hold for 30 presents before the widen flips, so a load screen's spike is not counted. Over a scene the strips repeat a page's dim; the title menu stays boxed, where the widened quad would repeat the opaque backdrop's edge column instead. Each flip logs `vk: ui edge <key>: scene up, widening` or `vk: ui edge <key>: no scene, held back` with that present's draw count. `2` is the default in either ultrawide mode; an explicit `0` or `1` in the environment wins.
 
-`HOS_GPARAM_FX=1` enables the effect overrides: the knob only turns the feature on, and the four `afterglow_options.ini` keys decide what is forced, each `1` by default for the game's own value and `0` to turn that effect off (`fx_vignette`, `fx_ca`, `fx_dof`, `fx_motion_blur`). With every key at `1` nothing is forced and no cache is written. At startup the host decodes the drawparam gparams, forces the keyed fields to 0 and serves the re-wrapped files from `<user>/gparam_fx`, so the game data itself is never modified. The cache is rebuilt only when a key or a source file changes. With the knob set, the overlay's Graphics page (`F1`) carries a row for each of the four keys, and the pick is read at the next boot, when the cache is built.
+`HOS_GPARAM_FX=0` disables the effect overrides, which are on by default: the knob only turns the feature on, and the four `afterglow_options.ini` keys decide what is forced, each `1` by default for the game's own value and `0` to turn that effect off (`fx_vignette`, `fx_ca`, `fx_dof`, `fx_motion_blur`). With every key at `1` nothing is forced and no cache is written. At startup the host decodes the drawparam gparams, forces the keyed fields to 0 and serves the re-wrapped files from `<user>/gparam_fx`, so the game data itself is never modified. The cache is rebuilt only when a key or a source file changes. With the knob on (the default), the overlay's Graphics page (`F1`) carries a row for each of the four keys, and the pick is read at the next boot, when the cache is built.
 
 `HOS_FS_OVERLAY=<dir>` overrides read-only `romfs` opens with matching relative files found under `<dir>` (off by default).
 
@@ -226,7 +245,7 @@ Both knobs grow into the same 592 MiB tail behind the last pool, and are refused
 
 `HOS_PAD_ART=1` keeps only the picture's geometry -- the four discs' centres and radii, and which letter goes to which: on the first open of `menugf/low/11_ui0.tpf.dcx` the host decodes those sprites' blocks, clears each destination disc's letter box, pastes the letter that belongs there, re-encodes the blocks whose pixels moved, writes the re-wrapped file under `<user>/pad_art` and serves that in its place. The game data itself is never modified, and a file these discs were not measured on (a different length or DCS size) is left as shipped. The shoulder labels' upright L and R read LB and RB the same way: the B is the face badge's own B, box-filtered down to the labels' size and painted on the band. The tilted ZL and ZR are left as shipped unless `HOS_PAD_ART_TRIG=1`, and the second pad picture (`MENU_UI0_Pad02`) is untouched. `HOS_PAD_SPLIT=1` is the single switch for both halves: with it set the picture and the tilted triggers come on together, and a `HOS_PAD_ART` or `HOS_PAD_ART_TRIG` that is set still decides its own half.
 
-`HOS_PAD_KBM=1` (or `kbm_prompts=1`) draws the key guide's 33 prompt cells (`SB_UI0_KG_0`, in the same file) a second time, as keycaps and mouse glyphs, when the game first opens `menugf/low/11_ui0.tpf.dcx`. Each cell shows the key bound to the button it stands for, taken from the `key_<button>=` lines (the first key, or the second when the first is empty). The face buttons, shoulders, Plus and Minus get one keycap each. The D-pad and left stick cells show the d-pad keys and the `key_move_*` keys: one key, a pair, or four in a cross. The right stick's direction cells show the `key_cam_*` keys, and the right stick itself shows a mouse with four arrows, since the mouse turns the camera. Left, right and middle are drawn as a mouse with that button marked; the side buttons as M4/M5 keys. A button with no key, or a key with no glyph, keeps the pad's own mark for its whole cell (a pair or cross needs every key). At the first present after the last-used device changes, the host rewrites the key guide atlas in place with the matching cells and the renderer re-uploads it. Pages and hints laid out after the switch show the new set, and rebinding a key on the Controls page redraws the cells that show it.
+`HOS_PAD_KBM` (on by default; `HOS_PAD_KBM=0` or `kbm_prompts=0` turns it off) draws the key guide's 33 prompt cells (`SB_UI0_KG_0`, in the same file) a second time, as keycaps and mouse glyphs, when the game first opens `menugf/low/11_ui0.tpf.dcx`. Each cell shows the key bound to the button it stands for, taken from the `key_<button>=` lines (the first key, or the second when the first is empty). The face buttons, shoulders, Plus and Minus get one keycap each. The D-pad and left stick cells show the d-pad keys and the `key_move_*` keys: one key, a pair, or four in a cross. The right stick's direction cells show the `key_cam_*` keys, and the right stick itself shows a mouse with four arrows, since the mouse turns the camera. Left, right and middle are drawn as a mouse with that button marked; the side buttons as M4/M5 keys. A button with no key, or a key with no glyph, keeps the pad's own mark for its whole cell (a pair or cross needs every key). At the first present after the last-used device changes, the host rewrites the key guide atlas in place with the matching cells and the renderer re-uploads it. Pages and hints laid out after the switch show the new set, and rebinding a key on the Controls page redraws the cells that show it.
 Prompts already on screen at the switch refresh with it: after the swap the host asks the UI to repaint its views.
 The glyphs are drawn in code (no font file) in the shipped prompts' colours, and the game data itself is never modified. It works with or without `HOS_PAD_ART`: with it the pad cells are the repainted ones, without it the shipped ones.
 

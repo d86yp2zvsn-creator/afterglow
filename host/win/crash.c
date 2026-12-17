@@ -361,8 +361,7 @@ void hos_crash_init(const char *build_stamp) {
     build = build_stamp;
     const char *h = getenv("HOS_CRASH_HIDE");
     snprintf(hide_names, sizeof hide_names, "%s", h ? h : "");
-    DWORD n = hos_game_path_a(crash_path, MAX_PATH);
-    while (n && crash_path[n - 1] != '\\' && crash_path[n - 1] != '/') n--;
+    const size_t n = hos_game_sub_prefix_a(crash_path, MAX_PATH, "logs", 1);
     char before[MAX_PATH + 32];
     snprintf(before, sizeof before, "%.*safterglow_crash.1.txt", (int)n, crash_path);
     snprintf(crash_path + n, sizeof crash_path - n, "afterglow_crash.txt");

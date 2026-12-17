@@ -16,12 +16,7 @@ struct BcatFile {
 };
 static struct BcatFile s_bcat_files[8];
 
-/* BCAT sync stub: under HOS_FORCE_ONLINE=1 reports delivery cache sync complete with no new files. */
-static int force_online(void) {
-    static int v = -1;
-    if (v < 0) { const char *e = getenv("HOS_FORCE_ONLINE"); v = e && *e == '1'; }
-    return v;
-}
+/* BCAT sync stub: under hos_force_online() reports delivery cache sync complete with no new files. */
 
 /* (afterglow) HOS_DUSK_FULLMAP=2 (Bot Match, the form players know): the regulation served with the full-map missions
    in Battle Remembrance > Tutorials (dusk_fullmap.c), 8000 and 8020 each with 7 CPU players, as the tester launcher;
@@ -60,7 +55,7 @@ HLE(_ZN2nn4bcat10InitializeEv) {
 HLE(_ZN2nn4bcat24RequestSyncDeliveryCacheEPNS0_21DeliveryCacheProgressE) {
     uint64_t prog = ARG(0);
     hos_log("bcat: RequestSyncDeliveryCache(progress=%#llx)", (unsigned long long)prog);
-    if (force_online()) {
+    if (hos_force_online()) {
         if (prog) {
             G32(prog + 88) = 9;
             G32(prog + 92) = 0;
@@ -72,7 +67,7 @@ HLE(_ZN2nn4bcat24RequestSyncDeliveryCacheEPNS0_21DeliveryCacheProgressE) {
 
 HLE(_ZN2nn4bcat25MountDeliveryCacheStorageEv) {
     hos_log("bcat: MountDeliveryCacheStorage");
-    HLE_RETURN(force_online() ? 0 : 0x1e80a);
+    HLE_RETURN(hos_force_online() ? 0 : 0x1e80a);
 }
 
 HLE(_ZN2nn4bcat27UnmountDeliveryCacheStorageEv) {
@@ -81,7 +76,7 @@ HLE(_ZN2nn4bcat27UnmountDeliveryCacheStorageEv) {
 }
 
 HLE(_ZN2nn4bcat17DeliveryCacheFile4OpenEPKc) {
-    if (!force_online()) HLE_RETURN(0x1e80a);
+    if (!hos_force_online()) HLE_RETURN(0x1e80a);
     uint64_t this_ptr = ARG(0);
     uint64_t arg1 = ARG(1);
     char dir[64] = {0};
@@ -155,7 +150,7 @@ HLE(_ZN2nn4bcat17DeliveryCacheFile4OpenEPKc) {
 }
 
 HLE(_ZN2nn4bcat17DeliveryCacheFile7GetSizeEv) {
-    if (!force_online()) HLE_RETURN(0);
+    if (!hos_force_online()) HLE_RETURN(0);
     uint64_t this_ptr = ARG(0);
     for (int i = 0; i < 8; i++) {
         if (s_bcat_files[i].open && s_bcat_files[i].this_ptr == this_ptr) {
@@ -166,7 +161,7 @@ HLE(_ZN2nn4bcat17DeliveryCacheFile7GetSizeEv) {
 }
 
 HLE(_ZN2nn4bcat17DeliveryCacheFile4ReadEPmlPvm) {
-    if (!force_online()) HLE_RETURN(0x1e80a);
+    if (!hos_force_online()) HLE_RETURN(0x1e80a);
     uint64_t this_ptr = ARG(0);
     uint64_t out_read = ARG(1);
     uint64_t offset = ARG(2);

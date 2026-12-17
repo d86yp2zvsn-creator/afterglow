@@ -75,11 +75,11 @@ static int input_keys_on(void) {
     return v;
 }
 
-/* ---- pad_lastdev.h: the device the player used last (HOS_PAD_KBM=1 or kbm_prompts=1), set on edges only ---- */
+/* ---- pad_lastdev.h: the device the player used last (on by default; HOS_PAD_KBM=0 or kbm_prompts=0 turns it off), set on edges only ---- */
 static volatile LONG lastdev_v, lastdev_g;
 int pad_kbm_prompts(void) {
     static int v = -1;
-    if (v < 0) v = getenv("HOS_PAD_KBM") ? atoi(getenv("HOS_PAD_KBM")) != 0 : hos_ini_option("kbm_prompts", 0) != 0;
+    if (v < 0) v = getenv("HOS_PAD_KBM") ? atoi(getenv("HOS_PAD_KBM")) != 0 : hos_ini_option("kbm_prompts", 1) != 0;
     return v;
 }
 extern volatile LONG64 hos_present_count;
@@ -470,14 +470,8 @@ static void binds_load(void) {
         return;
     }
     binds_default();
-    char path[MAX_PATH];
-    const DWORD len = hos_game_path_a(path, MAX_PATH);
-    char *slash = len ? (strrchr(path, 92) ? strrchr(path, 92) : strrchr(path, 47)) : NULL;   /* (linux: '/') */
-    FILE *f = NULL;
-    if (slash) {
-        snprintf(slash + 1, (size_t)(path + MAX_PATH - slash - 1), "afterglow_options.ini");
-        f = fopen(path, "r");
-    }
+    char path[MAX_PATH + 32];
+    FILE *f = hos_ini_read_path_a(path, sizeof path) ? fopen(path, "r") : NULL;
     int changed = 0;
     if (f) {
         changed = hid_binds_read(f, pad_bind, key_bind);

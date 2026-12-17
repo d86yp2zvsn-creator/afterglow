@@ -1,4 +1,4 @@
-"""The launcher's --online-package (tools/launcher/online_package.cpp) and ag_bridge's --stdio / --relay / --hide-address,
+"""The launcher's --online-package (tools/launcher/src/online.rs) and ag_bridge's --stdio / --relay / --hide-address,
 without the game and without our servers: FAKE tester packages made here (made-up pass, name and ticket, servers on
 127.x), never a real package. Nothing is sent off this PC; every socket is bound to a loopback address first.
 
@@ -6,7 +6,8 @@ without the game and without our servers: FAKE tester packages made here (made-u
   tests\\win\\online_package_check.cmd e2e --relay <dusk-relay.exe> --harness <ag_peer_harness.dll>
       --plugin <dusk_plugin.dll> [--src <stand-in source>] [--a-ip 127.0.0.1] [--b-ip 127.0.0.3]
 
-unit: builds tests/win/online_package_test.cpp (the launcher's code as a console driver) into WORK_DIR\\online_test and
+unit: copies tools/launcher's online_package_test.exe (the Rust online:: code as a console driver) into
+WORK_DIR\\online_test and
 checks (1) the identity from a pass, (2) plan() on good and broken packages, the off-PC refusal (owner gate G-real;
 a TEST-NET address that is never dialled) and --real, (3) start_game() with a python "game" that checks its environment
 and sends TCP and UDP through ag_bridge to a fake front door and relay in this process, (4) ag_launcher.exe --simulate on
@@ -182,16 +183,20 @@ def signin_args(pkg):
 # ---- the driver ----
 
 def build_driver(out):
+    """The Rust online:: driver: tools/launcher's online_package_test bin (cargo build --target x86_64-pc-windows-gnu
+    --bin online_package_test), looked up and copied into out; online.rs is not compiled here."""
     exe = os.path.join(out, "online_package_test.exe")
-    cmd = ["clang++", "--target=x86_64-pc-windows-msvc", "-O1", "-fms-runtime-lib=static", "-D_CRT_SECURE_NO_WARNINGS",
-           "-std=c++17", "-Wall", "-Wextra", os.path.join(HERE, "online_package_test.cpp"),
-           os.path.join(REPO, "tools", "launcher", "online_package.cpp"), "-lbcrypt", "-lshell32", "-lole32", "-o", exe]
-    r = subprocess.run(cmd, capture_output=True, text=True, creationflags=NOWIN)
-    if r.returncode != 0 or r.stderr.strip():
-        print(r.stdout + r.stderr)
-        if r.returncode != 0:
-            raise SystemExit("the driver did not build")
-    return exe
+    if os.path.isfile(exe):
+        return exe
+    for p in (os.path.join(REPO, "tools", "launcher", "target", "x86_64-pc-windows-gnu", "debug",
+                           "online_package_test.exe"),
+              os.path.join(env.WORK_DIR, "launcher", "online_package_test.exe")):
+        if os.path.isfile(p):
+            shutil.copy2(p, exe)
+            return exe
+    raise SystemExit("online_package_test.exe not found: build it with cargo build --target x86_64-pc-windows-gnu "
+                     "--bin online_package_test in tools/launcher, or copy it beside ag_launcher.exe in %s"
+                     % os.path.join(env.WORK_DIR, "launcher"))
 
 
 def driver(exe, mode, pkg, user, plugin, bridge, real=False, envx=None, game=None, timeout=120, std_pipe=False, opts=(),
@@ -798,8 +803,9 @@ def simulate_checks(launcher, work, P):
     rc, out = sim("--online-package", cl.root, "--online-switches", "maybe")
     check("--online-switches maybe: refused (on or off)", rc == 2 and "--online-switches takes on or off" in out,
           out[-300:])
-    log = os.path.join(user, "launcher_log.txt")
-    check("--simulate wrote no log file", not os.path.exists(log))
+    check("--simulate wrote no log file",
+          not os.path.exists(os.path.join(user, "launcher_log.txt"))
+          and not os.path.exists(os.path.join(root, "game", "logs", "launcher_log.txt")))
 
 
 # ---- e2e: the stand-in, the peer harness as the game ----
@@ -955,11 +961,19 @@ def e2e(a):
     return 1 if fails else 0
 
 
+def default_launcher():
+    """(the Rust port's cargo output first, then the C++ build_launcher.cmd's)"""
+    for p in (os.path.join(REPO, "tools", "launcher", "target", "x86_64-pc-windows-gnu", "debug", "ag_launcher.exe"),
+              os.path.join(env.WORK_DIR, "launcher", "ag_launcher.exe")):
+        if os.path.isfile(p):
+            return p
+    return os.path.join(env.WORK_DIR, "launcher", "ag_launcher.exe")
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     sub = ap.add_subparsers(dest="cmd", required=True)
     u = sub.add_parser("unit")
-    u.add_argument("--launcher", default=os.path.join(env.WORK_DIR, "launcher", "ag_launcher.exe"))
+    u.add_argument("--launcher", default=default_launcher())
     u.add_argument("--bridge", default=os.path.join(env.WORK_DIR, "bridge", "ag_bridge.exe"))
     e = sub.add_parser("e2e")
     e.add_argument("--bridge", default=os.path.join(env.WORK_DIR, "bridge", "ag_bridge.exe"))

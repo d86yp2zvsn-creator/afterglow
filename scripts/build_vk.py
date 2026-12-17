@@ -30,7 +30,7 @@ def translator_sources(repo):
     files.sort(key=lambda f: os.path.relpath(f, repo).replace(os.sep, "/"))
     return files
 
-def translator_stamp(repo, flags=()):
+def translator_stamp(repo, flags=(), on_file=None):
     """(stamp, files, bytes): first 8 bytes of sha256 over the flags and each source's path, size and contents."""
     files = translator_sources(repo)
     h = hashlib.sha256()
@@ -43,6 +43,8 @@ def translator_stamp(repo, flags=()):
         h.update(b"\x00" + len(data).to_bytes(8, "little") + b"\x00")
         h.update(data)
         total += len(data)
+        if on_file is not None:
+            on_file()
     return int.from_bytes(h.digest()[:8], "little"), len(files), total
 
 def source_fingerprint(repo):
@@ -124,8 +126,13 @@ def compile_file(cmd, src, obj):
         os.remove(obj + ".d")
     except OSError:
         pass
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
     if res.returncode != 0:
+        for stale in (obj, obj + ".d"):
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
         return False, src, res.stderr or res.stdout, time.time() - t0
     return True, src, None, time.time() - t0
 
@@ -160,10 +167,13 @@ def needs_build(src, obj, force=False):
     if not os.path.exists(src) or os.path.getmtime(src) > os.path.getmtime(obj):
         return True
     depfile = obj + ".d"
-    if not os.path.exists(depfile):
+    deps = read_depfile(depfile)
+    if not deps:
+        return True
+    if os.path.normcase(os.path.realpath(deps[0])) != os.path.normcase(os.path.realpath(src)):
         return True
     obj_mt = os.path.getmtime(obj)
-    for dep in read_depfile(depfile) or ():
+    for dep in deps:
         try:
             if os.path.getmtime(dep) > obj_mt:
                 return True
@@ -172,8 +182,15 @@ def needs_build(src, obj, force=False):
     return False
 
 
+PROGRESS = None
+
+
 def main():
+    global PROGRESS
     args = parse_args()
+    PROGRESS = args.progress_json
+    progress.reset(PROGRESS)
+    progress.watch_parent(lambda: PROGRESS)
     sys.path.insert(0, os.path.join(args.repo, "third_party", "a64-kit", "tools"))
     import toolchain
     win = toolchain.windows()
@@ -182,6 +199,7 @@ def main():
     vk_dir = os.path.join(args.repo, "gpu", "vk")
     obj_dir = os.path.join(args.work, "vk_build", "obj_win" if win_mingw else "obj")
     os.makedirs(obj_dir, exist_ok=True)
+    progress.cleanup_tmp(obj_dir)
     out_so = os.path.join(args.work, "afterglow_vk.dll" if (win_msvc or win_mingw) else
                           "afterglow_vk.dylib" if MAC else "afterglow_vk.so")
 
@@ -231,7 +249,41 @@ def main():
             "-DAGVK_INCLUDES=2",
             "-DNDEBUG", "-Wno-everything"
         ] + (["-D_DARWIN_C_SOURCE", "-mcpu=apple-m1"] if MAC else []) + includes
-    stamp, stamp_files, stamp_bytes = translator_stamp(args.repo, stamp_flags(cxx_flags, args.repo))
+    cpp_srcs = []
+    for sub in ("eden", os.path.join("sirit", "src")):
+        for d, _, files in os.walk(os.path.join(vk_dir, sub)):
+            cpp_srcs += [os.path.join(d, f) for f in files if f.endswith(".cpp")]
+    cpp_srcs += [os.path.join(vk_dir, f) for f in os.listdir(vk_dir) if f.endswith(".cpp")]
+
+    suyu_tex = os.path.join(args.repo, "gpu", "third_party", "suyu", "video_core", "textures")
+    for f in ("astc.cpp", "decoders.cpp"):
+        p = os.path.join(suyu_tex, f)
+        if os.path.exists(p):
+            cpp_srcs.append(p)
+
+    c_srcs = [
+        os.path.join(args.repo, "host", "posix", "win32_posix.c"),
+        os.path.join(args.repo, "host", "posix", "gdi_posix.c"),
+    ] if not (win_msvc or win_mingw) else []   # (windows: kernel32, user32 and gdi32 themselves)
+
+    scan = None
+    if PROGRESS:
+        scan_total = max(1, len(translator_sources(args.repo)) + len(cpp_srcs) + len(c_srcs))
+        scan = progress.Compile(scan_total, scan_total, target=out_so, path=PROGRESS, step="scan")
+    scan_batch = 0
+    def _tick_scan():
+        nonlocal scan_batch
+        if scan is None:
+            return
+        scan_batch += 1
+        if scan_batch >= 16:
+            scan.add(scan_batch, count=scan_batch)
+            scan_batch = 0
+    stamp, stamp_files, stamp_bytes = translator_stamp(args.repo, stamp_flags(cxx_flags, args.repo),
+                                                       on_file=_tick_scan if scan is not None else None)
+    if scan is not None and scan_batch:
+        scan.add(scan_batch, count=scan_batch)
+        scan_batch = 0
     if args.stamp:
         print(f"shader stamp 0x{int(args.stamp, 0):016x} (given; the translator's {stamp_files} sources and its flags "
               f"hash to 0x{stamp:016x})")
@@ -250,23 +302,6 @@ def main():
         "-I" + os.path.join(args.repo, "third_party", "stb"),
     ]
 
-    cpp_srcs = []
-    for sub in ("eden", os.path.join("sirit", "src")):
-        for d, _, files in os.walk(os.path.join(vk_dir, sub)):
-            cpp_srcs += [os.path.join(d, f) for f in files if f.endswith(".cpp")]
-    cpp_srcs += [os.path.join(vk_dir, f) for f in os.listdir(vk_dir) if f.endswith(".cpp")]
-
-    suyu_tex = os.path.join(args.repo, "gpu", "third_party", "suyu", "video_core", "textures")
-    for f in ("astc.cpp", "decoders.cpp"):
-        p = os.path.join(suyu_tex, f)
-        if os.path.exists(p):
-            cpp_srcs.append(p)
-
-    c_srcs = [
-        os.path.join(args.repo, "host", "posix", "win32_posix.c"),
-        os.path.join(args.repo, "host", "posix", "gdi_posix.c"),
-    ] if not (win_msvc or win_mingw) else []   # (windows: kernel32, user32 and gdi32 themselves)
-
     obj_ext = ".obj" if win_msvc else ".o"
     all_jobs = []
     for s in sorted(cpp_srcs):
@@ -283,10 +318,15 @@ def main():
 
     to_compile = []
     all_objs = []
-    for cmd, s, obj in all_jobs:
+    for idx, (cmd, s, obj) in enumerate(all_jobs, 1):
         all_objs.append(obj)
         if needs_build(s, obj, args.force):
             to_compile.append((cmd, s, obj))
+        if scan is not None:
+            scan_batch += 1
+            if scan_batch >= 16 or idx == len(all_jobs):
+                scan.add(scan_batch, count=scan_batch)
+                scan_batch = 0
 
     print(f"Targets: {len(all_jobs)} ({len(to_compile)} to compile, {len(all_jobs) - len(to_compile)} up-to-date)")
 
@@ -295,6 +335,9 @@ def main():
                             path=args.progress_json)   # (also with nothing due: the JSON must still reach the link)
     if to_compile:
         to_compile.sort(key=lambda j: -weights[j[1]])   # (biggest first: the shortest tail; all_objs keeps the link order)
+        if args.jobs >= 2 and len(to_compile) > args.jobs:
+            mid = len(to_compile) // 3
+            to_compile[args.jobs - 1], to_compile[mid] = to_compile[mid], to_compile[args.jobs - 1]
         with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
             futs = {ex.submit(compile_file, cmd, s, obj): s for cmd, s, obj in to_compile}
             for fut in concurrent.futures.as_completed(futs):
@@ -353,7 +396,7 @@ def main():
     prog.linking()   # (the LTO link takes minutes: finished stays false until it succeeded)
     t_link = time.time()
     try:
-        res = subprocess.run(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        res = subprocess.run(link_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
     except FileNotFoundError as e:   # (windows: no lld-link on PATH)
         res = subprocess.CompletedProcess(link_cmd, 1, "", str(e))
     if res.returncode != 0:
@@ -384,4 +427,12 @@ def main():
     prog.finish()
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except SystemExit as e:
+        if e.code not in (None, 0):
+            progress.fail(PROGRESS, e.code if isinstance(e.code, int) else 1)
+        raise
+    except BaseException:
+        progress.fail(PROGRESS, 1)
+        raise

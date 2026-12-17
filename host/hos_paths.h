@@ -82,13 +82,40 @@ static inline DWORD hos_game_path_a(char *buf, DWORD size) {
 }
 #endif
 
+/* "<game>/<sub>/" in out (created if make_dir); returns prefix length or 0 on overflow. */
+static inline size_t hos_game_sub_prefix_a(char *out, size_t size, const char *sub, int make_dir) {
+    DWORD n = hos_game_path_a(out, (DWORD)size);
+    while (n && out[n - 1] != 92 && out[n - 1] != 47) n--;
+    if (!n) return 0;
+    const char sep = out[n - 1];
+    const size_t slen = strlen(sub);
+    if ((size_t)n + slen + 2 > size) return 0;
+    memcpy(out + n, sub, slen);
+    out[n + slen] = 0;
+    if (make_dir) CreateDirectoryA(out, NULL);
+    out[n + slen] = sep;
+    out[n + slen + 1] = 0;
+    return (size_t)n + slen + 1;
+}
+
+/* config/afterglow_options.ini if present, else legacy afterglow_options.ini beside the game. */
+static inline int hos_ini_read_path_a(char *path, size_t size) {
+    const size_t n = hos_game_sub_prefix_a(path, size, "config", 0);
+    if (n && n + 22 <= size) {
+        memcpy(path + n, "afterglow_options.ini", 22);
+        if (GetFileAttributesA(path) != INVALID_FILE_ATTRIBUTES) return 1;
+    }
+    DWORD m = hos_game_path_a(path, (DWORD)size);
+    while (m && path[m - 1] != 92 && path[m - 1] != 47) m--;
+    if (!m || (size_t)m + 22 > size) return 0;
+    memcpy(path + m, "afterglow_options.ini", 22);
+    return 1;
+}
+
 /* (the same file, a text value: the line's value as it stands, minus the newline) */
 static inline int hos_ini_text(const char *key, char *out, size_t size) {
-    char path[MAX_PATH];
-    const DWORD n = hos_game_path_a(path, MAX_PATH);
-    char *slash = n ? (strrchr(path, 92) ? strrchr(path, 92) : strrchr(path, 47)) : NULL;
-    if (!slash || size == 0) return 0;
-    snprintf(slash + 1, (size_t)(path + MAX_PATH - slash - 1), "afterglow_options.ini");
+    char path[MAX_PATH + 32];
+    if (!size || !hos_ini_read_path_a(path, sizeof path)) return 0;
     FILE *f = fopen(path, "r");
     if (!f) return 0;
     char line[128];
@@ -105,13 +132,10 @@ static inline int hos_ini_text(const char *key, char *out, size_t size) {
     return found;
 }
 
-/* The Insert menu's options (afterglow_options.ini beside the executable or game folder) */
+/* The Insert menu's options (config/afterglow_options.ini, else beside the game) */
 static inline int hos_ini_option(const char *key, int otherwise) {
-    char path[MAX_PATH];
-    const DWORD n = hos_game_path_a(path, MAX_PATH);
-    char *slash = n ? (strrchr(path, 92) ? strrchr(path, 92) : strrchr(path, 47)) : NULL;
-    if (!slash) return otherwise;
-    snprintf(slash + 1, (size_t)(path + MAX_PATH - slash - 1), "afterglow_options.ini");
+    char path[MAX_PATH + 32];
+    if (!hos_ini_read_path_a(path, sizeof path)) return otherwise;
     FILE *f = fopen(path, "r");
     if (!f) return otherwise;
     char line[80];

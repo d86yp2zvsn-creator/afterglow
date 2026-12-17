@@ -419,7 +419,7 @@ class TestConverterProgress(unittest.TestCase):
 
 
 class TestConverterStdout(unittest.TestCase):
-    """tools/launcher/convert.cpp:157 reads the compile line with sscanf("[%d/%d] %d%%") == 3: that shape must not move."""
+    """tools/launcher/src/convert.rs requires the compile line's sscanf("[%d/%d] %d%%") == 3 shape: it must not move."""
 
     LAUNCHER = "[%d/%d] %d%%"
 
@@ -440,6 +440,172 @@ class TestConverterStdout(unittest.TestCase):
         """progress.Compile.add()'s own head is not the launcher's line: the say() format must stay the literal."""
         head = progress.Compile(85, 100, clock=Clock()).add(14)
         self.assertEqual(self.sscanf(head), (2, (1, 85, 0)))   # (no "] %d%%": the launcher's 3 conversions fail)
+
+    def test_lift_step_and_batch_count(self):
+        clock = Clock()
+        c = progress.Compile(100, 100, step="lift", clock=clock)
+        clock.t = 2.0
+        c.add(25, count=25)
+        st = c.state()
+        self.assertEqual((st["step"], st["done"], st["total"], st["percent"], st["eta_seconds"]), ("lift", 25, 100, 25, 6.0))
+
+
+
+class TestScanSubstepsAndMemcap(unittest.TestCase):
+    def test_scan_chunks_reads_once_and_ticks_per_chunk(self):
+        import build
+        with tempfile.TemporaryDirectory() as d:
+            c0 = os.path.join(d, "code_000.c")
+            c1 = os.path.join(d, "code_001.c")
+            with open(c0, "w") as f:
+                f.write("void f_80001000(Ctx *c) {\n}\nvoid f_81c11d30(Ctx *c) {\n}\n")
+            with open(c1, "w") as f:
+                f.write("void f_84452280(Ctx *__restrict c) {\n}\nvoid f_84568500(Ctx *__restrict c) {\n}\n")
+            seen = []
+            located, tex, a62 = build.scan_chunks(d, [0x80001000], on_chunk=seen.append)
+            self.assertEqual(len(seen), 2)
+            self.assertEqual(located[0x80001000], (c0, 1))
+            self.assertEqual(tex, c0)
+            self.assertEqual(a62[build.A62_FIX5_SITES[0][0]], c1)
+            self.assertEqual(a62[build.A62_FIX5_SITES[1][0]], c1)
+
+    def test_write_if_changed_keeps_mtime_when_identical(self):
+        import build
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "code_000.c")
+            dst = os.path.join(d, "dst.c")
+            with open(src, "w") as f:
+                f.write("src\n")
+            os.utime(src, (1000, 1000))
+            build._write_if_changed(dst, src, "hello\n")
+            os.utime(dst, (2000, 2000))
+            build._write_if_changed(dst, src, "hello\n")
+            self.assertEqual(int(os.path.getmtime(dst)), 2000)
+            build._write_if_changed(dst, src, "changed\n")
+            self.assertNotEqual(int(os.path.getmtime(dst)), 2000)
+
+    def test_jobs_memcap_distinguishes_heavy_and_light_builds(self):
+        import build
+        with tempfile.NamedTemporaryFile("w") as f:
+            f.write("MemAvailable:    4500000 kB\n")
+            f.flush()
+            with mock.patch.dict(os.environ, {"AFTERGLOW_JOBS_MEMCAP": "1"}):
+                self.assertEqual(build.jobs_memcap(12, meminfo_path=f.name), 1)
+                self.assertEqual(build.jobs_memcap(12, meminfo_path=f.name, per_job_gb=build.LIGHT_MEM_PER_JOB_GB), 12)
+
+    def test_translator_stamp_invokes_on_file_per_source(self):
+        import build_vk
+        repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+        ticks = []
+        _, n, _ = build_vk.translator_stamp(repo, (), on_file=lambda: ticks.append(1))
+        self.assertEqual(len(ticks), n)
+
+
+    def test_splice_helpers_fail_fast_when_scan_misses(self):
+        import build
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(SystemExit) as cm:
+                build.build_texpool_extra_chunk(d, os.path.join(d, "h"), None)
+            self.assertIn("f_81c11d30", str(cm.exception))
+            with self.assertRaises(SystemExit) as cm:
+                build.build_a62_fix5_chunks(d, os.path.join(d, "h"), {})
+            self.assertIn("A62 fix5", str(cm.exception))
+
+
+    def test_needs_build_detects_source_tree_switch_even_when_mtime_is_old(self):
+        import build
+        import build_vk
+        with tempfile.TemporaryDirectory() as d:
+            old_dir = os.path.join(d, "old")
+            new_dir = os.path.join(d, "new")
+            os.makedirs(old_dir)
+            os.makedirs(new_dir)
+            old_src = os.path.join(old_dir, "hos_patches.c")
+            new_src = os.path.join(new_dir, "hos_patches.c")
+            obj = os.path.join(d, "hos_patches.o")
+            for p in (old_src, new_src, obj):
+                with open(p, "w") as f:
+                    f.write("int x;\n")
+            os.utime(old_src, (1, 1))
+            os.utime(new_src, (1, 1))
+            os.utime(obj, (2000, 2000))
+            with open(obj + ".d", "w") as f:
+                f.write(f"{obj}: {old_src}\n")
+            self.assertFalse(build.needs_build(old_src, obj))
+            self.assertTrue(build.needs_build(new_src, obj))
+            self.assertFalse(build_vk.needs_build(old_src, obj))
+            self.assertTrue(build_vk.needs_build(new_src, obj))
+
+
+    def test_cleanup_tmp_and_watch_parent_kills_group_on_stdin_eof(self):
+        import progress
+        import signal
+        import subprocess
+        import time
+
+        with tempfile.TemporaryDirectory() as d:
+            obj = os.path.join(d, "code_000.o")
+            dep = os.path.join(d, "code_000.o.d")
+            tmp_staging = os.path.join(d, "code_000.o.tmp42")
+            prog_json = os.path.join(d, "build-progress.json")
+            prog_tmp = os.path.join(d, "build-progress.json.tmp42")
+            for p in (obj, dep, tmp_staging, prog_json, prog_tmp):
+                with open(p, "w") as f:
+                    f.write("x")
+
+            progress.cleanup_tmp(d)
+            self.assertTrue(os.path.exists(obj))
+            self.assertTrue(os.path.exists(dep))
+            self.assertFalse(os.path.exists(tmp_staging))
+            self.assertTrue(os.path.exists(prog_json))
+            self.assertFalse(os.path.exists(prog_tmp))
+
+            if os.name == "nt":
+                return
+            pid_file = os.path.join(d, "sub.pid")
+            env = dict(os.environ, AFTERGLOW_WATCH_STDIN="1", PYTHONPATH=os.path.dirname(progress.__file__))
+            code = (
+                "import progress, subprocess, sys, time; "
+                f"progress.watch_parent(lambda: {prog_json!r}); "
+                f"open({prog_tmp!r}, 'w').write('t'); "
+                "p = subprocess.Popen(['sleep', '30'], stdin=subprocess.DEVNULL); "
+                f"open({pid_file!r}, 'w').write(str(p.pid)); "
+                "sys.stdout.write('ready\\n'); sys.stdout.flush(); "
+                "time.sleep(30)"
+            )
+            proc = subprocess.Popen(
+                [sys.executable, "-c", code],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.PIPE,
+                env=env,
+                start_new_session=True,
+                text=True,
+            )
+            try:
+                line = proc.stdout.readline().strip()
+                self.assertEqual(line, "ready", proc.stderr.read() if not line else "")
+                with open(pid_file) as pf:
+                    sub_pid = int(pf.read().strip())
+                # Closing stdin simulates launcher process exit / crash / SIGKILL.
+                proc.stdin.close()
+                rc = proc.wait(timeout=5)
+                self.assertNotEqual(rc, 0)
+                time.sleep(0.25)
+                self.assertFalse(os.path.exists(prog_json))
+                self.assertFalse(os.path.exists(prog_tmp))
+                self.assertTrue(os.path.exists(obj))
+                proc_dir = f"/proc/{sub_pid}"
+                if os.path.exists(proc_dir):
+                    with self.assertRaises(ProcessLookupError):
+                        os.kill(sub_pid, 0)
+            finally:
+                if proc.poll() is None:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                    proc.wait()
+                for s in (proc.stdin, proc.stdout, proc.stderr):
+                    if s:
+                        s.close()
 
 
 if __name__ == "__main__":

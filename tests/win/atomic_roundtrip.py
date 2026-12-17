@@ -222,7 +222,7 @@ class Options:
         self.dir = os.path.join(out, "game " + NAME)
         os.makedirs(self.dir, exist_ok=True)
         shutil.copyfile(os.path.join(out, "options_atomic_test.exe"), os.path.join(self.dir, "options_atomic_test.exe"))
-        self.ini = os.path.join(self.dir, "afterglow_options.ini")
+        self.ini = os.path.join(self.dir, "config", "afterglow_options.ini")
 
     def run(self, *steps, atomic=True):
         e = dict(os.environ)
@@ -244,6 +244,7 @@ class Options:
         for p in (self.ini, self.ini + ".tmp"):
             if os.path.exists(p):
                 os.remove(p)
+        os.makedirs(os.path.dirname(self.ini), exist_ok=True)
         open(self.ini, "wb").write(b"pad_a=3\nkey_a=65,0\n")
         self.run("load", "set mouse_sensitivity 150", "save")
         return self.read()

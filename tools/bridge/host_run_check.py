@@ -109,7 +109,7 @@ import os
 import re
 import sys
 
-LOGS = ("game.log", "afterglow_log.txt")
+LOGS = ("game.log", os.path.join("logs", "afterglow_log.txt"), "afterglow_log.txt")
 TAGS = {"127.0.0.1": "A", "127.0.0.2": "B"}
 
 RX_RELAY = {
@@ -404,7 +404,8 @@ def game_end(label, g, relay, cnames, last=None):
     path = label.partition(" ")[2]
     folder = os.path.dirname(path) if os.path.isfile(path) else None
     crash = None
-    for ln in (lines_of(os.path.join(folder, "afterglow_crash.txt")) or []) if folder else []:
+    crash_path = next((p for p in (os.path.join(folder, "logs", "afterglow_crash.txt"), os.path.join(folder, "afterglow_crash.txt")) if os.path.isfile(p)), None) if folder else None
+    for ln in (lines_of(crash_path) or []) if crash_path else []:
         m = re.match(r"time \(UTC\): (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)", ln)
         if m:
             crash = [relay_time(m.group(1)), ""]

@@ -174,7 +174,15 @@ def save(pkl_path, L):
     """the lifter's funcs, jt, plt and stats as the .bodies file of this pickle (written beside, then renamed over)"""
     compact(L.funcs)
     p = path(pkl_path)
-    with open(p + ".tmp", "wb") as f:
-        pickle.dump({"src": stamp(pkl_path), "funcs": L.funcs, "jt": L.jt, "plt": L.plt, "stats": L.stats}, f,
-                    protocol=pickle.HIGHEST_PROTOCOL)
-    os.replace(p + ".tmp", p)
+    tmp = p + ".tmp"
+    try:
+        with open(tmp, "wb") as f:
+            pickle.dump({"src": stamp(pkl_path), "funcs": L.funcs, "jt": L.jt, "plt": L.plt, "stats": L.stats}, f,
+                        protocol=pickle.HIGHEST_PROTOCOL)
+        os.replace(tmp, p)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise

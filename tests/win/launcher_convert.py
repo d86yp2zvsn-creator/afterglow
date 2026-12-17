@@ -1,4 +1,4 @@
-"""The launcher's "Convert my game" (tools/launcher/convert.cpp, launcher 0.3.0) without the game and without a window on
+"""The launcher's "Convert my game" (tools/launcher/src/convert.rs) without the game and without a window on
 the screen: every launcher run, and what it starts, runs on a hidden desktop of its own; the window's --test-click is
 never shown either, presses its button once and logs what the window says.
 
@@ -8,9 +8,9 @@ lines, the start after a conversion, --convert --simulate (one --dry-run), the w
 Part 2, with --bundle, H7's real converter on fake dumps (NSO headers and dummy files, no game bytes): the refusals
 (wrong build, missing files, empty folder, not a Switch executable), the dry run, the window with a refused dump, and
 the launcher's own step lines accepted by it (exit 2 on a refused dump, not 64).
-Also (launcher 0.3.1 and later): the game's log through the launcher (game_log.cpp) and "Collect my logs" (collect_logs.cpp) from the
+Also: the game's log through the launcher (gamelog.rs) and "Collect my logs" (collect.rs) from the
 command line, the window and the bundle's .cmd: one zip beside the game, the logs in it with this PC's details hidden.
-And (launcher 0.3.4) "Test my controller" (pad_check.cpp): "no controller found" with no controller touched (XInput not
+And "Test my controller" (padcheck.rs): "no controller found" with no controller touched (XInput not
 read; SDL off, or started with every way to a controller off), a scripted pad and keys read through the game's own
 controls code (host/hid_map.h), the controls of afterglow_options.ini, and the window's button.
 And (launcher 0.3.5) Bot Match's one switch file (user\\beta\\botmatch.txt, the tester package's when the port sits in one;
@@ -245,9 +245,20 @@ def has(text, *parts):
 
 # ---- part 1: the stand-in converter ---------------------------------------------------------------------------------
 
+def default_exe(work, name):
+    """(the Rust port's cargo output first, then the C++ build_launcher.cmd's)"""
+    for p in (os.path.join(REPO, "tools", "launcher", "target", "x86_64-pc-windows-gnu", "debug", name),
+              os.path.join(work, "launcher", name)):
+        if os.path.isfile(p):
+            return p
+    return os.path.join(work, "launcher", name)
+
+CLI = os.path.join("launcher", "ag_launcher.exe")     # (set in main: the launcher's exe)
+GUI = os.path.join("launcher", "Duskbloods PC.exe")   # (set in main: the window's exe)
+
 def part1(launcher_dir, base, bin_dir):
-    cli = os.path.join(launcher_dir, "ag_launcher.exe")
-    win = os.path.join(launcher_dir, "Duskbloods PC.exe")
+    cli = CLI
+    win = GUI
     fake = Fake(base, bin_dir)
     dump = stand_in_dump(base)
     out = os.path.join(base, "out.txt")
@@ -255,7 +266,7 @@ def part1(launcher_dir, base, bin_dir):
     e = base_env({"FAKE_AGCONVERT_DIR": fake.dir, "HOS_NPLN_SECRET": SECRET})   # (a pass the game's log must hide)
 
     def log_of(root):
-        p = os.path.join(root, "user", "launcher_log.txt")
+        p = os.path.join(root, "game", "logs", "launcher_log.txt")
         return open(p, encoding="utf-8", errors="replace").read() if os.path.exists(p) else ""
 
     # a whole conversion, then --play: the stub game starts with the dump's romfs
@@ -288,11 +299,11 @@ def part1(launcher_dir, base, bin_dir):
     check(not miss, "convert: the log has the converter's own lines, Bot Match and the start", "missing %s\n%s" % (miss, lg))
     check("[  2/  3]" not in lg, "convert: no line per compiled file in the log", lg)
 
-    # the game's log (launcher 0.3.1, game_log.cpp): game\afterglow_log.txt through the launcher, private parts hidden
+    # the game's log (gamelog.rs): game\afterglow_log.txt through the launcher, private parts hidden
     def text_of(p):
         return open(p, encoding="utf-8", errors="replace", newline="").read() if os.path.exists(p) else ""
 
-    glog = os.path.join(game, "afterglow_log.txt")
+    glog = os.path.join(game, "logs", "afterglow_log.txt")
     gl = text_of(glog)
     profile = os.environ.get("USERPROFILE", "")
     cmd_hidden = ('"<Duskbloods PC>\\game\\duskbloods_game.exe" "<Duskbloods PC>\\game\\sa\\image\\image.bin" --romfs '
@@ -314,7 +325,7 @@ def part1(launcher_dir, base, bin_dir):
     code, o = run([cli, "--play", "--root", root], dict(e, STUB_GAME_EXIT="C0000005"), out)
     gl2 = text_of(glog)
     check(code == 0 and "exit code 0xc0000005 (a crash: please send this file and afterglow_crash.txt beside it)" in gl2 and
-          text_of(os.path.join(game, "afterglow_log.1.txt")) == gl, "game log: a crash's exit code; the run before kept as .1",
+          text_of(os.path.join(game, "logs", "afterglow_log.1.txt")) == gl, "game log: a crash's exit code; the run before kept as .1",
           gl2[-400:] + "\n" + o)
     os.remove(glog)
     os.remove(ran)
@@ -374,7 +385,7 @@ def part1(launcher_dir, base, bin_dir):
     miss = has(o, "converter: Dry run: nothing is written.", "converter: Lift: into ", "converter: Compile: ", "converter: Link: ",
                "converter: Play: ", "converter: Disk: 4.0 GB needed", "Your game passes the check (simulate")
     check(not miss, "convert --simulate: the converter's steps printed", "missing %s\n%s" % (miss, o))
-    check(not os.path.exists(os.path.join(root, "user", "launcher_log.txt")) and
+    check(not os.path.exists(os.path.join(root, "game", "logs", "launcher_log.txt")) and
           not os.path.exists(os.path.join(root, "converter", "game.txt")) and not os.path.exists(os.path.join(root, "game")),
           "convert --simulate: nothing written")
     fake.set(dry="Dry run: nothing is written.\nREFUSED: X has 1.0 GB free; the conversion needs 3.0 GB more.\n@exit 3")
@@ -407,7 +418,7 @@ def part1(launcher_dir, base, bin_dir):
     # the window (never shown; --test-click presses its button once)
     def window(root, args, script):
         fake.set(**script)
-        p = os.path.join(root, "user", "launcher_log.txt")
+        p = os.path.join(root, "game", "logs", "launcher_log.txt")
         if os.path.exists(p):
             os.remove(p)
         code, o = run([win, "--test-click", "--root", root] + args, e, out, timeout=120)
@@ -459,10 +470,10 @@ def part1(launcher_dir, base, bin_dir):
           "window: no converter and no game -> the old advice, Play disabled", lg)
 
 
-# ---- "Collect my logs" (collect_logs.cpp): one zip beside the game, this PC's details hidden -------------------------
+# ---- "Collect my logs" (collect.rs): one zip beside the game, this PC's details hidden -----------------------------
 
 def part_collect(launcher_dir, base):
-    cli = os.path.join(launcher_dir, "ag_launcher.exe")
+    cli = CLI
     out = os.path.join(base, "out.txt")
     e = base_env()
     pkg = os.path.join(base, "tester package")   # (the bundle inside a tester package: the package's pass is hidden too)
@@ -478,23 +489,23 @@ def part_collect(launcher_dir, base):
     put(os.path.join(pkg, "user", "beta", "console.txt"), (ticket + "\n").encode())
     big = "".join("line %06d of a long log\r\n" % i for i in range(120000))   # (3 MB: with AG_COLLECT_FILE_MB=1 its end)
     state = json.dumps({"done": {"exe": os.path.join(game, "duskbloods_game.exe")}})
-    logs = {"game/afterglow_log.txt": "afterglow\r\n[hos MainThread] folder: %s\r\n[hos] romfs %s\\romfs\r\nconnect 198.51.100.23:443 "
+    logs = {"game/logs/afterglow_log.txt": "afterglow\r\n[hos MainThread] folder: %s\r\n[hos] romfs %s\\romfs\r\nconnect 198.51.100.23:443 "
                                       "and 127.0.0.1:443\r\npass %s ticket %s\r\nthe last line" % (game, dump, pas, ticket),
-            "game/afterglow_log.1.txt": "the run before, %s\\Documents\r\n" % profile,
-            "game/afterglow_log.3.txt": big,
-            "game/afterglow_crash.txt": "crash at %s\\game\\duskbloods_game.exe\r\n" % root,
+            "game/logs/afterglow_log.1.txt": "the run before, %s\\Documents\r\n" % profile,
+            "game/logs/afterglow_log.3.txt": big,
+            "game/logs/afterglow_crash.txt": "crash at %s\\game\\duskbloods_game.exe\r\n" % root,
             "game/converter_log.txt": "Game: %s\r\n" % dump,
             "game/converter_state.json": state,
             "game/converter_link.log": "lld: 5 objects\n",
-            "user/launcher_log.txt": "2026-01-01 00:00:00 started from %s\r\n" % root}
+            "game/logs/launcher_log.txt": "2026-01-01 00:00:00 started from %s\r\n" % root}
     for name, text in logs.items():
         put(os.path.join(root, *name.split("/")), text.encode("utf-8"))
     for other in ("game/code_000.c", "game/afterglow_log_notes.md", "user/save.dat"):   # (never in the zip)
         put(os.path.join(root, *other.split("/")), b"not a log")
-    zpath = os.path.join(root, "Duskbloods PC logs.zip")
-    names = ["about these logs.txt", "game/afterglow_log.txt", "game/afterglow_log.1.txt", "game/afterglow_log.3.txt",
-             "game/afterglow_crash.txt", "game/converter_log.txt", "game/converter_state.json", "game/converter_link.log",
-             "user/launcher_log.txt"]
+    zpath = os.path.join(game, "logs", "Duskbloods PC logs.zip")
+    names = ["about these logs.txt", "logs/afterglow_log.txt", "logs/afterglow_log.1.txt", "logs/afterglow_log.3.txt",
+             "logs/afterglow_crash.txt", "game/converter_log.txt", "game/converter_state.json", "game/converter_link.log",
+             "logs/launcher_log.txt"]
 
     def zip_of():
         if not os.path.isfile(zpath):
@@ -511,14 +522,14 @@ def part_collect(launcher_dir, base):
                           json.dumps(game)[1:-1]) if s and s.lower() in text.lower()]
     check(got and not leaked, "collect: nothing private in the zip (folders, profile, user name, address, pass, ticket)",
           "%s\n%s" % (leaked, text[:3000]))
-    g = got.get("game/afterglow_log.txt", "")
+    g = got.get("logs/afterglow_log.txt", "")
     miss = has(g, "folder: <Duskbloods PC>\\game\r\n", "[hos] romfs <your game>\\romfs\r\n", "connect <ip>:443 and 127.0.0.1:443",
                "pass <hidden> ticket <hidden>\r\n")
     check(not miss and g.endswith("the last line\r\n"), "collect: the game's log hidden as the launcher's game log is",
           "missing %s\n%s" % (miss, g))
-    check(not profile or "%USERPROFILE%\\Documents" in got.get("game/afterglow_log.1.txt", ""), "collect: the runs before too",
-          got.get("game/afterglow_log.1.txt", ""))
-    b = got.get("game/afterglow_log.3.txt", "").split("\r\n")
+    check(not profile or "%USERPROFILE%\\Documents" in got.get("logs/afterglow_log.1.txt", ""), "collect: the runs before too",
+          got.get("logs/afterglow_log.1.txt", ""))
+    b = got.get("logs/afterglow_log.3.txt", "").split("\r\n")
     check(len(b) > 3 and b[0] == "[launcher] this file has 3 MB: only its last 1 MB are here" and
           re.fullmatch(r"line \d{6} of a long log", b[1]) and b[-2] == "line 119999 of a long log" and b[-1] == "",
           "collect: a file over AG_COLLECT_FILE_MB keeps its end from a whole line, with a note", "\r\n".join(b[:3] + b[-3:]))
@@ -526,28 +537,29 @@ def part_collect(launcher_dir, base):
           "collect: a folder in JSON (\\\\) hidden too", got.get("game/converter_state.json", ""))
     about = got.get("about these logs.txt", "")
     check(re.match(r"Logs of Duskbloods PC, collected by its launcher [0-9.]+\. Nothing was uploaded", about) and
-          "  game/afterglow_log.3.txt  %d bytes" % len(big) in about, "collect: about these logs.txt names the files", about)
-    check("collecting the logs into <Duskbloods PC>\\Duskbloods PC logs.zip" in got.get("user/launcher_log.txt", "") and
-          not os.path.exists(zpath + ".part"), "collect: the launcher's log in it, no .part left", got.get("user/launcher_log.txt", ""))
+          "  logs/afterglow_log.3.txt  %d bytes" % len(big) in about, "collect: about these logs.txt names the files", about)
+    check("collecting the logs into <Duskbloods PC>\\game\\logs\\Duskbloods PC logs.zip" in got.get("logs/launcher_log.txt", "") and
+          not os.path.exists(zpath + ".part"), "collect: the launcher's log in it, no .part left", got.get("logs/launcher_log.txt", ""))
 
-    lg = os.path.join(user, "launcher_log.txt")
+    lg = os.path.join(root, "game", "logs", "launcher_log.txt")
     os.remove(zpath)
     before = len(open(lg, encoding="utf-8", errors="replace").read())
-    code, o = run([os.path.join(launcher_dir, "Duskbloods PC.exe"), "--test-collect", "--root", root], e, out)
+    code, o = run([GUI, "--test-collect", "--root", root], e, out)
     log = open(lg, encoding="utf-8", errors="replace").read()[before:]
-    check(code == 0 and zip_of()[0] is None and re.search(r"window: .*Your logs are in <Duskbloods PC>\\Duskbloods PC logs\.zip "
+    check(code == 0 and zip_of()[0] is None and re.search(r"window: .*Your logs are in <Duskbloods PC>\\game\\logs\\Duskbloods PC logs\.zip "
                                                          r"\(8 files\)", log), "collect: the window's Collect my logs button",
           log + "\n" + o)
 
-    for f in ("Duskbloods PC.exe", "Collect my logs.cmd"):   # (as make_bundle.py puts them at the bundle's top)
-        shutil.copyfile(os.path.join(launcher_dir, f), os.path.join(root, f))
+    # (as make_bundle.py puts them at the bundle's top: the window keeps that name)
+    for src, name in ((GUI, "Duskbloods PC.exe"), (os.path.join(launcher_dir, "Collect my logs.cmd"), "Collect my logs.cmd")):
+        shutil.copyfile(src, os.path.join(root, name))
     os.remove(zpath)
     before = len(open(lg, encoding="utf-8", errors="replace").read())
     cmd_exe = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "cmd.exe")
     code, o = run([cmd_exe, "/d", "/c", os.path.join(root, "Collect my logs.cmd"), "--no-pause"], e, out)
     log = open(lg, encoding="utf-8", errors="replace").read()[before:]
     bad, got = zip_of()
-    check(code == 0 and bad is None and list(got) == names and "logs collected: game/afterglow_log.txt, " in log,
+    check(code == 0 and bad is None and list(got) == names and "logs collected: logs/afterglow_log.txt, " in log,
           "collect: the bundle's Collect my logs.cmd (the launcher beside it)", "%s\n%s\n%s" % (list(got), log, o))
 
     os.remove(zpath)
@@ -559,7 +571,7 @@ def part_collect(launcher_dir, base):
     shutil.rmtree(pkg, ignore_errors=True)
 
 
-# ---- "Test my controller" (pad_check.cpp, launcher 0.3.4): no controller touched; scripted pad and keys ------------
+# ---- "Test my controller" (padcheck.rs): no controller touched; scripted pad and keys ----------------------------
 
 # (SDL with every way to a controller off: SDL3 starts, finds nothing and opens nothing)
 SDL_NONE = {"SDL_JOYSTICK_HIDAPI": "0", "SDL_JOYSTICK_RAWINPUT": "0", "SDL_JOYSTICK_WGI": "0", "SDL_XINPUT_ENABLED": "0",
@@ -567,10 +579,10 @@ SDL_NONE = {"SDL_JOYSTICK_HIDAPI": "0", "SDL_JOYSTICK_RAWINPUT": "0", "SDL_JOYST
 
 
 def part_pads(launcher_dir, base, work):
-    cli = os.path.join(launcher_dir, "ag_launcher.exe")
+    cli = CLI
     out = os.path.join(base, "out.txt")
     root = make_bundle(os.path.join(base, "pads"), None)
-    game, lg = os.path.join(root, "game"), os.path.join(root, "user", "launcher_log.txt")
+    game, lg = os.path.join(root, "game"), os.path.join(root, "game", "logs", "launcher_log.txt")
     os.makedirs(game)
     none = base_env({"HOS_NO_SDL": "1", "AG_PADTEST_XINPUT": "off"})
 
@@ -604,7 +616,7 @@ def part_pads(launcher_dir, base, work):
               "pad check: left stick moved (XInput 0)", "pad check: press A (key E)", "pad check: press D-pad left (key 1)",
               "pad check: closed; 3 press(es) seen")
     # (the player's controls from afterglow_options.ini: G is A, E nothing, A / B by label; Enter with Alt is no Plus, Tab is)
-    put(os.path.join(game, "afterglow_options.ini"), b"options_version=3\nkey_a=71,0\npad_a=0\npad_b=1\n")
+    put(os.path.join(game, "config", "afterglow_options.ini"), b"options_version=3\nkey_a=71,0\npad_a=0\npad_b=1\n")
     opts = base_env({"HOS_NO_SDL": "1", "AG_PADTEST_XINPUT": "2000", "AG_PADTEST_KEYS": "G,E,0x0D,0x12"})
     check_run(["--test-controller", "--test-click", "--seconds", "1"], opts, "pads: the controls of afterglow_options.ini",
               "pad check: controls from afterglow_options.ini", "pad check: press A (key G)",
@@ -612,11 +624,11 @@ def part_pads(launcher_dir, base, work):
               absent=("press A (key E)", "press Plus"))
     opts["AG_PADTEST_KEYS"] = "0x09"
     check_run(["--test-controller", "--test-click", "--seconds", "1"], opts, "pads: Tab is Plus", "pad check: press Plus (key Tab)")
-    os.remove(os.path.join(game, "afterglow_options.ini"))
+    os.remove(os.path.join(game, "config", "afterglow_options.ini"))
     # (the window's "Test my controller" button: the check in a process of its own)
     log = check_run(["--test-pads"], none, "pads: the window's Test my controller button starts the check",
                     "pad check: no controller found (XInput: none, SDL: off (HOS_NO_SDL))", "pad check: closed; 0 press(es) seen",
-                    exe=os.path.join(launcher_dir, "Duskbloods PC.exe"))
+                    exe=GUI)
     check(re.search(r"controller check started, process \d+", log) is not None, "pads: the window says it started the check", log)
     code, o = run([cli, "--test-controller", "--seconds", "soon"], none, out)
     check(code == 2 and "--seconds takes a number of seconds" in o, "pads: --seconds needs a number", o)
@@ -675,8 +687,8 @@ def fake_package(base, name, fd_host, root):
 
 
 def part_online(launcher_dir, base, bin_dir, romfs):
-    cli = os.path.join(launcher_dir, "ag_launcher.exe")
-    win = os.path.join(launcher_dir, "Duskbloods PC.exe")
+    cli = CLI
+    win = GUI
     out = os.path.join(base, "out.txt")
     e = base_env()
 
@@ -688,7 +700,7 @@ def part_online(launcher_dir, base, bin_dir, romfs):
         return dict(line.split("=", 1) for line in r.splitlines() if "=" in line and not line.startswith(("command:", "folder:")))
 
     def fresh_log(root):
-        for f in (os.path.join(root, "user", "launcher_log.txt"), os.path.join(root, "game", "stub_game_ran.txt")):
+        for f in (os.path.join(root, "game", "logs", "launcher_log.txt"), os.path.join(root, "game", "stub_game_ran.txt")):
             if os.path.exists(f):
                 os.remove(f)
 
@@ -732,8 +744,8 @@ def part_online(launcher_dir, base, bin_dir, romfs):
     # no way online given: said, and the start goes on (the caller's own settings may hold one)
     code, o = run([cli, "--simulate", "--root", root], e, out)
     check(code == 0 and "note: the game signs in before the hub, and Bot Match comes with the regulation it reads online: start "
-          "with --standin <folder> (the stand-in servers on this PC) or --online-package <tester package> (our servers)" in o and
-          "stand-in:" not in o, "online: none given -> the note names --standin and --online-package", o)
+          "with --online-package <tester package>" in o and "our servers" not in o.lower(),
+          "online: none given -> the note names --online-package", o)
 
     # --standin, sign-in only (the stand-in without its relay): a listener on 127.0.0.1 stands in for its front door
     srv = socket.socket()
@@ -745,7 +757,7 @@ def part_online(launcher_dir, base, bin_dir, romfs):
         fresh_log(root)
         args = [cli, "--play", "--root", root, "--standin", d] + (["--romfs", romfs] if romfs else [])
         code, o = run(args, e, out)
-        g, lg = ran_of(root), text(os.path.join(user, "launcher_log.txt")) or ""
+        g, lg = ran_of(root), text(os.path.join(root, "game", "logs", "launcher_log.txt")) or ""
         check(code == 0 and g.get("HOS_FORCE_ONLINE") == "1" and g.get("HOS_NPLN_CA") == ca and
               g.get("HOS_FRONTDOOR_PORT") == str(port) and not g.get("EDEN_NX2_DUSK_SHARE"),
               "standin: the game gets the sign-in settings (HOS_FORCE_ONLINE=1, the stand-in's CA, its front door port)",
@@ -762,19 +774,19 @@ def part_online(launcher_dir, base, bin_dir, romfs):
             check("Bot Match could not be added this time" in lg and "started, process " in lg,
                   "standin + Bot Match on a fake romfs: no text, the start goes on (--romfs <yours> checks HOS_DUSK_FULLMAP=2)", lg)
 
-        put(os.path.join(user, "launcher_env.txt"), ("AG_STANDIN_DIR=%s\r\n" % d).encode())
+        put(os.path.join(root, "game", "config", "launcher_env.txt"), ("AG_STANDIN_DIR=%s\r\n" % d).encode())
         code, o = run([cli, "--simulate", "--root", root], e, out)
         check(code == 0 and "stand-in: %s (AG_STANDIN_DIR)" % d in o and "the game gets HOS_FORCE_ONLINE" in o,
               "standin: AG_STANDIN_DIR in launcher_env.txt does the same", o)
-        os.remove(os.path.join(user, "launcher_env.txt"))
+        os.remove(os.path.join(root, "game", "config", "launcher_env.txt"))
 
         # with the relay: game_env.cmd whole, the plugin beside the game, the test pass hidden in the logs
         d, ca = standin_folder(base, port, GAME_ENV)
         put(os.path.join(root, "game", "online", "dusk_plugin.dll"), b"not a plugin")
         fresh_log(root)
         code, o = run([cli, "--play", "--root", root, "--standin", d], e, out)
-        g, lg = ran_of(root), text(os.path.join(user, "launcher_log.txt")) or ""
-        gl = text(os.path.join(root, "game", "afterglow_log.txt")) or ""
+        g, lg = ran_of(root), text(os.path.join(root, "game", "logs", "launcher_log.txt")) or ""
+        gl = text(os.path.join(root, "game", "logs", "afterglow_log.txt")) or ""
         check(code == 0 and g.get("EDEN_NX2_DUSK_SHARE") == "net://127.0.0.1:27030/standin" and
               g.get("EDEN_NX2_DUSK_TOKEN") == "standintoken-7f3a91c2e8" and g.get("HOS_NPLN_CA") == ca and
               g.get("HOS_FRONTDOOR_PORT") == str(port) and
@@ -795,40 +807,37 @@ def part_online(launcher_dir, base, bin_dir, romfs):
 
         # the window's way online (0.3.6): what it offers, the choice kept as AG_ONLINE, G-real off
         d, ca = standin_folder(base, port)
-        env_file = os.path.join(user, "launcher_env.txt")
+        env_file = os.path.join(root, "game", "config", "launcher_env.txt")
 
         def window(*args):
             fresh_log(root)
             code, o = run([win, "--test-click", "--simulate", "--root", root] + list(args), e, out)
-            return code, text(os.path.join(user, "launcher_log.txt")) or ""
+            return code, text(os.path.join(root, "game", "logs", "launcher_log.txt")) or ""
 
         code, lg = window("--standin", d)
-        miss = has(lg, "window online: Offline (this PC's stand-in) (chosen); Our servers (not shown)",
-                   "| Online: offline, with the stand-in servers on this PC.", "stand-in: <stand-in> (--standin)",
-                   "the game gets HOS_FORCE_ONLINE HOS_NPLN_CA HOS_FRONTDOOR_PORT")
+        miss = has(lg, "stand-in: <stand-in> (--standin)", "HOS_FORCE_ONLINE=(unset)",
+                   "note: the game signs in before the hub, and Bot Match comes with the regulation it reads online: start with "
+                   "--online-package <tester package>")
         check(code == 0 and not miss and d not in lg and not ran_of(root),
-              "window: a running stand-in -> \"Offline (this PC's stand-in)\" offered and chosen (simulate: nothing started)",
+              "window: a running stand-in -> the start stays offline (simulate: nothing started)",
               "missing %s\n%s" % (miss, lg))
 
         pkg_on = fake_package(base, "pkg here", "127.0.0.1", root)
         code, lg = window("--standin", d, "--online-package", pkg_on, "--test-online", "package")
-        miss = has(lg, "window online: Offline (this PC's stand-in) (chosen); Our servers",
-                   "online way chosen: package (AG_ONLINE in launcher_env.txt)",
-                   "window online: Offline (this PC's stand-in); Our servers (chosen)",
-                   "| Online: our servers, with your tester package.", "online way: the window's choice",
-                   "stand-in: left out (the start goes to our servers: --online-package)",
+        miss = has(lg, "online way: the window's choice",
+                   "online: the stand-in is left out (the start signs in with --online-package)",
                    "online package: would run its sign-in first", "online package: servers on this PC (127.x: a test)",
                    "HOS_FORCE_ONLINE=1 (with the online package's settings at the start)")
         check(code == 0 and not miss and "AG_ONLINE=package" in (text(env_file) or "") and not ran_of(root) and
               pkg_on not in lg and "fakepasswindow" not in lg,
-              "window: both ways -> offline first; \"Our servers\" clicked -> kept as AG_ONLINE=package, the start takes it",
+              "window: both ways -> the package row's choice kept as AG_ONLINE=package, the start takes it",
               "missing %s\n%s" % (miss, lg))
 
         code, o = run([cli, "--simulate", "--root", root, "--standin", d, "--online-package", pkg_on], e, out)
         check(code == 0 and "online way: AG_ONLINE" in o and "HOS_FORCE_ONLINE=1 (with the online package's" in o,
               "online: the kept AG_ONLINE=package decides a start without the window", o)
         code, lg = window("--standin", d, "--online-package", pkg_on)
-        check(code == 0 and "window online: Offline (this PC's stand-in); Our servers (chosen)" in lg,
+        check(code == 0 and "online way: AG_ONLINE" in lg,
               "window: it opens with the kept choice", lg)
 
         if os.path.exists(env_file):
@@ -844,19 +853,18 @@ def part_online(launcher_dir, base, bin_dir, romfs):
 
         pkg_off = fake_package(base, "pkg away", "198.51.100.7", root)
         code, lg = window("--standin", d, "--online-package", pkg_off, "--test-online", "package")
-        miss = has(lg, "window online: Offline (this PC's stand-in) (chosen); Our servers (disabled)",
-                   "window online: Our servers cannot be chosen",
-                   "| Our servers: the package's servers are not on this PC. Playing the PC port against our servers is not "
-                   "open yet (owner gate G-real); --online-real allows it.",
-                   "online package: left out (the start goes to the stand-in on this PC)", "stand-in: <stand-in> (--standin)")
-        check(code == 0 and not miss and not os.path.exists(env_file) and "198.51.100.7" not in lg,
-              "window: a package with servers off this PC -> \"Our servers\" disabled (G-real), the start stays offline",
+        miss = has(lg, "online way: the window's choice",
+                   "Online: the package's servers are not on this PC. Playing the PC port against servers that are not on this PC is not open yet "
+                   "(owner gate G-real); --online-real allows it.")
+        check(code == 0 and not miss and not ran_of(root) and "198.51.100.7" not in lg,
+              "window: a package with servers off this PC -> refused (G-real), nothing started",
               "missing %s\n%s" % (miss, lg))
         code, lg = window("--standin", d, "--online-package", pkg_off, "--online-real", "--test-online", "standin")
-        miss = has(lg, "window online: Offline (this PC's stand-in) (chosen); Our servers\n",
-                   "online way chosen: standin (AG_ONLINE in launcher_env.txt)")
+        miss = has(lg, "online way: the window's choice",
+                   "online package: left out (the start goes to the stand-in on this PC)")
         check(code == 0 and not miss and "AG_ONLINE=standin" in (text(env_file) or ""),
-              "window: with --online-real \"Our servers\" may be chosen (offline still the first choice)", "missing %s\n%s" % (miss, lg))
+              "window: --test-online standin -> AG_ONLINE=standin kept, the stand-in takes the start",
+              "missing %s\n%s" % (miss, lg))
         if os.path.exists(env_file):
             os.remove(env_file)
         for q in (pkg_on, pkg_off):
@@ -877,20 +885,15 @@ def part_online(launcher_dir, base, bin_dir, romfs):
           "standin: nothing listening -> refused, nothing started", o)
     fresh_log(root)
     code, o = run([win, "--test-click", "--simulate", "--root", root, "--standin", d], e, out)
-    lg = text(os.path.join(user, "launcher_log.txt")) or ""
-    check(code == 0 and "window online: Offline (this PC's stand-in) (not shown); Our servers (not shown)" in lg and
-          "| The stand-in servers in <stand-in> are not running (nothing listens on 127.0.0.1:%d)" % port in lg and not ran_of(root),
-          "window: a stand-in that is not running -> not offered, the window says why", lg)
-    fresh_log(root)
-    code, o = run([win, "--test-click", "--simulate", "--root", root], e, out)
-    lg = text(os.path.join(user, "launcher_log.txt")) or ""
-    check(code == 0 and "| Online: none set up (the game signs in before the hub): start with --standin <folder>" in lg,
-          "window: no way online -> it says how to give one", lg)
+    lg = text(os.path.join(root, "game", "logs", "launcher_log.txt")) or ""
+    check(code == 0 and "stand-in: " not in lg and not ran_of(root),
+          "window: a stand-in that is not running -> not used, nothing started", lg)
     os.remove(os.path.join(d, "standin.json"))
     code, o = run([cli, "--simulate", "--root", root, "--standin", d], e, out)
     check(code == 1 and "are not running (no standin.json there)" in o, "standin: stopped (no standin.json) -> refused", o)
     code, o = run([cli, "--simulate", "--root", root, "--standin", d, "--test-online", "online"], e, out)
     check(code == 2 and "--test-online takes standin or package" in o, "a wrong --test-online is refused", o)
+
     shutil.rmtree(os.path.join(base, "stand-in"), ignore_errors=True)
 
 
@@ -929,8 +932,8 @@ def fake_dump(d, build, names=("main", "main.npdm", "subsdk0", "sdk", "rtld", "s
 
 
 def part2(launcher_dir, base, bundle):
-    cli = os.path.join(launcher_dir, "ag_launcher.exe")
-    win = os.path.join(launcher_dir, "Duskbloods PC.exe")
+    cli = CLI
+    win = GUI
     tool = os.path.join(bundle, "converter", "agconvert", "agconvert.exe")
     out = os.path.join(base, "out.txt")
     e = base_env()
@@ -999,7 +1002,7 @@ def part2(launcher_dir, base, bundle):
     shutil.rmtree(os.path.join(base, "lines"), ignore_errors=True)
 
     # the window with the real converter: a refused dump (the real check step), then the dry run of a passing one
-    p = os.path.join(root, "user", "launcher_log.txt")
+    p = os.path.join(root, "game", "logs", "launcher_log.txt")
     if os.path.exists(p):
         os.remove(p)
     code, o = run([win, "--test-click", "--root", root, "--converter", tool, "--dump", wrong], e, out, timeout=300)
@@ -1017,10 +1020,15 @@ def main():
     ap.add_argument("--keep", action="store_true", help="keep the test folder")
     ap.add_argument("--romfs", help="your game's romfs: the Bot Match start with real menu text (read only)")
     a = ap.parse_args()
+    global CLI, GUI
     launcher_dir = os.path.join(a.work, "launcher")
-    for exe in ("ag_launcher.exe", "Duskbloods PC.exe"):
-        if not os.path.isfile(os.path.join(launcher_dir, exe)):
-            raise SystemExit("no %s: build it with tools\\launcher\\build_launcher.cmd" % os.path.join(launcher_dir, exe))
+    CLI = default_exe(a.work, "ag_launcher.exe")
+    GUI = default_exe(a.work, "afterglow-launcher.exe")
+    if not os.path.isfile(GUI):
+        GUI = default_exe(a.work, "Duskbloods PC.exe")
+    for exe in (CLI, GUI):
+        if not os.path.isfile(exe):
+            raise SystemExit("no %s: build it (cargo build --target x86_64-pc-windows-gnu, or tools\\launcher\\build_launcher.cmd)" % exe)
     base = os.path.join(a.work, "launcher_convert_test")
     shutil.rmtree(base, ignore_errors=True)
     bin_dir = os.path.join(base, "bin")

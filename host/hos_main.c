@@ -458,9 +458,13 @@ static void load_afterglow_env(void) {
     if (other && *other) {
         snprintf(path, sizeof path, "%s", other);
     } else {
-        DWORD n = hos_game_path_a(path, MAX_PATH);
-        while (n && path[n - 1] != 92 && path[n - 1] != 47) n--;
-        snprintf(path + n, sizeof path - n, "afterglow_env.txt");
+        const size_t n = hos_game_sub_prefix_a(path, sizeof path, "config", 0);
+        if (n) snprintf(path + n, sizeof path - n, "afterglow_env.txt");
+        if (!n || GetFileAttributesA(path) == INVALID_FILE_ATTRIBUTES) {
+            DWORD m = hos_game_path_a(path, MAX_PATH);
+            while (m && path[m - 1] != 92 && path[m - 1] != 47) m--;
+            snprintf(path + m, sizeof path - m, "afterglow_env.txt");
+        }
     }
     FILE *f = fopen(path, "r");
     if (!f) return;
@@ -500,8 +504,7 @@ static void log_start(void) {
         HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
         if (!err || err == INVALID_HANDLE_VALUE || GetFileType(err) == FILE_TYPE_UNKNOWN) {
             char path[MAX_PATH + 32];
-            DWORD n = hos_game_path_a(path, MAX_PATH);
-            while (n && path[n - 1] != 92 && path[n - 1] != 47) n--;
+            const size_t n = hos_game_sub_prefix_a(path, MAX_PATH, "logs", 1);
             /* (the four runs before stay as afterglow_log.1.txt (the last) to .4.txt: a player who started the game again after a
                crash sent in the new run's log, and the crash was gone) */
             char from[MAX_PATH + 32], to[MAX_PATH + 32];
@@ -547,7 +550,8 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
         }
         else if (!image) image = argv[i];
     }
-    { const char *fo = getenv("HOS_FORCE_ONLINE"); hos_log("hos: HOS_FORCE_ONLINE=%s", fo ? fo : "(unset)"); }
+    hos_local_server_init();
+    { const char *fo = getenv("HOS_FORCE_ONLINE"); hos_log("hos: HOS_FORCE_ONLINE=%s (effective=%d)", fo ? fo : "(unset)", hos_force_online()); }
     static char beside_image[MAX_PATH], beside_romfs[MAX_PATH], beside_user[MAX_PATH];
     if (!image) {   /* (afterglow) started with nothing, as a game is: everything beside the executable (the builder's folder) */
         char dir[MAX_PATH];

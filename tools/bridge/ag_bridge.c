@@ -13,7 +13,7 @@
  * connected to the relay (dusk_plugin's GNS link with EDEN_NX2_DUSK_SHARE=net://127.0.0.1:<that port>/<room>), so the
  * game process itself never leaves loopback (H8's plugin guard stays as it is). A loopback relay is reached from
  * 127.0.0.1, never from the wildcard. Port 0 in --listen / --relay-listen = a free port, reported by --stdio.
- * --stdio (the port's launcher, tools/launcher/online_package.cpp): once listening, print one line on stdout
+ * --stdio (the port's launcher, tools/launcher/src/online.rs): once listening, print one line on stdout
  * "ag_bridge ready tcp=<port> udp=<port>", then read "pid <n>" on stdin and stop when that process ends (stdin closed
  * without a pid: stop at once). --hide-address: the log names "the front door" / "the relay", never their addresses
  * (the launcher's log stays free of server addresses).

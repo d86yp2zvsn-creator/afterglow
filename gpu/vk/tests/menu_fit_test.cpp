@@ -34,7 +34,7 @@ int main() {
     const int s = 1, win = 720, help = 51;
     const int chrome = chrome_px(s, help);
     if (chrome != 183) std::fprintf(stderr, "chrome: got %d, wanted 183\n", chrome), failures++;
-    // the row list as it is: 13 rows shown by default, 16 with the three opt-in rows (FPS limit, resolution, reverb)
+    // the row list as it is: 16 rows shown by default (FPS limit, resolution and reverb are on), 20 with the effects' four rows
     expect_rows("13 rows", fit_rows(s, win, help, 13, 0), 28, 13, 0);
     expect_rows("16 rows", fit_rows(s, win, help, 16, 0), 28, 16, 0);
     expect_rows("16 rows, last selected", fit_rows(s, win, help, 16, 15), 28, 16, 0);
@@ -86,6 +86,11 @@ int main() {
     expect_value("bounded: a percentage under its start", step_value(-5, 0, 100, true), 0);
     expect_value("list: past the last", step_value(4, 0, 3, false), 0);
     expect_value("list: before the first", step_value(-1, 0, 3, false), 3);
+    expect_index("fps drop: top padding", dropdown_index(100, 100, 2, 20, 4), -1);
+    expect_index("fps drop: top padding last px", dropdown_index(101, 100, 2, 20, 4), -1);
+    expect_index("fps drop: first item", dropdown_index(102, 100, 2, 20, 4), 0);
+    expect_index("fps drop: last item", dropdown_index(181, 100, 2, 20, 4), 3);
+    expect_index("fps drop: bottom padding", dropdown_index(182, 100, 2, 20, 4), -1);
     if (failures) {
         std::fprintf(stderr, "%d failures\n", failures);
         return 1;

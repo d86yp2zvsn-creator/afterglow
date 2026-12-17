@@ -298,23 +298,28 @@ void hos_display_loop(void) {
     int ws_idx = hos_ini_option("window_size", 0);
     int win_w = (ws_idx >= 0 && ws_idx < 4) ? win_sizes[ws_idx][0] : 1280;
     int win_h = (ws_idx >= 0 && ws_idx < 4) ? win_sizes[ws_idx][1] : 720;
-    /* (HOS_DISPLAY_MODES=1: the display's own modes are listed once, and the ini's display_mode=WxH picks the window from
-       them; off: the four presets above, as before. Applies after a restart either way.) */
-    if (getenv("HOS_DISPLAY_MODES") && atoi(getenv("HOS_DISPLAY_MODES")) != 0) {
-        int modes[64 * 2];
-        const int count = hos_posix_display_modes(modes, 64);   /* (M4a) also fills the cache the menu reads */
-        char line[600];
-        int k = 0;
-        for (int i = 0; i < count && k < (int)sizeof line - 24; i++)
-            k += snprintf(line + k, sizeof line - k, "%s%dx%d", i ? " " : "", modes[i * 2], modes[i * 2 + 1]);
-        hos_log("display: modes %s", count ? line : "(none: headless or no mode list)");
-        char want[64];
-        int w = 0, h = 0;
-        if (hos_ini_text("display_mode", want, sizeof want) && sscanf(want, "%dx%d", &w, &h) == 2 && w >= 64 && h >= 64)
-            win_w = w, win_h = h;
-    }
+    /* (HOS_DISPLAY_MODES: on by default: the display's own modes are listed once, and the ini's display_mode=WxH picks
+       the window from them; HOS_DISPLAY_MODES=0 uses the four presets above, as before. Applies after a restart either
+       way.) */
     const char *size_src = "window_size";
-    if (getenv("HOS_DISPLAY_MODES") && atoi(getenv("HOS_DISPLAY_MODES")) != 0) size_src = "display_mode";
+    {
+        const char *e = getenv("HOS_DISPLAY_MODES");
+        if (!e || !*e || atoi(e) != 0) {
+            int modes[64 * 2];
+            const int count = hos_posix_display_modes(modes, 64);   /* (M4a) also fills the cache the menu reads */
+            char line[600];
+            int k = 0;
+            for (int i = 0; i < count && k < (int)sizeof line - 24; i++)
+                k += snprintf(line + k, sizeof line - k, "%s%dx%d", i ? " " : "", modes[i * 2], modes[i * 2 + 1]);
+            hos_log("display: modes %s", count ? line : "(none: headless or no mode list)");
+            char want[64];
+            int w = 0, h = 0;
+            if (hos_ini_text("display_mode", want, sizeof want) && sscanf(want, "%dx%d", &w, &h) == 2 && w >= 64 && h >= 64) {
+                win_w = w, win_h = h;
+                size_src = "display_mode";
+            }
+        }
+    }
     if (hos_aspect_ratio > 1.8f) win_w = (int)(win_h * hos_aspect_ratio + 0.5f), size_src = "aspect ratio";
     const char *env_ws = getenv("HOS_WINDOW_SIZE");
     if (env_ws) {

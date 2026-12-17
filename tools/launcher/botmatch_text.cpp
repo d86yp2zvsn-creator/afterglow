@@ -1,5 +1,5 @@
-// (afterglow) Bot Match menu text for the port's mods folder (botmatch_text.h). The same steps and bytes as the tester
-// launcher's text mod (BotMatch.cs: UnDcx, FmgSet, PatchMenuBnd, DcxDflt): the game's Kraken DCX is read with ooz's
+// Bot Match menu text patcher (botmatch_text.h): reads the game's Kraken DCX with ooz,
+// patches FMG 211/212 mission entries, and writes zlib level-9 DCX files for host/mods.c.
 // decoder, the two FMG tables get the missions' texts, and the BND4 is written back as a zlib (level 9) DCX.
 // ooz (Powzix, GPL-3.0-or-later) is compiled in unmodified; its own main is renamed and never used.
 #pragma clang diagnostic push
@@ -14,6 +14,22 @@
 #include <algorithm>
 #include <map>
 #include <set>
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#include <stdio.h>
+#else
+#include <dirent.h>
+#include <errno.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/stat.h>
+#include <sys/types.h>
+#include <unistd.h>
+#include <wchar.h>
+#endif
 
 namespace botmatch {
 
@@ -193,6 +209,19 @@ int patch_menu_bnd(const Bytes &bnd0, const std::string &lang, Bytes &out, std::
 }
 
 // ---- files ----
+#ifdef _WIN32
+static const wchar_t SEP = L'\\';
+#else
+static const wchar_t SEP = L'/';
+#endif
+// <dir> and rel under it: rel is written with '/' and gets this platform's separator (the Windows build joins with "\\")
+static std::wstring under(const std::wstring &dir, const wchar_t *rel) {
+    std::wstring out = dir;
+    if (!out.empty() && out.back() != SEP && out.back() != L'/' && out.back() != L'\\') out += SEP;
+    for (const wchar_t *p = rel; *p; p++) out += *p == L'/' ? SEP : *p;
+    return out;
+}
+#ifdef _WIN32
 static bool read_file(const std::wstring &path, Bytes &out) {
     HANDLE h = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
     if (h == INVALID_HANDLE_VALUE) return false;
@@ -245,6 +274,118 @@ static bool delete_tree(const std::wstring &dir) {
     }
     return RemoveDirectoryW(dir.c_str()) || GetLastError() == ERROR_FILE_NOT_FOUND;
 }
+static bool move_dir(const std::wstring &from, const std::wstring &to) { return MoveFileExW(from.c_str(), to.c_str(), 0) != 0; }
+// the folders in dir (the game's msg\<lang>)
+static std::vector<std::wstring> list_dirs(const std::wstring &dir) {
+    std::vector<std::wstring> v;
+    WIN32_FIND_DATAW fd;
+    HANDLE f = FindFirstFileW(under(dir, L"*").c_str(), &fd);
+    if (f != INVALID_HANDLE_VALUE) {
+        do {
+            const std::wstring name = fd.cFileName;
+            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && name != L"." && name != L"..") v.push_back(name);
+        } while (FindNextFileW(f, &fd));
+        FindClose(f);
+    }
+    return v;
+}
+#else
+static std::string u8(const std::wstring &w) {   // (a path or a name as UTF-8)
+    std::string s;
+    for (wchar_t wc : w) {
+        const uint32_t c = (uint32_t)wc;
+        if (c < 0x80) s += (char)c;
+        else if (c < 0x800) s += (char)(0xC0 | (c >> 6)), s += (char)(0x80 | (c & 0x3F));
+        else if (c < 0x10000) s += (char)(0xE0 | (c >> 12)), s += (char)(0x80 | ((c >> 6) & 0x3F)), s += (char)(0x80 | (c & 0x3F));
+        else s += (char)(0xF0 | (c >> 18)), s += (char)(0x80 | ((c >> 12) & 0x3F)), s += (char)(0x80 | ((c >> 6) & 0x3F)),
+                   s += (char)(0x80 | (c & 0x3F));
+    }
+    return s;
+}
+static std::wstring wstr(const std::string &s) {   // (UTF-8 back; a byte that is not UTF-8 as itself)
+    std::wstring w;
+    for (size_t i = 0; i < s.size();) {
+        const unsigned char c = (unsigned char)s[i];
+        const int n = c < 0x80 ? 0 : c < 0xE0 ? 1 : c < 0xF0 ? 2 : 3;
+        if (n && i + (size_t)n >= s.size()) { w += (wchar_t)c, i++; continue; }
+        uint32_t v = n == 0 ? c : n == 1 ? (uint32_t)(c & 0x1F) : n == 2 ? (uint32_t)(c & 0x0F) : (uint32_t)(c & 0x07);
+        for (int k = 1; k <= n; k++) v = v << 6 | ((unsigned char)s[i + (size_t)k] & 0x3F);
+        w += (wchar_t)v, i += (size_t)n + 1;
+    }
+    return w;
+}
+static bool read_file(const std::wstring &path, Bytes &out) {
+    FILE *f = fopen(u8(path).c_str(), "rb");
+    if (!f) return false;
+    bool ok = fseek(f, 0, SEEK_END) == 0;
+    const long size = ok ? ftell(f) : -1;
+    ok = ok && size >= 0 && (uint64_t)size < (256ull << 20);
+    if (ok) {
+        out.resize((size_t)size);
+        ok = fseek(f, 0, SEEK_SET) == 0 && (out.empty() || fread(out.data(), 1, out.size(), f) == out.size());
+    }
+    fclose(f);
+    return ok;
+}
+static bool make_dirs(const std::wstring &dir) {
+    if (dir.empty()) return true;
+    struct stat st;
+    if (stat(u8(dir).c_str(), &st) == 0) return true;
+    const size_t cut = dir.find_last_of(L"\\/");
+    if (cut != std::wstring::npos && cut > 0 && !make_dirs(dir.substr(0, cut))) return false;
+    return mkdir(u8(dir).c_str(), 0777) == 0 || errno == EEXIST;
+}
+static bool write_file(const std::wstring &path, const void *data, size_t n) {
+    const size_t cut = path.find_last_of(L"\\/");
+    if (cut != std::wstring::npos && cut > 0 && !make_dirs(path.substr(0, cut))) return false;
+    FILE *f = fopen(u8(path).c_str(), "wb");
+    if (!f) return false;
+    const bool put = n == 0 || fwrite(data, 1, n, f) == n;
+    const bool flushed = fflush(f) == 0 && fsync(fileno(f)) == 0;
+    return fclose(f) == 0 && put && flushed;
+}
+static bool is_file(const std::wstring &p) {
+    struct stat st;
+    return stat(u8(p).c_str(), &st) == 0 && S_ISREG(st.st_mode);
+}
+static bool is_dir(const std::wstring &p) {
+    struct stat st;
+    return stat(u8(p).c_str(), &st) == 0 && S_ISDIR(st.st_mode);
+}
+// deletes a folder this code made, without following links out of it
+static bool delete_tree8(const std::string &dir) {
+    if (DIR *d = opendir(dir.c_str())) {
+        while (const dirent *e = readdir(d)) {
+            const std::string name = e->d_name;
+            if (name == "." || name == "..") continue;
+            const std::string p = dir + "/" + name;
+            struct stat st;
+            if (lstat(p.c_str(), &st) != 0) continue;
+            if (S_ISDIR(st.st_mode)) delete_tree8(p);
+            else unlink(p.c_str());
+        }
+        closedir(d);
+    }
+    return rmdir(dir.c_str()) == 0 || errno == ENOENT;
+}
+static bool delete_tree(const std::wstring &dir) { return delete_tree8(u8(dir)); }
+static bool move_dir(const std::wstring &from, const std::wstring &to) { return rename(u8(from).c_str(), u8(to).c_str()) == 0; }
+// the folders in dir (the game's msg/<lang>)
+static std::vector<std::wstring> list_dirs(const std::wstring &dir) {
+    std::vector<std::wstring> v;
+    if (DIR *d = opendir(u8(dir).c_str())) {
+        while (const dirent *e = readdir(d)) {
+            const std::string name = e->d_name;
+            if (name == "." || name == "..") continue;
+            struct stat st;
+            if (stat((u8(dir) + "/" + name).c_str(), &st) == 0 && S_ISDIR(st.st_mode)) v.push_back(wstr(name));
+        }
+        closedir(d);
+    }
+    return v;
+}
+#endif
+
 static std::string narrow(const std::wstring &w) {
     std::string s;
     for (wchar_t c : w) s += c < 0x80 ? (char)c : '?';
@@ -268,7 +409,7 @@ bool remove(const std::wstring &mod, std::string &why) {
     const std::wstring staging = sibling(mod, STAGING);
     if (is_dir(staging)) delete_tree(staging);
     if (!is_dir(mod)) return true;
-    if (!is_file(mod + L"\\" + STAMP_FILE)) { why = "the folder " + narrow(mod) + " was not made by this launcher: left as it is"; return false; }
+    if (!is_file(under(mod, STAMP_FILE))) { why = "the folder " + narrow(mod) + " was not made by this launcher: left as it is"; return false; }
     if (!delete_tree(mod)) { why = "the folder " + narrow(mod) + " could not be removed"; return false; }
     return true;
 }
@@ -277,22 +418,13 @@ bool install(const std::wstring &romfs, const std::wstring &mod, Result &r) {
     r = Result();
     // the game's languages: msg\<lang>\menu_nt.msgbnd.dcx, in ordinal order
     std::vector<std::wstring> langs;
-    WIN32_FIND_DATAW fd;
-    HANDLE f = FindFirstFileW((romfs + L"\\msg\\*").c_str(), &fd);
-    if (f != INVALID_HANDLE_VALUE) {
-        do {
-            const std::wstring name = fd.cFileName;
-            if ((fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) && name != L"." && name != L".." &&
-                is_file(romfs + L"\\msg\\" + name + L"\\menu_nt.msgbnd.dcx"))
-                langs.push_back(name);
-        } while (FindNextFileW(f, &fd));
-        FindClose(f);
-    }
+    for (const std::wstring &name : list_dirs(under(romfs, L"msg")))
+        if (is_file(under(romfs, (L"msg/" + name + L"/menu_nt.msgbnd.dcx").c_str()))) langs.push_back(name);
     std::sort(langs.begin(), langs.end());
     std::vector<Bytes> sources(langs.size());
     std::string sig = std::string(STAMP_VERSION) + "\n";
     for (size_t i = 0; i < langs.size(); i++) {
-        if (!read_file(romfs + L"\\msg\\" + langs[i] + L"\\menu_nt.msgbnd.dcx", sources[i])) {
+        if (!read_file(under(romfs, (L"msg/" + langs[i] + L"/menu_nt.msgbnd.dcx").c_str()), sources[i])) {
             r.message = "could not read the menu text of " + narrow(langs[i]);
             return false;
         }
@@ -301,25 +433,25 @@ bool install(const std::wstring &romfs, const std::wstring &mod, Result &r) {
     if (langs.empty()) { r.message = "the game's menu text (msg\\<language>\\menu_nt.msgbnd.dcx) was not found in " + narrow(romfs); return false; }
     uint64_t h = fnv(sig.data(), sig.size());
     for (const Mission &m : MISSIONS) {
-        h = fnv(m.name, wcslen(m.name) * 2, h);
-        for (const Info &i : m.info) h = fnv(i.lang, strlen(i.lang), h), h = fnv(i.text, wcslen(i.text) * 2, h);
+        h = fnv(m.name, wcslen(m.name) * sizeof(wchar_t), h);
+        for (const Info &i : m.info) h = fnv(i.lang, strlen(i.lang), h), h = fnv(i.text, wcslen(i.text) * sizeof(wchar_t), h);
     }
     const std::string wanted = hex64(h);
-    if (is_dir(mod) && !is_file(mod + L"\\" + STAMP_FILE)) {
+    if (is_dir(mod) && !is_file(under(mod, STAMP_FILE))) {
         r.message = "the folder " + narrow(mod) + " was not made by this launcher: Bot Match text not written";
         return false;
     }
     {   // unchanged since the last build: nothing to do
         Bytes stamp, written;
-        if (read_file(mod + L"\\" + STAMP_FILE, stamp) && std::string(stamp.begin(), stamp.end()).substr(0, wanted.size()) == wanted &&
-            read_file(mod + L"\\" + WRITTEN_FILE, written)) {
+        if (read_file(under(mod, STAMP_FILE), stamp) && std::string(stamp.begin(), stamp.end()).substr(0, wanted.size()) == wanted &&
+            read_file(under(mod, WRITTEN_FILE), written)) {
             std::string list(written.begin(), written.end()), line;
             int listed = 0, there = 0;
             for (size_t i = 0; i <= list.size(); i++) {
                 if (i < list.size() && list[i] != '\r' && list[i] != '\n') { line += list[i]; continue; }
                 if (!line.empty()) {
                     listed++;
-                    there += is_file(mod + L"\\romfs\\msg\\" + std::wstring(line.begin(), line.end()) + L"\\menu_nt.msgbnd.dcx");
+                    there += is_file(under(mod, (L"romfs/msg/" + std::wstring(line.begin(), line.end()) + L"/menu_nt.msgbnd.dcx").c_str()));
                 }
                 line.clear();
             }
@@ -346,7 +478,7 @@ bool install(const std::wstring &romfs, const std::wstring &mod, Result &r) {
             delete_tree(staging);
             return false;
         }
-        if (!write_file(staging + L"\\romfs\\msg\\" + langs[i] + L"\\menu_nt.msgbnd.dcx", dcx.data(), dcx.size())) {
+        if (!write_file(under(staging, (L"romfs/msg/" + langs[i] + L"/menu_nt.msgbnd.dcx").c_str()), dcx.data(), dcx.size())) {
             r.message = "could not write into " + narrow(staging);
             delete_tree(staging);
             return false;
@@ -356,13 +488,14 @@ bool install(const std::wstring &romfs, const std::wstring &mod, Result &r) {
     }
     if (!r.written) { delete_tree(staging); r.message = "no language of the game has the mission text tables"; return false; }
     const std::string stamp = wanted + "\r\n";
-    if (!write_file(staging + L"\\" + STAMP_FILE, stamp.data(), stamp.size()) || !write_file(staging + L"\\" + WRITTEN_FILE, list.data(), list.size())) {
+    if (!write_file(under(staging, STAMP_FILE), stamp.data(), stamp.size()) ||
+        !write_file(under(staging, WRITTEN_FILE), list.data(), list.size())) {
         delete_tree(staging);
         r.message = "could not write into " + narrow(staging);
         return false;
     }
     if (is_dir(mod) && !delete_tree(mod)) { delete_tree(staging); r.message = "the old " + narrow(mod) + " could not be removed"; return false; }
-    if (!MoveFileExW(staging.c_str(), mod.c_str(), 0)) { delete_tree(staging); r.message = "could not move the text into " + narrow(mod); return false; }
+    if (!move_dir(staging, mod)) { delete_tree(staging); r.message = "could not move the text into " + narrow(mod); return false; }
     r.rebuilt = true;
     r.message = "Bot Match text built from your game files (" + std::to_string(r.written) + " languages" +
                 (r.skipped ? ", " + std::to_string(r.skipped) + " without the mission tables" : "") + ")";
@@ -370,3 +503,35 @@ bool install(const std::wstring &romfs, const std::wstring &mod, Result &r) {
 }
 
 }  // namespace botmatch
+
+// ---- Rust FFI: UTF-32 path code points -> std::wstring (UTF-16 on Windows, UTF-32 on POSIX), UTF-8 message out ----
+static std::wstring from_cp(const uint32_t *p) {
+    std::wstring w;
+    for (; p && *p; p++) {
+#ifdef _WIN32
+        const uint32_t cp = *p;
+        if (cp <= 0xffffu) {
+            w += (wchar_t)cp;
+        } else {
+            const uint32_t v = cp - 0x10000u;
+            w += (wchar_t)(0xd800u + (v >> 10));
+            w += (wchar_t)(0xdc00u + (v & 0x3ffu));
+        }
+#else
+        w += (wchar_t)*p;
+#endif
+    }
+    return w;
+}
+extern "C" int ag_botmatch_install(const uint32_t *romfs, const uint32_t *mod, char *msg, size_t n) {
+    botmatch::Result r;
+    const bool ok = botmatch::install(from_cp(romfs), from_cp(mod), r);
+    if (msg && n) snprintf(msg, n, "%s", r.message.c_str());
+    return ok ? 1 : 0;
+}
+extern "C" int ag_botmatch_remove(const uint32_t *mod, char *why, size_t n) {
+    std::string problem;
+    const bool ok = botmatch::remove(from_cp(mod), problem);
+    if (why && n) snprintf(why, n, "%s", problem.c_str());
+    return ok ? 1 : 0;
+}

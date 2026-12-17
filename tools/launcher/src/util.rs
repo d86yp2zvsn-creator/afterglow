@@ -1,0 +1,135 @@
+//! (afterglow) The small things every part of the launcher needs: the files it reads and writes, and the paths it prints.
+//! Shared filesystem, string trimming, and environment helpers.
+use std::fs;
+use std::io::Read;
+use std::path::{Component, Path, PathBuf};
+
+pub fn is_file(p: &Path) -> bool {
+    p.is_file()
+}
+
+pub fn is_dir(p: &Path) -> bool {
+    p.is_dir()
+}
+
+/// The last write time in nanoseconds (0 = no file): of two builds, the newer one is the one to start.
+pub fn written(p: &Path) -> u128 {
+    fs::metadata(p)
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0)
+}
+
+/// The folder a path is in ("" for a path with no folder above it).
+pub fn parent(p: &Path) -> PathBuf {
+    p.parent().map(Path::to_path_buf).unwrap_or_default()
+}
+
+/// The path absolute, without a trailing separator (it is quoted on a command line).
+pub fn full<P: AsRef<Path>>(p: P) -> PathBuf {
+    let p = p.as_ref();
+    let joined = if p.is_absolute() {
+        p.to_path_buf()
+    } else {
+        std::env::current_dir().unwrap_or_default().join(p)
+    };
+    normalize(&joined)
+}
+
+fn normalize(p: &Path) -> PathBuf {
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+/// A text file, at most 64 KiB of it, without a byte order mark (UTF-16LE as PowerShell and Notepad's "Unicode" write it).
+pub fn read_text(p: &Path) -> Option<String> {
+    let mut f = fs::File::open(p).ok()?;
+    let mut buf = vec![0u8; 65536];
+    let n = f.read(&mut buf).ok()?;
+    buf.truncate(n);
+    if buf.starts_with(&[0xEF, 0xBB, 0xBF]) {
+        return Some(String::from_utf8_lossy(&buf[3..]).into_owned());
+    }
+    if buf.starts_with(&[0xFF, 0xFE]) {
+        let units: Vec<u16> = buf[2..].chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        return Some(String::from_utf16_lossy(&units));
+    }
+    Some(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Creates a directory and any missing parent directories.
+pub fn make_dirs(dir: &Path) {
+    if dir.as_os_str().is_empty() || is_dir(dir) {
+        return;
+    }
+    make_dirs(&parent(dir));
+    let _ = fs::create_dir(dir);
+}
+
+pub fn write_text(p: &Path, text: &str) -> bool {
+    make_dirs(&parent(p));
+    fs::write(p, text.as_bytes()).is_ok()
+}
+
+/// Trims spaces, tabs, line endings, and surrounding quotes.
+pub fn trim(s: &str) -> String {
+    s.trim_matches(|c| matches!(c, ' ' | '\t' | '\r' | '\n' | '"')).to_string()
+}
+
+/// A setting of the launcher's own environment ("" = not set).
+pub fn env(name: &str) -> String {
+    std::env::var(name).unwrap_or_default()
+}
+
+/// p is root or inside it.
+pub fn under(p: &Path, root: &Path) -> bool {
+    !root.as_os_str().is_empty() && p.starts_with(root)
+}
+
+/// The path as the log and the messages write it.
+pub fn show(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+/// A folder of the test's own under the build's target dir: tests write there, never /tmp (a machine's /tmp may be small
+/// or shared), and it goes when it is dropped.
+pub struct TestDir(PathBuf);
+
+impl TestDir {
+    pub fn new(name: &str) -> TestDir {
+        let base = std::env::var_os("CARGO_TARGET_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target"));
+        let dir = base.join("ag-tests").join(format!("{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::create_dir_all(&dir);
+        TestDir(dir)
+    }
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+impl std::ops::Deref for TestDir {
+    type Target = Path;
+    fn deref(&self) -> &Path {
+        &self.0
+    }
+}

@@ -398,10 +398,7 @@ bool create_device() {
     // over it. Off is null descriptors only: some NVIDIA cards ran slower with it on, issues 394, 418, 419)
     static const bool robust = []() -> bool {
         if (const char* e = getenv("RX_VK_ROBUST")) return atoi(e) != 0;
-        char exe[MAX_PATH];
-        const DWORD n = game_module_path(exe, MAX_PATH);   // (the game folder, not bin beside the launcher: vk_paths.h)
-        std::string ini(exe, n);
-        ini = ini.substr(0, ini.find_last_of("\\/") + 1) + "afterglow_options.ini";
+        const std::string ini = ini_read_path();
         int v = 0;   // (Auto)
         if (FILE* f = fopen(ini.c_str(), "r")) {
             char line[80];
@@ -415,9 +412,13 @@ bool create_device() {
         return v != 1;   // (Auto and On: on)
     }();
     // (M4b) live robustness: the device enables both bounds-checked buffer features whatever the row says, and every
-    // pipeline states which (robust_fill); RX_VK_LIVE_ROBUST=1, and a device with them, keeps the row live.
+    // pipeline states which (robust_fill); on by default (RX_VK_LIVE_ROBUST=0 puts the row back on a restart), and a
+    // device with them keeps the row live.
     const bool robust_can = robust2.robustBufferAccess2 && f.features.robustBufferAccess;
-    static const bool robust_live_knob = getenv("RX_VK_LIVE_ROBUST") && atoi(getenv("RX_VK_LIVE_ROBUST")) != 0;
+    static const bool robust_live_knob = [] {
+        const char* e = getenv("RX_VK_LIVE_ROBUST");
+        return !e || !*e || atoi(e) != 0;
+    }();
     g_robust_live = robust_live_knob && dev.pipeline_robustness && probust.pipelineRobustness && robust_can;
     if (g_robust_live) {
         probust.pipelineRobustness = VK_TRUE;

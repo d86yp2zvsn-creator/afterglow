@@ -159,7 +159,7 @@ extern std::atomic<bool> par_active;
 extern std::atomic<int64_t> par_lock_wait_ns, par_locks;   // (contention: the time threads waited for it)
 std::recursive_mutex& par_mutex();
 /// (M4b) Live robustness (VK_EXT_pipeline_robustness): on a capable device the Robust buffers row applies without a
-/// restart; RX_VK_LIVE_ROBUST=0 puts it back on one. Every pipeline states ROBUST_BUFFER_ACCESS_2 or DISABLED
+/// restart; on by default, RX_VK_LIVE_ROBUST=0 puts it back on one. Every pipeline states ROBUST_BUFFER_ACCESS_2 or DISABLED
 /// (robust_live(), vk_main.cpp).
 bool robust_live();
 int robust_state();      ///< (live only) 1 bounds-checked buffers, 0 off: what a pipeline made now gets

@@ -53,8 +53,13 @@ def compile_file(cmd, src, obj):
         os.remove(obj + ".d")
     except OSError:
         pass
-    res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
+        for stale in (obj, obj + ".d"):
+            try:
+                os.remove(stale)
+            except OSError:
+                pass
         return False, src, res.stderr or res.stdout, time.time() - t0
     return True, src, None, time.time() - t0
 
@@ -123,10 +128,13 @@ def needs_build(src, obj, force=False, key=None):
     if not os.path.exists(src) or os.path.getmtime(src) > os.path.getmtime(obj):
         return True
     depfile = obj + ".d"
-    if not os.path.exists(depfile):
+    deps = read_depfile(depfile)
+    if not deps:
+        return True
+    if os.path.normcase(os.path.realpath(deps[0])) != os.path.normcase(os.path.realpath(src)):
         return True
     obj_mt = os.path.getmtime(obj)
-    for dep in read_depfile(depfile) or ():
+    for dep in deps:
         try:
             if os.path.getmtime(dep) > obj_mt:
                 return True
@@ -220,8 +228,15 @@ def cache_put(obj, key):
     if os.path.exists(dst):
         return
     tmp = dst + ".tmp%d" % os.getpid()
-    shutil.copyfile(obj, tmp)
-    os.replace(tmp, dst)
+    try:
+        shutil.copyfile(obj, tmp)
+        os.replace(tmp, dst)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
 
 
 def cache_get(obj, key):
@@ -230,8 +245,15 @@ def cache_get(obj, key):
     if not os.path.exists(src):
         return False
     tmp = obj + ".tmp%d" % os.getpid()
-    shutil.copyfile(src, tmp)
-    os.replace(tmp, obj)
+    try:
+        shutil.copyfile(src, tmp)
+        os.replace(tmp, obj)
+    except BaseException:
+        try:
+            os.remove(tmp)
+        except OSError:
+            pass
+        raise
     return True
 
 
@@ -411,20 +433,59 @@ A62_FIX5_SITES = (
 )
 
 
-def build_a62_fix5_chunks(gen_dir, hook_dir, already=None):
+def _write_if_changed(dst, src, content):
+    try:
+        if os.path.getmtime(dst) >= os.path.getmtime(src):
+            with open(dst, "r", errors="replace") as fh:
+                if fh.read() == content:
+                    return
+    except OSError:
+        pass
+    with open(dst, "w") as fh:
+        fh.write(content)
+
+
+def scan_chunks(gen_dir, addrs, on_chunk=None):
+    """Single-pass scan over code_*.c for ENTRY_HOOK defs, f_81c11d30 and A62_FIX5 markers."""
+    pat = re.compile(("^void f_(%s)\\(" % "|".join("%08x" % a for a in addrs)).encode(), re.M) if addrs else None
+    a62_markers = [(m, m.encode()) for m, _, _, _ in A62_FIX5_SITES]
+    texpool_b = TEXPOOL_FUNC.encode()
+    chunks = [os.path.join(gen_dir, f) for f in sorted(os.listdir(gen_dir))
+              if f.startswith("code_") and f.endswith(".c")]
+    found, texpool_src, a62_srcs = {}, None, {}
+    for path in chunks:
+        with open(path, "rb") as fh:
+            data = fh.read()
+        if pat is not None:
+            for m in pat.finditer(data):
+                end = data.find(b"\n", m.start())
+                if not data[m.start():end if end >= 0 else len(data)].rstrip().endswith(b"{"):
+                    continue
+                addr = int(m.group(1).decode(), 16)
+                found.setdefault(addr, []).append((path, data.count(b"\n", 0, m.start()) + 1))
+        if texpool_src is None and texpool_b in data:
+            texpool_src = path
+        for marker, marker_b in a62_markers:
+            if marker not in a62_srcs and marker_b in data:
+                a62_srcs[marker] = path
+        if on_chunk is not None:
+            on_chunk(len(data))
+    located = {}
+    for addr in addrs:
+        hits = found.get(addr, [])
+        if len(hits) != 1:
+            sys.exit(f"ENTRY_HOOK(0x{addr:08x}): expected one definition of f_{addr:08x} in {gen_dir}, "
+                     f"found {len(hits)}: {hits}")
+        located[addr] = hits[0]
+    return located, texpool_src, a62_srcs
+
+
+def build_a62_fix5_chunks(gen_dir, hook_dir, src_paths, already=None):
     """{chunk basename: spliced copy} for the chunks holding f_84452280 and f_84568500."""
     already = dict(already or {})
     out = {}
     for marker, needle, text, label in A62_FIX5_SITES:
-        src = None
-        for f in sorted(os.listdir(gen_dir)):
-            if not (f.startswith("code_") and f.endswith(".c")):
-                continue
-            p = os.path.join(gen_dir, f)
-            with open(p, errors="replace") as fh:
-                if marker in fh.read():
-                    src = p
-                    break
+        src = src_paths.get(marker)
         if src is None:
             sys.exit("A62 fix5: no chunk defines %r in %s" % (marker, gen_dir))
         base = os.path.splitext(os.path.basename(src))[0]
@@ -449,9 +510,8 @@ def build_a62_fix5_chunks(gen_dir, hook_dir, already=None):
             lines.insert(hits[0], text)
         os.makedirs(hook_dir, exist_ok=True)
         dst = os.path.join(hook_dir, base + ".c")
-        with open(dst, "w") as fh:
-            fh.write("/* A62 fix5 (%s) in %s */\n" % (label, os.path.basename(src)))
-            fh.writelines(lines)
+        content = "/* A62 fix5 (%s) in %s */\n" % (label, os.path.basename(src)) + "".join(lines)
+        _write_if_changed(dst, src, content)
         print("A62 fix5: %s (from %s): %s" % (os.path.basename(dst), os.path.basename(src), label))
         out[base] = dst
     return out
@@ -495,26 +555,15 @@ def _offset_form(line):
     return _WRAPPED_RE.sub(r"recomp_\1_o(c,\2,\3\4", line)
 
 
-def build_texpool_extra_chunk(gen_dir, hook_dir, hooked=None):
+def build_texpool_extra_chunk(gen_dir, hook_dir, src_path, hooked=None):
     """{chunk basename: spliced copy} for the chunk that holds f_81c11d30: the texture-pool size knob.
     The call lands after the last of the 13 descriptor stores, inert unless HOS_TEXPOOL_EXTRA_MB is set."""
-    src = text = None
-    for f in sorted(os.listdir(gen_dir)):
-        if not (f.startswith("code_") and f.endswith(".c")):
-            continue
-        p = os.path.join(gen_dir, f)
-        with open(p, errors="replace") as fh:
-            t = fh.read()
-        if TEXPOOL_FUNC in t:
-            base = os.path.splitext(f)[0]
-            if hooked and base in hooked:   # (IN77) this chunk already carries an ENTRY_HOOK splice: splice into that
-                p = hooked[base]            # copy, or the call is dropped from the object that is compiled (CR? 020)
-                with open(p, errors="replace") as fh:
-                    t = fh.read()
-            src, text = p, t
-            break
-    if src is None:
+    if src_path is None:
         sys.exit("texpool knob: no chunk defines f_81c11d30 in %s" % gen_dir)
+    base = os.path.splitext(os.path.basename(src_path))[0]
+    src = hooked[base] if hooked and base in hooked else src_path
+    with open(src, errors="replace") as fh:
+        text = fh.read()
     lines = text.splitlines(keepends=True)
     heads = [i for i, l in enumerate(lines) if TEXPOOL_FUNC in l and l.rstrip().endswith("{")]  # definitions only
     if len(heads) != 1:
@@ -535,21 +584,25 @@ def build_texpool_extra_chunk(gen_dir, hook_dir, hooked=None):
             inc_end = i + 1                                                # put the prototype above #include "a64.h"
     while inc_end < len(lines) and (lines[inc_end].startswith("#pragma") or lines[inc_end].strip() == ""):
         inc_end += 1
-    with open(dst, "w") as fh:
-        fh.write("/* texture-pool size knob in %s */\n" % os.path.basename(src))
-        fh.writelines(lines[:inc_end])
-        fh.write("void hos_texpool_extra_splice(Ctx *c);\n")
-        fh.writelines(lines[inc_end:])
+    content = (
+        "/* texture-pool size knob in %s */\n" % os.path.basename(src)
+        + "".join(lines[:inc_end])
+        + "void hos_texpool_extra_splice(Ctx *c);\n"
+        + "".join(lines[inc_end:])
+    )
+    _write_if_changed(dst, src, content)
     print("texpool knob: f_81c11d30 -> %s (from %s, anchor at line %d)"
           % (os.path.basename(dst), os.path.basename(src), hits[0] + 1))
     return {base: dst}
 
 
 JOBS_MEM_PER_JOB_GB = 1.8
+LIGHT_MEM_PER_JOB_GB = 0.25
+HEAVY_SOURCE_BYTES = 2 << 20
 
 
-def jobs_memcap(jobs, meminfo_path=None):
-    """Clamp jobs to MemAvailable/1.8 GB when AFTERGLOW_JOBS_MEMCAP=1 (T75), like host_picker.jobs_for_mem."""
+def jobs_memcap(jobs, meminfo_path=None, per_job_gb=JOBS_MEM_PER_JOB_GB):
+    """Clamp jobs to MemAvailable/per_job_gb when AFTERGLOW_JOBS_MEMCAP=1 (T75), like host_picker.jobs_for_mem."""
     if os.environ.get("AFTERGLOW_JOBS_MEMCAP", "0").strip().lower() in ("", "0", "false", "no", "off"):
         return jobs
     path = meminfo_path or os.environ.get("AFTERGLOW_MEMINFO", "/proc/meminfo")
@@ -565,7 +618,7 @@ def jobs_memcap(jobs, meminfo_path=None):
     if avail is None:
         print(f"[build] jobs memcap: no MemAvailable in {path}, keeping -j {jobs}")
         return jobs
-    cap = max(1, int((avail - 1) / JOBS_MEM_PER_JOB_GB))
+    cap = max(1, int((avail - (1.0 if per_job_gb >= 1.0 else 0.5)) / per_job_gb))
     effective = max(1, min(jobs, cap))
     if effective != jobs:
         print(f"[build] jobs memcap: MemAvailable {avail:.1f} GB -> -j {effective} (requested {jobs})")
@@ -595,10 +648,12 @@ PROGRESS = None   # (the progress file of a real build, for the failure mark at 
 def main():
     global PROGRESS
     args = parse_args()
+    scan = None
     if not (args.dry_run or args.check):
         PROGRESS = args.progress_json
         progress.reset(PROGRESS)
-    args.jobs = jobs_memcap(args.jobs)
+    progress.watch_parent(lambda: PROGRESS)
+    requested_jobs = args.jobs
     sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
     sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "third_party", "a64-kit", "tools"))
     import toolchain
@@ -673,6 +728,7 @@ def main():
             except OSError:
                 pass
         os.makedirs(obj_dir, exist_ok=True)
+        progress.cleanup_tmp(obj_dir)
     exe_path = os.path.join(args.work, "duskbloods_game" + (".exe" if win_any else ""))
     global ROOTS
     ROOTS = tuple(sorted((args.work, os.path.dirname(os.path.abspath(args.host))), key=len, reverse=True))
@@ -685,16 +741,20 @@ def main():
     hooked_chunks = {}
     entry_hooks = collect_entry_hooks([args.host, os.path.join(args.host, "posix"),   # (and the extra host sources')
                                        os.environ.get("AFTERGLOW_EXTRA_HOST_DIR") or os.path.join(args.work, "hle_native")])
-    # (T137) one locate pass feeds both the spliced copies and the per-chunk keys the objects record
-    located = locate_entry_functions(gen_dir, sorted(entry_hooks)) if entry_hooks else {}
+    if PROGRESS:
+        cfiles_n = sum(1 for f in os.listdir(gen_dir) if f.startswith("code_") and f.endswith(".c")) if os.path.isdir(gen_dir) else 0
+        scan_est = max(1, cfiles_n * 2 + 85)
+        scan = progress.Compile(scan_est, scan_est, target=exe_path, path=PROGRESS, step="scan")
+    # Single read pass over code_*.c for ENTRY_HOOK defs, texpool and A62 fix5 sites.
+    located, texpool_src, a62_srcs = scan_chunks(gen_dir, sorted(entry_hooks), on_chunk=(lambda _: scan.add(1)) if scan else None)
     keys = hook_keys(located, entry_hooks)
     if entry_hooks:
         hooked_chunks = build_hooked_chunks(gen_dir, os.path.join(build_dir, "gen_hooked"), entry_hooks,
                                             located=located)
     # pool-size knob in f_81c11d30 (host/hos_texpool.c), inert unless HOS_TEXPOOL_EXTRA_MB is set.
-    hooked_chunks.update(build_texpool_extra_chunk(gen_dir, os.path.join(build_dir, "gen_texpool"), hooked_chunks))
+    hooked_chunks.update(build_texpool_extra_chunk(gen_dir, os.path.join(build_dir, "gen_texpool"), texpool_src, hooked_chunks))
     # HOS_FIX_A62=5 (default off): the NULL view field inside f_84568500, in a copy of its chunk.
-    hooked_chunks.update(build_a62_fix5_chunks(gen_dir, os.path.join(build_dir, "gen_a62f5"), hooked_chunks))
+    hooked_chunks.update(build_a62_fix5_chunks(gen_dir, os.path.join(build_dir, "gen_a62f5"), a62_srcs, hooked_chunks))
 
     # Collect source files
     chunk_srcs = sorted([
@@ -888,13 +948,20 @@ def main():
     # Filter needed compilations
     to_compile = []
     all_objs = []
-    for job in all_jobs:
+    if scan is not None:
+        scan.plan(scan.done + len(all_jobs), scan.done + len(all_jobs))
+    scan_batch = 0
+    for idx, job in enumerate(all_jobs, 1):
         cmd, s, o, key = job[:4]
         hkey = job[4] if len(job) > 4 else None          # (T137) a chunk job carries its hook key
         all_objs.append(o)
         fresh = needs_build(s, o, args.force, key) if hkey is None else needs_build_hooked(s, o, hkey, args.force, key)
         if fresh:
             to_compile.append((cmd, s, o, key, hkey))
+        scan_batch += 1
+        if scan is not None and (scan_batch >= 16 or idx == len(all_jobs)):
+            scan.add(scan_batch, count=scan_batch)
+            scan_batch = 0
 
     if args.dry_run:
         print(f"Dry run ({args.chunk_opt}): {len(all_jobs)} targets, obj_dir={obj_dir}")
@@ -911,13 +978,18 @@ def main():
     print(f"Total compilation targets: {len(all_jobs)} ({len(to_compile)} to rebuild, {len(all_jobs) - len(to_compile)} up-to-date)")
 
     weights = {s: progress.weight(s) for _, s, _, _, _ in to_compile}
+    heavy = sorted([j for j in to_compile if weights[j[1]] >= HEAVY_SOURCE_BYTES], key=lambda j: -weights[j[1]])
+    light = sorted([j for j in to_compile if weights[j[1]] < HEAVY_SOURCE_BYTES], key=lambda j: -weights[j[1]])
+    heavy_jobs = jobs_memcap(requested_jobs) if heavy else requested_jobs
+    light_jobs = jobs_memcap(requested_jobs, per_job_gb=LIGHT_MEM_PER_JOB_GB) if light else requested_jobs
+    args.jobs = heavy_jobs if heavy else light_jobs
     prog = progress.Compile(len(to_compile), sum(weights.values()), target=exe_path, jobs=args.jobs,
                             path=args.progress_json)   # (also with nothing due: the JSON must still reach the link)
-    if to_compile:
-        to_compile.sort(key=lambda j: -weights[j[1]])   # (biggest first: the shortest tail; all_objs keeps the link order)
-        with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+
+    def _run_pool(items, max_workers):
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max_workers) as ex:
             futs = {ex.submit(compile_job, cmd, s, o, key, args.force): (s, o, hkey)
-                    for cmd, s, o, key, hkey in to_compile}
+                    for cmd, s, o, key, hkey in items}
             for fut in concurrent.futures.as_completed(futs):
                 how, s, err, elap = fut.result()
                 s, o, hkey = futs[fut]      # (T137) the job's object and hook key, for the record written below
@@ -932,6 +1004,15 @@ def main():
                     print(f"{head} Seeded   {bname:20s} from cache")
                 else:
                     print(f"{head} Compiled {bname:20s} in {elap:.1f}s")
+
+    if to_compile:
+        if heavy:
+            # Start one moderate chunk in wave 1 so substeps/ETA advance early without biasing byte rate.
+            if heavy_jobs >= 2 and len(heavy) > heavy_jobs:
+                heavy[heavy_jobs - 1], heavy[-1] = heavy[-1], heavy[heavy_jobs - 1]
+            _run_pool(heavy, heavy_jobs)
+        if light:
+            _run_pool(light, light_jobs)
         print(f"Compilation finished in {prog.elapsed():.1f}s")
 
     # Link executable
@@ -985,7 +1066,7 @@ def main():
     link_cmd += speed.link_flags(exe_path, os.path.join(build_dir, "lto_cache_" + opt_tag))
     prog.linking()   # (the LTO link takes minutes: finished stays false until it succeeded)
     t_link = time.time()
-    res = subprocess.run(link_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    res = subprocess.run(link_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     if res.returncode != 0:
         # ld.lld deletes the output on a failed link: say so loudly, on stdout as well as stderr, and
         # name the usual cause. 98% of these are a shell without the toolchain (see $D/wt/env.sh).
@@ -1014,7 +1095,7 @@ def main():
         gui_cmd = ["-Wl,/SUBSYSTEM:WINDOWS" if a == "-Wl,/SUBSYSTEM:CONSOLE" else a
                    for a in win_build.link_cmd(rsp_path, gui_path, pkg_libs)] + ["-Wl,/ENTRY:mainCRTStartup"]
         gui_cmd += speed.link_flags(gui_path, os.path.join(build_dir, "lto_cache_" + opt_tag))   # (PGO runtime, LTO)
-        res = subprocess.run(gui_cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        res = subprocess.run(gui_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         if res.returncode != 0:
             print(f"GUI exe NOT linked: {((res.stderr or '') + (res.stdout or '')).strip()}", file=sys.stderr)
             sys.exit(1)

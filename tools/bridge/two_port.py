@@ -185,6 +185,11 @@ def prepare(kit, work, user_from, parity_ref=None):
             elif os.path.isfile(src) and name in CACHES:
                 link_or_copy(src, os.path.join(w, name), False)
                 n_copy += 1
+        cfg_ini = os.path.join(work, "config", "afterglow_options.ini")
+        if os.path.isfile(cfg_ini):
+            os.makedirs(os.path.join(w, "config"), exist_ok=True)
+            link_or_copy(cfg_ini, os.path.join(w, "config", "afterglow_options.ini"), False)
+            n_copy += 1
         for name in os.listdir(image):
             if os.path.isfile(os.path.join(image, name)):
                 link_or_copy(os.path.join(image, name), os.path.join(w, "sa", "image", name), True)

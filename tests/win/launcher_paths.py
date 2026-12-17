@@ -2,7 +2,7 @@
 than the game's 259-byte paths must give exactly one warning, a short one none. Runs ag_launcher.exe --simulate
 (nothing is written or started) and removes the fake bundle afterwards.
 
-  python tests\\win\\launcher_paths.py [--launcher <ag_launcher.exe>]   (default: WORK_DIR\\launcher, build_launcher.cmd)
+  python tests\\win\\launcher_paths.py [--launcher <ag_launcher.exe>]   (default: the cargo build's, else WORK_DIR\\launcher from build_launcher.cmd)
 """
 import argparse
 import os
@@ -16,6 +16,15 @@ import env  # noqa: E402
 
 TOO_LONG = "too long for the game (the longest counts"
 
+
+def default_launcher():
+    """(the Rust port's cargo output first, then the C++ build_launcher.cmd's)"""
+    repo = os.path.dirname(os.path.dirname(HERE))
+    for p in (os.path.join(repo, "tools", "launcher", "target", "x86_64-pc-windows-gnu", "debug", "ag_launcher.exe"),
+              os.path.join(env.WORK_DIR, "launcher", "ag_launcher.exe")):
+        if os.path.isfile(p):
+            return p
+    return os.path.join(env.WORK_DIR, "launcher", "ag_launcher.exe")
 
 def long_name(p):
     return "\\\\?\\" + p   # (paths deeper than MAX_PATH)
@@ -51,10 +60,11 @@ def simulate(launcher, root, romfs, user):
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--launcher", default=os.path.join(env.WORK_DIR, "launcher", "ag_launcher.exe"))
+    ap.add_argument("--launcher", default=None)
     a = ap.parse_args()
+    a.launcher = a.launcher or default_launcher()
     if not os.path.isfile(a.launcher):
-        sys.exit("no %s: build it with tools\\launcher\\build_launcher.cmd" % a.launcher)
+        sys.exit("no %s: build it (cargo build --target x86_64-pc-windows-gnu, or tools\\launcher\\build_launcher.cmd)" % a.launcher)
     base = os.path.join(os.path.dirname(os.path.abspath(a.launcher)), "launcher_paths_test")
     shutil.rmtree(long_name(base), ignore_errors=True)
     fails = 0
