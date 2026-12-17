@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define AGVK_API_VERSION 14
+#define AGVK_API_VERSION 15
 
 /* (afterglow) Besides the table below, the DLL looks up by name in the executable's exports (not part of the version):
    int hos_nvn_pool_list(uint64_t *addr, uint64_t *size, uint32_t *flags, int max): the live NVN memory pools with guest
@@ -120,6 +120,10 @@ typedef struct AgVkHost {
     /* (U13) the first open controller's family (HOS_PAD_FAMILY_*): what the Insert menu draws its prompts for.
        HOS_PAD_FAMILY_UNKNOWN with no controller, and until the pad thread has read one (host/pad_sdl.c) */
     int (*pad_family)(void);
+    /* the next byte (UTF-8) typed into a text row, 0 none; WM_APP + 9 to the window starts and ends the typing */
+    int (*typed_char)(void);
+    /* the Insert menu's Check server: hos_online_check (host/nn_online.h). Blocks for seconds */
+    int (*online_check)(const char *door, const char *ca, const char *console, const char *pass, char *msg, size_t size);
 } AgVkHost;
 
 /* what the back end gives the executable: the rx_* functions (gpu/render/rx_nvn.h, rx_core) */

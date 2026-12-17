@@ -118,7 +118,7 @@ static inline int hos_ini_text(const char *key, char *out, size_t size) {
     if (!size || !hos_ini_read_path_a(path, sizeof path)) return 0;
     FILE *f = fopen(path, "r");
     if (!f) return 0;
-    char line[128];
+    char line[640];   /* (online_* keys hold file paths) */
     const size_t len = strlen(key);
     int found = 0;
     while (fgets(line, sizeof line, f))

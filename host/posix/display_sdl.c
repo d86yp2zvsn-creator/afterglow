@@ -164,12 +164,29 @@ static volatile int start_asked;
 static volatile int fullscreen_asked = -1;   /* (the Insert menu's row, from the renderer's thread: applied on this one) */
 static volatile int menu_asked = -1;         /* (the Insert menu opened or closed, likewise) */
 
+static volatile int text_asked = -1;         /* (a text row of the Insert menu is being typed in, or no longer) */
+static char typed[256];                      /* (its text: this thread writes at typed_in, the renderer's reads at typed_out) */
+static unsigned typed_in, typed_out;
+static void typed_add(const char *t) {
+    unsigned in = typed_in;
+    for (; *t && in - __atomic_load_n(&typed_out, __ATOMIC_ACQUIRE) < sizeof typed; t++) typed[in++ % sizeof typed] = *t;
+    __atomic_store_n(&typed_in, in, __ATOMIC_RELEASE);
+}
+int hos_typed_char(void) {
+    const unsigned out = typed_out;
+    if (out == __atomic_load_n(&typed_in, __ATOMIC_ACQUIRE)) return 0;
+    const int c = (unsigned char)typed[out % sizeof typed];
+    __atomic_store_n(&typed_out, out + 1, __ATOMIC_RELEASE);
+    return c;
+}
+
 /* PostMessageA to the window (host/posix/win32_posix.c): WM_APP + 7, the Insert menu's Fullscreen row, WM_APP + 8 the
-   menu opened or closed (host/display.c's) */
+   menu opened or closed (host/display.c's), WM_APP + 9 a text row typed in or no longer */
 __attribute__((visibility("default"))) void hos_posix_post_message(uint32_t msg, uintptr_t wp, intptr_t lp) {
     (void)lp;
     if (msg == WM_APP + 7) __atomic_store_n(&fullscreen_asked, (int)wp, __ATOMIC_RELEASE);
     if (msg == WM_APP + 8) __atomic_store_n(&menu_asked, wp ? 1 : 0, __ATOMIC_RELEASE);
+    if (msg == WM_APP + 9) __atomic_store_n(&text_asked, wp ? 1 : 0, __ATOMIC_RELEASE);
 }
 /* the menu opened: the mouse let go (its capture kept for later); closed: the capture back, if the window still has the focus */
 static int captured_before_menu;
@@ -187,11 +204,11 @@ static void menu_mouse(int open) {
 }
 #ifdef _WIN32
 void hos_vk_note_key_press(unsigned key);   /* host/rx_backend.c: the Insert menu's key presses */
-/* (windows) what host/display.c's window procedure did: the renderer's WM_APP + 7 / + 8, and each key press for the menu */
+/* (windows) what host/display.c's window procedure did: the renderer's WM_APP + 7 to + 9, and each key press for the menu */
 static int win_message(void *user, void *m) {
     const MSG *msg = (const MSG *)m;
     (void)user;
-    if (msg->message == WM_APP + 7 || msg->message == WM_APP + 8) {
+    if (msg->message >= WM_APP + 7 && msg->message <= WM_APP + 9) {
         hos_posix_post_message(msg->message, msg->wParam, msg->lParam);
         return 0;
     }
@@ -394,6 +411,9 @@ void hos_display_loop(void) {
                     if (!e.repeat && (scancode == 68 || (scancode == 40 && (mod & 0x300)))) set_fullscreen(fullscreen ? 0 : 1);   /* F11, Alt+Enter */
                     break;
                 }
+                case HOS_SDL_EV_TEXT:
+                    typed_add(e.text);
+                    break;
                 case HOS_SDL_EV_MOUSE_DOWN:
                     ptr_x = (LONG)e.x, ptr_y = (LONG)e.y, ptr_in = 1;
                     InterlockedOr(&ptr_held, (LONG)sdl_button_bit(e.button));
@@ -425,6 +445,8 @@ void hos_display_loop(void) {
         if (asked >= 0) set_fullscreen(asked);
         const int menu = __atomic_exchange_n(&menu_asked, -1, __ATOMIC_ACQ_REL);
         if (menu >= 0) menu_mouse(menu);
+        const int text = __atomic_exchange_n(&text_asked, -1, __ATOMIC_ACQ_REL);
+        if (text >= 0) hos_sdl_text_input(window, text);
         keys_update();
     }
 }

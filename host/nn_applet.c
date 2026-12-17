@@ -4,6 +4,7 @@
 #include "hos.h"
 uint64_t hos_hostcall(const char *name, void (*fn)(Ctx *, void *), void *user);   /* hos_hostcall.c */
 #include "hos_paths.h"
+#include "nn_online.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -368,8 +369,11 @@ HLE(_ZN2nn7account37LoadNetworkServiceAccountIdTokenCacheEPmPcmRKNS0_10UserHandl
     if (!hos_force_online()) HLE_RETURN(0x7C7C);
     static char token[256];
     if (!token[0]) {
-        const char *code = getenv("HOS_NPLN_CODE") ? getenv("HOS_NPLN_CODE") : "100000000001";
-        const char *secret = getenv("HOS_NPLN_SECRET") ? getenv("HOS_NPLN_SECRET") : "duskbloodslocal0";
+        const char *code = getenv("HOS_NPLN_CODE"), *secret = getenv("HOS_NPLN_SECRET");
+        char pcode[16], psecret[40], pnsa[20];
+        const int pass = (!code || !secret) && hos_online_identity(pcode, psecret, pnsa);
+        if (!code) code = pass ? pcode : "100000000001";
+        if (!secret) secret = pass ? psecret : "duskbloodslocal0";
         snprintf(token, sizeof token, "droplet-online-v1;code=%s;secret=%s", code, secret);
     }
     const size_t n = strlen(token);
@@ -519,7 +523,7 @@ HLE(_ZN2nn7account36EnsureNetworkServiceAccountAvailableERKNS0_10UserHandleE) {
     if (hos_force_online()) HLE_RETURN(0);
     RET(0x7C7C);   /* (an account error) */
 }
-/* HOS_NSA_ID=<hex, 1..16 digits, not 0> (two games on one PC: a test id per game; unset = 0x0100000000000001). The NPLN
+/* HOS_NSA_ID=<hex, 1..16 digits, not 0> (two games on one PC: a test id per game; unset = online_pass's id, else 0x0100000000000001). The NPLN
    identity itself is HOS_NPLN_CODE / HOS_NPLN_SECRET (the id token, above); the user id (Uid) stays: the save is its. */
 static uint64_t nsa_id(void) {
     static uint64_t v;
@@ -528,7 +532,10 @@ static uint64_t nsa_id(void) {
         char *end = NULL;
         const unsigned long long n = e && *e ? strtoull(e, &end, 16) : 0;
         const int ok = end && end != e && !*end && n && strlen(e) <= 18;
-        v = ok ? (uint64_t)n : 0x0100000000000001ULL;
+        char pcode[16], psecret[40], pnsa[20];
+        if (ok) v = (uint64_t)n;
+        else if (!e && hos_online_identity(pcode, psecret, pnsa)) v = strtoull(pnsa, NULL, 16);
+        else v = 0x0100000000000001ULL;
         if (e && *e && ok) hos_log("account: network service account id %#llx (HOS_NSA_ID)", (unsigned long long)n);
         else if (e && *e) hos_log("account: HOS_NSA_ID=%s is not a hex id 1..16 digits: ignored", e);
     }

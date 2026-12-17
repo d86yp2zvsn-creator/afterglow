@@ -18,6 +18,7 @@
           bits, result, TLS version, cipher, ALPN and the peer's CN. No keys or tokens are logged. */
 #include "hos.h"
 #include "hos_plugin.h"
+#include "nn_online.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -82,6 +83,7 @@ static int s_logged_size, s_logged_served;
 
 static void ssl_ca_load(void) {
     const char *path = getenv("HOS_NPLN_CA");
+    if (!path || !*path) path = hos_online_ca_path();
     s_ca_tried = 1;
     if (!path || !*path) {
         size_t lca_len = 0;
@@ -443,8 +445,8 @@ static uint32_t ssl_do_handshake(SslConnSlot *cn, const char *kind, uint64_t a1,
         hos_log("ssl: handshake %s without a socket descriptor (host=%s)", kind, cn->host[0] ? cn->host : "-");
         return SSL_R_INVALID;
     }
-    if (nn_socket_prologue(cn->fd) < 0) {   /* (EDEN_NX2_PLUGIN: a connect prologue goes ahead of the TLS bytes) */
-        hos_log("ssl: handshake %s: the plugin's connect prologue could not be sent (fd=%d)", kind, cn->fd);
+    if (nn_socket_prologue(cn->fd) < 0) {   /* (EDEN_NX2_PLUGIN or online=real: a connect prologue goes ahead of the TLS bytes) */
+        hos_log("ssl: handshake %s: the connect prologue could not be sent (fd=%d)", kind, cn->fd);
         return SSL_R_DEAD;
     }
     ssl_apply_verify(cn);

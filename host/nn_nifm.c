@@ -1,5 +1,6 @@
 #include "hos.h"
 #include "hos_plugin.h"
+#include "nn_online.h"
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <winsock2.h>
@@ -14,7 +15,7 @@ int hos_force_online(void) {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("HOS_FORCE_ONLINE");
-        v = (e && *e) ? (*e == '1') : hos_local_online_active();
+        v = (e && *e) ? (*e == '1') : (hos_online_real() || hos_local_online_active());
     }
     return v;
 }

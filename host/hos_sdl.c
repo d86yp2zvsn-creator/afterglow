@@ -16,7 +16,8 @@ static struct {
     /* window */
     void *CreateWindow, *SetWindowPosition, *SetWindowFullscreen, *SetRelativeMouseMode, *GetPrimaryDisplay,
         *GetDesktopDisplayMode, *Vulkan_CreateSurface, *PixelSize, *GetKeyboardState, *GetMouseState, *WaitEventTimeout,
-        *PollEvent, *GetWindowSize, *SetWindowSize, *LoadPNG, *SetWindowIcon, *DestroySurface;
+        *PollEvent, *GetWindowSize, *SetWindowSize, *LoadPNG, *SetWindowIcon, *DestroySurface,
+        *StartTextInput, *StopTextInput;
     void *GetDisplayForWindow, *GetClosestMode, *SetWindowFullscreenMode;   /* (SDL3: exclusive fullscreen) */
     /* sound */
     void *OpenAudioDevice, *PauseAudioDevice, *OpenAudioDeviceStream, *ResumeAudioStreamDevice, *PutAudioStreamData;
@@ -53,6 +54,8 @@ static int get_all(HMODULE m, int three) {
     GET(SetWindowSize, "SDL_SetWindowSize");
     GET(WaitEventTimeout, "SDL_WaitEventTimeout");
     GET(PollEvent, "SDL_PollEvent");
+    GET(StartTextInput, "SDL_StartTextInput");
+    GET(StopTextInput, "SDL_StopTextInput");
     GET2(PadOpen, "SDL_OpenGamepad", "SDL_GameControllerOpen");
     GET2(PadClose, "SDL_CloseGamepad", "SDL_GameControllerClose");
     GET2(PadConnected, "SDL_GamepadConnected", "SDL_GameControllerGetAttached");
@@ -253,6 +256,11 @@ void hos_sdl_pixel_size(void *window, int *width, int *height) {
 const uint8_t *hos_sdl_keys(int *count) {   /* (SDL3's bool and SDL2's Uint8: a byte each) */
     return CALL(const uint8_t *(*)(int *), GetKeyboardState)(count);
 }
+void hos_sdl_text_input(void *window, int on) {
+    void *fn = on ? f.StartTextInput : f.StopTextInput;
+    if (version == 3) ((_Bool (*)(void *))fn)(window);
+    else ((void (*)(void))fn)();
+}
 void hos_sdl_icon(void *window, const char *png) {
     if (version != 3 || !f.LoadPNG || !f.SetWindowIcon || !f.DestroySurface) return;
     void *icon = CALL(void *(*)(const char *), LoadPNG)(png);
@@ -314,6 +322,13 @@ static void read_event(const uint8_t *raw, HosSdlEvent *e) {
             memcpy(i, raw + 24, 4), e->scancode = i[0];
             memcpy(&e->mod, raw + 32, 2), e->repeat = raw[37];
             break;
+        case 0x303: {   /* (SDL_TextInputEvent: the text's pointer at 24, valid until the next event) */
+            const char *t;
+            memcpy(&t, raw + 24, sizeof t);
+            e->type = HOS_SDL_EV_TEXT;
+            if (t) snprintf(e->text, sizeof e->text, "%s", t);
+            break;
+        }
         case 0x20c: e->type = HOS_SDL_EV_MOUSE_ENTER; break;
         case 0x400:   /* (SDL_MouseMotionEvent: x and y at 28 and 32, xrel and yrel at 36 and 40, floats) */
             e->type = HOS_SDL_EV_MOUSE_MOTION;
@@ -347,6 +362,10 @@ static void read_event(const uint8_t *raw, HosSdlEvent *e) {
         e->type = HOS_SDL_EV_KEY_DOWN;
         memcpy(i, raw + 16, 4), e->scancode = i[0];
         memcpy(&e->mod, raw + 24, 2), e->repeat = raw[13];
+        break;
+    case 0x303:   /* (SDL_TextInputEvent: the text itself at 12, 32 bytes) */
+        e->type = HOS_SDL_EV_TEXT;
+        memcpy(e->text, raw + 12, sizeof e->text - 1);
         break;
     case 0x400:   /* (SDL_MouseMotionEvent: x and y at 20 and 24, xrel and yrel at 28 and 32, whole pixels) */
         e->type = HOS_SDL_EV_MOUSE_MOTION;

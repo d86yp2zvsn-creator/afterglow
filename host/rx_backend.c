@@ -9,6 +9,7 @@
 #include <windows.h>
 
 #include "../gpu/vk/vk_api.h"
+#include "nn_online.h"
 #include "rx_slow.h"   /* HOS_RX_SLOW_CALL_MS: a game thread's long calls into the renderer, logged */
 
 /* the WebGPU renderer (gpu/render, renamed) */
@@ -192,6 +193,7 @@ void hos_watch_guest_writes(const uint8_t *data, uint64_t size);   /* nvn_native
 static void host_watch_guest_writes(uint64_t guest, uint64_t size) { hos_watch_guest_writes(hos_guest_base() + guest, size); }
 static float host_aspect_ratio(void) { return hos_aspect_ratio; }
 int hos_mouse_pointer(AgVkPointer *out);   /* display.c, posix/display_sdl.c */
+int hos_typed_char(void);                  /* posix/display_sdl.c */
 
 #ifdef _WIN32
 static unsigned char menu_key_press[256];
@@ -223,6 +225,7 @@ static const AgVkHost vk_host = {
     hos_posix_window_resize,   /* (M4a) the menu's Window size and Resolution rows (display_sdl.c, both platforms) */
     host_movie_active,   /* (U7) a movie is playing: see hos_movie_file_active (nn_fs.c) */
     hos_pad_family,      /* (U13) the Insert menu's prompts: which pad the player holds (pad_sdl.c) */
+    hos_typed_char, hos_online_check,
 };
 
 static const AgVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */

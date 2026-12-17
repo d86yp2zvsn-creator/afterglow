@@ -1444,11 +1444,36 @@ fn apply_pad_layout(pad: &mut [i32; 16], layout: i32) {
     pad[0..4].copy_from_slice(&face);
 }
 
+/// Direct online's texts: ini key, row name, help. The order is also `--check-online`'s.
+pub const DIRECT_ROWS: [(&str, &str, &str); 4] = [
+    ("online_frontdoor", "Server", "The server's address and port, like 127.0.0.1:18443. Empty: this PC."),
+    ("online_ca", "Server CA", "The server's certificate file, ca.der."),
+    ("online_console", "Ticket file", "The file with your console ticket, if the server wants one."),
+    ("online_pass", "Pass file", "The file with your pass, which makes your player identity."),
+];
+
+/// The game's own connection to a server (host/nn_online.h), kept in afterglow_options.ini.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DirectOnline {
+    pub on: bool,
+    /// In `DIRECT_ROWS` order; empty is not set.
+    pub texts: [String; 4],
+}
+
+impl DirectOnline {
+    pub fn from_ini(file: &crate::ini::Ini) -> Self {
+        let text = |key: &str| file.get(key).unwrap_or("").trim().to_string();
+        DirectOnline { on: text("online") == "real", texts: DIRECT_ROWS.map(|(key, ..)| text(key)) }
+    }
+}
+
 /// One save's whole result: the ini keys, binding lines, and launcher settings.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct SaveOutcome {
     pub ini: Vec<IniChange>,
     pub bindings: Vec<(&'static str, String)>,
+    /// Direct online's changed ini keys; None removes the key.
+    pub direct: Vec<(&'static str, Option<String>)>,
     pub launcher: LauncherChanges,
 }
 
@@ -1466,6 +1491,9 @@ pub struct OptionsModel {
     /// Whether a start signs in with it (`AG_ONLINE=package`), staged.
     online_use: bool,
     saved_online_use: bool,
+    /// The game's own connection to a server, staged.
+    direct: DirectOnline,
+    saved_direct: DirectOnline,
     /// Whether offline starts run the built-in loopback responder (`HOS_LOCAL_SERVER`, default on).
     local_server: bool,
     saved_local_server: bool,
@@ -1501,6 +1529,8 @@ impl Default for OptionsModel {
             saved_online_package: None,
             online_use: false,
             saved_online_use: false,
+            direct: DirectOnline::default(),
+            saved_direct: DirectOnline::default(),
             local_server: true,
             saved_local_server: true,
             launch_args: String::new(),
@@ -1673,6 +1703,29 @@ impl OptionsModel {
         }
         self.online_use = on;
         true
+    }
+
+    pub fn direct(&self) -> &DirectOnline {
+        &self.direct
+    }
+
+    pub fn set_direct_on(&mut self, on: bool) {
+        self.direct.on = on;
+    }
+
+    /// Stage one of `DIRECT_ROWS`; Err when the game could not read it back from the ini.
+    pub fn set_direct_text(&mut self, i: usize, text: &str) -> Result<(), String> {
+        let text = text.trim();
+        if text.len() >= 512 || text.contains(['\r', '\n']) {
+            return Err(format!("{}: the game cannot read a text this long or with line breaks.", DIRECT_ROWS[i].1));
+        }
+        self.direct.texts[i] = text.to_string();
+        Ok(())
+    }
+
+    pub fn adopt_direct(&mut self, direct: DirectOnline) {
+        self.direct = direct.clone();
+        self.saved_direct = direct;
     }
 
     pub fn local_server(&self) -> bool {
@@ -1861,6 +1914,7 @@ impl OptionsModel {
         self.values != self.saved
             || self.pad != self.saved_pad
             || self.keys != self.saved_keys
+            || self.direct != self.saved_direct
             || !self.launcher_changes().is_empty()
     }
 
@@ -1879,6 +1933,14 @@ impl OptionsModel {
         }
         if self.online_use != self.saved_online_use {
             out.push("Sign in with the package");
+        }
+        if self.direct.on != self.saved_direct.on {
+            out.push("Direct online");
+        }
+        for (i, (_, name, _)) in DIRECT_ROWS.iter().enumerate() {
+            if self.direct.texts[i] != self.saved_direct.texts[i] {
+                out.push(name);
+            }
         }
         if self.local_server != self.saved_local_server {
             out.push("Built-in offline server");
@@ -1929,7 +1991,18 @@ impl OptionsModel {
                 bindings.push((row.key_key, format!("{},{}", self.keys[i][0], self.keys[i][1])));
             }
         }
+        let mut direct = Vec::new();
+        if self.direct.on != self.saved_direct.on {
+            direct.push(("online", self.direct.on.then(|| "real".to_string())));
+        }
+        for (i, (key, ..)) in DIRECT_ROWS.iter().enumerate() {
+            let text = &self.direct.texts[i];
+            if *text != self.saved_direct.texts[i] {
+                direct.push((*key, (!text.is_empty()).then(|| text.clone())));
+            }
+        }
         let launcher = self.launcher_changes();
+        self.saved_direct = self.direct.clone();
         self.saved = self.values.clone();
         self.saved_pad = self.pad;
         self.saved_keys = self.keys;
@@ -1939,7 +2012,7 @@ impl OptionsModel {
         self.saved_local_server = self.local_server;
         self.saved_launch_args = self.launch_args.clone();
         self.saved_knobs = self.knobs.clone();
-        Ok(SaveOutcome { ini, bindings, launcher })
+        Ok(SaveOutcome { ini, bindings, direct, launcher })
     }
 
     /// Reset: every row back to the value the game starts with, and the
@@ -1951,6 +2024,7 @@ impl OptionsModel {
         self.bot_match = false;
         self.online_package = None;
         self.online_use = false;
+        self.direct = DirectOnline::default();
         self.local_server = true;
         self.launch_args.clear();
         self.reset_controls();
@@ -2472,6 +2546,37 @@ mod tests {
         // ... and a save while the game runs is still refused.
         o.running = true;
         assert_eq!(o.save(), Err(SaveError::GameRunning));
+    }
+
+    #[test]
+    fn direct_online_is_staged_and_saves_only_what_changed() {
+        let mut file = crate::ini::Ini::parse("online=real\nonline_frontdoor=127.0.0.1:18443 \nonline_ca=/a/ca.der\n");
+        let mut o = OptionsModel::new();
+        o.adopt_direct(DirectOnline::from_ini(&file));
+        assert!(!o.is_dirty());
+        assert!(o.direct().on);
+        assert_eq!(o.direct().texts, ["127.0.0.1:18443", "/a/ca.der", "", ""]);
+
+        o.set_direct_on(false);
+        o.set_direct_text(1, "").unwrap();
+        o.set_direct_text(2, " /a/ticket.txt ").unwrap();
+        assert!(o.set_direct_text(3, "/a\n/b").is_err());
+        assert!(o.set_direct_text(3, &"x".repeat(512)).is_err());
+        assert_eq!(o.dirty_rows(), vec!["Direct online", "Server CA", "Ticket file"]);
+        let saved = o.save().unwrap();
+        assert_eq!(
+            saved.direct,
+            vec![("online", None), ("online_ca", None), ("online_console", Some("/a/ticket.txt".to_string()))]
+        );
+        assert!(saved.ini.is_empty() && saved.launcher.is_empty());
+        assert!(!o.is_dirty());
+
+        // Any value but real is off, as the game reads it.
+        file.set("online", "yes");
+        assert!(!DirectOnline::from_ini(&file).on);
+        o.reset();
+        assert_eq!(*o.direct(), DirectOnline::default());
+        assert!(o.is_dirty());
     }
 
     #[test]

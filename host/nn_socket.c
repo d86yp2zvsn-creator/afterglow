@@ -1,6 +1,7 @@
 /* nn::socket: loopback-only BSD socket layer. */
 #include "hos.h"
 #include "hos_plugin.h"
+#include "nn_online.h"
 #ifdef _WIN32
 #include "nn_socket_win.h"
 #else
@@ -195,7 +196,7 @@ static void prologue_set(int fd, const uint8_t *d, uint32_t n) {
 
 /* 0 when nothing is owed (any more), -1 with errno when the send failed or would block (the guest's send fails the same) */
 static int prologue_flush(int fd, int flags) {
-    if (!hos_plugin_socket_on() || fd < 0 || fd >= PROLOGUE_FDS) return 0;
+    if ((!hos_plugin_socket_on() && !hos_online_real()) || fd < 0 || fd >= PROLOGUE_FDS) return 0;
     Prologue *p = __atomic_exchange_n(&s_prologue[fd], NULL, __ATOMIC_ACQ_REL);
     if (!p) return 0;
     while (p->off < p->len) {
@@ -209,7 +210,7 @@ static int prologue_flush(int fd, int flags) {
         }
         p->off += (uint32_t)n;
     }
-    hos_log("net: plugin prologue sent on fd=%d (%u bytes)", fd, p->len);
+    hos_log("net: %s prologue sent on fd=%d (%u bytes)", hos_plugin_socket_on() ? "plugin" : "online", fd, p->len);
     free(p);
     return 0;
 }
@@ -272,7 +273,15 @@ static int route_addr(uint32_t op, int fd, const uint8_t *gsa, struct sockaddr_i
     } else if (mode == HOS_NET_FORCE || (mode == HOS_NET_CLAMP && ip[0] != 127)) {
         ip[0] = 127, ip[1] = 0, ip[2] = 0, ip[3] = 1;
     }
-    if (mode != HOS_NET_REAL && op != LICHII_SOCKET_BIND && port == 443) port = (uint16_t)hos_frontdoor_port();
+    if (op == LICHII_SOCKET_CONNECT && port == 443 && hos_online_real() && sock_stream(fd)) {
+        char pre[64];
+        const size_t n = hos_online_preface(pre, sizeof pre);
+        hos_online_door(ip, &port);
+        if (n) prologue_set(fd, (const uint8_t *)pre, (uint32_t)n);
+        else prologue_drop(fd);
+    } else if (mode != HOS_NET_REAL && op != LICHII_SOCKET_BIND && port == 443) {
+        port = (uint16_t)hos_frontdoor_port();
+    }
     memset(dst, 0, sizeof *dst);
     dst->sin_family = AF_INET;
     memcpy(&dst->sin_addr.s_addr, ip, 4);
@@ -284,8 +293,9 @@ static int route_addr(uint32_t op, int fd, const uint8_t *gsa, struct sockaddr_i
    bound first to this game's loopback address (127.0.0.1, or HOS_LOOPBACK_IP), port 0: unbound, Windows (and Linux)
    would bind it to 0.0.0.0, which receives from every interface and can raise a firewall prompt. TCP to a loopback
    destination got 127.0.0.1 anyway; UDP moves from 0.0.0.0 to 127.0.0.1. The first one of each kind is logged. */
-static void bind_source(int fd) {
+static void bind_source(int fd, const struct sockaddr_in *dst) {
     if (hos_plugin_net_mode() == HOS_NET_REAL) return;
+    if (*(const uint8_t *)&dst->sin_addr.s_addr != 127) return;   /* (a front door off this PC, nn_online.c) */
     struct sockaddr_in me;
     socklen_t n = sizeof me;
     memset(&me, 0, sizeof me);
@@ -404,7 +414,7 @@ static void hle_connect_impl(Ctx *c) {
             set_err(NET_UNREACH);
             r = -1;
         } else {
-            bind_source(fd);
+            bind_source(fd, &dst);
             int ret = connect(fd, (struct sockaddr *)&dst, sizeof(dst));
             if (ret < 0) { set_err(errno); r = -1; }
             else r = 0;
@@ -464,7 +474,7 @@ static void hle_sendto_impl(Ctx *c) {
         const int verdict = route_addr(LICHII_SOCKET_SEND_TO, fd, p, &dst);
         if (verdict == LICHII_SOCKET_DROP) ret = (ssize_t)len;
         else if (verdict == LICHII_SOCKET_REFUSE) { errno = NET_UNREACH; ret = -1; }
-        else { bind_source(fd); ret = sendto(fd, buf, len, flags, (struct sockaddr *)&dst, sizeof(dst)); }
+        else { bind_source(fd, &dst); ret = sendto(fd, buf, len, flags, (struct sockaddr *)&dst, sizeof(dst)); }
         snprintf(ta, sizeof ta, "fd=%d len=%zu flags=%d addr=%u.%u.%u.%u:%u", fd, len, flags, p[4], p[5], p[6], p[7], orig_port);
     } else {
         ret = prologue_flush(fd, flags) < 0 ? -1 : send(fd, buf, len, flags);
@@ -639,7 +649,7 @@ static void hle_sendmsg_impl(Ctx *c) {
         verdict = route_addr(LICHII_SOCKET_SEND_TO, fd, (const uint8_t *)GP(gname), &dst);
         hmsg.msg_name = &dst;
         hmsg.msg_namelen = sizeof(dst);
-        if (verdict == LICHII_SOCKET_CONTINUE) bind_source(fd);
+        if (verdict == LICHII_SOCKET_CONTINUE) bind_source(fd, &dst);
     }
     int flags = map_msg_flags(raw_flags) | MSG_NOSIGNAL;
     ssize_t ret;
@@ -770,8 +780,8 @@ static void hle_close_impl(Ctx *c) {
     int fd = (int)ARG(0);
     if (hos_plugin_socket_on()) {
         hos_plugin_socket(LICHII_SOCKET_CLOSE, (uint64_t)fd, sock_stream(fd), NULL, NULL, NULL, NULL);
-        prologue_drop(fd);
     }
+    prologue_drop(fd);
 #ifdef __APPLE__
     mac_efd_close(fd);
 #endif

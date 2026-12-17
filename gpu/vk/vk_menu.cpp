@@ -17,6 +17,7 @@
 #include <cstring>
 #include <mutex>
 #include <string>
+#include <thread>
 #include <vector>
 #ifdef _WIN32
 #include <io.h>       // (_commit: the options file on the disk before it replaces the old one)
@@ -87,7 +88,8 @@ enum MenuTab {
     TAB_GRAPHICS = 0,
     TAB_GAMEPLAY = 1,
     TAB_CONTROLS = 2,
-    TAB_COUNT = 3
+    TAB_ONLINE = 3,
+    TAB_COUNT = 4
 };
 
 struct Row {
@@ -99,7 +101,13 @@ struct Row {
     const char* help;   // (shown under the list while the row is selected)
     const char* key;    // (afterglow: the ini's key, when it is not the name: the fx_ rows, host/gparam_fx_cache.c)
     const int* needs = nullptr;   // (M3b) the value this row cannot act without: 0 draws it dimmed and its keys do nothing
+    char* typed = nullptr;        // a typed text of kTypedMax bytes instead of a value (the Online tab)
+    bool check = false;           // the Check server row: Enter asks the host
 };
+/// The Online tab's settings, as the ini has them (host/nn_online.h reads them at the game's start)
+constexpr size_t kTypedMax = 512;   // (the host's own limit for one)
+int online_on = 0;
+char online_door[kTypedMax], online_ca[kTypedMax], online_ticket[kTypedMax], online_pass[kTypedMax];
 /// (M3b) a row that cannot act yet (Frame pacing with Frame generation off). Its value is kept: it acts again when the
 /// row it needs is on. The help line says what it needs, so a second wired row needs its own reason here.
 bool row_off(const Row& r) { return r.needs && !*r.needs; }
@@ -348,12 +356,30 @@ Row rows[] = {
      "a Switch's letters where that pad puts them. Pick a family by hand to see another pad's marks."},
     {TAB_CONTROLS, "Controls", nullptr, 0, 0, 0, nullptr,   // (afterglow: opens its page)
      "Which gamepad button and which keys press each of the Switch's buttons."},
+
+    // Online (6 rows): host/nn_online.c reads the keys
+    {TAB_ONLINE, "Online", &online_on, 0, 1, 1, tx_onoff,
+     "On: the game signs in to the server below. Off: it stays on the built-in offline server. Applies after a restart.", "online"},
+    {TAB_ONLINE, "Server", nullptr, 0, 0, 0, nullptr,
+     "The server's address and port, like 127.0.0.1:18443. Empty: this PC. Applies after a restart.", "online_frontdoor", nullptr,
+     online_door},
+    {TAB_ONLINE, "Server CA", nullptr, 0, 0, 0, nullptr,
+     "The path of the server's certificate file, ca.der. Applies after a restart.", "online_ca", nullptr, online_ca},
+    {TAB_ONLINE, "Ticket file", nullptr, 0, 0, 0, nullptr,
+     "The path of the file with your console ticket, if the server wants one. Applies after a restart.", "online_console", nullptr,
+     online_ticket},
+    {TAB_ONLINE, "Pass file", nullptr, 0, 0, 0, nullptr,
+     "The path of the file with your pass, which makes your player identity. Applies after a restart.", "online_pass", nullptr,
+     online_pass},
+    {TAB_ONLINE, "Check server", nullptr, 0, 0, 0, nullptr,
+     "Connects once with the settings above, and says whether a Duskbloods server answers and takes them.", nullptr, nullptr, nullptr,
+     true},
 };
 constexpr int kRows = sizeof rows / sizeof rows[0];
 constexpr int kMenuWidth = menu_hit::kWidth;   // (at a scale of 1: 720 lines)
 
 int cur_tab = TAB_GRAPHICS;
-int tab_selected[TAB_COUNT] = {0, 0, 0};
+int tab_selected[TAB_COUNT] = {};
 
 int tab_row_count(int t) {
     int c = 0;
@@ -385,8 +411,8 @@ bool menu_refresh = false;
 int marquee_pos = 0, marquee_max = 0;
 int64_t marquee_next = 0;
 constexpr int64_t kMarqueeStep = 150000000LL, kMarqueeRest = 1200000000LL;   // (ns)
-// (afterglow) the mouse (menu_tick): the tab strip's part under the cursor (a tab 0 to 2, 3 the previous, 4 the next; -1
-// none); paint_menu's record of each shown row's value's left edge (as with its arrows, whether shown or not) and of the
+// (afterglow) the mouse (menu_tick): the tab strip's part under the cursor (a tab, TAB_COUNT the previous, TAB_COUNT + 1 the
+// next; -1 none); paint_menu's record of each shown row's value's left edge (as with its arrows, whether shown or not) and of the
 // rows a slider's track was drawn on; the slider held with the left button (its row in the tab, -1 none)
 int hover_tab = -1;
 bool last_pad = false;   // (M1) the last input was the pad: the hint line shows its buttons
@@ -535,7 +561,7 @@ bool save_owns(const char* key) {
     if (can_bind() && (!strncmp(key, "pad_", 4) || !strncmp(key, "key_", 4))) return true;
     if (!strcmp(key, "display_mode")) return display_mode_count() > 0 && disp_mode_known && opt_default_on("HOS_DISPLAY_MODES");
     for (const Row& r : rows)
-        if (r.value && r.tab < TAB_COUNT && r.value != &opts.display_mode && !strcmp(key, ini_key(r))) return true;
+        if ((r.value || r.typed) && r.tab < TAB_COUNT && r.value != &opts.display_mode && !strcmp(key, ini_key(r))) return true;
     return false;
 }
 void save() {
@@ -547,7 +573,7 @@ void save() {
     if (!disp_mode_known) display_mode_from_ini();
     std::string kept;   // (the lines save_owns says are not this save's, as they were)
     if (FILE* f = fopen(ini_path().c_str(), "r")) {
-        char line[256];
+        char line[1024];
         while (fgets(line, sizeof line, f)) {
             const char* eq = strchr(line, '=');
             if (!eq || save_owns(std::string(line, (size_t)(eq - line)).c_str())) continue;
@@ -565,7 +591,10 @@ void save() {
                                                       so a menu save never invents one (index 0 is the largest) */
                 const int n = display_mode_count(), i = std::min(std::max(opts.display_mode, 0), n > 0 ? n - 1 : 0);
                 if (n > 0 && disp_mode_known && opt_default_on("HOS_DISPLAY_MODES")) fprintf(f, "display_mode=%dx%d\n", disp_modes[i][0], disp_modes[i][1]);
+            } else if (r.value == &online_on) {
+                if (online_on) fputs("online=real\n", f);
             } else if (r.value) fprintf(f, "%s=%d\n", ini_key(r), *r.value);
+            else if (r.typed && r.typed[0]) fprintf(f, "%s=%s\n", ini_key(r), r.typed);
         }
         // (2: game_speed below 2 was only ever the old default, see menu_init; 3: the mouse's buttons are bindings, see
         // host/nn_hid.c binds_load)
@@ -586,6 +615,59 @@ void save() {
             if (host && host->log) host->log("menu: afterglow_options.ini was not written whole; the old options stay");
         }
     }
+}
+
+/// The Online tab's rows from the ini: at the start and at each opening (the launcher writes them too)
+void online_from_ini() {
+    online_on = 0;
+    for (const Row& r : rows) if (r.typed) r.typed[0] = 0;
+    FILE* f = fopen(ini_path().c_str(), "r");
+    if (!f) return;
+    char line[1024];
+    while (fgets(line, sizeof line, f)) {
+        size_t n = strcspn(line, "\r\n");
+        while (n && (line[n - 1] == ' ' || line[n - 1] == '\t')) n--;
+        line[n] = 0;
+        char* eq = strchr(line, '=');
+        if (!eq) continue;
+        *eq = 0;
+        if (!strcmp(line, "online")) online_on = !strcmp(eq + 1, "real");
+        for (const Row& r : rows) if (r.typed && !strcmp(line, r.key)) snprintf(r.typed, kTypedMax, "%s", eq + 1);
+    }
+    fclose(f);
+}
+
+// ---- the Check server row: the host's hos_online_check on a thread, as it can take seconds ----
+std::mutex check_mu;
+int check_run = 0;          // (a changed setting moves it on: an older check's answer is dropped)
+bool check_busy = false, check_ok = false, check_new = false;   // (new: an answer the menu has not drawn)
+char check_msg[256] = "";   // ("" no answer yet)
+void check_forget() {
+    std::lock_guard lk(check_mu);
+    check_run++, check_busy = false, check_msg[0] = 0;
+}
+void check_start() {
+    std::lock_guard lk(check_mu);
+    if (check_busy) return;
+    if (!host || !host->online_check) {
+        check_ok = false, snprintf(check_msg, sizeof check_msg, "This build cannot check a server.");
+        return;
+    }
+    check_busy = true, check_msg[0] = 0;
+    std::thread([run = ++check_run, door = std::string(online_door), ca = std::string(online_ca),
+                 ticket = std::string(online_ticket), pass = std::string(online_pass)] {
+        char msg[sizeof check_msg] = "";
+        const bool ok = host->online_check(door.c_str(), ca.c_str(), ticket.c_str(), pass.c_str(), msg, sizeof msg) != 0;
+        logf("menu: check server: %s", msg);
+        std::lock_guard lk(check_mu);
+        if (run != check_run) return;
+        check_busy = false, check_ok = ok, check_new = true;
+        memcpy(check_msg, msg, sizeof msg);
+    }).detach();
+}
+const char* check_text() {
+    std::lock_guard lk(check_mu);
+    return check_busy ? "Checking..." : !check_msg[0] ? ">" : check_ok ? "Connected" : "Failed";
 }
 
 /// A row whose values are numbers (a percentage, a scale): its arrows stop at the ends, as the wheel does. A row whose
@@ -634,7 +716,7 @@ void set_row(Row& r, int v, int dir, bool keep = true) {
             if (r.value != &opts.window_mode && r.value != &opts.window_size && r.value != &opts.present_mode &&
                 r.value != &opts.show_fps && r.value != &opts.gpu_device &&
                 r.value != &opts.invert_cam_x && r.value != &opts.invert_cam_y && r.value != &opts.mouse_native &&
-                r.value != &opts.mouse_sens && r.value != &opts.mouse_invert) {   // (the controls are not the preset's)
+                r.value != &opts.mouse_sens && r.value != &opts.mouse_invert && r.value != &online_on) {   // (the controls are not the preset's)
                 opts.preset = 0; // Custom
                 sync_preset_budgets(0);
             }
@@ -802,6 +884,33 @@ void fps_open_drop(void) {
         for (int i = 0; i < (int)list.size(); i++) if (list[i] == opts.fps_limit) { fps_drop_sel = i; break; }
     }
 }
+// ---- a typed row being edited: Enter keeps the text, Esc drops it, Delete empties it ----
+Row* edit_row = nullptr;
+std::string edit_text;
+/// What was typed since the last call (the host's, from the window's text events)
+std::string typed_chars() {
+    std::string out;
+    while (const int c = host->typed_char()) if (c >= 0x20 && c != 0x7f) out += (char)c;
+    return out;
+}
+void edit_begin(Row& r) {
+    edit_row = &r, edit_text = r.typed;
+    typed_chars();   // (what came before is not typed into it)
+    PostMessageA(app_window(), WM_APP + 9, 1, 0);
+}
+void edit_end(bool keep) {
+    if (!edit_row) return;
+    Row& r = *edit_row;
+    edit_row = nullptr;
+    PostMessageA(app_window(), WM_APP + 9, 0, 0);
+    const size_t a = edit_text.find_first_not_of(' '), b = edit_text.find_last_not_of(' ');
+    const std::string t = a == std::string::npos ? "" : edit_text.substr(a, b - a + 1);
+    if (!keep || t == r.typed) return;
+    snprintf(r.typed, kTypedMax, "%s", t.c_str());
+    check_forget();
+    logf("menu: set %s", r.key);   // (not its text: a path names the player's folders)
+    save();
+}
 std::string keys_text(int button) {
     const int a = host->binding(HOS_BIND_KEY, button, 0), b = host->binding(HOS_BIND_KEY, button, 1);
     std::string t = a ? key_name(a) : "";
@@ -909,6 +1018,11 @@ HFONT font(int px, int weight, bool serif = false) {
 int help_px = 0;   // (the help text's height: measure_help)
 /// (M4b) The help line: for the two rows the live knobs change, what it says about a restart is only true without them
 const char* row_help(const Row& r) {
+    if (r.check) {
+        static char msg[sizeof check_msg];
+        std::lock_guard lk(check_mu);
+        if (check_msg[0]) return memcpy(msg, check_msg, sizeof msg), msg;
+    }
     if (r.value == &opts.handheld && handheld_live_knob())
         return "Runs the game as if the console were undocked: lower resolutions, lighter on the GPU. Applies at once.";
     if (r.value == &opts.robust && robust_live())
@@ -1234,30 +1348,32 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
         DeleteObject(body);
         return;
     }
-    // the tab strip: Graphics, Gameplay, Controls (Q and E, the bumpers or Tab change it: menu_tick)
+    // the tab strip: Graphics, Gameplay, Controls, Online (Q and E, the bumpers or Tab change it: menu_tick)
     const int tab_y = menu_hit::kTabY * s;
     const int tab_h = menu_hit::kTabH * s;
     fill(dc, 0, tab_y, (int)w, tab_h, kTabStrip);
     HFONT small_font = font(12 * s, FW_SEMIBOLD);
     SelectObject(dc, small_font);
-    SetTextColor(dc, hover_tab == 3 ? kTextWarm : kTextMuted);   // (lighter under the cursor: a click goes there)
+    SetTextColor(dc, hover_tab == TAB_COUNT ? kTextWarm : kTextMuted);   // (lighter under the cursor: a click goes there)
     TextOutA(dc, 16 * s, tab_y + 8 * s, "[Q / LB]", 8);
     const char* rb_hint = "[E / RB]";
     SIZE rbsz{};
     GetTextExtentPoint32A(dc, rb_hint, (int)strlen(rb_hint), &rbsz);
-    SetTextColor(dc, hover_tab == 4 ? kTextWarm : kTextMuted);
+    SetTextColor(dc, hover_tab == TAB_COUNT + 1 ? kTextWarm : kTextMuted);
     TextOutA(dc, (int)w - 16 * s - rbsz.cx, tab_y + 8 * s, rb_hint, (int)strlen(rb_hint));
-    HFONT tab_font = font(16 * s, FW_BOLD, true);   // (M1b: a size up, tracked out: the game's tabs are wide; M1d: serif)
-    SelectObject(dc, tab_font);
-    const char* const tab_titles[TAB_COUNT] = {"GRAPHICS", "GAMEPLAY", "CONTROLS"};
+    const char* const tab_titles[TAB_COUNT] = {"GRAPHICS", "GAMEPLAY", "CONTROLS", "ONLINE"};
     const int center_start = menu_hit::kTabSide * s;
-    const int tab_slot_w = menu_hit::tab_slot_w(s, (int)w);
-    // (M1c: the three labels must not run together. Measured at the tracking they are drawn at, the widest one keeps
-    // tab_gap px of its slot to itself: the tracking comes down from 2 to 1 to 0 until it does, and the result is logged)
+    const int tab_slot_w = menu_hit::tab_slot_w(s, (int)w, TAB_COUNT);
+    // (M1c: the labels must not run together: the widest keeps tab_gap px of its slot to itself. The tracking comes down
+    // from 2 to 0 until it does, then the font from 16 px to 11)
     const int tab_gap = 10;
-    int tab_track = 2 * s, tab_widest = 0;
-    for (int track = 2; track >= 0; track--) {
-        tab_track = track * s;
+    int tab_px = 16, tab_track = 0, tab_widest = 0;
+    HFONT tab_font = nullptr;   // (M1b: tracked out, as the game's tabs are wide; M1d: serif)
+    for (int track = 2;; track > 0 ? track-- : tab_px--) {
+        HFONT f = font(tab_px * s, FW_BOLD, true);
+        SelectObject(dc, f);
+        if (tab_font) DeleteObject(tab_font);
+        tab_font = f, tab_track = track * s;
         SetTextCharacterExtra(dc, tab_track);
         tab_widest = 0;
         for (int t = 0; t < TAB_COUNT; t++) {
@@ -1265,14 +1381,14 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
             GetTextExtentPoint32A(dc, tab_titles[t], (int)strlen(tab_titles[t]), &z);
             tab_widest = std::max(tab_widest, (int)z.cx);
         }
-        if (tab_slot_w - tab_widest >= tab_gap * s) break;
+        if (tab_slot_w - tab_widest >= tab_gap * s || tab_px <= 11) break;
     }
     SetTextCharacterExtra(dc, tab_track);
     {   // (for a report: what the strip came out as, once per scale)
         static int said = -1;
         if (said != s)
             logf("menu: tab strip slot %d px, widest label %d px, gap %d px (font %d, tracking %d)", tab_slot_w, tab_widest,
-                 tab_slot_w - tab_widest, 14 * s, tab_track);
+                 tab_slot_w - tab_widest, tab_px * s, tab_track);
         said = s;
     }
     for (int t = 0; t < TAB_COUNT; t++) {
@@ -1281,7 +1397,7 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
         SIZE tsz{};
         GetTextExtentPoint32A(dc, tab_titles[t], (int)strlen(tab_titles[t]), &tsz);
         int text_x = slot_x + (tab_slot_w - tsz.cx) / 2;
-        int text_y = tab_y + 8 * s;
+        int text_y = tab_y + (8 + (16 - tab_px) / 2) * s;
         if (active) {   // (the amber rule under it, as the game's title menu marks the line it is on)
             fill(dc, text_x - 12 * s, tab_y + tab_h - 3 * s, tsz.cx + 24 * s, 2 * s, kAmber);
             SetTextColor(dc, kTextWarm);
@@ -1329,6 +1445,12 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
         }
         return t + "...";
     };
+    auto tail = [&](std::string t, int room) {   // (a path's end says more than its start)
+        if (width(t) <= room) return t;
+        while (t.size() > 1 && width("..." + t) > room)
+            do t.erase(0, 1); while (t.size() > 1 && (t[0] & 0xC0) == 0x80);
+        return "..." + t;
+    };
     {   // (what the layout came out as, once: the row text's height and the widest name against the room it has)
         static int said = -1;
         if (said != text_h) {
@@ -1359,7 +1481,8 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
         const int y = top + k * rh;
         const bool sel = i == tab_selected[cur_tab];
         const bool is_fps = r.value == &opts.fps_limit;
-        const std::string label = r.value ? r.text(*r.value) : ">";   // (">": a page)
+        const std::string label = r.value ? r.text(*r.value) : r.check ? check_text() : r.typed && !r.typed[0] ? "Not set"
+                                : r.typed ? r.typed : ">";   // (">": a page)
         const bool arrows = r.value && sel && !row_off(r) && !is_fps;   // (a dimmed row does not offer the arrows it cannot use)
         SelectObject(dc, body);         // (M1d: the slider's fit test below is the sans's, as it was before the serif)
         SetTextCharacterExtra(dc, s);   // (M1b: the game's face is tracked out a little; the values stay plain, so that the
@@ -1377,6 +1500,8 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
             size_t n = label.size() - from;
             while (n > 1 && width("<  " + label.substr(from, n) + "  >") > room) n--;
             v = "<  " + label.substr(from, n) + "  >";
+        } else if (r.typed) {
+            v = tail(&r == edit_row ? edit_text + "|" : label, room);
         } else {
             v = cut(v, room), marquee_max = 0;   // (not selected, or too long for the field: cut with "...")
         }
@@ -1398,7 +1523,7 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
         const int fy = y + 4 * s, fh = rh - 8 * s;
         if (field_w > 8 * s) {
             fill(dc, field_l, fy, field_w, fh, kFieldFill);
-            const COLORREF fedge = is_fps && (fps_edit || fps_drop) ? kAmber : kFieldEdge;
+            const COLORREF fedge = (is_fps && (fps_edit || fps_drop)) || &r == edit_row ? kAmber : kFieldEdge;
             frame(dc, field_l, fy, field_w, fh, std::max(1, s), fedge);
             if (is_fps) {
                 fill(dc, field_r - drop_w, fy + std::max(1, s), std::max(1, s), fh - 2 * std::max(1, s), kFieldEdge);
@@ -1446,6 +1571,7 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
     // (M1b) Select+Start and Esc close the menu; both lines must fit the panel at the narrowest window, 1280x720.
     static const Hint pad_hints[] = {{"A", "Change"}, {"LB/RB", "Tabs"}, {"B", "Close"}, {"Select+Start", "Close"}};
     static const Hint key_hints[] = {{"Arrows", "Change"}, {"Q/E", "Tabs"}, {"Esc/Ins/F1/Home", "Close"}};
+    static const Hint edit_hints[] = {{"Enter", "Keep"}, {"Delete", "Empty"}, {"Esc", "Cancel"}};
     const int hint_y = help_top + 4 * s + help_px + 10 * s, hint_right = (int)w - 16 * s;
     {   // (for a report: both lines' spans, whichever is drawn, against the panel's margins)
         static int logged_at = 0;
@@ -1456,7 +1582,8 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
                  hint_right, pw, hint_right - pw, hint_right, 16 * s, hint_right, s);
         logged_at = s;
     }
-    hint_line(dc, hint_right, hint_y, last_pad ? pad_hints : key_hints, last_pad ? 4 : 3, s);
+    if (edit_row) hint_line(dc, hint_right, hint_y, edit_hints, 3, s);
+    else hint_line(dc, hint_right, hint_y, last_pad ? pad_hints : key_hints, last_pad ? 4 : 3, s);
     if (fps_drop && cur_tab == TAB_GRAPHICS && fps_popup_y >= 0) {
         const std::vector<int> list = fps_menu_list();
         const int n = (int)list.size(), item_h = 20 * s, pad = 2 * s;
@@ -1615,7 +1742,7 @@ void menu_init() {
     sync_row_tabs();   /* (afterglow) before the ini is read: a hidden row does not read it either */
     if (FILE* f = fopen(ini_path().c_str(), "r")) {
         has_options = true;
-        char line[80];
+        char line[1024];
         bool v2 = false, pct_seen = false;
         int old_rs = -1, ini_ver = 0;
         while (fgets(line, sizeof line, f)) {
@@ -1637,6 +1764,7 @@ void menu_init() {
         if (!v2) opts.realtime = 1;
         opts.ultrawide = uw_ini_row(opts.ultrawide);   /* Auto/upgraded ini mode when exported, else keep parsed ini row */
     }
+    online_from_ini();
     display_mode_from_ini();   /* (M3b) the ini's display_mode=WxH picks the row's index here too, not only on the next save */
     // An opt-in profile for 4 GB cards: keep existing options authoritative, but make a first run usable on
     // low-VRAM hardware without requiring the menu to render first.
@@ -1883,15 +2011,15 @@ void menu_tick() {
         digit_held[d] = down;
     }
     if (press[0] || press[6]) {
-        if (open_now.load()) fps_commit_buf(true), fps_drop = false;
+        if (open_now.load()) fps_commit_buf(true), fps_drop = false, edit_end(true);
         open_now = !open_now.load(), changed = true;
         page = 0, listening = 0;
         // (the layout row shows the controls as they are: host/nn_hid.c keeps them, the ini's pad_ lines, and a saved
         // layout is not applied over them at start)
-        if (open_now.load()) opts.pad_layout = detect_pad_layout();
+        if (open_now.load()) opts.pad_layout = detect_pad_layout(), online_from_ini(), check_forget();
         logf("menu: %s (%s)", open_now.load() ? "opened" : "closed", chord_now ? "pad MINUS+PLUS" : pad(HOS_PAD_GUIDE) ? "pad HOME" : "key");
     }
-    if (open_now.load() && press[15]) press[5] = true;   // (Home closes, as the hint line says: it never opens the menu)
+    if (open_now.load() && press[15] && !edit_row) press[5] = true;   // (Home closes, as the hint line says: it never opens the menu)
     if (open_now.load() && page == 1) {   // (afterglow) the Controls page
         if (!can_bind()) page = 0;
         else if (listening) {
@@ -1964,6 +2092,23 @@ void menu_tick() {
         }
         if (changed) redraw_menu(scale, win_h);
     } else if (open_now.load()) {
+        if (std::lock_guard lk(check_mu); check_new) check_new = false, changed = true;
+        if (edit_row && mouse && (ptr.pressed & HOS_MOUSE_LEFT)) edit_end(true), changed = true;   // (and the click does what it does)
+        if (edit_row) {   // (every key is the text's)
+            const std::string chars = mine ? typed_chars() : "";
+            const size_t room = kTypedMax - 1 - edit_text.size();
+            edit_text += chars.substr(0, room);
+            if (press[8]) edit_text.clear();
+            if (press[9] && !edit_text.empty()) {
+                while (edit_text.size() > 1 && (edit_text.back() & 0xC0) == 0x80) edit_text.pop_back();
+                edit_text.pop_back();
+            }
+            changed |= !chars.empty() || press[7] || press[8] || press[9];
+            if (press[5] || (mouse && (ptr.pressed & HOS_MOUSE_RIGHT))) edit_end(false), changed = true;
+            else if (press[7]) edit_end(true);
+            memset(press, 0, sizeof press);
+            tab_left = tab_right = mouse = false, digit_hit = -1;
+        }
         bool swallow_fps = false, just_closed_fps_drop = false;
         if (fps_drop && fps_drop_rect.valid && mouse) {
             const bool inside = mx >= fps_drop_rect.x && mx < fps_drop_rect.x + fps_drop_rect.w &&
@@ -1999,8 +2144,8 @@ void menu_tick() {
             const ShownRows sr = rows_now();
             const menu_hit::Hit hit = menu_hit::options(mx, my, scale, mw, mh, TAB_COUNT,
                                                        menu_hit::Rows{menu_fit.row_h, sr.shown, sr.first}, row_value_l, row_slider);
-            const int ht = hit.part == menu_hit::kTab ? hit.index : hit.part == menu_hit::kTabPrev ? 3
-                         : hit.part == menu_hit::kTabNext ? 4 : -1;
+            const int ht = hit.part == menu_hit::kTab ? hit.index : hit.part == menu_hit::kTabPrev ? TAB_COUNT
+                         : hit.part == menu_hit::kTabNext ? TAB_COUNT + 1 : -1;
             if (ht != hover_tab) hover_tab = ht, changed = true;
             int& sel = tab_selected[cur_tab];
             const bool on_row = hit.part == menu_hit::kRow || hit.part == menu_hit::kSlider;
@@ -2038,7 +2183,7 @@ void menu_tick() {
                             fps_open_drop();
                         }
                         changed = true;
-                    } else if (!d.value) press[7] = true;   // (a page: as Enter)
+                    } else if (!d.value) press[7] = true;   // (a page, a typed row, the check: as Enter)
                     else if (d.hi - d.lo == d.step || hit.side >= 0) press[4] = true;   // (a toggle flips; the right half, or the name, as Right)
                     else press[3] = true;                                               // (the left half as Left)
                 }
@@ -2101,7 +2246,7 @@ void menu_tick() {
             logf("menu: closed (%s)", pad(HOS_PAD_EAST) ? "pad B" : press[15] ? "home" : "esc");
         }
         // (the tabs: LB and RB, Q and E, or Tab)
-        static const char* const kTabNames[TAB_COUNT] = {"GRAPHICS", "GAMEPLAY", "CONTROLS"};
+        static const char* const kTabNames[TAB_COUNT] = {"GRAPHICS", "GAMEPLAY", "CONTROLS", "ONLINE"};
         if (tab_left || tab_right || press[1] || press[2]) fps_commit_buf(true), fps_drop = false;
         if (tab_left) cur_tab = (cur_tab + TAB_COUNT - 1) % TAB_COUNT, changed = true;
         else if (tab_right) cur_tab = (cur_tab + 1) % TAB_COUNT, changed = true;
@@ -2114,7 +2259,9 @@ void menu_tick() {
             logf("vk: menu: row %d of %d: %s", selected + 1, tab_count, rows[tab_row_to_global(cur_tab, selected)].name);
         Row& r = rows[tab_row_to_global(cur_tab, selected)];
         if (press[1] || press[2]) logf("menu: row %s", r.name);
-        if (press[7] && !r.value && can_bind()) page = 1, csel = 0, ccol = 0, changed = true;
+        if (press[7] && r.typed) edit_begin(r), changed = true;
+        else if (press[7] && r.check) check_start(), changed = true;
+        else if (press[7] && !r.value && can_bind()) page = 1, csel = 0, ccol = 0, changed = true;
         if (press[7] && r.value == &opts.fps_limit && !row_off(r)) {
             fps_open_drop();
             changed = true;
@@ -2144,7 +2291,7 @@ void menu_tick() {
         const bool now_open = open_now.load();
         if (!now_open) {
             if (drag_row >= 0) save();   // (a slider let go off the window: kept now)
-            fps_commit_buf(true);
+            fps_commit_buf(true), edit_end(true);
             fps_drop = false, fps_drop_rect.valid = false;
             hover_tab = -1, drag_row = -1, mouse_read = false;
         }

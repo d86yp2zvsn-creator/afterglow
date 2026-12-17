@@ -62,7 +62,7 @@ void _hle_impl_##sym(Ctx *c)
 #define ARG(n) (c->x[n])
 #define RET(v) (c->x[0] = (uint64_t)(v))
 #define HLE_RETURN(v) do { RET(v); return; } while (0)   /* RET sets x0 only; this also leaves the HLE */
-int hos_force_online(void);   /* nn_nifm.c: HOS_FORCE_ONLINE=1 or active local server */
+int hos_force_online(void);   /* nn_nifm.c: HOS_FORCE_ONLINE=1, online=real or active local server */
 int hos_local_server_init(void);
 int hos_local_online_active(void);
 int hos_local_frontdoor_port(void);

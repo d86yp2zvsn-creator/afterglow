@@ -6,11 +6,13 @@
    then the module's constructors), then nninitStartup and nnMain.
 
    Usage: <game>.exe [image.bin] [--romfs <dir>] [--user <dir>] [--trace] [--prepare-shaders]
+                  [--check-online <ip:port> <ca> <ticket file> <pass file>]   ("" = not set)
    Environment: HOS_TRACE=1 (log HLE calls), HOS_MEMORY_MB (memory the game is told it has),
                 HOS_NVN_CONTINUE=1 (go on past nvnBootstrapLoader). */
 #include "hos.h"
 #include "hos_paths.h"
 #include "gparam_fx.h"
+#include "nn_online.h"
 #include "uw_defaults.h"
 #include "../gpu/vk/vk_api.h"
 #include <math.h>
@@ -557,7 +559,7 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
         }
         else if (!image) image = argv[i];
     }
-    hos_local_server_init();
+    if (!hos_online_real()) hos_local_server_init();
     { const char *fo = getenv("HOS_FORCE_ONLINE"); hos_log("hos: HOS_FORCE_ONLINE=%s (effective=%d)", fo ? fo : "(unset)", hos_force_online()); }
     static char beside_image[MAX_PATH], beside_romfs[MAX_PATH], beside_user[MAX_PATH];
     if (!image) {   /* (afterglow) started with nothing, as a game is: everything beside the executable (the builder's folder) */
@@ -583,8 +585,8 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
     }
     if (!image) image = getenv("HOS_IMAGE");
     if (!image) {
-        fprintf(stderr, "usage: %s [image.bin] [--romfs <dir>] [--user <dir>] [--trace] [--prepare-shaders]\n",
-                argv[0]);
+        fprintf(stderr, "usage: %s [image.bin] [--romfs <dir>] [--user <dir>] [--trace] [--prepare-shaders]\n"
+                        "       %s --check-online <ip:port> <ca> <ticket file> <pass file>\n", argv[0], argv[0]);
         return 2;
     }
     if (getenv("HOS_TRACE")) hos_trace = atoi(getenv("HOS_TRACE"));
@@ -866,6 +868,12 @@ int main(int argc, char **argv) {
     int hos_display_init(void);
     void hos_display_loop(void);
     load_afterglow_env();
+    if (argc == 6 && !strcmp(argv[1], "--check-online")) {   /* (the launcher's Check server: no window, no game) */
+        char msg[256];
+        const int ok = hos_online_check(argv[2], argv[3], argv[4], argv[5], msg, sizeof msg);
+        printf("%s %s\n", ok ? "@@done" : "@@error", msg);
+        return ok ? 0 : 3;
+    }
     log_start();   /* (after afterglow.env: HOS_LOG_SYNC there decides how the first line is written) */
     hos_crash_init(AFTERGLOW_VERSION);   /* (HOS_CRASH_REPORT=1: host/win/crash.c) */
     game_argc = argc, game_argv = argv;

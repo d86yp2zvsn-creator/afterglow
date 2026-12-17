@@ -151,6 +151,26 @@ Set `HOS_AUDIO=0` to run without sound, and `HOS_VSYNC_HZ` (30-240, default 60) 
 
 Online play needs `HOS_FORCE_ONLINE=1`, a server on `127.0.0.1:18443` and its CA at `pki/ca.der` in the working directory (or `HOS_NPLN_CA=/path/to/ca.der`). All connections stay on loopback, and port 443 maps to 18443.
 
+The game can also reach a front door without the online plugin, on every platform. Set it in the launcher's Settings (**Online**, from **Direct online** down), in the overlay's **Online** tab, or with these lines in `config/afterglow_options.ini` (off by default, and ignored when `EDEN_NX2_PLUGIN` is set). It applies at the next start:
+
+```ini
+online=real
+online_frontdoor=127.0.0.1:18443
+online_ca=/path/to/ca.der
+online_console=/path/to/console.txt
+online_pass=/path/to/pass.txt
+```
+
+`online_console` holds the 32-digit hex console ticket and `online_pass` the beta pass the identity is derived from. `HOS_NPLN_CA`, `HOS_NPLN_CODE`, `HOS_NPLN_SECRET` and `HOS_NSA_ID` win over them. An `online_frontdoor` off this PC is ignored unless `AG_PLUGIN_REAL_NET=1` is set. This covers the front door only: the plugin's peer traffic has no replacement here.
+
+**Check server**, in both places, connects once with the settings shown. It says whether the server can be reached, whether its certificate matches `online_ca`, whether it answers as a Duskbloods front door, and whether it refused the ticket. It does not sign in, so a wrong pass only shows in the game. From a command line, with `""` for a setting that is not set:
+
+```sh
+$WORK_DIR/duskbloods_game --check-online 127.0.0.1:18443 /path/to/ca.der /path/to/console.txt /path/to/pass.txt
+```
+
+It prints `@@done <message>` and exits 0, or `@@error <message>` and exits 3.
+
 By default when no external online settings are active, the game starts a local loopback responder on `127.0.0.1` so offline boots clear title-screen checks; set `HOS_LOCAL_SERVER=0` (or turn **Built-in offline server** off in the launcher's Settings) to disable it.
 
 The overlay opens with `Insert`, `F1`, or `Select` and `Start` together (`MINUS` and `PLUS` on a Nintendo-layout pad), and closes with `Esc`, `Insert`, `F1`, `Home`, the pad's `B`, or that chord. It sets display, graphics and control options (presets, frame generation, upscaling, mouse camera and more) in `afterglow_options.ini`. Environment variables override some of them:

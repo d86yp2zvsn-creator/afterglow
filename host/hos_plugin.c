@@ -14,6 +14,7 @@
 #include "hos.h"
 #include "hos_plugin.h"
 #include "hos_version.h"
+#include "nn_online.h"
 #include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -437,7 +438,7 @@ void hos_plugin_boot(void) {
     const int net1 = net && *net == '1';
     s_real = real && *real == '1';
     if (!path || !*path) {
-        if (net1 || s_real)
+        if (net1 || (s_real && !hos_online_real()))
             hos_log("Plugin: AG_PLUGIN_NET / AG_PLUGIN_REAL_NET have no effect: no plugin (EDEN_NX2_PLUGIN unset)");
         return;
     }

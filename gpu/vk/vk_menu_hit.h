@@ -51,7 +51,7 @@ inline void origin(int img_w, int img_h, int menu_w, int menu_h, int* x0, int* y
     *y0 = (img_h - menu_h) / 2;
 }
 inline int rows_top(int s) { return (kTabY + kTabH + kRowGap) * s; }
-inline int tab_slot_w(int s, int w) { return (w - 2 * kTabSide * s) / 3; }
+inline int tab_slot_w(int s, int w, int tabs) { return tabs > 0 ? (w - 2 * kTabSide * s) / tabs : w; }
 /// The options page's height without its rows: the title, the tab strip, the rule under the rows and the hint line, then
 /// the help text (help_px: measure_help, the tallest one)
 inline int chrome_px(int s, int help_px) { return (kTabY + kTabH + 2 * kRowGap + 10 + 30) * s + help_px; }
@@ -107,7 +107,7 @@ inline Hit options(int x, int y, int s, int w, int h, int tabs, Rows drawn, cons
     Hit hit;
     if (x < 0 || y < 0 || x >= w || y >= h) return hit.part = kOutside, hit;
     if (y >= kTabY * s && y < (kTabY + kTabH) * s) {
-        const int side = kTabSide * s, slot = tab_slot_w(s, w);
+        const int side = kTabSide * s, slot = tab_slot_w(s, w, tabs);
         if (x < side) hit.part = kTabPrev;
         else if (x >= w - side) hit.part = kTabNext;
         else if (slot > 0) {

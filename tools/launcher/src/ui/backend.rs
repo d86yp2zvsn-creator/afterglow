@@ -51,6 +51,39 @@ pub struct LiveBackend {
     pub active_stop: Arc<Mutex<Option<rebuild::BuildStopper>>>,
 }
 
+/// Run the game's `--check-online`, and end it when it takes longer than `limit`.
+fn run_check(mut cmd: std::process::Command, limit: std::time::Duration) -> Result<String, String> {
+    use std::io::Read as _;
+    let mut child = cmd.spawn().map_err(|e| format!("The game could not be started for the check: {e}"))?;
+    let mut pipe = child.stdout.take().expect("stdout is piped");
+    let (tx, rx) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let mut out = Vec::new();
+        let _ = pipe.read_to_end(&mut out);
+        let _ = tx.send(out);
+    });
+    let out = rx.recv_timeout(limit);
+    if out.is_err() {
+        let _ = child.kill();
+    }
+    let _ = child.wait();
+    let out = out.map_err(|_| "The check took too long.".to_string())?;
+    parse_check(&String::from_utf8_lossy(&out))
+}
+
+/// The `@@done` / `@@error` line among the game's log lines.
+fn parse_check(out: &str) -> Result<String, String> {
+    for line in out.lines() {
+        if let Some(msg) = line.strip_prefix("@@done ") {
+            return Ok(msg.trim().to_string());
+        }
+        if let Some(msg) = line.strip_prefix("@@error ") {
+            return Err(msg.trim().to_string());
+        }
+    }
+    Err("The game gave no answer: this build may be too old for the check. Build it again.".to_string())
+}
+
 impl LiveBackend {
     pub fn new(mut args: Args) -> Self {
         // Take WORK_DIR and GAME_DIR from --flags, env, user-saved launcher paths,
@@ -440,6 +473,31 @@ impl LiveBackend {
             }
             None => false,
         }
+    }
+
+    /// Ask the game whether the server of these settings answers and takes them. Blocks: not for the window's thread.
+    pub fn check_server(&self, texts: &[String; 4]) -> Result<String, String> {
+        let l = &self.layout;
+        if !l.exe.is_file() {
+            return Err("The game is not built yet, and it does the check.".to_string());
+        }
+        let mut cmd = std::process::Command::new(&l.exe);
+        cmd.arg("--check-online")
+            .args(texts)
+            .current_dir(&l.game)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::null());
+        // A start's own NAME=value arguments can change what the game accepts.
+        if let Ok(spec) = crate::cli::build_launch_spec(&l.exe, &[], &crate::envfile::setting(l, "AG_LAUNCH_ARGS")) {
+            cmd.envs(spec.envs);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(crate::online::CREATE_NO_WINDOW);
+        }
+        run_check(cmd, std::time::Duration::from_secs(60))
     }
 
     /// A save's launcher half: Bot Match's switch file, the online package and
@@ -1325,6 +1383,20 @@ impl PadsBackend for LivePads {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    #[test]
+    fn the_server_check_reads_the_games_answer() {
+        let run = |script: &str, ms| {
+            let mut cmd = std::process::Command::new("sh");
+            cmd.args(["-c", script]).stdout(std::process::Stdio::piped());
+            run_check(cmd, std::time::Duration::from_millis(ms))
+        };
+        assert_eq!(run("echo a log line; echo '@@done Connected: fine.'", 20_000), Ok("Connected: fine.".to_string()));
+        assert_eq!(run("echo '@@error Refused.'; exit 3", 20_000), Err("Refused.".to_string()));
+        assert!(run("echo usage", 20_000).unwrap_err().contains("too old"));
+        assert!(run("exec sleep 30", 200).unwrap_err().contains("too long"));
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))

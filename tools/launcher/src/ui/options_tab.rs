@@ -207,6 +207,11 @@ pub struct OptionsView {
     fps_input: Entity<InputState>,
     fps_customs: Vec<i32>,
     launch_args_input: Entity<InputState>,
+    /// Direct online's server address, and the last check of its settings.
+    door_input: Entity<InputState>,
+    check: Option<Result<String, String>>,
+    /// The check that runs; dropping it drops its answer.
+    check_task: Option<Task<()>>,
     controls_page: bool,
     rows_scroll: ScrollHandle,
     control_selects: Vec<(
@@ -246,6 +251,7 @@ impl OptionsView {
                 }
             }
             loaded_options = Some(options);
+            model.adopt_direct(DirectOnline::from_ini(&file));
         }
         model.adopt(&values);
         if let Some(ref opts) = loaded_options {
@@ -347,6 +353,18 @@ impl OptionsView {
                 this.launch_args_typed(event, window, cx);
             },
         ));
+        let door = model.direct().texts[0].clone();
+        let door_input = cx.new(|cx| InputState::new(window, cx).placeholder("127.0.0.1:18443").default_value(door));
+        subscriptions.push(cx.subscribe_in(
+            &door_input,
+            window,
+            |this: &mut Self, input: &Entity<InputState>, event: &InputEvent, _window: &mut Window, cx: &mut Context<Self>| {
+                if matches!(event, InputEvent::Change) {
+                    let text = input.read(cx).value().to_string();
+                    this.set_direct_text(0, &text, cx);
+                }
+            },
+        ));
         let mut view = OptionsView {
             model,
             backend,
@@ -358,6 +376,9 @@ impl OptionsView {
             fps_input,
             fps_customs,
             launch_args_input,
+            door_input,
+            check: None,
+            check_task: None,
             controls_page: false,
             rows_scroll: ScrollHandle::default(),
             control_selects: Vec::new(),
@@ -422,6 +443,46 @@ impl OptionsView {
         if self.launch_args_input.read(cx).value() != want.as_str() {
             self.launch_args_input.update(cx, |state, cx| state.set_value(want, window, cx));
         }
+    }
+
+    fn sync_door_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let want = self.model.direct().texts[0].clone();
+        if self.door_input.read(cx).value() != want.as_str() {
+            self.door_input.update(cx, |state, cx| state.set_value(want, window, cx));
+        }
+    }
+
+    /// Stage one of direct online's texts; a check's answer was for the old ones.
+    fn set_direct_text(&mut self, i: usize, text: &str, cx: &mut Context<Self>) {
+        if text.trim() == self.model.direct().texts[i] {
+            return;
+        }
+        match self.model.set_direct_text(i, text) {
+            Ok(()) => self.forget_check(),
+            Err(e) => self.notice = e,
+        }
+        cx.notify();
+    }
+
+    fn forget_check(&mut self) {
+        self.check = None;
+        self.check_task = None;
+    }
+
+    /// Check the staged settings, saved or not.
+    fn check_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.check = None;
+        let (backend, texts) = (self.backend.clone(), self.model.direct().texts.clone());
+        let answer = cx.background_executor().spawn(async move { backend.check_server(&texts) });
+        self.check_task = Some(cx.spawn_in(window, async move |this, cx| {
+            let answer = answer.await;
+            let _ = this.update_in(cx, |view, _window, cx| {
+                view.check = Some(answer);
+                view.check_task = None;
+                cx.notify();
+            });
+        }));
+        cx.notify();
     }
 
     fn launch_args_typed(&mut self, event: &InputEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -574,7 +635,7 @@ impl OptionsView {
         };
         let read_path = crate::ini::read_path(&self.game);
         let write_path = crate::ini::write_path(&self.game);
-        if !outcome.ini.is_empty() || !outcome.bindings.is_empty() {
+        if !outcome.ini.is_empty() || !outcome.bindings.is_empty() || !outcome.direct.is_empty() {
             let mut file = match crate::ini::Ini::load(&read_path) {
                 Ok(f) => f,
                 Err(e) => {
@@ -592,6 +653,12 @@ impl OptionsView {
             }
             for (k, v) in &outcome.bindings {
                 file.set(k, v);
+            }
+            for (k, v) in &outcome.direct {
+                match v {
+                    Some(v) => file.set(k, v),
+                    None => file.remove(k),
+                }
             }
             if let Err(e) = file.save_guarded(&write_path, crate::ini::game_running()) {
                 self.notice = format!("the settings were not written: {e}");
@@ -624,6 +691,9 @@ impl OptionsView {
         for (k, v) in &outcome.bindings {
             written.push(format!("{k} = {v}"));
         }
+        for (k, v) in &outcome.direct {
+            written.push(format!("{k} {}", if v.is_some() { "set" } else { "removed" }));
+        }
         let also = match launcher_count {
             0 => String::new(),
             n => format!(", and {n} launcher setting(s)"),
@@ -640,6 +710,7 @@ impl OptionsView {
         }
         self.sync_controls(window, cx, true);
         self.sync_launch_args_input(window, cx);
+        self.sync_door_input(window, cx);
         cx.notify();
     }
 
@@ -652,6 +723,8 @@ impl OptionsView {
         self.model.reset();
         self.sync_controls(window, cx, true);
         self.sync_launch_args_input(window, cx);
+        self.sync_door_input(window, cx);
+        self.forget_check();
         self.notice = "Reset to the values the game starts with.".to_string();
         cx.notify();
     }
@@ -1099,7 +1172,86 @@ impl OptionsView {
             1.0,
             local_srv.into_any_element(),
         ));
+        rows.push(Separator::horizontal().into_any_element());
+        self.direct_rows(cx, &mut rows);
         v_flex().w_full().min_w(px(0.)).children(rows).into_any_element()
+    }
+
+    /// Direct online: the server the game signs in to by itself, its files, and the check of them.
+    fn direct_rows(&mut self, cx: &mut Context<Self>, rows: &mut Vec<AnyElement>) {
+        let muted = cx.theme().muted_foreground;
+        let running = self.model.running;
+        let direct = self.model.direct().clone();
+        let on = Switch::new(ElementId::Name("switch-direct-online".into()))
+            .checked(direct.on)
+            .disabled(running)
+            .on_change(cx.listener(|this, checked: &bool, _window, cx| {
+                this.model.set_direct_on(*checked);
+                cx.notify();
+            }));
+        rows.push(self.setting_row(
+            cx,
+            "direct-online",
+            "Direct online",
+            "On: the next start signs in to the server below, without an online package. Ignored while \"Sign in with the package\" is on.",
+            1.0,
+            on.into_any_element(),
+        ));
+        rows.push(Separator::horizontal().into_any_element());
+        for (i, (key, name, help)) in DIRECT_ROWS.into_iter().enumerate() {
+            let control = if i == 0 {
+                Input::new(&self.door_input).small().w(px(260.)).disabled(running).into_any_element()
+            } else {
+                let path = std::path::Path::new(&direct.texts[i]);
+                let set = !direct.texts[i].is_empty();
+                let mut picker = gpui_component::h_flex().gap_2().items_center().child(
+                    div().max_w(px(220.)).truncate().text_xs().text_color(muted).child(if set {
+                        path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
+                    } else {
+                        "Not set".to_string()
+                    }),
+                );
+                // (the game runs in its own folder: a relative path starts there)
+                if set && !self.game.join(path).is_file() {
+                    picker = picker.child(Tag::warning().child("that file is not there"));
+                }
+                picker = picker.child(
+                    Button::new(ElementId::Name(format!("pick-{key}").into()))
+                        .label(if set { "Change" } else { "Choose" })
+                        .small()
+                        .disabled(running)
+                        .on_click(cx.listener(move |this, _: &ClickEvent, window, cx| this.pick_direct_file(i, window, cx))),
+                );
+                if set {
+                    picker = picker.child(
+                        Button::new(ElementId::Name(format!("clear-{key}").into()))
+                            .label("Clear")
+                            .ghost()
+                            .small()
+                            .disabled(running)
+                            .on_click(cx.listener(move |this, _: &ClickEvent, _window, cx| this.set_direct_text(i, "", cx))),
+                    );
+                }
+                picker.into_any_element()
+            };
+            rows.push(self.setting_row(cx, key, name, help, 1.0, control));
+            rows.push(Separator::horizontal().into_any_element());
+        }
+        let busy = self.check_task.is_some();
+        let (tag, text) = match &self.check {
+            _ if busy => (Some(Tag::info().child("Checking...")), "Connecting to the server.".to_string()),
+            Some(Ok(msg)) => (Some(Tag::success().child("Connected")), msg.clone()),
+            Some(Err(msg)) => (Some(Tag::danger().child("Failed")), msg.clone()),
+            None => (None, "Connects once with the settings above, saved or not, and says whether a Duskbloods server answers and takes them.".to_string()),
+        };
+        let check = gpui_component::h_flex().gap_2().items_center().children(tag).child(
+            Button::new("check-server")
+                .label("Check")
+                .small()
+                .disabled(running || busy)
+                .on_click(cx.listener(|this, _: &ClickEvent, window, cx| this.check_server(window, cx))),
+        );
+        rows.push(self.setting_row(cx, "check-server", "Check server", text, 1.0, check.into_any_element()));
     }
 
     /// The Advanced tab: the optional preferences, then the switches that
@@ -1181,6 +1333,30 @@ impl OptionsView {
                             view.sync_controls(window, cx, true);
                         }
                         cx.notify();
+                    });
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// A file picker for one of `DIRECT_ROWS`.
+    fn pick_direct_file(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some(format!("Choose the {}", DIRECT_ROWS[i].1).into()),
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await {
+                if let Some(path) = paths.into_iter().next() {
+                    let _ = this.update_in(cx, |view, _window, cx| match path.to_str() {
+                        Some(text) => view.set_direct_text(i, text, cx),
+                        None => {
+                            view.notice = "The game cannot read that file's name.".to_string();
+                            cx.notify();
+                        }
                     });
                 }
             }
