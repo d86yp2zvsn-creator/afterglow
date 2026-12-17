@@ -536,6 +536,25 @@ class TestScanSubstepsAndMemcap(unittest.TestCase):
             self.assertFalse(build_vk.needs_build(old_src, obj))
             self.assertTrue(build_vk.needs_build(new_src, obj))
 
+    def test_needs_build_with_a_key_trusts_only_the_stamp(self):
+        import build
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "a.c")
+            obj = os.path.join(d, "a.o")
+            for p in (src, obj):
+                with open(p, "w") as f:
+                    f.write("int x;\n")
+            with open(obj + ".d", "w") as f:
+                f.write(f"{obj}: {src}\n")
+            os.utime(src, (1, 1))
+            self.assertFalse(build.needs_build(src, obj))              # (no key: mtimes say it is fresh)
+            self.assertTrue(build.needs_build(src, obj, key="new"))    # (never stamped)
+            build.write_stamp(obj, "old")
+            self.assertTrue(build.needs_build(src, obj, key="new"))
+            build.write_stamp(obj, "new")
+            self.assertFalse(build.needs_build(src, obj, key="new"))
+            self.assertTrue(build.needs_build(src, obj, force=True, key="new"))
+
 
     def test_cleanup_tmp_and_watch_parent_kills_group_on_stdin_eof(self):
         import progress

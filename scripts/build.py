@@ -121,8 +121,9 @@ def write_version(host_dir, gen_dir, build_dir, dry_run):
 def needs_build(src, obj, force=False, key=None):
     """True when obj must be recompiled: source newer, object missing, depfile missing, or any header listed in the
     depfile missing or newer than obj. An object stamped with its key is up to date: a seeded .d names another tree."""
-    if key and not force and os.path.exists(obj) and stamp_ok(obj, key):
-        return False
+    if key and not force:
+        # the stamp alone decides: an object another tree left here can be newer than this source
+        return not (os.path.exists(obj) and stamp_ok(obj, key))
     if force or not os.path.exists(obj):
         return True
     if not os.path.exists(src) or os.path.getmtime(src) > os.path.getmtime(obj):
@@ -1062,6 +1063,8 @@ def main():
             # the menu asks host/uw_defaults.c for the ultrawide mode: a module cannot see the exe's symbols
             # unless they are exported, and an unexported one stops afterglow_vk.so from loading at all
             "-Wl,--export-dynamic-symbol=hos_uw_*",
+            # RX_VK_NOCPU_DEVICE=1: afterglow_vk.so finds the pool list through dlsym
+            "-Wl,--export-dynamic-symbol=hos_nvn_pool_list",
         ] + atomic_link + pkg_libs + rpaths + [
             "-o", exe_path
         ]
