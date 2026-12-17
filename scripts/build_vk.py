@@ -97,7 +97,8 @@ def get_mac_paths(repo):
             where("VULKAN_LOADER_DIR", "vulkan-loader"))
 
 def get_nix_paths():
-    given = [os.environ.get(k) for k in ("VULKAN_HEADERS_DIR", "SPIRV_HEADERS_DIR", "VMA_DIR", "VULKAN_LOADER_DIR")]
+    keys = ("VULKAN_HEADERS_DIR", "SPIRV_HEADERS_DIR", "VMA_DIR", "VULKAN_LOADER_DIR")
+    given = [os.environ.get(k) for k in keys]
     if all(given):   # (set by flake.nix: the sandbox has no nix-build)
         return tuple(given)
     try:
@@ -112,12 +113,9 @@ def get_nix_paths():
         lines = r.stdout.strip().split()
         return lines[0], lines[1], lines[2], lines[3]
     except Exception:
-        return (
-            "/nix/store/700al9wsgzdn2zpv33q6c3jhqygfs0pn-vulkan-headers-1.4.363.0",
-            "/nix/store/vhsii3ii633nik980shdb7gm04466jpn-spirv-headers-1.4.363.0",
-            "/nix/store/ac9ig6sj4l2r2yd2wfm0wz1qphlkzvq8-vulkan-memory-allocator-3.5.0",
-            "/nix/store/1l0a4cq8ahhpgwx0byq2zcsi316mlzm1-vulkan-loader-1.4.363.0"
-        )
+        missing = [k for k, v in zip(keys, given) if not v]
+        sys.exit("build_vk.py: nix-build failed. Set " + ", ".join(missing) +
+                 " to prefixes holding include/ (lib/ for the loader), /usr for system packages")
 
 def compile_file(cmd, src, obj):
     t0 = time.time()
