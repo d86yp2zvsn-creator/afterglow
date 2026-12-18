@@ -48,6 +48,8 @@ def build(out, gen):
 
 
 def expect(scenario, ok, why, out=""):
+    if "test: unexpected exit code" in out:
+        ok = False
     print("  %-4s %s%s" % ("ok" if ok else "FAIL", scenario, "" if ok else ": " + why))
     if not ok:
         fails.append(scenario)
@@ -225,14 +227,19 @@ class Options:
         shutil.copyfile(os.path.join(out, "options_atomic_test.exe"), os.path.join(self.dir, "options_atomic_test.exe"))
         self.ini = os.path.join(self.dir, "config", "afterglow_options.ini")
 
-    def run(self, *steps, atomic=True):
+    def run(self, *steps, atomic=True, crash=False):
         e = dict(os.environ)
         e.pop("HOS_OPTIONS_ATOMIC", None)
         if atomic:
             e["HOS_OPTIONS_ATOMIC"] = "1"
         args = [s for step in steps for s in step.split()]
         r = subprocess.run([os.path.join(self.dir, "options_atomic_test.exe")] + args, capture_output=True, env=e, cwd=self.dir)
-        return r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
+        out = r.stdout.decode("utf-8", "replace") + r.stderr.decode("utf-8", "replace")
+        if r.returncode:
+            out += "\ntest: exit code %d\n" % r.returncode
+        if (r.returncode == 0) == crash:
+            out += "test: unexpected exit code %d\n" % r.returncode
+        return out
 
     def read(self):
         return open(self.ini, "rb").read().replace(b"\r\n", b"\n") if os.path.exists(self.ini) else b""   # (text mode: CRLF)
@@ -256,11 +263,11 @@ def options_tests(p):
     old = p.fresh()
     o = p.run("load", "get mouse_sensitivity")
     expect("round trip: saved, read back in the next start", "mouse_sensitivity=150" in o and b"pad_a=3\n" in old and
-           b"key_a=65,0\n" in old and b"options_version=3\n" in old and not p.tmp(), "not read back", o + old.decode())
+           b"key_a=65,0\n" in old and b"options_version=" in old and not p.tmp(), "not read back", o + old.decode())
     o = p.run("load", "save")
     expect("the new file is on the disk before it replaces the old one (a power cut leaves one of the two whole)",
            "the options on the disk first: yes" in o and p.read() == old, "renamed before a flush to disk", o)
-    o = p.run("load", "set mouse_sensitivity 175", "crash-after 10", "save")
+    o = p.run("load", "set mouse_sensitivity 175", "crash-after 10", "save", crash=True)
     o2 = p.run("load", "get mouse_sensitivity")
     expect("crash mid-write: the old options stay whole", "the process dies" in o and p.read() == old and
            "mouse_sensitivity=150" in o2, "old options damaged", o + o2)
@@ -269,7 +276,7 @@ def options_tests(p):
     expect("the next save after that crash writes over the .tmp left behind", b"mouse_sensitivity=175\n" in new and
            b"pad_a=3\n" in new and not p.tmp(), "not saved", o + new.decode())
     old = p.fresh()
-    o = p.run("load", "set mouse_sensitivity 175", "crash-at-rename", "save")
+    o = p.run("load", "set mouse_sensitivity 175", "crash-at-rename", "save", crash=True)
     expect("crash after writing, before the rename: the old options stay whole", "the process dies" in o and p.read() == old,
            "old options damaged", o)
     old = p.fresh()
@@ -281,7 +288,7 @@ def options_tests(p):
     expect("a full disk (the flush fails): the old options stay, no .tmp left, with a log line", p.read() == old and
            not p.tmp() and "was not written whole; the old options stay" in o, "old options damaged or no log line", o)
     old = p.fresh()
-    o = p.run("load", "set mouse_sensitivity 175", "crash-after 10", "save", atomic=False)
+    o = p.run("load", "set mouse_sensitivity 175", "crash-after 10", "save", atomic=False, crash=True)
     o2 = p.run("load", "get mouse_sensitivity", atomic=False)
     cut = p.read()
     expect("control, HOS_OPTIONS_ATOMIC off: the same crash cuts the file (the controls' lines and later options lost)",

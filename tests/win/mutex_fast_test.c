@@ -857,11 +857,11 @@ int main(int argc, char **argv) {
     test_waiter_bit();
     test_priority();
     test_stale_object();
-    test_contention();
+    test_long_waits();
     test_producers_consumers();
     test_timed();
     test_cv_word();
-    test_long_waits();
+    test_contention();
     costs();
     printf(fails ? "%d FAILED\n" : "ALL PASSED\n", fails);
     return fails != 0;

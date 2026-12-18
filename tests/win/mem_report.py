@@ -22,7 +22,7 @@ host/win/mem_report.c and checks, through scripts/win/mem_report_read.py (the re
   again; with HOS_SHADER_PAGEOUT_BELOW_MB=1 the "not paged out" line and the pool stays; unset or 0: no lines.
 The build goes to a temporary folder, deleted at the end.
 
-  tests\\win\\mem_report.cmd [--keep]
+  tests\\win\\mem_report.cmd [--keep] [--no-race]
 """
 import argparse
 import os
@@ -204,10 +204,14 @@ def heap_numbers(line):
     return tuple(int(x) for x in m.groups()) if m else None
 
 
-def check_heaprace(exe, out):
+def check_heaprace(exe, out, no_race=False):
     for knobs in ({"HOS_MEM_REPORT_HEAPS": 2, "HOS_MEM_REPORT_HEAPS_AFTER": 0},
                   {"HOS_MEM_REPORT_HEAPS": 1, "HOS_MEM_REPORT_HEAPS_AFTER": 0},
                   {"HOS_MEM_REPORT_HEAPS": 2}, {}):
+        if no_race and knobs.get("HOS_MEM_REPORT_HEAPS") == 2 and knobs.get("HOS_MEM_REPORT_HEAPS_AFTER", 30) == 0:
+            print("skip heaprace, HOS_MEM_REPORT_HEAPS=2 HOS_MEM_REPORT_HEAPS_AFTER=0: --no-race (it walks heaps another "
+                  "thread destroys)")
+            continue
         name, text, log = run(exe, out, "heaprace", **knobs)
         reports, _ = mem_report_read.read(log)
         fixed = [x for x in reports if x["why"] == "fixed"]
@@ -296,6 +300,8 @@ def check_pageout(exe, out):
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--keep", action="store_true", help="keep the temporary build folder")
+    p.add_argument("--no-race", action="store_true",
+                   help="skip the heaprace case that walks heaps another thread destroys (it can deadlock)")
     args = p.parse_args()
     out = tempfile.mkdtemp(prefix="mem_report_")
     try:
@@ -314,7 +320,7 @@ def main():
         check_report(exe, out, heaps=False, tags=True)
         check_report(exe, out, heaps=True, tags=True)
         check_tagfull(exe, out)
-        check_heaprace(exe, out)
+        check_heaprace(exe, out, no_race=args.no_race)
 
         for knobs in ({}, {"HOS_MEM_REPORT": 0}, {"HOS_MEM_TRIM": 0}, {"HOS_MEM_REPORT": 0, "HOS_MEM_TRIM": 0},
                       {"HOS_SHADER_PAGEOUT": 0}):

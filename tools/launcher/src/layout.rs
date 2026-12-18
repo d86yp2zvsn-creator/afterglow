@@ -434,7 +434,8 @@ pub fn redact_for(l: &Layout, dump: Option<&Path>, standin: Option<&Path>) -> Re
 /// The player's game: the folder that holds exefs and romfs.
 pub fn dump_of(romfs: &Path) -> PathBuf {
     let s = crate::util::show(romfs);
-    for tail in ["/base/romfs", "/romfs"] {
+    // Windows paths use '\': strip those tails too (the slash spellings stay for Unix and forward-slash paths).
+    for tail in ["/base/romfs", "/romfs", "\\base\\romfs", "\\romfs"] {
         if s.len() > tail.len() && s.ends_with(tail) {
             return PathBuf::from(&s[..s.len() - tail.len()]);
         }
@@ -465,6 +466,16 @@ mod tests {
     }
 
     #[test]
+    fn a_windows_romfs_is_its_own_dump() {
+        assert_eq!(
+            dump_of(Path::new(r"C:\games\Duskbloods PC\base\romfs")),
+            PathBuf::from(r"C:\games\Duskbloods PC")
+        );
+        assert_eq!(dump_of(Path::new(r"C:\games\Duskbloods PC\romfs")), PathBuf::from(r"C:\games\Duskbloods PC"));
+        assert_eq!(dump_of(Path::new(r"C:\games\romfs2")), PathBuf::from(r"C:\games\romfs2"));
+    }
+
+    #[test]
     fn a_long_path_is_a_warning() {
         let mut l = Layout::default();
         l.romfs = PathBuf::from("/x");
@@ -476,15 +487,25 @@ mod tests {
     #[test]
     fn a_store_binary_never_takes_the_store_for_its_root() {
         let here = Path::new("/nix/store/abc-afterglow-0/bin");
+        // Expected roots in the host's own shape: full() adds the drive on Windows, where "/" paths are root-relative.
+        let proj = crate::util::full(Path::new("/home/me/proj"));
+        let work = crate::util::full(Path::new("/work"));
         assert!(under_store(here));
-        assert_eq!(standalone_root(here, Some(Path::new("/home/me/proj")), None), Some(PathBuf::from("/home/me/proj")));
-        assert_eq!(standalone_root(here, Some(Path::new("/home/me/proj")), Some(Path::new("/work"))), Some(PathBuf::from("/work")));
-        // The working directory is no better when it is a store path too.
+        assert_eq!(standalone_root(here, Some(&proj), None), Some(proj.clone()));
+        assert_eq!(standalone_root(here, Some(&proj), Some(&work)), Some(work.clone()));
+        // The working directory is no better when it is a store path too: the data folder is the only writable place left.
+        let data = crate::util::TestDir::new("layout_store_data");
+        let old = std::env::var("XDG_DATA_HOME").ok();
+        std::env::set_var("XDG_DATA_HOME", data.path());
         let from_data = standalone_root(here, Some(Path::new("/nix/store/x/bin")), None);
-        assert!(from_data.is_some(), "HOME or XDG_DATA_HOME gives a writable root");
+        match old {
+            Some(v) => std::env::set_var("XDG_DATA_HOME", v),
+            None => std::env::remove_var("XDG_DATA_HOME"),
+        }
+        assert_eq!(from_data, Some(data.path().join("afterglow")));
         assert!(!under_store(&from_data.unwrap()));
         // A source build keeps its own folder.
-        assert_eq!(standalone_root(Path::new("/home/me/build/bin"), Some(Path::new("/home/me/proj")), None), None);
+        assert_eq!(standalone_root(Path::new("/home/me/build/bin"), Some(&proj), None), None);
     }
 
     #[test]

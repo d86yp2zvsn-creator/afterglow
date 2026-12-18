@@ -166,7 +166,7 @@ fn main() {
         .std("c++17")
         .warnings(true)
         .flag("-Wall")
-        .flag("-Wextra")
+        .flag_if_supported("-Wextra")
         .include(&ooz)
         .include(&zinc)
         .file(here.join("botmatch_text.cpp"));
@@ -196,11 +196,9 @@ fn main() {
     let mut pads = cc::Build::new();
     pads.warnings(true)
         .flag("-Wall")
-        .flag("-Wextra")
+        .flag_if_supported("-Wextra")
         .flag_if_supported("-Wno-cpp") // (nix gcc defines _FORTIFY_SOURCE, and the shim is force-included before any -O)
         .define("HOS_H", None) // Omit game-runtime parts of hos.h
-        .flag("-include")
-        .flag(shim.to_str().unwrap())
         .include(&here)
         .include(repo.join("host"))
         .file(here.join("hid_ffi.c"))
@@ -209,6 +207,11 @@ fn main() {
     if !windows {
         // POSIX Win32-API shims and signal guards for host SDL sources.
         pads.include(repo.join("host").join("posix")).file(here.join("posix_shims.c"));
+    }
+    if pads.get_compiler().is_like_msvc() {
+        pads.flag("/std:c17").flag(format!("/FI{}", shim.display()));
+    } else {
+        pads.flag("-include").flag(shim.to_str().unwrap());
     }
     for f in [here.join("hid_ffi.c"), here.join("pad_shim.h"), here.join("posix_shims.c")] {
         println!("cargo:rerun-if-changed={}", f.display());

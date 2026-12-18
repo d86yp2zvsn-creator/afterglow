@@ -100,6 +100,16 @@ static BOOL t_MoveFileExA(LPCSTR a, LPCSTR b, DWORD flags) {
 static void test_log(const char* line) { printf("%s\n", line); }
 static AgVkHost test_host;
 namespace agvk { const AgVkHost* host = &test_host; }
+namespace agvk {
+void logf(const char* fmt, ...) {
+    char b[1024];
+    std::va_list a;
+    va_start(a, fmt);
+    std::vsnprintf(b, sizeof b, fmt, a);
+    va_end(a);
+    test_log(b);
+}
+}
 
 int main(int argc, char** argv) {
     setvbuf(stdout, nullptr, _IONBF, 0);

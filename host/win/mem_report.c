@@ -1,7 +1,8 @@
 /* (windows) What this process's memory is made of, in the log. Both switches are off unless set.
 
    HOS_MEM_REPORT=<seconds>: a report every <seconds>, and one each time the working set passes its last reported peak by
-   HOS_MEM_REPORT_STEP_MB (default 512; 0 = no peak reports). A report has, per part, what is committed, what is resident
+   HOS_MEM_REPORT_STEP_MB (default 512; 0 = no peak reports) and stays within 4 MB of the previous tick. A report has, per
+   part, what is committed, what is resident
    (in the working set) and how much of that resident memory is shareable (another process can have the same pages: an
    exe or DLL two games run from one file, hardlinks included):
      guest: the guest window split by the NVN memory pools in it (nvn_native.c hos_nvn_pool_list): pools the CPU cannot
@@ -287,8 +288,8 @@ static int heap_read(HANDLE h, int walk_it, HeapSum *s) {
                         }
                     }
                 }
-                locked = 0;
                 HeapUnlock(h);
+                locked = 0;   /* only after the unlock returns: a fault in it must still reach unlock_guarded */
             }
         }
     } __except (EXCEPTION_EXECUTE_HANDLER) {
@@ -790,7 +791,7 @@ static DWORD WINAPI monitor(void *unused) {
     (void)unused;
     uint64_t ws, avail;
     counters(&ws, &avail);
-    uint64_t last_report = now_ms(), reported_peak = ws;
+    uint64_t last_report = now_ms(), reported_peak = ws, last_ws = ws;
     /* trim state: the working set the next load is measured from, the highest since it last stayed flat, since when */
     uint64_t trim_base = ws, flat_top = ws, flat_since = now_ms(), last_trim = 0, trim_ws0 = 0, trim_avail0 = 0;
     int trims = 0, follow = 0;   /* follow: 1 = the 5 s line is due, 2 = the 30 s line */
@@ -804,12 +805,14 @@ static DWORD WINAPI monitor(void *unused) {
                 hos_mem_report_now("periodic");
                 last_report = t;
                 if (ws > reported_peak) reported_peak = ws;
-            } else if (step_bytes && ws >= reported_peak + step_bytes) {
+            } else if (step_bytes && ws >= reported_peak + step_bytes &&   /* (settled: within 4 MB of the last tick) */
+                       ws + (4ull << 20) >= last_ws && last_ws + (4ull << 20) >= ws) {
                 hos_mem_report_now("a new peak");
                 last_report = t;
                 reported_peak = ws;
             }
         }
+        last_ws = ws;
         if (pageout_s) pageout_step(t, ws, avail);
         if (!trim_s) continue;
         if (follow) {

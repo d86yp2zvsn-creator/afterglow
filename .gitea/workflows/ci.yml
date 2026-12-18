@@ -1,0 +1,338 @@
+name: CI
+
+# Runs-on labels are this Gitea instance's runner labels. The ubuntu jobs use
+# Ubuntu 24.04 (glibc 2.39) to match the AppImage.
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  checks:
+    runs-on: github-hosted
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('tools/launcher/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Install Linux build and launcher dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang lld llvm pkg-config python3 python3-lz4 \
+            libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+            libopus-dev libssl-dev libvulkan-dev spirv-headers \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
+            libfreetype-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-xkb-dev libxcb-xinput-dev libxcb-randr0-dev \
+            libxcb-sync-dev libxcb-shm0-dev libxcb-glx0-dev libxcb-icccm4-dev \
+            libasound2-dev gcc-mingw-w64-x86-64 g++-mingw-w64-x86-64
+
+      - name: Set up Rust 1.100.0
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          rustup target add x86_64-pc-windows-gnu
+
+      - name: Content, whitespace and Python syntax checks
+        run: |
+          bash scripts/check_content.sh
+          if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
+            git fetch --no-tags origin "+refs/heads/${GITHUB_BASE_REF}:refs/remotes/origin/${GITHUB_BASE_REF}"
+            git -c core.whitespace=cr-at-eol diff --check "origin/${GITHUB_BASE_REF}..HEAD"
+          elif git rev-parse --verify HEAD^ >/dev/null 2>&1; then
+            git -c core.whitespace=cr-at-eol diff --check HEAD^..HEAD
+          else
+            git -c core.whitespace=cr-at-eol diff-tree --check --root -r HEAD
+          fi
+          git ls-files -z '*.py' | xargs -0 -r python3 -m py_compile
+
+      - name: Rust launcher tests and Windows cross-check
+        working-directory: tools/launcher
+        env:
+          CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER: x86_64-w64-mingw32-gcc
+          CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
+          CXX_x86_64_pc_windows_gnu: x86_64-w64-mingw32-g++
+          AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
+        run: |
+          cargo test --lib
+          cargo test --test ops
+          cargo check --target x86_64-pc-windows-gnu --tests
+
+      - name: Python unit tests and self-tests
+        env:
+          CC: clang
+        run: |
+          python3 -m unittest \
+            tests.test_gitea_release tests.test_pac tests.test_build_progress \
+            tests.test_make_bundle tests.test_reglocals_diff tests.test_local_server \
+            tests.test_live_knobs tests.test_online_door tests.test_seeds
+          python3 tests/plugin_test/plugin_log_check.py --selftest
+          python3 tools/bridge/host_run_check.py --selftest
+
+      - name: Install pinned Vulkan-Headers 1.4.345 (noble ships 1.3.275)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/vkh.tar.gz" https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.345.tar.gz
+          echo "99e19205df172c33229f18b5574c9258bc73ea229ec7d6b04daa357b2430f6c8  $RUNNER_TEMP/vkh.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/vkh.tar.gz" -C "$RUNNER_TEMP"
+          sudo cp -r "$RUNNER_TEMP/Vulkan-Headers-1.4.345/include/." /usr/include/
+
+      - name: Linux Vulkan backend build smoke
+        env:
+          VULKAN_HEADERS_DIR: /usr
+          SPIRV_HEADERS_DIR: /usr
+          VMA_DIR: ${{ github.workspace }}/gpu/vk/compat/vma_direct
+          VULKAN_LOADER_DIR: ${{ github.workspace }}/work/vk-loader-empty
+        run: |
+          mkdir -p work/vk-loader-empty/lib
+          python3 scripts/build_vk.py --repo "$PWD" --work "$PWD/work" --jobs 2
+
+      - name: Host C and C++ syntax check
+        run: |
+          WORK="$PWD/ci-work"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/sa/build"
+          python3 -c 'import os, sys; sys.path[:0] = [os.path.abspath("scripts"), os.path.abspath("scripts/converter")]; import make_bundle; make_bundle.runtime_gen(os.path.abspath("ci-work"))'
+          printf '#define AFTERGLOW_VERSION "ci"\n' > "$WORK/sa/build/afterglow_version.h"
+          GEN="$WORK/sa/gen"
+          read -r -a CFLAGS_ARR <<< "$(pkg-config --cflags sdl2 libavcodec libswscale libswresample libavutil opus openssl)"
+          for f in host/*.c host/posix/*.c; do
+            clang -fsyntax-only -O2 -g0 -I"$GEN" -Ihost -I"$WORK/sa/build" -Ihost/posix \
+              -Ithird_party/stb -D_GNU_SOURCE "${CFLAGS_ARR[@]}" "$f"
+          done
+          for f in host/*.cpp; do
+            clang++ -fsyntax-only -O2 -g0 -std=c++17 -fno-exceptions -fno-rtti \
+              -Ithird_party/ooz -Ihost -I"$GEN" "$f"
+          done
+          for f in third_party/ooz/*.cpp; do
+            clang++ -fsyntax-only -O2 -g0 -std=c++17 -fno-exceptions -fno-rtti \
+              -Dmain=ooz_vendored_main_unused -Ithird_party/ooz -Ihost -I"$GEN" "$f"
+          done
+
+  nix:
+    runs-on: github-hosted
+    steps:
+      - uses: actions/checkout@v4
+      - uses: cachix/install-nix-action@v31
+        with:
+          extra_nix_config: |
+            experimental-features = nix-command flakes
+      # --no-build: a full check needs the lifted game sources, a warm cache and a
+      # long build, so release artifacts come from the jobs below.
+      - run: nix flake check --no-build
+
+  windows:
+    runs-on: github-hosted-windows
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('tools/launcher/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Set up Rust 1.100.0
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Build and test the launcher
+        shell: pwsh
+        run: |
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          Push-Location tools/launcher
+          cargo test --lib
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --test ops
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path work/launcher | Out-Null
+          Copy-Item "tools/launcher/target/x86_64-pc-windows-msvc/release/afterglow-launcher.exe" "work/launcher/Duskbloods PC.exe"
+          Copy-Item "tools/launcher/target/x86_64-pc-windows-msvc/release/ag_launcher.exe" "work/launcher/ag_launcher.exe"
+          Copy-Item "tools/launcher/collect_logs.cmd" "work/launcher/Collect my logs.cmd"
+
+      # WIN_SYSROOT_URL/SHA256 have no pinned default (see
+      # windows_mingw_setup.ps1); WIN_MINGW_TESTS overrides $defaultTests below.
+      - name: Set up the pinned llvm-mingw cross toolchain
+        if: ${{ vars.WIN_MINGW_ENABLED == 'true' }}
+        shell: pwsh
+        env:
+          WIN_LLVM_MINGW_URL: ${{ vars.WIN_LLVM_MINGW_URL }}
+          WIN_LLVM_MINGW_SHA256: ${{ vars.WIN_LLVM_MINGW_SHA256 }}
+          WIN_SYSROOT_URL: ${{ vars.WIN_SYSROOT_URL }}
+          WIN_SYSROOT_SHA256: ${{ vars.WIN_SYSROOT_SHA256 }}
+          WIN_VULKAN_HEADERS_URL: ${{ vars.WIN_VULKAN_HEADERS_URL }}
+          WIN_VULKAN_HEADERS_SHA256: ${{ vars.WIN_VULKAN_HEADERS_SHA256 }}
+          WIN_SPIRV_HEADERS_URL: ${{ vars.WIN_SPIRV_HEADERS_URL }}
+          WIN_SPIRV_HEADERS_SHA256: ${{ vars.WIN_SPIRV_HEADERS_SHA256 }}
+          WIN_VMA_URL: ${{ vars.WIN_VMA_URL }}
+          WIN_VMA_SHA256: ${{ vars.WIN_VMA_SHA256 }}
+          WIN_LZ4_SRC_URL: ${{ vars.WIN_LZ4_SRC_URL }}
+          WIN_LZ4_SRC_SHA256: ${{ vars.WIN_LZ4_SRC_SHA256 }}
+          WIN_MINGW_TESTS: ${{ vars.WIN_MINGW_TESTS }}
+        run: ./scripts/ci/windows_mingw_setup.ps1
+
+      - name: Generate runtime headers and build the Windows bridge
+        if: ${{ vars.WIN_MINGW_ENABLED == 'true' }}
+        shell: pwsh
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WORK_DIR)) {
+            $env:WORK_DIR = Join-Path $env:GITHUB_WORKSPACE "work"
+            "WORK_DIR=$env:WORK_DIR" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          }
+          python -c "import os, sys; sys.path[:0] = [os.path.abspath('scripts'), os.path.abspath('scripts/converter')]; import make_bundle; make_bundle.runtime_gen(r'$env:WORK_DIR')"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cmd /c tools\bridge\build_bridge.cmd
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build the Windows Vulkan DLL and converter bundle
+        if: ${{ vars.WIN_MINGW_ENABLED == 'true' }}
+        shell: pwsh
+        run: |
+          python scripts/build_vk.py --repo . --work work --jobs 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/converter/make_bundle.py --out win-bundle --runtime-from work --launcher-from work/launcher --mingw --no-freeze --jobs 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Run the tests/win mingw subset
+        if: ${{ vars.WIN_MINGW_ENABLED == 'true' }}
+        shell: pwsh
+        env:
+          WIN_MINGW_TESTS: ${{ vars.WIN_MINGW_TESTS }}
+          PYTHONUTF8: '1'
+        run: |
+          $defaultTests = 'python tests/win/hot_o3_test.py;python tests/win/mem_report.py --no-race;python tests/win/rx_slow.py --work "%WORK_DIR%";python tests/win/vi_pace.py --gen "%WORK_DIR%\sa\gen";python tests/win/guest_page_windows_check.py --work "%WORK_DIR%";python tests/win/nocpu_pools_check.py --work "%WORK_DIR%";python tests/win/vk_jobs_boot.py;python tests/win/vk_mem_tags.py;python tests/win/gpu_passes.py --work "%WORK_DIR%" --no-gpu;python tests/win/pipeline_cache_check.py --work "%WORK_DIR%" --no-gpu;python tests/win/visual_switches.py --work "%WORK_DIR%";python tests/win/crash_report.py --work "%WORK_DIR%";python tests/win/atomic_roundtrip.py --work "%WORK_DIR%";python tests/win/handoff_barred.py --work "%WORK_DIR%";python tests/win/long_waits.py --work "%WORK_DIR%";python tests/win/mutex_fast.py --work "%WORK_DIR%";python tests/win/rwlock_fast.py --work "%WORK_DIR%";python tests/win/rwlock_word.py --work "%WORK_DIR%";python tests/win/sema_timed.py --work "%WORK_DIR%";python tests/win/wait_buckets.py --work "%WORK_DIR%";python tests/win/waitany_targeted.py --work "%WORK_DIR%";python tests/win/launcher_paths.py --launcher "%WORK_DIR%\launcher\ag_launcher.exe";python tests/win/launcher_convert.py --no-window --work "%WORK_DIR%";python tests/win/online_package_check.py unit --skip-values-left --launcher "%WORK_DIR%\launcher\ag_launcher.exe" --bridge "%WORK_DIR%\bridge\ag_bridge.exe"'
+          $tests = if ([string]::IsNullOrWhiteSpace($env:WIN_MINGW_TESTS)) { $defaultTests } else { $env:WIN_MINGW_TESTS }
+          # Run them all so one failure does not hide the rest.
+          $failed = @()
+          foreach ($test in $tests.Split(';')) {
+            if ([string]::IsNullOrWhiteSpace($test)) { continue }
+            Write-Host "::group::$test"
+            cmd /c $test
+            $rc = $LASTEXITCODE
+            Write-Host "::endgroup::"
+            if ($rc -ne 0) { Write-Host "::error::$test exited $rc"; $failed += $test }
+          }
+          if ($failed.Count -gt 0) {
+            Write-Host "failed $($failed.Count): $($failed -join ' | ')"
+            exit 1
+          }
+
+      - name: Report unresolved imports of the window launcher
+        if: always()
+        continue-on-error: true
+        shell: pwsh
+        run: |
+          $exe = Join-Path $env:GITHUB_WORKSPACE "work\launcher\Duskbloods PC.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $env:GITHUB_WORKSPACE "tools\launcher\target\x86_64-pc-windows-msvc\release\afterglow-launcher.exe" }
+          if (-not (Test-Path -LiteralPath $exe)) { Write-Host "window exe not found"; exit 0 }
+          $readobj = if ($env:AFTERGLOW_MINGW -and (Test-Path -LiteralPath (Join-Path $env:AFTERGLOW_MINGW "bin\llvm-readobj.exe"))) { Join-Path $env:AFTERGLOW_MINGW "bin\llvm-readobj.exe" } else { (Get-Command llvm-readobj -ErrorAction SilentlyContinue).Source }
+          if (-not $readobj) { Write-Host "llvm-readobj not found"; exit 0 }
+          $out = & $readobj --coff-imports $exe; if ($LASTEXITCODE -ne 0) { Write-Host "llvm-readobj failed"; exit 0 }
+          $py = @'
+          import ctypes, re, sys
+          imports = {d: re.findall(r"Symbol:\s*(\S+)", b)
+                     for d, b in re.findall(r"Name:\s*(\S+)(.*?)(?=Name:|\Z)", sys.stdin.read(), re.S)}
+          print("window exe: %s; %d DLL(s), %d name(s)" % (sys.argv[1], len(imports), sum(map(len, imports.values()))))
+          k = ctypes.WinDLL("kernel32", use_last_error=True)
+          k.LoadLibraryW.argtypes = [ctypes.c_wchar_p]; k.LoadLibraryW.restype = ctypes.c_void_p
+          k.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p]; k.GetProcAddress.restype = ctypes.c_void_p
+          bad = 0
+          for dll, names in imports.items():
+              h = k.LoadLibraryW(dll)
+              if not h: bad += 1; print("UNRESOLVED DLL %s (error %d)" % (dll, ctypes.get_last_error())); continue
+              miss = [n for n in names if not k.GetProcAddress(h, n.encode())]
+              bad += len(miss); print("UNRESOLVED in %s: %s" % (dll, ", ".join(miss)) if miss else "ok %s (%d)" % (dll, len(names)))
+          print("UNRESOLVED TOTAL: %d" % bad)
+          '@
+          $out | python -c $py $exe
+  macos:
+    runs-on: github-hosted-macos
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('tools/launcher/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Homebrew dependencies
+        run: |
+          brew install molten-vk vulkan-loader vulkan-headers spirv-headers sdl3 ffmpeg opus openssl pkgconf
+          python3 -m pip install --user lz4
+
+      - name: Set up Rust 1.100.0
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+
+      - name: macOS Vulkan backend build smoke
+        run: python3 scripts/build_vk.py --repo "$PWD" --work "$PWD/work" --jobs 2
+
+      - name: Host C and C++ syntax check
+        run: |
+          WORK="$PWD/ci-work"
+          rm -rf "$WORK"
+          mkdir -p "$WORK/sa/build"
+          python3 -c 'import os, sys; sys.path[:0] = [os.path.abspath("scripts"), os.path.abspath("scripts/converter")]; import make_bundle; make_bundle.runtime_gen(os.path.abspath("ci-work"))'
+          printf '#define AFTERGLOW_VERSION "ci"\n' > "$WORK/sa/build/afterglow_version.h"
+          GEN="$WORK/sa/gen"
+          for keg in openssl@4 openssl@3 openssl; do
+            pc="${HOMEBREW_PREFIX:-/opt/homebrew}/opt/$keg/lib/pkgconfig"
+            if [ -d "$pc" ]; then
+              export PKG_CONFIG_PATH="$pc${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+              break
+            fi
+          done
+          PC="$(command -v pkg-config || command -v pkgconf)"
+          read -r -a CFLAGS_ARR <<< "$("$PC" --cflags libavcodec libswscale libswresample libavutil opus openssl)"
+          for f in host/*.c host/posix/*.c; do
+            clang -fsyntax-only -O2 -g0 -I"$GEN" -Ihost -I"$WORK/sa/build" -Ihost/posix \
+              -Ithird_party/stb -D_GNU_SOURCE -D_DARWIN_C_SOURCE "${CFLAGS_ARR[@]}" "$f"
+          done
+          for f in host/*.cpp; do
+            clang++ -fsyntax-only -O2 -g0 -std=c++17 -fno-exceptions -fno-rtti \
+              -Ithird_party/ooz -Ihost -I"$GEN" "$f"
+          done
+          for f in third_party/ooz/*.cpp; do
+            clang++ -fsyntax-only -O2 -g0 -std=c++17 -fno-exceptions -fno-rtti \
+              -Dmain=ooz_vendored_main_unused -Ithird_party/ooz -Ihost -I"$GEN" "$f"
+          done
+
+      - name: Rust launcher tests and release build
+        working-directory: tools/launcher
+        run: |
+          cargo test --lib
+          cargo test --test ops
+          cargo build --release

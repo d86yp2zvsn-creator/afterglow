@@ -1,0 +1,327 @@
+name: Release
+
+# Gitea Actions: pushes to main or workflow_dispatch publish the rolling `prerelease` tag, pushed vX.Y.Z tags publish the stable release.
+# Set the repository Actions secret RELEASE_TOKEN to a PAT with write access to code and releases if the automatic token is restricted.
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  linux-release:
+    runs-on: github-hosted
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('tools/launcher/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Resolve release version
+        id: meta
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ "$REF" == refs/tags/v* ]]; then
+            echo "version=${REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
+          else
+            echo "version=prerelease" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Check launcher version matches the release tag
+        env:
+          REF: ${{ github.ref }}
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          if [[ "$REF" == refs/tags/v* ]]; then
+            CARGO_VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' tools/launcher/Cargo.toml | head -n 1)"
+            if [ "$CARGO_VERSION" != "$VER" ]; then
+              echo "::error::tools/launcher/Cargo.toml version '$CARGO_VERSION' does not match release tag version '$VER'"
+              exit 1
+            fi
+          fi
+
+      - name: Install Ubuntu 24.04 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 libclang-common-18-dev \
+            libc6-dev libgcc-13-dev libstdc++-13-dev linux-libc-dev binutils \
+            pkg-config libvulkan-dev spirv-headers \
+            libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+            libopus-dev libssl-dev libsdl2-dev squashfs-tools unzip curl \
+            patchelf file \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
+            libfreetype-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-xkb-dev libxcb-xinput-dev libxcb-randr0-dev \
+            libxcb-sync-dev libxcb-shm0-dev libxcb-glx0-dev libxcb-icccm4-dev \
+            libasound2-dev python3-lz4
+
+      - name: Set up Rust 1.100.0
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+
+      - name: Build the Linux launcher
+        working-directory: tools/launcher
+        env:
+          AFTERGLOW_GIT_COMMIT: ${{ github.sha }}
+        run: cargo build --release
+
+      - name: Install pinned Vulkan-Headers 1.4.345 (noble ships 1.3.275)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/vkh.tar.gz" https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.345.tar.gz
+          echo "99e19205df172c33229f18b5574c9258bc73ea229ec7d6b04daa357b2430f6c8  $RUNNER_TEMP/vkh.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/vkh.tar.gz" -C "$RUNNER_TEMP"
+          sudo cp -r "$RUNNER_TEMP/Vulkan-Headers-1.4.345/include/." /usr/include/
+
+      - name: Build the Vulkan backend
+        env:
+          VULKAN_HEADERS_DIR: /usr
+          SPIRV_HEADERS_DIR: /usr
+          VMA_DIR: ${{ github.workspace }}/gpu/vk/compat/vma_direct
+          VULKAN_LOADER_DIR: ${{ github.workspace }}/work/vk-loader-empty
+        run: |
+          mkdir -p work/vk-loader-empty/lib
+          python3 scripts/build_vk.py --repo "$PWD" --work "$PWD/work" --jobs 2
+
+      - name: Build liba64emit
+        run: python3 third_party/a64-kit/lift/build_emit.py
+
+      - name: Assemble the Linux AppImage
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          if [ ! -f packaging/appimage/make_appimage.sh ]; then
+            echo "::error::packaging/appimage/make_appimage.sh is missing (packaging/appimage contract)"
+            exit 1
+          fi
+          mkdir -p dist
+          bash packaging/appimage/make_appimage.sh \
+            --src "$PWD" \
+            --work "$RUNNER_TEMP/appimage" \
+            --out "$PWD/dist/afterglow-${VER}-linux-x86_64.AppImage" \
+            --launcher "$PWD/tools/launcher/target/release/afterglow-launcher" \
+            --ag-launcher "$PWD/tools/launcher/target/release/ag_launcher" \
+            --vk "$PWD/work/afterglow_vk.so" \
+            --a64emit "$PWD/third_party/a64-kit/lift/liba64emit.so" \
+            --cache "$RUNNER_TEMP/appimage-cache"
+          test -s "dist/afterglow-${VER}-linux-x86_64.AppImage"
+
+      - name: Upload the Linux AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: dist/afterglow-*-linux-x86_64.AppImage
+          if-no-files-found: error
+
+  windows-release:
+    runs-on: github-hosted-windows
+    env:
+      WORK_DIR: '${{ github.workspace }}\work'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('tools/launcher/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Resolve release version
+        id: meta
+        shell: pwsh
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if ($env:REF -like 'refs/tags/v*') {
+            $ver = $env:REF.Substring('refs/tags/v'.Length)
+          } else {
+            $ver = 'prerelease'
+          }
+          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Check launcher version matches the release tag
+        shell: pwsh
+        env:
+          REF: ${{ github.ref }}
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          if ($env:REF -like 'refs/tags/v*') {
+            $line = Select-String -Path "tools/launcher/Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $line) { throw "tools/launcher/Cargo.toml has no package version" }
+            $cargoVersion = $line.Matches[0].Groups[1].Value
+            if ($cargoVersion -ne $env:VER) {
+              throw "tools/launcher/Cargo.toml version '$cargoVersion' does not match release tag version '$env:VER'"
+            }
+          }
+
+      - name: Set up Rust 1.100.0
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          rustup target add x86_64-pc-windows-msvc
+
+      - name: Build the Windows launcher
+        shell: pwsh
+        env:
+          AFTERGLOW_GIT_COMMIT: ${{ github.sha }}
+        run: |
+          $env:RUSTFLAGS = "-C target-feature=+crt-static"
+          Push-Location tools/launcher
+          cargo build --release --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path work/launcher | Out-Null
+          Copy-Item "tools/launcher/target/x86_64-pc-windows-msvc/release/afterglow-launcher.exe" "work/launcher/Duskbloods PC.exe"
+          Copy-Item "tools/launcher/target/x86_64-pc-windows-msvc/release/ag_launcher.exe" "work/launcher/ag_launcher.exe"
+          Copy-Item "tools/launcher/collect_logs.cmd" "work/launcher/Collect my logs.cmd"
+
+      # Pinned URL/SHA-256 defaults live in windows_mingw_setup.ps1; the WIN_* variables still override them.
+      - name: Set up the pinned llvm-mingw cross toolchain
+        shell: pwsh
+        env:
+          WIN_LLVM_MINGW_URL: ${{ vars.WIN_LLVM_MINGW_URL }}
+          WIN_LLVM_MINGW_SHA256: ${{ vars.WIN_LLVM_MINGW_SHA256 }}
+          WIN_SYSROOT_URL: ${{ vars.WIN_SYSROOT_URL }}
+          WIN_SYSROOT_SHA256: ${{ vars.WIN_SYSROOT_SHA256 }}
+          WIN_VULKAN_HEADERS_URL: ${{ vars.WIN_VULKAN_HEADERS_URL }}
+          WIN_VULKAN_HEADERS_SHA256: ${{ vars.WIN_VULKAN_HEADERS_SHA256 }}
+          WIN_SPIRV_HEADERS_URL: ${{ vars.WIN_SPIRV_HEADERS_URL }}
+          WIN_SPIRV_HEADERS_SHA256: ${{ vars.WIN_SPIRV_HEADERS_SHA256 }}
+          WIN_VMA_URL: ${{ vars.WIN_VMA_URL }}
+          WIN_VMA_SHA256: ${{ vars.WIN_VMA_SHA256 }}
+          WIN_LZ4_SRC_URL: ${{ vars.WIN_LZ4_SRC_URL }}
+          WIN_LZ4_SRC_SHA256: ${{ vars.WIN_LZ4_SRC_SHA256 }}
+        run: ./scripts/ci/windows_mingw_setup.ps1
+
+      - name: Build the Windows Vulkan DLL
+        shell: pwsh
+        run: |
+          python scripts/build_vk.py --repo . --work work --jobs 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Copy optional SDL3.dll into the runtime folder
+        shell: pwsh
+        run: |
+          $sdl3 = Join-Path $env:RX_WIN_SYSROOT "bin\SDL3.dll"
+          if (Test-Path -LiteralPath $sdl3) {
+            New-Item -ItemType Directory -Force -Path work | Out-Null
+            Copy-Item -LiteralPath $sdl3 -Destination "work\SDL3.dll" -Force
+            Write-Host "runtime SDL3.dll: bundled from $sdl3"
+          } else {
+            Write-Host "runtime SDL3.dll: not present in sysroot; optional SDL3 is not bundled"
+          }
+
+      - name: Build the Windows converter bundle (frozen)
+        shell: pwsh
+        run: |
+          python -m pip install pyinstaller
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python scripts/converter/make_bundle.py --out win-bundle --runtime-from work --launcher-from work/launcher --mingw --jobs 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Zip the Windows bundle
+        shell: pwsh
+        env:
+          VER: ${{ steps.meta.outputs.version }}
+        run: |
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zip = "dist/afterglow-$($env:VER)-windows-x86_64.zip"
+          Compress-Archive -Path "win-bundle/*" -DestinationPath $zip -CompressionLevel Optimal
+          if (-not (Test-Path $zip) -or (Get-Item $zip).Length -eq 0) { throw "zip was not created: $zip" }
+
+      - name: Upload the Windows zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: dist/afterglow-*-windows-x86_64.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [linux-release, windows-release]
+    runs-on: github-hosted
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-release
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist
+
+      - name: Resolve release metadata
+        id: meta
+        env:
+          REF: ${{ github.ref }}
+        run: |
+          if [[ "$REF" == refs/tags/v* ]]; then
+            TAG="${REF#refs/tags/}"
+            VER="${TAG#v}"
+            CHANNEL=stable
+            MOVE=false
+          else
+            TAG=prerelease
+            VER=prerelease
+            CHANNEL=prerelease
+            MOVE=true
+          fi
+          {
+            echo "tag=$TAG"
+            echo "version=$VER"
+            echo "channel=$CHANNEL"
+            echo "move_tag=$MOVE"
+            echo "published=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Generate manifest and publish the five release assets
+        env:
+          GITEA_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          GITEA_SERVER_URL: ${{ github.server_url }}
+          GITEA_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
+          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
+          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
+          RELEASE_MOVE_TAG: ${{ steps.meta.outputs.move_tag }}
+          RELEASE_PUBLISHED: ${{ steps.meta.outputs.published }}
+        run: |
+          ARGS=(--dist dist --tag "$RELEASE_TAG" --version "$RELEASE_VERSION"
+                --channel "$RELEASE_CHANNEL" --commit "$GITHUB_SHA"
+                --published "$RELEASE_PUBLISHED" --repo-dir "$PWD")
+          if [ "$RELEASE_MOVE_TAG" = "true" ]; then
+            ARGS+=(--move-tag)
+          fi
+          python3 scripts/ci/gitea_release.py "${ARGS[@]}"

@@ -267,14 +267,18 @@ def place_mingw(conv, a, man):
     builtins = "libclang_rt.builtins-x86_64.a"
     place(os.path.join(res, "lib", "windows", builtins),
           os.path.join(conv, "lib", "clang", major, "lib", "windows", builtins))
-    # the mingw target's own headers and libraries (x86_64 only). On a Unix release x86_64-w64-mingw32/include links to
-    # generic-w64-mingw32/include, but clang's x86_64 driver searches only the x86_64 path (and a Windows zip extract
-    # flattens the symlink into two trees): stage the x86_64 tree only, never a second generic-w64-mingw32/include.
-    for rel in ("x86_64-w64-mingw32/include", "x86_64-w64-mingw32/lib"):
-        src = os.path.join(mroot, *rel.split("/"))
-        if not os.path.isdir(src):
-            raise SystemExit("--mingw: %s is missing in %s (not an llvm-mingw release?)" % (rel, mroot))
-        place_tree(src, os.path.join(conv, *rel.split("/")))
+    # the mingw target's own headers and libraries (x86_64 only). The 20261117 Windows zip puts all headers at
+    # <root>/include (no x86_64-w64-mingw32/include); stage whichever tree the release has where clang searches.
+    inc = os.path.join(mroot, "x86_64-w64-mingw32", "include")
+    if not os.path.isdir(inc):
+        inc = os.path.join(mroot, "include")
+    if not os.path.isdir(inc):
+        raise SystemExit("--mingw: x86_64-w64-mingw32/include and include are missing in %s (not an llvm-mingw release?)" % mroot)
+    place_tree(inc, os.path.join(conv, "x86_64-w64-mingw32", "include"))
+    lib = os.path.join(mroot, "x86_64-w64-mingw32", "lib")
+    if not os.path.isdir(lib):
+        raise SystemExit("--mingw: x86_64-w64-mingw32/lib is missing in %s (not an llvm-mingw release?)" % mroot)
+    place_tree(lib, os.path.join(conv, "x86_64-w64-mingw32", "lib"))
     place(os.path.join(mroot, "LICENSE.TXT"), os.path.join(conv, "llvm-mingw", "LICENSE.TXT"), link=False)
     # RX_WIN_SYSROOT: headers, import/static libraries, and the runtime DLLs
     for rel in ("include", "lib"):

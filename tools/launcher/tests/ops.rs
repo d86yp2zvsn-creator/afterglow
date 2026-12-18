@@ -386,8 +386,18 @@ fn find_dump_prefers_converter_game_txt_then_the_folder_beside_it() {
 fn run_tool_reads_the_lines_of_a_real_child_and_its_exit_code() {
     // (sh stands in for agconvert: the line splitting, the CR trimming and the exit code are the same)
     let d = tmp("convert_run_tool");
+    #[cfg(unix)]
     let tool = d.join("fake.sh");
+    #[cfg(windows)]
+    let tool = d.join("fake.cmd"); // (no /bin/sh: PowerShell writes the same bytes, cmd exits 7)
+    #[cfg(unix)]
     fs::write(&tool, b"#!/bin/sh\nprintf 'one\\r\\ntwo\\n'\nprintf 'three no newline'\nexit 7\n").unwrap();
+    #[cfg(windows)]
+    fs::write(
+        &tool,
+        b"@echo off\r\npowershell -NoProfile -Command \"[Console]::Out.Write('one'+[char]13+[char]10+'two'+[char]10+'three no newline')\"\r\nexit /b 7\r\n",
+    )
+    .unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -1078,7 +1088,7 @@ fn bridge_args_and_the_pid_line_match_the_cpp_text() {
     }
     assert_eq!(
         online::HIDDEN,
-        "EDEN_NX2_DUSK_TOKEN,EDEN_NX2_DUSK_SELF_KEY,EDEN_NX2_DUSK_CONSOLE,EDEN_NX2_DUSK_SERVER_ID,EDEN_NX2_DUSK_PEER_RELAY,HOS_NPLN_CODE,HOS_NPLN_SECRET,HOS_NSA_ID,EDEN_NX2_ONLINE_SERVER,EDEN_NX2_DUSK_SHARE"
+        "EDEN_NX2_DUSK_TOKEN,EDEN_NX2_DUSK_SELF_KEY,EDEN_NX2_DUSK_CONSOLE,EDEN_NX2_DUSK_SERVER_ID,EDEN_NX2_DUSK_SHARE,EDEN_NX2_ONLINE_SERVER,HOS_NPLN_CA,EDEN_NX2_PLUGIN,EDEN_APPDATA_ROAMING,AG_BRIDGE_FRONTDOOR,AG_BRIDGE_RELAY,HOS_NPLN_CODE,HOS_NPLN_SECRET,HOS_NSA_ID,AG_PLUGIN_SWITCHES,EDEN_NX2_DUSK_PEER_RELAY"
     );
 }
 

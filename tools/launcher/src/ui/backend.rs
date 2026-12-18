@@ -1053,12 +1053,31 @@ pub fn dot_env(repo: &Path) -> Vec<(String, String)> {
     out
 }
 
+/// The home `~` expands to: USERPROFILE (then HOME) on Windows, HOME elsewhere.
+fn home_dir() -> String {
+    if cfg!(windows) {
+        let profile = env("USERPROFILE");
+        if !profile.trim().is_empty() {
+            return profile;
+        }
+    }
+    env("HOME")
+}
+
 /// `~/x` as the absolute path scripts/env.py's expanduser gives it.
 pub fn expand_home(value: &str) -> String {
     let value = value.trim();
-    if let Some(rest) = value.strip_prefix("~/") {
-        let home = env("HOME");
+    let rest = if cfg!(windows) {
+        value.strip_prefix("~/").or_else(|| value.strip_prefix("~\\"))
+    } else {
+        value.strip_prefix("~/")
+    };
+    if let Some(rest) = rest {
+        let home = home_dir();
         if !home.trim().is_empty() {
+            if cfg!(windows) {
+                return Path::new(home.trim()).join(rest).to_string_lossy().into_owned();
+            }
             return format!("{}/{}", home.trim_end_matches('/'), rest);
         }
     }
@@ -1494,13 +1513,19 @@ mod tests {
             "# local paths\nWORK_DIR=~/afterglow-work\nGAME_DIR=\"/dumps/my game\"\n",
         )
         .unwrap();
-        let home = env("HOME");
+        let home = home_dir();
         assert!(!home.trim().is_empty());
         let mut args = Args::default();
         seed_args_with(&mut args, Some(&repo), "", "");
-        assert_eq!(args.game.as_deref(), Some(format!("{}/afterglow-work", home.trim_end_matches('/')).as_str()));
+        let expected_work = if cfg!(windows) {
+            Path::new(home.trim()).join("afterglow-work")
+        } else {
+            PathBuf::from(format!("{}/afterglow-work", home.trim_end_matches('/')))
+        };
+        assert_eq!(args.game.as_deref(), expected_work.to_str());
         assert_eq!(args.dump.as_deref(), Some("/dumps/my game"));
-        assert_eq!(args.romfs.as_deref(), Some("/dumps/my game/romfs"));
+        let romfs = Path::new("/dumps/my game").join("romfs");
+        assert_eq!(args.romfs.as_deref(), romfs.to_str());
 
         // --game/--dump/--romfs win over everything.
         let mut flags = Args {
@@ -1519,8 +1544,26 @@ mod tests {
         seed_args_with(&mut from_env, Some(&repo), "/env/work", "/env/dump");
         assert_eq!(from_env.game.as_deref(), Some("/env/work"));
         assert_eq!(from_env.dump.as_deref(), Some("/env/dump"));
-        assert_eq!(from_env.romfs.as_deref(), Some("/env/dump/romfs"));
+        let romfs = Path::new("/env/dump").join("romfs");
+        assert_eq!(from_env.romfs.as_deref(), romfs.to_str());
         let _ = std::fs::remove_dir_all(&repo);
+    }
+
+    #[test]
+    fn expand_home_expands_only_a_tilde_home_prefix() {
+        let home = home_dir();
+        assert!(!home.trim().is_empty());
+        let expected = if cfg!(windows) {
+            Path::new(home.trim()).join("x")
+        } else {
+            PathBuf::from(format!("{}/x", home.trim_end_matches('/')))
+        };
+        assert_eq!(expand_home("~/x"), expected.to_str().unwrap());
+        assert_eq!(expand_home("/abs"), "/abs");
+        assert_eq!(expand_home("x~"), "x~");
+        if cfg!(windows) {
+            assert_eq!(expand_home("~\\x"), expected.to_str().unwrap());
+        }
     }
 
     #[test]
@@ -1676,7 +1719,8 @@ GAME_DIR=/repo/dump
         seed_args_from(&mut args, Some(&repo), &saved, "", "");
         assert_eq!(args.dump.as_deref(), Some("/saved/dump"));
         assert_eq!(args.game.as_deref(), Some("/saved/work"));
-        assert_eq!(args.romfs.as_deref(), Some("/saved/dump/romfs"));
+        let romfs = Path::new("/saved/dump").join("romfs");
+        assert_eq!(args.romfs.as_deref(), romfs.to_str());
         let mut from_env = Args::default();
         seed_args_from(&mut from_env, Some(&repo), &saved, "/env/work", "/env/dump");
         assert_eq!(from_env.dump.as_deref(), Some("/env/dump"));

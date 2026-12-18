@@ -1,0 +1,6 @@
+# actionlint -config-file .github/actionlint.yaml .gitea/workflows/*.yml
+self-hosted-runner:
+  labels:
+    - github-hosted
+    - github-hosted-windows
+    - github-hosted-macos

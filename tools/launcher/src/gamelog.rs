@@ -325,6 +325,17 @@ mod tests {
         r
     }
 
+    // The child the log test runs: the game's lines as it wrote them (CRLF, then LF), then exit 3. Ignored, so the
+    // test binary runs it only when the test asks for --ignored; the same command works on Unix and Windows.
+    #[test]
+    #[ignore]
+    fn log_child_writes_its_lines_and_exits_three() {
+        let mut out = std::io::stdout();
+        out.write_all(b"open /home/ann/game/x\r\nsecond\n").unwrap();
+        out.flush().unwrap();
+        std::process::exit(3);
+    }
+
     #[test]
     fn rotates_and_keeps_the_last_lines() {
         let keep = crate::util::TestDir::new("gamelog"); // (under the target dir, not /tmp)
@@ -332,8 +343,8 @@ mod tests {
         fs::write(dir.join("afterglow_log.txt"), "old\n").unwrap();
         let mut r = Relay::open(&dir, red(), "header").unwrap();
         assert!(dir.join("afterglow_log.1.txt").is_file());
-        let mut cmd = Command::new("/bin/sh");
-        cmd.arg("-c").arg("printf 'open /home/ann/game/x\\r\\nsecond\\n'; exit 3");
+        let mut cmd = Command::new(std::env::current_exe().unwrap());
+        cmd.args(["--ignored", "log_child_writes_its_lines_and_exits_three", "--nocapture"]);
         let child = r.spawn(&mut cmd).unwrap();
         r.started(child);
         assert_eq!(r.finish(), 3);

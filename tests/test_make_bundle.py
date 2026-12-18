@@ -226,10 +226,11 @@ class TestMingwPieces(unittest.TestCase):
         with self.assertRaises(SystemExit):
             make_bundle.parse_dry_run(["Dry run (O2): 0 targets, obj_dir=/x", "python3 x.py"])
 
-    def _fake_mingw(self, d, exes=None, clang_versions=("23",), generic=True):
+    def _fake_mingw(self, d, exes=None, clang_versions=("23",), generic=True, new_zip=False):
         """a tiny AFTERGLOW_MINGW release: exes = extension ("" for a Linux release, ".exe" for a Windows one), the
         tools present under bin/, clang_versions under lib/clang, and a separate generic-w64-mingw32 include tree
-        unless generic is False; returns (mroot, sysroot)"""
+        unless generic is False (new_zip: headers under <root>/include, no x86_64-w64-mingw32/include);
+        returns (mroot, sysroot)"""
         exes, tools = exes or ("", ("clang", "clang++", "lld", "llvm-cxxfilt", "llvm-windres", "llvm-rc"))
         mroot, sysroot = os.path.join(d, "llvm-mingw"), os.path.join(d, "sysroot")
         for t in tools:
@@ -241,11 +242,15 @@ class TestMingwPieces(unittest.TestCase):
         for v in clang_versions:
             put(os.path.join(mroot, "lib", "clang", v, "include", "stdint.h"), b"// clang header")
             put(os.path.join(mroot, "lib", "clang", v, "lib", "windows", "libclang_rt.builtins-x86_64.a"), b"!<arch>\n")
-        put(os.path.join(mroot, "x86_64-w64-mingw32", "include", "placeholder"), b"")
         put(os.path.join(mroot, "x86_64-w64-mingw32", "lib", "libc++.a"), b"!<arch>\n")
         put(os.path.join(mroot, "x86_64-w64-mingw32", "lib", "libpthread.a"), b"!<arch>\n")
-        if generic:
-            put(os.path.join(mroot, "generic-w64-mingw32", "include", "windows.h"), b"// mingw header")
+        if new_zip:
+            put(os.path.join(mroot, "include", "windows.h"), b"// mingw header")
+            put(os.path.join(mroot, "include", "c++", "v1", "string"), b"// libc++ string")
+        else:
+            put(os.path.join(mroot, "x86_64-w64-mingw32", "include", "placeholder"), b"")
+            if generic:
+                put(os.path.join(mroot, "generic-w64-mingw32", "include", "windows.h"), b"// mingw header")
         put(os.path.join(mroot, "aarch64-w64-mingw32", "lib", "libc++.a"), b"other arch")
         put(os.path.join(sysroot, "include", "SDL2", "SDL.h"), b"// sdl")
         put(os.path.join(sysroot, "include", "opus", "opus.h"), b"// opus")
@@ -261,9 +266,10 @@ class TestMingwPieces(unittest.TestCase):
         put(os.path.join(sysroot, "lib", "ossl-modules", "legacy.dll"), b"module")
         return mroot, sysroot
 
-    def _run_place_mingw(self, d, exes=None, tools=None, drop_licenses=False, clang_versions=("23",), generic=True):
+    def _run_place_mingw(self, d, exes=None, tools=None, drop_licenses=False, clang_versions=("23",), generic=True,
+                         new_zip=False):
         mroot, sysroot = self._fake_mingw(d, (exes, tools) if tools else exes,
-                                          clang_versions=clang_versions, generic=generic)
+                                          clang_versions=clang_versions, generic=generic, new_zip=new_zip)
         if drop_licenses:
             shutil.rmtree(os.path.join(sysroot, "share", "licenses"))
         runtime_from = os.path.join(d, "build")
@@ -388,6 +394,17 @@ class TestMingwPieces(unittest.TestCase):
                     contextlib.redirect_stdout(io.StringIO()):
                 make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=runtime_from), man)
             self.assertEqual(read(os.path.join(conv, "x86_64-w64-mingw32", "include", "windows.h")), b"// mingw header")
+            self.assertFalse(os.path.exists(os.path.join(conv, "generic-w64-mingw32")))
+
+    def test_place_mingw_stages_the_new_zip_root_include_tree(self):
+        # (the 20261117 Windows zip has no x86_64-w64-mingw32/include: its headers live under <root>/include)
+        with tempfile.TemporaryDirectory() as d:
+            conv, man, calls = self._run_place_mingw(d, new_zip=True)
+            inc = os.path.join(conv, "x86_64-w64-mingw32", "include")
+            self.assertEqual(read(os.path.join(inc, "windows.h")), b"// mingw header")
+            self.assertEqual(read(os.path.join(inc, "c++", "v1", "string")), b"// libc++ string")
+            self.assertTrue(os.path.isfile(os.path.join(conv, "x86_64-w64-mingw32", "lib", "libc++.a")))
+            self.assertFalse(os.path.exists(os.path.join(conv, "include")))
             self.assertFalse(os.path.exists(os.path.join(conv, "generic-w64-mingw32")))
 
     def test_place_mingw_accepts_missing_generic_w64(self):
