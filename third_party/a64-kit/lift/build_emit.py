@@ -5,8 +5,9 @@ Rebuilds only when a64emit.cpp or suyu/arm64_to_c.h changed.
 
 A packaged copy (AppImage, read-only share) can ship the prebuilt library instead:
 AFTERGLOW_A64EMIT points at a liba64emit.so to load directly, and a liba64emit.so
-sitting next to this file without a .sha1 stamp (or where the folder is not
-writable) is used as shipped instead of rebuilding and writing a stamp there.
+sitting next to this file in a folder that is not writable is used as shipped
+instead of rebuilding there. A writable checkout always rebuilds when the .sha1
+stamp is missing or stale, so an interrupted build cannot leave a stale library.
 """
 import hashlib, os, subprocess, sys
 
@@ -36,9 +37,9 @@ def build(force=False):
         current = False
     if not force and current:
         return OUT
-    # Prebuilt library shipped beside this file: no .sha1 stamp (not built here), or
-    # the folder/stamp cannot be written. Use it as-is rather than failing to rebuild.
-    if has_out and not force and (not stamped or not _writable(HERE)):
+    # Prebuilt library in a packaged tree (read-only mount): use it as shipped rather than
+    # fail to rebuild. A writable folder without a stamp means the build was interrupted.
+    if has_out and not force and not _writable(HERE):
         return OUT
     cmd = [toolchain.need(toolchain.find("clang++", host=True)), "-std=c++20", "-O2", "-shared", "-o", OUT, SRC[0],
            "-Wno-everything"] + toolchain.native_target(host=True) + toolchain.native_link(host=True)
@@ -48,8 +49,8 @@ def build(force=False):
     subprocess.run(cmd, check=True)
     try:
         open(stamp, "w").write(key)
-    except OSError:
-        pass
+    except OSError as e:
+        print("warning: no %s (%s), rebuilding next time" % (stamp, e), file=sys.stderr)
     return OUT
 
 
