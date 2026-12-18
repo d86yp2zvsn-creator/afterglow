@@ -104,12 +104,11 @@ pub fn romfs_of(g: &Path) -> PathBuf {
     PathBuf::new()
 }
 
-/// Whether a path lives inside a packaged install prefix: a Nix store path, an
-/// FHS prefix (/usr, /opt, /bin, /sbin, /lib, /lib64), an AppImage mount
-/// (/tmp/.mount_*) or the given APPIMAGE/APPDIR values. Such folders are
-/// read-only or hold no game, so no run may take one for its work folder.
+/// Whether a path lives inside a packaged install prefix: a Nix store path, the
+/// AppImage mount (/tmp/.mount_*) or the given APPIMAGE/APPDIR values. Read-only
+/// FHS installs (/usr, /opt) are left to the writability check in `packaged_dir`.
 pub fn packaged_prefix(p: &Path, appdir: &str, appimage: &str) -> bool {
-    const FIXED: [&str; 8] = ["/nix/store", "/usr", "/opt", "/bin", "/sbin", "/lib", "/lib64", "/run/current-system"];
+    const FIXED: [&str; 2] = ["/nix/store", "/run/current-system"];
     if FIXED.iter().any(|pre| p.starts_with(pre)) {
         return true;
     }
@@ -133,8 +132,8 @@ pub fn packaged_prefix(p: &Path, appdir: &str, appimage: &str) -> bool {
     false
 }
 
-/// Whether `here` is inside a packaged prefix (Nix store, FHS /usr or /opt,
-/// AppImage mount or $APPDIR/$APPIMAGE).
+/// Whether `here` is inside a packaged prefix (Nix store, AppImage mount or
+/// $APPDIR/$APPIMAGE).
 pub fn under_store(p: &Path) -> bool {
     packaged_prefix(p, &crate::util::env("APPDIR"), &crate::util::env("APPIMAGE"))
 }
@@ -159,10 +158,14 @@ fn writable_dir(_p: &Path) -> bool {
     true
 }
 
-/// A packaged folder: an install prefix, or an existing folder that is read-only
-/// for this user (an extracted bundle on a read-only medium, a system install).
+/// A packaged folder: a store/AppImage prefix, or an existing folder that is
+/// read-only for this user (a system install, an extracted bundle on read-only media).
+fn packaged_dir_where(p: &Path, exists: bool, writable: bool) -> bool {
+    under_store(p) || (exists && !writable)
+}
+
 fn packaged_dir(p: &Path) -> bool {
-    under_store(p) || (is_dir(p) && !writable_dir(p))
+    packaged_dir_where(p, is_dir(p), writable_dir(p))
 }
 
 /// The folder a standalone (packaged) launcher works in when nobody said where:
@@ -485,24 +488,34 @@ mod tests {
     }
 
     #[test]
-    fn packaged_prefix_covers_store_fhs_and_appimage() {
+    fn packaged_prefix_covers_store_and_appimage() {
         for p in [
             "/nix/store/abc-afterglow-0/bin",
-            "/usr/bin/afterglow-launcher",
-            "/usr/lib/afterglow",
-            "/opt/afterglow/bin",
-            "/bin",
-            "/lib/x86_64-linux-gnu",
+            "/run/current-system/sw/bin",
             "/tmp/.mount_AftergAbC/usr/bin",
         ] {
             assert!(packaged_prefix(Path::new(p), "", ""), "{p}");
         }
-        // Component-wise: a folder merely starting with "/usr" is not /usr.
+        // FHS paths are judged by writability, not by name; a folder merely starting with "/usr" is not /usr.
+        assert!(!packaged_prefix(Path::new("/usr/bin/afterglow-launcher"), "", ""));
+        assert!(!packaged_prefix(Path::new("/opt/afterglow/bin"), "", ""));
         assert!(!packaged_prefix(Path::new("/usr-local/bin"), "", ""));
         assert!(!packaged_prefix(Path::new("/home/me/build/bin"), "", ""));
         assert!(packaged_prefix(Path::new("/home/me/build/bin"), "/home/me/build", ""));
         assert!(packaged_prefix(Path::new("/tmp/app/AppDir/usr/bin"), "/tmp/app/AppDir", "/tmp/app/Afterglow.AppImage"));
         assert!(packaged_prefix(Path::new("/tmp/app/Afterglow.AppImage"), "", "/tmp/app/Afterglow.AppImage"));
+    }
+
+    #[test]
+    fn writable_fhs_install_is_not_packaged() {
+        for p in ["/opt/afterglow/bin", "/usr/local/bin/afterglow-launcher", "/usr/bin/afterglow-launcher", "/usr/share/afterglow", "/lib/x86_64-linux-gnu"] {
+            assert!(!packaged_prefix(Path::new(p), "", ""), "{p}");
+            // A writable folder there is a source build; a read-only one is still an install.
+            assert!(!packaged_dir_where(Path::new(p), true, true), "{p}");
+            assert!(packaged_dir_where(Path::new(p), true, false), "{p}");
+        }
+        // Store paths stay packaged even if the writability check says otherwise.
+        assert!(packaged_dir_where(Path::new("/nix/store/abc/bin"), true, true));
     }
 
     #[test]

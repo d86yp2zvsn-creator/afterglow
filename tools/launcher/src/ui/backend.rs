@@ -987,20 +987,24 @@ pub fn find_repo_with(
         candidates.push(root.join("converter").join("src"));
         candidates.push(root.to_path_buf());
     }
-    // An installed launcher (<prefix>/bin/afterglow-launcher: Nix store, FHS /usr,
-    // AppImage $APPDIR/usr) finds its own share tree before walking ancestors into
-    // whatever checkout the install prefix happens to live under.
-    if let Some(exe_dir) = exe.and_then(Path::parent) {
-        if let Some(prefix) = exe_dir.parent() {
-            candidates.push(prefix.join("share").join("afterglow"));
-        }
-    }
-    for start in [exe.and_then(Path::parent).map(Path::to_path_buf), cwd.map(Path::to_path_buf)].into_iter().flatten() {
+    let exe_dir = exe.and_then(Path::parent);
+    let prefix = exe_dir.and_then(Path::parent);
+    // A packaged launcher (<prefix>/bin/...) must not walk out of its prefix into a checkout above it.
+    let installed = prefix.filter(|p| crate::layout::under_store(p) || is_dir(&p.join("share").join("afterglow")));
+    for start in [exe_dir.map(Path::to_path_buf), cwd.map(Path::to_path_buf)].into_iter().flatten() {
         let mut p: Option<&Path> = Some(&start);
         while let Some(dir) = p {
             candidates.push(dir.to_path_buf());
+            if Some(dir) == installed {
+                break;
+            }
             p = dir.parent();
         }
+    }
+    // An installed launcher (<prefix>/bin/afterglow-launcher: Nix store, FHS /usr,
+    // AppImage $APPDIR/usr) falls back to its own share tree, after any checkout cwd names.
+    if let Some(prefix) = prefix {
+        candidates.push(prefix.join("share").join("afterglow"));
     }
     if !packaged_env.trim().is_empty() {
         candidates.push(PathBuf::from(packaged_env.trim()));
@@ -1852,11 +1856,39 @@ GAME_DIR=/repo/dump
     }
 
     #[test]
+    fn find_repo_prefers_cwd_checkout_over_prefix_share() {
+        // Outside the repo tree: an ancestor walk from target/ would reach the real checkout.
+        let d = std::env::temp_dir().join(format!("afterglow-repo-cwd-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(&d).unwrap();
+        let prefix = d.join("prefix");
+        let pkg = prefix.join("share").join("afterglow");
+        let dev = d.join("dev");
+        for r in [pkg.as_path(), dev.as_path()] {
+            std::fs::create_dir_all(r.join("scripts")).unwrap();
+            std::fs::create_dir_all(r.join("host")).unwrap();
+            std::fs::write(r.join("scripts").join("build.py"), "").unwrap();
+        }
+        let exe = prefix.join("bin").join("afterglow-launcher");
+        std::fs::create_dir_all(exe.parent().unwrap()).unwrap();
+        std::fs::write(&exe, b"").unwrap();
+        assert_eq!(find_repo_with(None, "", "", Some(&exe), Some(&dev)), Some(dev.clone()));
+        let elsewhere = d.join("elsewhere");
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        assert_eq!(find_repo_with(None, "", "", Some(&exe), Some(&elsewhere)), Some(pkg.clone()));
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
     fn packaged_prefixes_and_vk_fallback_work_without_env_overrides() {
         use crate::util::TestDir;
         for p in ["/usr/bin", "/opt/afterglow/bin", "/tmp/.mount_Afterg123/usr/bin", "/lib/x86_64-linux-gnu"] {
             assert!(matches!(check_work_dir(Path::new(p), None), FolderCheck::Bad(_)), "{p}");
         }
+        assert!(matches!(
+            check_work_dir(Path::new("/tmp/.mount_Afterg123/usr/bin"), None),
+            FolderCheck::Bad(ref s) if s == "read-only packaged path"
+        ));
         let d = TestDir::new("backend_packaged_vk");
         let prefix = d.join("usr");
         let repo = prefix.join("share").join("afterglow");
