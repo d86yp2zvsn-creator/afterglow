@@ -48,8 +48,8 @@ def parse_args():
                    help="also write the compile's progress, ETA included, to PATH as JSON, rewritten per file "
                         "(also " + progress.ENV + ")")
     p.add_argument("--check", action="store_true",
-                   help="print {compile, relink, gen_changed} as JSON and stop: what a build would do now, without "
-                        "compiling or linking (the scan still writes the version header and hooked chunk copies)")
+                   help="print {compile, relink, gen_changed, version_changed} as JSON and stop: what a build would do "
+                        "now, without compiling, linking or writing anything under --work")
     p.add_argument("--gui", action="store_true",
                    help="Windows: also link duskbloods_game_gui.exe, without a console window (its log: afterglow_log.txt beside it)")
     return p.parse_args()
@@ -110,20 +110,22 @@ def build_version(host_dir, gen_dir):
     return "%s gen %s" % (src, build_speed.gen_stamp(gen_dir))
 
 
-def write_version(host_dir, gen_dir, build_dir, dry_run):
+def write_version(host_dir, gen_dir, build_dir, dry_run, check=False):
     """<build_dir>/afterglow_version.h (host/hos_version.h reads it: log line 1, LichiiHost.emulator_version), rewritten
-    only when the version changed, so hos_main.o / hos_plugin.o rebuild through their depfiles"""
+    only when the version changed, so hos_main.o / hos_plugin.o rebuild through their depfiles. check: no write, report
+    whether it would change (--check)"""
     version = build_version(host_dir, gen_dir)
     text = '#define AFTERGLOW_VERSION "%s"\n' % version.replace("\\", "/").replace('"', "'")
     path = os.path.join(build_dir, "afterglow_version.h")
     print("Build: version " + version)
-    if not dry_run:
+    old = open(path).read() if os.path.exists(path) else None
+    changed = old != text
+    if not dry_run and not check:
         os.makedirs(build_dir, exist_ok=True)
-        old = open(path).read() if os.path.exists(path) else None
-        if old != text:
+        if changed:
             with open(path, "w") as f:
                 f.write(text)
-    return build_dir
+    return build_dir, changed
 
 
 def needs_build(src, obj, force=False, key=None):
@@ -391,11 +393,13 @@ def locate_entry_functions(gen_dir, addrs):
     return out
 
 
-def build_hooked_chunks(gen_dir, hook_dir, hooks, located=None):
-    """{chunk basename: spliced copy} for the chunks that carry an entry hook."""
+def build_hooked_chunks(gen_dir, hook_dir, hooks, located=None, write=True, changed=None):
+    """{chunk basename: spliced copy} for the chunks that carry an entry hook. write=False (--check) only names them;
+    changed collects the copies that would be (re)written, so --check counts their objects as compiling."""
     if located is None:                                    # (T137) one locate pass feeds the copies and the keys
         located = locate_entry_functions(gen_dir, sorted(hooks))
-    os.makedirs(hook_dir, exist_ok=True)
+    if write:
+        os.makedirs(hook_dir, exist_ok=True)
     by_chunk = {}
     for addr, (path, line) in located.items():
         by_chunk.setdefault(path, []).append((addr, line))
@@ -412,7 +416,9 @@ def build_hooked_chunks(gen_dir, hook_dir, hooks, located=None):
                 fresh = fh.readline().rstrip("\n") == stamp and os.path.getmtime(dst) >= os.path.getmtime(path)
         except OSError:
             pass
-        if not fresh:
+        if not fresh and changed is not None:
+            changed.append(dst)
+        if not fresh and write:
             with open(path, errors="replace") as fh:
                 lines = fh.read().splitlines(keepends=True)
             for addr, line in sorted(entries, reverse=True):      # (back to front: the line numbers stay valid)
@@ -442,16 +448,19 @@ A62_FIX5_SITES = (
 )
 
 
-def _write_if_changed(dst, src, content):
+def _write_if_changed(dst, src, content, write=True):
+    """False when dst already holds content and is as new as src; else write it (unless not write) and return True."""
     try:
         if os.path.getmtime(dst) >= os.path.getmtime(src):
             with open(dst, "r", errors="replace") as fh:
                 if fh.read() == content:
-                    return
+                    return False
     except OSError:
         pass
-    with open(dst, "w") as fh:
-        fh.write(content)
+    if write:
+        with open(dst, "w") as fh:
+            fh.write(content)
+    return True
 
 
 def scan_chunks(gen_dir, addrs, on_chunk=None):
@@ -489,7 +498,7 @@ def scan_chunks(gen_dir, addrs, on_chunk=None):
     return located, texpool_src, a62_srcs
 
 
-def build_a62_fix5_chunks(gen_dir, hook_dir, src_paths, already=None):
+def build_a62_fix5_chunks(gen_dir, hook_dir, src_paths, already=None, write=True, changed=None):
     """{chunk basename: spliced copy} for the chunks holding f_84452280 and f_84568500."""
     already = dict(already or {})
     out = {}
@@ -499,6 +508,8 @@ def build_a62_fix5_chunks(gen_dir, hook_dir, src_paths, already=None):
             sys.exit("A62 fix5: no chunk defines %r in %s" % (marker, gen_dir))
         base = os.path.splitext(os.path.basename(src))[0]
         src = already.get(base, src)
+        if not os.path.exists(src):
+            src = src_paths[marker]
         with open(src, errors="replace") as fh:
             lines = fh.read().splitlines(keepends=True)
         if any("hos_a62_fix5_" in l for l in lines):
@@ -517,10 +528,12 @@ def build_a62_fix5_chunks(gen_dir, hook_dir, src_paths, already=None):
             lines.insert(hits[0] + 1, text)
         else:
             lines.insert(hits[0], text)
-        os.makedirs(hook_dir, exist_ok=True)
+        if write:
+            os.makedirs(hook_dir, exist_ok=True)
         dst = os.path.join(hook_dir, base + ".c")
         content = "/* A62 fix5 (%s) in %s */\n" % (label, os.path.basename(src)) + "".join(lines)
-        _write_if_changed(dst, src, content)
+        if _write_if_changed(dst, src, content, write=write) and changed is not None:
+            changed.append(dst)
         print("A62 fix5: %s (from %s): %s" % (os.path.basename(dst), os.path.basename(src), label))
         out[base] = dst
     return out
@@ -635,13 +648,14 @@ def _offset_form(line):
     return _WRAPPED_RE.sub(r"recomp_\1_o(c,\2,\3\4", line)
 
 
-def build_texpool_extra_chunk(gen_dir, hook_dir, src_path, hooked=None):
+def build_texpool_extra_chunk(gen_dir, hook_dir, src_path, hooked=None, write=True, changed=None):
     """{chunk basename: spliced copy} for the chunk that holds f_81c11d30: the texture-pool size knob.
     The call lands after the last of the 13 descriptor stores, inert unless HOS_TEXPOOL_EXTRA_MB is set."""
     if src_path is None:
         sys.exit("texpool knob: no chunk defines f_81c11d30 in %s" % gen_dir)
     base = os.path.splitext(os.path.basename(src_path))[0]
-    src = hooked[base] if hooked and base in hooked else src_path
+    # (--check names the copies without writing them: splice from the chunk itself when a copy is not there)
+    src = hooked[base] if hooked and base in hooked and os.path.exists(hooked[base]) else src_path
     with open(src, errors="replace") as fh:
         text = fh.read()
     lines = text.splitlines(keepends=True)
@@ -656,7 +670,8 @@ def build_texpool_extra_chunk(gen_dir, hook_dir, src_path, hooked=None):
         sys.exit("texpool knob: %d anchor lines, need exactly 1, in %s" % (len(hits), src))
     lines.insert(hits[0] + 1, "  hos_texpool_extra_splice(c);\n")
     base = os.path.splitext(os.path.basename(src))[0]
-    os.makedirs(hook_dir, exist_ok=True)
+    if write:
+        os.makedirs(hook_dir, exist_ok=True)
     dst = os.path.join(hook_dir, base + ".c")
     inc_end = 0                                                            # (IN77) after the includes of either copy:
     for i in range(min(len(lines), 60)):                                   # a hooked copy starts with a stamp line, so
@@ -670,7 +685,8 @@ def build_texpool_extra_chunk(gen_dir, hook_dir, src_path, hooked=None):
         + "void hos_texpool_extra_splice(Ctx *c);\n"
         + "".join(lines[inc_end:])
     )
-    _write_if_changed(dst, src, content)
+    if _write_if_changed(dst, src, content, write=write) and changed is not None:
+        changed.append(dst)
     print("texpool knob: f_81c11d30 -> %s (from %s, anchor at line %d)"
           % (os.path.basename(dst), os.path.basename(src), hits[0] + 1))
     return {base: dst}
@@ -705,9 +721,10 @@ def jobs_memcap(jobs, meminfo_path=None, per_job_gb=JOBS_MEM_PER_JOB_GB):
     return effective
 
 
-def check_state(exe_path, stamp, all_objs, n_compile):
-    """--check: relink when anything compiles, the exe is missing or older than an object (a failed link), or
-    <exe>.build.json differs from what a link now would write (lift, knobs, obj dir, flags)"""
+def check_state(exe_path, stamp, all_objs, n_compile, version_changed=False):
+    """--check: relink when anything compiles, the exe is missing or older than an object (a failed link),
+    <exe>.build.json differs from what a link now would write (lift, knobs, obj dir, flags), or the version header
+    would change (its objects rebuild through their depfiles)"""
     try:
         with open(os.path.splitext(exe_path)[0] + ".build.json", encoding="utf-8") as f:
             built = json.load(f)
@@ -719,7 +736,8 @@ def check_state(exe_path, stamp, all_objs, n_compile):
     except OSError:
         stale = True
     gen_changed = built.get("gen") != stamp["gen"]
-    return {"compile": n_compile, "relink": bool(n_compile) or stale or built != stamp, "gen_changed": gen_changed}
+    return {"compile": n_compile, "relink": bool(n_compile) or stale or built != stamp or version_changed,
+            "gen_changed": gen_changed, "version_changed": version_changed}
 
 
 PROGRESS = None   # (the progress file of a real build, for the failure mark at exit)
@@ -802,7 +820,7 @@ def main():
     opt_tag = args.chunk_opt + ("_wt" if os.environ.get("AFTERGLOW_WRITE_TRACK", "1") != "0" else "") + ("_tbi" + tbi if tbi_flags else "") + ("_mk" + marks if mk_flags else "") + ("_ic" if ic_flags else "") + ("" if fma3_on or MAC else "_nofma") + speed.chunk_tag()
     obj_subdir = f"obj_win_{opt_tag}" if win_mingw else f"obj_{opt_tag}"
     obj_dir = os.path.join(build_dir, obj_subdir)
-    if not args.dry_run:
+    if not (args.dry_run or args.check):
         # Link legacy obj to obj_O1 when available to preserve seeded caches
         if opt_tag == "O1" and not os.path.exists(obj_dir) and os.path.exists(os.path.join(build_dir, "obj")):
             try:
@@ -834,14 +852,18 @@ def main():
     located, texpool_src, a62_srcs = ({}, None, {}) if args.runtime_only else scan_chunks(
         gen_dir, sorted(entry_hooks), on_chunk=(lambda _: scan.add(1)) if scan else None)
     keys = hook_keys(located, entry_hooks)
+    # (--check: the copies are only named, nothing is written; would_write lists the copies a build would refresh)
+    would_write = [] if args.check else None
     if entry_hooks:
         hooked_chunks = build_hooked_chunks(gen_dir, os.path.join(build_dir, "gen_hooked"), entry_hooks,
-                                            located=located)
+                                            located=located, write=not args.check, changed=would_write)
     if not args.runtime_only:   # (--runtime-only: the sites these splice into are in chunks this gen does not have)
         # pool-size knob in f_81c11d30 (host/hos_texpool.c), inert unless HOS_TEXPOOL_EXTRA_MB is set.
-        hooked_chunks.update(build_texpool_extra_chunk(gen_dir, os.path.join(build_dir, "gen_texpool"), texpool_src, hooked_chunks))
+        hooked_chunks.update(build_texpool_extra_chunk(gen_dir, os.path.join(build_dir, "gen_texpool"), texpool_src,
+                                                       hooked_chunks, write=not args.check, changed=would_write))
         # HOS_FIX_A62=5 (default off): the NULL view field inside f_84568500, in a copy of its chunk.
-        hooked_chunks.update(build_a62_fix5_chunks(gen_dir, os.path.join(build_dir, "gen_a62f5"), a62_srcs, hooked_chunks))
+        hooked_chunks.update(build_a62_fix5_chunks(gen_dir, os.path.join(build_dir, "gen_a62f5"), a62_srcs,
+                                                   hooked_chunks, write=not args.check, changed=would_write))
 
     # Collect source files
     chunk_srcs = sorted([
@@ -903,7 +925,7 @@ def main():
         toolchain.find("clang++") if toolchain.mingw() else (shutil.which("x86_64-w64-mingw32-clang++") or "clang++")
     )
     if win_msvc:
-        pkg_cflags, pkg_libs = win_build.deps(args.work, make=not args.dry_run)
+        pkg_cflags, pkg_libs = win_build.deps(args.work, make=not (args.dry_run or args.check))
         cc = ["clang"] + win_build.target()
         cxx = ["clang++"] + win_build.target() + ["-fms-runtime-lib=static", "-DNDEBUG", "-D_CRT_SECURE_NO_WARNINGS"]
     else:
@@ -980,7 +1002,7 @@ def main():
 
     # 2. Gen helpers
     helper_obj_dir = os.path.join(obj_dir, "helpers" + speed.helper_tag()) if speed.helper_tag() else obj_dir
-    if not args.dry_run:
+    if not (args.dry_run or args.check):
         os.makedirs(helper_obj_dir, exist_ok=True)
     for s in gen_helper_srcs:
         base = os.path.splitext(os.path.basename(s))[0]
@@ -996,9 +1018,9 @@ def main():
 
     # 3. Host sources
     host_obj_dir = os.path.join(obj_dir, "host" + speed.host_tag()) if speed.host_tag() else obj_dir
-    if not args.dry_run:
+    if not (args.dry_run or args.check):
         os.makedirs(host_obj_dir, exist_ok=True)
-    version_dir = write_version(args.host, gen_dir, build_dir, args.dry_run)
+    version_dir, version_changed = write_version(args.host, gen_dir, build_dir, args.dry_run, args.check)
     for s in host_srcs:
         base = os.path.splitext(os.path.basename(s))[0]
         if "posix" in s:
@@ -1043,6 +1065,7 @@ def main():
     # Filter needed compilations
     to_compile = []
     all_objs = []
+    forced_bases = {os.path.splitext(os.path.basename(p))[0] for p in (would_write or ())}
     if scan is not None:
         scan.plan(scan.done + len(all_jobs), scan.done + len(all_jobs))
     scan_batch = 0
@@ -1051,6 +1074,8 @@ def main():
         hkey = job[4] if len(job) > 4 else None          # (T137) a chunk job carries its hook key
         all_objs.append(o)
         fresh = needs_build(s, o, args.force, key) if hkey is None else needs_build_hooked(s, o, hkey, args.force, key)
+        if hkey is not None and os.path.splitext(os.path.basename(s))[0] in forced_bases:
+            fresh = True   # (--check: a spliced copy would be rewritten newer than its object, so it compiles)
         if fresh:
             to_compile.append((cmd, s, o, key, hkey))
         scan_batch += 1
@@ -1067,7 +1092,7 @@ def main():
         return
     if args.check:   # (stdout's last line: the earlier lines are the scan's own)
         stamp = speed.stamp(gen_dir, opt_tag, speed.chunk_flags(chunk_base) + chunk_tail)
-        print(json.dumps(check_state(exe_path, stamp, all_objs, len(to_compile))))
+        print(json.dumps(check_state(exe_path, stamp, all_objs, len(to_compile), version_changed)))
         return
 
     print(f"Total compilation targets: {len(all_jobs)} ({len(to_compile)} to rebuild, {len(all_jobs) - len(to_compile)} up-to-date)")

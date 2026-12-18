@@ -215,7 +215,7 @@ class TestCheckState(unittest.TestCase):
 
     STAMP = {"gen": "g1", "knobs": ["wt"], "chunk_cflags": ["-O2"]}
 
-    def check(self, d, built, objs=(), n_compile=0, make_exe=True):
+    def check(self, d, built, objs=(), n_compile=0, make_exe=True, version_changed=False):
         import build
         exe = os.path.join(d, "duskbloods_game")
         if make_exe:
@@ -232,37 +232,43 @@ class TestCheckState(unittest.TestCase):
                 pass
             os.utime(p, (mtime, mtime))
             paths.append(p)
-        return build.check_state(exe, self.STAMP, paths, n_compile)
+        return build.check_state(exe, self.STAMP, paths, n_compile, version_changed)
 
     def test_up_to_date(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(self.check(d, self.STAMP, [("a.o", 1_699_999_000)]),
-                             {"compile": 0, "relink": False, "gen_changed": False})
+                             {"compile": 0, "relink": False, "gen_changed": False, "version_changed": False})
 
     def test_missing_exe(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(self.check(d, self.STAMP, make_exe=False),
-                             {"compile": 0, "relink": True, "gen_changed": False})
+                             {"compile": 0, "relink": True, "gen_changed": False, "version_changed": False})
 
     def test_stale_object_newer_than_exe(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(self.check(d, self.STAMP, [("a.o", 1_700_000_100)]),
-                             {"compile": 0, "relink": True, "gen_changed": False})
+                             {"compile": 0, "relink": True, "gen_changed": False, "version_changed": False})
 
     def test_stamp_mismatch(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(self.check(d, {"gen": "g1", "knobs": ["off"], "chunk_cflags": ["-O2"]}),
-                             {"compile": 0, "relink": True, "gen_changed": False})
+                             {"compile": 0, "relink": True, "gen_changed": False, "version_changed": False})
 
     def test_gen_changed(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(self.check(d, {"gen": "g2", "knobs": ["wt"], "chunk_cflags": ["-O2"]}),
-                             {"compile": 0, "relink": True, "gen_changed": True})
+                             {"compile": 0, "relink": True, "gen_changed": True, "version_changed": False})
 
     def test_compile_count_forces_relink(self):
         with tempfile.TemporaryDirectory() as d:
             self.assertEqual(self.check(d, self.STAMP, n_compile=3),
-                             {"compile": 3, "relink": True, "gen_changed": False})
+                             {"compile": 3, "relink": True, "gen_changed": False, "version_changed": False})
+
+    def test_version_change_forces_relink(self):
+        # (--check cannot stamp the header: the objects it would recompile are reported instead)
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(self.check(d, self.STAMP, version_changed=True),
+                             {"compile": 0, "relink": True, "gen_changed": False, "version_changed": True})
 
 
 class TestSeededJob(unittest.TestCase):
