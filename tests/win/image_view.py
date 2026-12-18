@@ -107,7 +107,7 @@ def main():
     out = tempfile.mkdtemp(prefix="image_view_")
     try:
         exe = os.path.join(out, "image_view_test.exe")
-        cmd = ["clang"] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wall",
+        cmd = [win_build.tool("clang")] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wall",
                                                 os.path.join(HERE, "image_view_test.c"),
                                                 os.path.join(REPO, "host", "win", "image_view.c"), "-o", exe]
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")

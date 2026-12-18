@@ -35,9 +35,53 @@ def target():
     return toolchain.native_target() + ["-mcx16"]
 
 
+def tool(name):
+    """clang/llvm tool name: llvm-mingw's (AFTERGLOW_MINGW/bin) under --mingw, else the name on PATH"""
+    return toolchain.find(name) if toolchain.mingw() else name
+
+
+def runtime_flags():
+    """static C runtime: the MSVC target's option; llvm-mingw links its UCRT and static libc++/libunwind already"""
+    return [] if toolchain.mingw() else ["-fms-runtime-lib=static"]
+
+
+def gui_subsystem():
+    """the Windows GUI subsystem (wWinMain): lld-link's option, or lld's MinGW driver's"""
+    return ["-Wl,--subsystem,windows"] if toolchain.mingw() else ["-Wl,/subsystem:windows"]
+
+
+def unicode_entry():
+    """wmain/wWinMain entry: llvm-mingw's CRT selects it with -municode, the MSVC linker by the symbol itself"""
+    return ["-municode"] if toolchain.mingw() else []
+
+
+def gc_sections():
+    """drop unreferenced functions so a test links only what it calls (llvm-mingw's ABI emits references to them)"""
+    return ["-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"] if toolchain.mingw() else []
+
+
+def unresolved_flags():
+    """allow unresolved symbols in a partial link. MSVC's lld-link takes /FORCE:UNRESOLVED directly; llvm-mingw's ld.lld
+    MinGW driver takes the COFF option through --Xlink=/FORCE:UNRESOLVED (a bare /FORCE:UNRESOLVED is a file name, and
+    --unresolved-symbols=ignore-all is rejected as an unknown argument by the clang 23 ld.lld PE/COFF driver)."""
+    return ["-Wl,--Xlink=/FORCE:UNRESOLVED"] if toolchain.mingw() else ["-Wl,/FORCE:UNRESOLVED"]
+
+
+def cargo_exe(name):
+    """a cargo-built launcher/test exe (MSVC release from tools\\launcher\\build_launcher.cmd, or a debug/GNU build),
+    or None when none is there"""
+    root = os.path.join(str(env.REPO), "tools", "launcher", "target")
+    for triple in ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"):
+        for profile in ("release", "debug"):
+            path = os.path.join(root, triple, profile, name)
+            if os.path.isfile(path):
+                return path
+    return None
+
+
 def builtins_lib():
     """compiler-rt's builtins (libgcc's on Linux): __cpu_model for __builtin_cpu_supports"""
-    r = subprocess.run(["clang"] + target() + ["--rtlib=compiler-rt", "-print-libgcc-file-name"], capture_output=True,
+    r = subprocess.run([tool("clang")] + target() + ["--rtlib=compiler-rt", "-print-libgcc-file-name"], capture_output=True,
                        text=True, check=True)
     return r.stdout.strip()
 
@@ -179,7 +223,7 @@ def resources(work, ico):
         f.write(MANIFEST)
     with open(os.path.join(out, "afterglow.rc"), "w", encoding="ascii") as f:
         f.write('1 24 "afterglow.manifest"\n' + ('1 ICON "afterglow.ico"\n' if ico else ""))
-    r = subprocess.run(["llvm-rc", "/FO", "afterglow.res"] + (["/I", os.path.dirname(ico)] if ico else []) + ["afterglow.rc"],
+    r = subprocess.run([tool("llvm-rc"), "/FO", "afterglow.res"] + (["/I", os.path.dirname(ico)] if ico else []) + ["afterglow.rc"],
                        cwd=out, capture_output=True, text=True)
     if r.returncode != 0:
         raise SystemExit("llvm-rc failed in %s: %s" % (out, ((r.stderr or "") + (r.stdout or "")).strip()))
@@ -210,5 +254,5 @@ def deps(work, make=True):
 
 def link_cmd(rsp_path, exe_path, libs):
     # (build.py writes the response file with backslash paths: Windows quoting, not GNU's, reads them)
-    return (["clang"] + target() + ["--rsp-quoting=windows", "-fuse-ld=lld", "@" + rsp_path, "-o", exe_path] + libs +
+    return ([tool("clang")] + target() + ["--rsp-quoting=windows", "-fuse-ld=lld", "@" + rsp_path, "-o", exe_path] + libs +
             ["-l" + l for l in SYSTEM_LIBS] + ["-Wl,/SUBSYSTEM:CONSOLE", "-Wl,/STACK:0x800000"])

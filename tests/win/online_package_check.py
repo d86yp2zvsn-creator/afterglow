@@ -36,6 +36,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(REPO, "scripts"))
 import env  # noqa: E402
+import win_build  # noqa: E402
 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 HIDDEN = ("EDEN_NX2_DUSK_TOKEN,EDEN_NX2_DUSK_SELF_KEY,EDEN_NX2_DUSK_CONSOLE,EDEN_NX2_DUSK_SERVER_ID,EDEN_NX2_DUSK_SHARE,"
@@ -183,19 +184,20 @@ def signin_args(pkg):
 # ---- the driver ----
 
 def build_driver(out):
-    """The Rust online:: driver: tools/launcher's online_package_test bin (cargo build --target x86_64-pc-windows-gnu
-    --bin online_package_test), looked up and copied into out; online.rs is not compiled here."""
+    """The Rust online:: driver: tools/launcher's online_package_test bin (cargo build --release --target
+    x86_64-pc-windows-msvc --bin online_package_test, or any MSVC/GNU debug/release build), looked up and copied into
+    out; online.rs is not compiled here."""
     exe = os.path.join(out, "online_package_test.exe")
     if os.path.isfile(exe):
         return exe
-    for p in (os.path.join(REPO, "tools", "launcher", "target", "x86_64-pc-windows-gnu", "debug",
-                           "online_package_test.exe"),
+    for p in (win_build.cargo_exe("online_package_test.exe"),
               os.path.join(env.WORK_DIR, "launcher", "online_package_test.exe")):
-        if os.path.isfile(p):
+        if p and os.path.isfile(p):
             shutil.copy2(p, exe)
             return exe
-    raise SystemExit("online_package_test.exe not found: build it with cargo build --target x86_64-pc-windows-gnu "
-                     "--bin online_package_test in tools/launcher, or copy it beside ag_launcher.exe in %s"
+    raise SystemExit("online_package_test.exe not found: build it with cargo build --release --target "
+                     "x86_64-pc-windows-msvc --bin online_package_test in tools/launcher (or --target "
+                     "x86_64-pc-windows-gnu), or copy it beside ag_launcher.exe in %s"
                      % os.path.join(env.WORK_DIR, "launcher"))
 
 
@@ -962,11 +964,10 @@ def e2e(a):
 
 
 def default_launcher():
-    """(the Rust port's cargo output first, then the C++ build_launcher.cmd's)"""
-    for p in (os.path.join(REPO, "tools", "launcher", "target", "x86_64-pc-windows-gnu", "debug", "ag_launcher.exe"),
-              os.path.join(env.WORK_DIR, "launcher", "ag_launcher.exe")):
-        if os.path.isfile(p):
-            return p
+    """(cargo's build first: MSVC release from build_launcher.cmd, or a debug/GNU build; then WORK_DIR\\launcher)"""
+    p = win_build.cargo_exe("ag_launcher.exe")
+    if p:
+        return p
     return os.path.join(env.WORK_DIR, "launcher", "ag_launcher.exe")
 
 def main():

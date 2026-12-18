@@ -339,6 +339,84 @@ def load_agconvert(path):
     return mod
 
 
+class TestMingwFlags(unittest.TestCase):
+    def test_partial_link_unresolved_flag_by_toolchain(self):
+        import win_build
+        with mock.patch.dict(os.environ, {"RX_TARGET": "windows", "AFTERGLOW_MINGW": "/mingw"}, clear=False):
+            self.assertEqual(win_build.unresolved_flags(), ["-Wl,--Xlink=/FORCE:UNRESOLVED"])
+        with mock.patch.dict(os.environ, {"RX_TARGET": "windows", "AFTERGLOW_MINGW": ""}, clear=False):
+            self.assertEqual(win_build.unresolved_flags(), ["-Wl,/FORCE:UNRESOLVED"])
+
+
+class TestBuildVkPaths(unittest.TestCase):
+    """Windows cross builds resolve headers from env -> RX_WIN_SYSROOT -> the Linux Nix fallback."""
+
+    def test_env_then_sysroot_paths(self):
+        import build_vk
+        with tempfile.TemporaryDirectory() as d:
+            for n in ("vulkan", "spirv", "vma"):
+                os.makedirs(os.path.join(d, n, "include"))
+            with mock.patch.dict(os.environ, {"RX_WIN_SYSROOT": d}, clear=True):
+                self.assertEqual(build_vk.get_win_paths(),
+                                 (os.path.join(d, "vulkan"), os.path.join(d, "spirv"), os.path.join(d, "vma"), ""))
+            with mock.patch.dict(os.environ, {"RX_WIN_SYSROOT": d, "VULKAN_HEADERS_DIR": os.path.join(d, "vulkan"),
+                                              "SPIRV_HEADERS_DIR": os.path.join(d, "spirv"),
+                                              "VMA_DIR": os.path.join(d, "vma"),
+                                              "VULKAN_LOADER_DIR": "/loader"}, clear=True):
+                self.assertEqual(build_vk.get_win_paths(),
+                                 (os.path.join(d, "vulkan"), os.path.join(d, "spirv"), os.path.join(d, "vma"),
+                                  "/loader"))
+
+    def test_cross_build_falls_back_to_nix_paths(self):
+        import build_vk
+        nix = ("/nix/vk", "/nix/spirv", "/nix/vma", "/nix/loader")
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(build_vk, "get_nix_paths", return_value=nix) as fallback:
+            self.assertEqual(build_vk.get_win_paths(), nix)
+            fallback.assert_called_once_with()
+
+    def test_missing_paths_on_windows_stop_clearly(self):
+        import build_vk
+        with mock.patch.dict(os.environ, {}, clear=True), \
+             mock.patch.object(build_vk, "WINDOWS", True):
+            with self.assertRaises(SystemExit) as cm:
+                build_vk.get_win_paths()
+            self.assertIn("VULKAN_HEADERS_DIR", str(cm.exception))
+
+    def test_cross_build_merges_explicit_dirs_with_nix_fallback(self):
+        import build_vk
+        nix = ("/nix/vk", "/nix/spirv", "/nix/vma", "/nix/loader")
+        with tempfile.TemporaryDirectory() as d:
+            vma = os.path.join(d, "vma")
+            os.makedirs(vma)
+            with mock.patch.dict(os.environ, {"VMA_DIR": vma}, clear=True), \
+                 mock.patch.object(build_vk, "WINDOWS", False), \
+                 mock.patch.object(build_vk, "get_nix_paths", return_value=nix) as fallback:
+                self.assertEqual(build_vk.get_win_paths(), ("/nix/vk", "/nix/spirv", vma, "/nix/loader"))
+                fallback.assert_called_once_with()
+            root = os.path.join(d, "sysroot")
+            os.makedirs(os.path.join(root, "vulkan", "include"))
+            with mock.patch.dict(os.environ, {"RX_WIN_SYSROOT": root}, clear=True), \
+                 mock.patch.object(build_vk, "WINDOWS", False), \
+                 mock.patch.object(build_vk, "get_nix_paths", return_value=nix):
+                self.assertEqual(build_vk.get_win_paths(),
+                                 (os.path.join(root, "vulkan"), "/nix/spirv", "/nix/vma", "/nix/loader"))
+
+
+class TestRspPaths(unittest.TestCase):
+    """llvm-mingw's clang driver reads backslashes in response files as escapes, so link/archive rsp entries use /."""
+
+    def test_backslash_windows_paths_use_forward_slashes_only_for_mingw(self):
+        import build
+        import build_vk
+        paths = [r"C:\dusk\sa\gen\code_000.o", r"D:\bundle\prebuilt\obj\cpp_gparam_fx_ooz.o"]
+        want_mingw = '"C:/dusk/sa/gen/code_000.o"\n"D:/bundle/prebuilt/obj/cpp_gparam_fx_ooz.o"\n'
+        want_msvc = '"C:\\dusk\\sa\\gen\\code_000.o"\n"D:\\bundle\\prebuilt\\obj\\cpp_gparam_fx_ooz.o"\n'
+        for mod in (build, build_vk):
+            self.assertEqual(mod.rsp_text(paths, True), want_mingw)
+            self.assertEqual(mod.rsp_text(paths, False), want_msvc)
+
+
 class TestConverterProgress(unittest.TestCase):
     """agconvert.py's converter_progress.json: progress.Compile's JSON, so the launcher sees the same steps as build.py."""
 

@@ -3,6 +3,7 @@
 // against the shaders' (spirv_emit_context.cpp guest_lookup, written out here in C++), and the Duskbloods pools that the
 // 8 GB first window leaves out. Run by tests/win/guest_page_windows_check.py.
 //   guest_page_windows_test.exe [expected first window GB for layout(), from the process's RX_VK_GP_WINDOW_GB]
+#include <algorithm>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>

@@ -300,7 +300,7 @@ def main():
     out = tempfile.mkdtemp(prefix="mem_report_")
     try:
         exe = os.path.join(out, "mem_report_test.exe")
-        cmd = ["clang"] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wall",
+        cmd = [win_build.tool("clang")] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wall",
                                                 "-DMEM_REPORT_HEAP_LIST=test_heap_list",
                                                 os.path.join(HERE, "mem_report_test.c"),
                                                 os.path.join(REPO, "host", "win", "mem_report.c"), "-o", exe]

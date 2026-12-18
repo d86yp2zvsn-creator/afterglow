@@ -50,7 +50,7 @@ def expect(case, ok, why, report=""):
 
 def build(out, gen):
     res = win_build.resources(out, None)
-    cmd = ["clang"] + win_build.target() + ["-O1", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wno-infinite-recursion",
+    cmd = [win_build.tool("clang")] + win_build.target() + ["-O1", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wno-infinite-recursion",
                                             "-I" + os.path.join(REPO, "host"), "-I" + os.path.join(REPO, "third_party", "a64-kit", "rt"),
                                             "-I" + gen, os.path.join(HERE, "crash_report_test.c"),
                                             os.path.join(REPO, "host", "win", "crash.c"), res, "-o",
@@ -130,11 +130,10 @@ def launcher_tests(launcher):
 
 
 def default_launcher(work):
-    """(the Rust port's cargo output first, then the C++ build_launcher.cmd's)"""
-    for p in (os.path.join(REPO, "tools", "launcher", "target", "x86_64-pc-windows-gnu", "debug", "ag_launcher.exe"),
-              os.path.join(work, "launcher", "ag_launcher.exe")):
-        if os.path.isfile(p):
-            return p
+    """(cargo's build first: MSVC release from build_launcher.cmd, or a debug/GNU build; then WORK_DIR\\launcher)"""
+    p = win_build.cargo_exe("ag_launcher.exe")
+    if p:
+        return p
     return os.path.join(work, "launcher", "ag_launcher.exe")
 
 def main():

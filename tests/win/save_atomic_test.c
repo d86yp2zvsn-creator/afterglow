@@ -82,6 +82,8 @@ int hos_mods_dir_extras(const char *rel, const char *base, void (*fn)(void *, co
 }
 int hos_blank_cached_icon(const char *guest, const char *host) { (void)guest, (void)host; return 0; }
 int hos_ultrawide_redirect(const char *guest, char *out, size_t cap) { (void)guest, (void)out, (void)cap; return 0; }
+const char *gparam_fx_override(const char *guest, char *out, size_t cap) { (void)guest, (void)out, (void)cap; return NULL; }
+int hos_alt_file(const char *guest, char *out, size_t cap) { (void)guest, (void)out, (void)cap; return 0; }
 int hos_vcore_away(void) { return 0; }
 void hos_vcore_back(void) {}
 void hos_commit(uint64_t addr, uint64_t size) { (void)addr, (void)size; }

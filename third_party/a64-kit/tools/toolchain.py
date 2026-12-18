@@ -20,6 +20,35 @@ def mingw(host=False):
     return os.environ.get("AFTERGLOW_MINGW", "") if windows() and not (host and os.name != "nt") else ""
 
 
+def in_mingw(path):
+    """whether a path is inside AFTERGLOW_MINGW: the cross toolchain, not this PC's"""
+    root = os.environ.get("AFTERGLOW_MINGW", "")
+    if not root:
+        return False
+    root = os.path.realpath(root)
+    try:
+        return os.path.commonpath([root, os.path.realpath(path)]) == root
+    except ValueError:   # (another drive on Windows)
+        return False
+
+
+def which(tool, host=False):
+    """PATH's tool. host: one this build runs on this PC (build_emit's clang++ for liba64emit). A cross build puts
+    AFTERGLOW_MINGW/bin on PATH, and its clang++ makes Windows code: picking it for the host tool failed the build
+    (undefined _Znay/_ZdaPv), so the host's own comes first here."""
+    found = shutil.which(tool)
+    if not (host and os.name != "nt" and found and in_mingw(found)):
+        return found
+    for folder in (os.environ.get("PATH") or "").split(os.pathsep):   # (the first one past the cross toolchain's)
+        if not folder or in_mingw(folder):
+            continue
+        for ext in ((".exe", ".bat") if os.name == "nt" else ("",)):
+            path = os.path.join(folder, tool + ext)
+            if os.path.isfile(path) and (os.name == "nt" or os.access(path, os.X_OK)):
+                return path
+    return None
+
+
 def find(tool, host=False):
     if mingw(host) and (tool in ("clang", "clang++", "lld") or tool.startswith("llvm-")):
         path = os.path.join(mingw(host), "bin", ("ld.lld" if tool == "lld" else tool) + (".exe" if os.name == "nt" else ""))
@@ -33,7 +62,7 @@ def find(tool, host=False):
         path = os.path.join(folder, tool + ext)
         if os.path.isfile(path):
             return path
-    return shutil.which(tool) or os.path.join(folder, tool + exts[0])
+    return which(tool, host) or os.path.join(folder, tool + exts[0])
 
 
 def need(path):

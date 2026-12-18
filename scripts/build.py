@@ -19,6 +19,11 @@ if WIN:
     import win_build
     from win_build import POSIX_ON_WINDOWS
 
+def rsp_text(paths, forward=False):
+    """link response file: GNU clang (llvm-mingw) reads backslashes as escapes, so Windows paths use forward slashes"""
+    return "\n".join('"%s"' % (p.replace("\\", "/") if forward else p) for p in paths) + "\n"
+
+
 def mac_jobs():
     """(macOS) one job per 4 GB of memory, at most one per core"""
     mem = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
@@ -36,6 +41,9 @@ def parse_args():
     p.add_argument("--chunk-opt", choices=["O1", "O2", "o1", "o2"], default=default_chunk_opt,
                    help="Optimization level for lifted chunks: O2 (default, adds -march=x86-64-v3) or O1")
     p.add_argument("--dry-run", "-n", action="store_true", help="Print compilation commands without running them")
+    p.add_argument("--runtime-only", action="store_true",
+                   help="(make_bundle.py) the gen holds the lifter's runtime files and no game chunks: with --dry-run "
+                        "print the commands without looking for the ENTRY_HOOK, texpool or A62 fix5 sites a real gen has")
     p.add_argument("--progress-json", metavar="PATH", default=os.environ.get(progress.ENV) or None,
                    help="also write the compile's progress, ETA included, to PATH as JSON, rewritten per file "
                         "(also " + progress.ENV + ")")
@@ -650,6 +658,8 @@ def main():
     global PROGRESS
     args = parse_args()
     scan = None
+    if args.runtime_only and not args.dry_run:
+        sys.exit("--runtime-only: only with --dry-run (a real build needs the game chunks its sites are spliced into)")
     if not (args.dry_run or args.check):
         PROGRESS = args.progress_json
         progress.reset(PROGRESS)
@@ -740,22 +750,27 @@ def main():
     # holds f_<addr> is copied under build/sa/gen_hooked and the call is spliced into the copy, so exactly that one
     # chunk recompiles (needs_build sees the copy) and the object name, hence the link order, is unchanged.
     hooked_chunks = {}
-    entry_hooks = collect_entry_hooks([args.host, os.path.join(args.host, "posix"),   # (and the extra host sources')
-                                       os.environ.get("AFTERGLOW_EXTRA_HOST_DIR") or os.path.join(args.work, "hle_native")])
+    entry_hooks = {} if args.runtime_only else collect_entry_hooks(
+        [args.host, os.path.join(args.host, "posix"),   # (and the extra host sources')
+         os.environ.get("AFTERGLOW_EXTRA_HOST_DIR") or os.path.join(args.work, "hle_native")])
+    if args.runtime_only:
+        print("Runtime-only dry run: no game chunks (no ENTRY_HOOK, texpool or A62 fix5 splices)")
     if PROGRESS:
         cfiles_n = sum(1 for f in os.listdir(gen_dir) if f.startswith("code_") and f.endswith(".c")) if os.path.isdir(gen_dir) else 0
         scan_est = max(1, cfiles_n * 2 + 85)
         scan = progress.Compile(scan_est, scan_est, target=exe_path, path=PROGRESS, step="scan")
     # Single read pass over code_*.c for ENTRY_HOOK defs, texpool and A62 fix5 sites.
-    located, texpool_src, a62_srcs = scan_chunks(gen_dir, sorted(entry_hooks), on_chunk=(lambda _: scan.add(1)) if scan else None)
+    located, texpool_src, a62_srcs = ({}, None, {}) if args.runtime_only else scan_chunks(
+        gen_dir, sorted(entry_hooks), on_chunk=(lambda _: scan.add(1)) if scan else None)
     keys = hook_keys(located, entry_hooks)
     if entry_hooks:
         hooked_chunks = build_hooked_chunks(gen_dir, os.path.join(build_dir, "gen_hooked"), entry_hooks,
                                             located=located)
-    # pool-size knob in f_81c11d30 (host/hos_texpool.c), inert unless HOS_TEXPOOL_EXTRA_MB is set.
-    hooked_chunks.update(build_texpool_extra_chunk(gen_dir, os.path.join(build_dir, "gen_texpool"), texpool_src, hooked_chunks))
-    # HOS_FIX_A62=5 (default off): the NULL view field inside f_84568500, in a copy of its chunk.
-    hooked_chunks.update(build_a62_fix5_chunks(gen_dir, os.path.join(build_dir, "gen_a62f5"), a62_srcs, hooked_chunks))
+    if not args.runtime_only:   # (--runtime-only: the sites these splice into are in chunks this gen does not have)
+        # pool-size knob in f_81c11d30 (host/hos_texpool.c), inert unless HOS_TEXPOOL_EXTRA_MB is set.
+        hooked_chunks.update(build_texpool_extra_chunk(gen_dir, os.path.join(build_dir, "gen_texpool"), texpool_src, hooked_chunks))
+        # HOS_FIX_A62=5 (default off): the NULL view field inside f_84568500, in a copy of its chunk.
+        hooked_chunks.update(build_a62_fix5_chunks(gen_dir, os.path.join(build_dir, "gen_a62f5"), a62_srcs, hooked_chunks))
 
     # Collect source files
     chunk_srcs = sorted([
@@ -811,6 +826,8 @@ def main():
         toolchain.find("clang") if toolchain.mingw() else (shutil.which("x86_64-w64-mingw32-clang") or "clang")
     )
     win_target = toolchain.native_target() if toolchain.mingw() else ["--target=x86_64-w64-mingw32", "-fms-extensions"]
+    if win_mingw:   # (-mcx16: the 16-byte CAS inline, as win_build.target() does for MSVC; llvm-mingw ships no libatomic)
+        win_target = win_target + ["-mcx16"]
     win_cxx = os.environ.get("RX_MINGW_CXX") or (
         toolchain.find("clang++") if toolchain.mingw() else (shutil.which("x86_64-w64-mingw32-clang++") or "clang++")
     )
@@ -822,7 +839,11 @@ def main():
         cc = ([win_cc] + win_target) if win_mingw else ["clang"]
         cxx = ([win_cxx] + win_target) if win_mingw else ["clang++"]
         win_sysroot = os.environ.get("RX_WIN_SYSROOT", "")
-        if win_mingw and win_sysroot:
+        if win_mingw:
+            # (never the host's pkg-config: its .so libraries cannot be linked into a Windows exe)
+            if not os.path.isdir(win_sysroot):
+                sys.exit("RX_TARGET=windows with AFTERGLOW_MINGW needs RX_WIN_SYSROOT=<folder with include/ and lib/ of the "
+                         "Windows libraries (SDL2, FFmpeg, OpenSSL, opus)>; got %r" % win_sysroot)
             pkg_cflags = [
                 "-I" + os.path.join(win_sysroot, "include"),
                 "-I" + os.path.join(win_sysroot, "include", "SDL2"),
@@ -1022,19 +1043,21 @@ def main():
     print(f"Linking {exe_path} from {len(all_objs)} object files ({args.chunk_opt})...")
     rsp_path = os.path.join(build_dir, f"objs_{opt_tag}.rsp")
     with open(rsp_path, "w") as f:
-        f.write("\n".join(f'"{o}"' for o in all_objs) + "\n")
+        f.write(rsp_text(all_objs, bool(toolchain.mingw())))
 
     if win_msvc:
         link_cmd = win_build.link_cmd(rsp_path, exe_path, pkg_libs)
     elif win_mingw:
         res_path = write_win_icon(args.work, build_dir, toolchain)
-        link_cmd = cc + [
+        link_cmd = cxx + [   # (clang++: the C++ host objects take operator new[] from libc++)
             "-fuse-ld=lld",
+            "-static-libstdc++", "-static-libgcc",   # (libc++ and libunwind inside the exe: no toolchain DLLs beside it)
             "@" + rsp_path,
             *([res_path] if res_path else []),
         ] + pkg_libs + [
             "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic", "-lws2_32", "-lwinmm", "-lole32", "-lavrt", "-lbcrypt",
             "-lpsapi", "-ldwmapi", "-lshlwapi", "-lgdi32", "-luser32", "-lkernel32", "-ladvapi32", "-lshell32",
+            "-lsynchronization",   # (WaitOnAddress / WakeByAddressSingle, host/hos_kwait.h; MSVC's synchronization.lib)
             "-o", exe_path
         ]
     elif MAC:

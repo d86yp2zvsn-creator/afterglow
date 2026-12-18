@@ -50,7 +50,7 @@ def main():
     out = tempfile.mkdtemp(prefix="handoff_barred_")
     try:
         exe = os.path.join(out, "handoff_barred_test.exe")
-        cmd = ["clang"] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wall",
+        cmd = [win_build.tool("clang")] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wall",
                                                 "-I" + gen, "-I" + os.path.join(REPO, "host"),
                                                 os.path.join(HERE, "handoff_barred_test.c"),
                                                 os.path.join(REPO, "host", "nn_os_sync.c"), "-o", exe]

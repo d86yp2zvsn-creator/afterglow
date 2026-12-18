@@ -23,6 +23,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(REPO, "scripts"))
 import env  # noqa: E402
+import win_build  # noqa: E402
 
 NAME = "afterglow_vk_pipelines.bin"
 MAGIC = b"AGVKPC01"
@@ -37,8 +38,8 @@ def build(out):
            os.path.join(spirv, "include"), os.path.join(spirv, "include", "spirv", "unified1"), os.path.join(headers, "include"),
            os.path.join(vma, "include"), vk]
     exe = os.path.join(out, "pipeline_cache_test.exe")
-    cmd = (["clang++", "--target=x86_64-pc-windows-msvc", "-fms-extensions", "-fms-runtime-lib=static", "-std=c++20", "-O1",
-            "-D_CRT_SECURE_NO_WARNINGS", "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING", "-DAGVK_INCLUDES=2", "-DNDEBUG",
+    cmd = ([win_build.tool("clang++")] + win_build.target() + win_build.runtime_flags() +
+           ["-std=c++20", "-O1", "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING", "-DAGVK_INCLUDES=2", "-DNDEBUG",
             "-Wno-everything", "-fuse-ld=lld"] + ["-I" + i for i in inc] +
            [os.path.join(HERE, "pipeline_cache_test.cpp"), "-o", exe])
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")

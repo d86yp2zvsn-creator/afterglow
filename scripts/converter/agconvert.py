@@ -27,13 +27,26 @@ import re as _r, concurrent.futures.process as _cf  # noqa
 GAME_BUILD = "14925e87e1acd4d5"          # main NSO build id, first 8 bytes: the Network Test our testers play
 MODULES = ("main", "subsdk0", "sdk")     # what lift.py loads
 STATE = "converter_state.json"
-BELOW_NORMAL, NO_WINDOW = 0x4000, 0x08000000
+BELOW_NORMAL, NO_WINDOW = (0x4000, 0x08000000) if os.name == "nt" else (0, 0)
 GB = 1 << 30
 COMPILE_LINE = "[%3d/%3d] %3d%%  %s  (compiler memory %.1f GB)"   # (tools/launcher/src/convert.rs:66 scans the first 3)
 
 
 class Refused(Exception):
     pass
+
+
+def tool(man, b, name):
+    """a bundled tool: names from manifest.json's tools (llvm-mingw's are clang.exe/clang, MSVC's clang.exe); an older
+    MSVC manifest without them keeps its clang.exe, lld-link.exe, llvm-cxxfilt.exe"""
+    t = man.get("tools", {}).get(name)
+    if not t:
+        t = {"lld": "lld-link", "cxxfilt": "llvm-cxxfilt"}.get(name, name) + man.get("tool_suffix", ".exe")
+    return os.path.join(b, "bin", t)
+
+
+def mingw(man):
+    return man.get("toolchain") == "mingw"
 
 
 def bundle_dir(arg):
@@ -118,10 +131,11 @@ V3 = ("avx", "avx2", "bmi", "bmi2", "fma", "f16c", "lzcnt", "movbe")   # x86-64-
 V2 = ("cx16", "popcnt", "sse4.2", "ssse3")
 
 
-def cpu_features(b):
+def cpu_features(b, man):
     """the features clang sees on this PC (-march=native, OS support for AVX included); nothing is compiled"""
-    r = subprocess.run([os.path.join(b, "bin", "clang.exe"), "--target=x86_64-pc-windows-msvc", "-march=native",
-                        "-###", "-x", "c", "-c", os.devnull, "-o", os.devnull],
+    target = "--target=x86_64-w64-mingw32" if mingw(man) else "--target=x86_64-pc-windows-msvc"
+    r = subprocess.run([tool(man, b, "clang"), target, "-march=native", "-###", "-x", "c", "-c", os.devnull,
+                        "-o", os.devnull],
                        capture_output=True, text=True, errors="replace", creationflags=NO_WINDOW)
     return {w.strip('"')[1:] for w in r.stderr.split() if w.strip('"').startswith("+")}
 
@@ -134,8 +148,8 @@ def chunk_flags(man, march):
     return flags
 
 
-def check_cpu(b, march):
-    have = cpu_features(b)
+def check_cpu(b, man, march):
+    have = cpu_features(b, man)
     lack2 = [f for f in V2 if f not in have]
     if lack2:
         raise Refused("This processor lacks %s, which every build needs." % ", ".join(lack2))
@@ -177,6 +191,8 @@ class _Mem(ctypes.Structure):
 
 def peak_mem(handle=None):
     """(peak working set, peak commit) in bytes of a process (default: this one)"""
+    if os.name != "nt":   # (a cross build's smoke test of the converter on this PC)
+        return 0, 0
     m = _Mem()
     m.cb = ctypes.sizeof(m)
     k = ctypes.windll.kernel32
@@ -192,6 +208,8 @@ class _MemStatus(ctypes.Structure):
 
 
 def memory():
+    if os.name != "nt":
+        return 0, 0
     m = _MemStatus()
     m.length = ctypes.sizeof(m)
     ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(m))
@@ -264,8 +282,10 @@ def compile_all(b, man, out, jobs, st, march="v3", prog=None):
     gen = os.path.join(out, "sa", "gen")
     obj_dir = os.path.join(out, "sa", "build", man["obj_subdir"])
     os.makedirs(obj_dir, exist_ok=True)
-    clang = os.path.join(b, "bin", "clang.exe")
-    sysinc = ["-nostdlibinc", "-isystem", os.path.join(b, "sysinc")]
+    clang = tool(man, b, "clang")
+    # (MSVC: no system headers with the MSVC target, so the bundle's sysinc; mingw: the UCRT/mingw headers of the bundle)
+    sysinc = [] if mingw(man) else ["-nostdlibinc", "-isystem", os.path.join(b, "sysinc")]
+    sysroot = os.path.join(b, "sysroot")
     flags_now = {"chunk": chunk_flags(man, march), "gen": man["flags"]["gen"]}
     force = bool(st.get("flags")) and st.get("flags") != flags_now   # (other flags than last time: every object again)
     jobs_list = []
@@ -280,7 +300,8 @@ def compile_all(b, man, out, jobs, st, march="v3", prog=None):
     for f, flags in jobs_list:
         s = os.path.join(gen, f)
         o = os.path.join(obj_dir, os.path.splitext(f)[0] + ".o")
-        cmd = [clang] + [x.replace("{gen}", gen) for x in flags] + sysinc + ["-MD", "-MF", o + ".d", "-c", s, "-o", o]
+        cmd = [clang] + [x.replace("{gen}", gen).replace("{sysroot}", sysroot) for x in flags] + sysinc + \
+              ["-MD", "-MF", o + ".d", "-c", s, "-o", o]
         if build_py.needs_build(s, o, force):
             todo.append((f, s, o, cmd))
     st["flags"] = flags_now
@@ -300,7 +321,7 @@ def compile_all(b, man, out, jobs, st, march="v3", prog=None):
         p = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, errors="replace",
                              creationflags=BELOW_NORMAL | NO_WINDOW)
         text, _ = p.communicate()
-        ws = peak_mem(p._handle)[0]
+        ws = peak_mem(getattr(p, "_handle", None))[0]
         return f, s, p.returncode, text, ws
 
     n = 0
@@ -328,21 +349,63 @@ def _as_done(ex, fn, items):
 
 # ---- link ----------------------------------------------------------------------------------------------------------
 
+MINGW_DIRS = ("sysroot/lib", "x86_64-w64-mingw32/lib")   # (after -L and clang's own library path)
+
+
+def mingw_link_cmd(b, man, out, objs, pre, rsp, exe):
+    """--mingw: clang++ (the C++ host objects take operator new[] from libc++), lld, libc++ and libunwind inside the
+    exe, pthread static, then the Windows libraries of the bundle's sysroot: the same link as scripts/build.py's"""
+    with open(rsp, "w") as f:   # (clang's GNU response-file quoting reads backslashes as escapes: forward slashes)
+        f.write("\n".join('"%s"' % o.replace("\\", "/") for o in objs + pre) + "\n")
+    cmd = ([tool(man, b, "clang++"), "--target=x86_64-w64-mingw32", "-mcx16", "-fuse-ld=lld",
+            "-static-libstdc++", "-static-libgcc", "@" + rsp,
+            "-L" + os.path.join(b, "sysroot", "lib")] + man["link_libs"] +
+           ["-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic"] + man["link_syslibs"] + man["link_flags"] + ["-o", exe])
+    return cmd
+
+
+def mingw_libs_used(b, man):
+    """the library files the --mingw link names: each -l (and the static pthread) resolved in the bundle (sysroot/lib,
+    then the mingw target's)"""
+    dirs = [os.path.join(b, d) for d in MINGW_DIRS]
+    libs = list(man["link_libs"]) + ["-lpthread"] + list(man["link_syslibs"])
+    used = []
+    for l in libs:
+        name = l[2:]
+        # the link wraps -lpthread in -Bstatic, so it picks libpthread.a, never the import library
+        cands = ("lib%s.a",) if l == "-lpthread" else ("lib%s.dll.a", "lib%s.a")
+        found = None
+        for d in dirs:
+            for cand in cands:
+                cand = cand % name
+                if os.path.isfile(os.path.join(d, cand)):
+                    found = os.path.join(d, cand)
+                    break
+            if found:
+                break
+        used.append(os.path.relpath(found, b).replace(os.sep, "/") if found else "UNRESOLVED " + l)
+    return used   # (in link order)
+
+
 def link(b, man, out, objs, prog=None):
     exe = os.path.join(out, "duskbloods_game.exe")
     tmp = os.path.join(out, "duskbloods_game.new.exe")
     pre = [os.path.join(b, "prebuilt", "obj", o) for o in man["prebuilt_objs"]]
     rsp = os.path.join(out, "sa", "build", "converter_objs.rsp")
-    with open(rsp, "w") as f:
-        f.write("\n".join('"%s"' % o for o in objs + pre) + "\n")
-    libs = [os.path.join(b, "prebuilt", "lib", l) for l in man["libs"]] + [l + ".lib" for l in man["system_libs"]]
-    libpath = ["-libpath:" + os.path.join(b, "lib", "clang", man["clang_major"], "lib", "windows")]
-    libpath += ["-libpath:" + os.path.join(b, p) for p in man["sysroot_libpaths"]]
-    cmd = ([os.path.join(b, "bin", "lld-link.exe"), "-out:" + tmp, "-defaultlib:libcmt", "-defaultlib:oldnames",
-            "-nologo", "@" + rsp] + libs + man["link_flags"] + libpath + ["/verbose"])
+    if mingw(man):
+        cmd = mingw_link_cmd(b, man, out, objs, pre, rsp, tmp)
+        env = dict(os.environ, LIB="", LIBPATH="")
+    else:
+        with open(rsp, "w") as f:
+            f.write("\n".join('"%s"' % o for o in objs + pre) + "\n")
+        libs = [os.path.join(b, "prebuilt", "lib", l) for l in man["libs"]] + [l + ".lib" for l in man["system_libs"]]
+        libpath = ["-libpath:" + os.path.join(b, "lib", "clang", man["clang_major"], "lib", "windows")]
+        libpath += ["-libpath:" + os.path.join(b, p) for p in man["sysroot_libpaths"]]
+        cmd = ([tool(man, b, "lld"), "-out:" + tmp, "-defaultlib:libcmt", "-defaultlib:oldnames",
+                "-nologo", "@" + rsp] + libs + man["link_flags"] + libpath + ["/verbose"])
+        env = dict(os.environ, LIB="", LIBPATH="")   # (only the bundle's folders)
     log = os.path.join(out, "converter_link.log")
     say("Link: %d objects ..." % (len(objs) + len(pre)))
-    env = dict(os.environ, LIB="", LIBPATH="")   # (only the bundle's folders)
     if prog is not None:
         prog.linking()   # (the link takes minutes: finished stays false until it succeeded)
     with open(log, "w", errors="replace") as lf:
@@ -352,8 +415,11 @@ def link(b, man, out, objs, prog=None):
         tail = [l for l in tail if "error" in l.lower()][:20]
         raise SystemExit("*** LINK FAILED ***\n" + "\n".join(tail) + "\n(the full log: %s)" % log)
     os.replace(tmp, exe)
-    used = sorted({l.split("Loaded ", 1)[1].split("(", 1)[0] for l in open(log, errors="replace")
-                   if "Loaded " in l and "(" in l})
+    if mingw(man):   # (lld-link /verbose names the loaded libraries; the mingw link names them by -l: resolved here)
+        used = mingw_libs_used(b, man)
+    else:
+        used = sorted({l.split("Loaded ", 1)[1].split("(", 1)[0] for l in open(log, errors="replace")
+                       if "Loaded " in l and "(" in l})
     with open(os.path.join(out, "converter_libs_used.txt"), "w") as f:
         f.write("\n".join(used) + "\n")
     for r in man["runtime"]:   # (the renderer and SDL3 beside the game)
@@ -375,7 +441,7 @@ def write_play(out, dump, user):
     return play
 
 
-def selftest(b):
+def selftest(b, man):
     """Every module the lift and the build import, a64emit.dll and lz4 loaded, the tools there: no game needed"""
     src = os.path.join(b, "src")
     sys.path[:0] = [os.path.join(src, "scripts")]
@@ -387,7 +453,8 @@ def selftest(b):
         importlib.import_module(m)
     import a64emit
     texts, _ = a64emit.translate([(0x1000, 0xd503201f)])   # (NOP)
-    for t in ("clang.exe", "lld-link.exe", "llvm-cxxfilt.exe", "lz4.dll"):
+    needed = list(man.get("tools", {}).values()) or ["clang.exe", "lld-link.exe", "llvm-cxxfilt.exe"]
+    for t in needed + ["lz4.dll"]:
         if not os.path.isfile(os.path.join(b, "bin", t)):
             raise SystemExit("selftest: bin\\%s missing" % t)
     say("selftest: lifter modules, a64emit (%d bytes of C for a NOP), lz4 and the tools: OK" % len(texts[0]))
@@ -420,7 +487,7 @@ def main():
     except ImportError:
         sys.path.insert(0, os.path.join(b, "src", "scripts", "win"))   # (scripts/win/lz4: the bundle's lz4.dll)
     if a.selftest:
-        return selftest(b)
+        return selftest(b, man)
     if not a.game:
         p.error("--game is needed")
     try:
@@ -430,7 +497,7 @@ def main():
         return 2
     say("Game: %s (main build %s, checked)" % (dump["base"], dump["build_ids"]["main"][:16]))
     try:
-        level = check_cpu(b, a.march)
+        level = check_cpu(b, man, a.march)
     except Refused as e:
         say("REFUSED: " + str(e))
         return 2

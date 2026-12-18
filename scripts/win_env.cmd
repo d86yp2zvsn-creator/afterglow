@@ -1,4 +1,9 @@
 @echo off
+rem With AFTERGLOW_MINGW set, the llvm-mingw environment (win_env_mingw.cmd), no Visual Studio needed.
+if defined AFTERGLOW_MINGW (
+  call "%~dp0win_env_mingw.cmd" || exit /b 1
+  exit /b 0
+)
 rem Windows build environment (lift_win.cmd, build_win.cmd): MSVC libraries, clang and the library folders of this PC.
 rem Every value below is a default: set it before calling to use another folder.
 if not defined AG_VCVARS set "AG_VCVARS=C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat"

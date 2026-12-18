@@ -16,6 +16,7 @@ HosThread *hos_self(void) { return (HosThread *)(uintptr_t)0x1000; }
 Ctx *hos_ctx(void) { return &test_ctx; }
 const char *hos_thread_name(HosThread *t) { (void)t; return "TestThread"; }
 void hos_thread_backtrace(HosThread *t, char *buf, size_t cap) { (void)t; snprintf(buf, cap, "lr 0x80001111 0x80002222"); }
+size_t hos_thread_crash_text(char *out, size_t cap, const HosThread *crashing) { (void)out, (void)cap, (void)crashing; return 0; }
 void hos_log(const char *fmt, ...) {   /* (as hos_thread.c's: the hook, then the line) */
     char buf[1024], line[1100];
     va_list ap;

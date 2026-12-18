@@ -1,20 +1,33 @@
-"""Unit test for make_bundle.place_launcher: the launcher (the window) and "Collect my logs.cmd" at a bundle's top.
+"""Unit tests for the bundle's pieces: make_bundle (launcher files, llvm-mingw staging, manifest flags, the dry run's
+commands), agconvert's --mingw link (tool names, the link command, the library list) and toolchain's host tool lookup.
 
-A missing file stops the bundle before anything is placed; both files are copied (not hard-linked) so a later rebuild
-cannot change a bundle already handed out; a second run refreshes an older copy.
+A missing launcher file stops the bundle before anything is placed; the files are copied (not hard-linked) so a later
+rebuild cannot change a bundle already handed out; a second run refreshes an older copy. --mingw stages the x86_64
+llvm-mingw pieces and only the runtime DLLs the link names; --runtime-only is a --dry-run option only.
 """
 import contextlib
 import io
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
+import types
 import unittest
+from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "scripts", "converter"))
+sys.path.insert(0, os.path.join(REPO, "third_party", "a64-kit", "tools"))
 import make_bundle  # noqa: E402
+import agconvert  # noqa: E402
+import toolchain  # noqa: E402
 
-EXE, CMD = "Duskbloods PC.exe", "Collect my logs.cmd"
+EXE, AG, CMD = "Duskbloods PC.exe", "ag_launcher.exe", "Collect my logs.cmd"
+
+MINGW_DLLS = ["SDL2.dll", "avcodec-63.dll", "swscale-10.dll", "swresample-7.dll", "avutil-61.dll", "libopus-0.dll",
+              "libssl-4-x64.dll", "libcrypto-4-x64.dll"]
+SYSROOT_DLLS = MINGW_DLLS + ["avdevice-63.dll", "avfilter-12.dll", "avformat-63.dll"]
 
 
 def put(path, data):
@@ -28,30 +41,45 @@ def read(path):
         return f.read()
 
 
+def put_exe(path, data):
+    put(path, data)
+    os.chmod(path, 0o755)
+
+
 def place(root, src):
     with contextlib.redirect_stdout(io.StringIO()) as out:
         make_bundle.place_launcher(root, src)
     return out.getvalue()
 
 
+def launcher_dir(d):
+    src = os.path.join(d, "work", "launcher")
+    put(os.path.join(src, EXE), b"MZ launcher")
+    put(os.path.join(src, AG), b"MZ console twin")
+    put(os.path.join(src, CMD), b"@echo off\r\n")
+    return src
+
+
 class TestPlaceLauncher(unittest.TestCase):
-    def test_the_two_files(self):
-        self.assertEqual(tuple(make_bundle.LAUNCHER_FILES), (EXE, CMD))
+    def test_the_three_files(self):
+        self.assertEqual(tuple(make_bundle.LAUNCHER_FILES), (EXE, AG, CMD))
 
     def test_missing_file_stops_without_touching_root(self):
         with tempfile.TemporaryDirectory() as d:
-            src = os.path.join(d, "work", "launcher")
-            put(os.path.join(src, EXE), b"MZ launcher")
-            root = os.path.join(d, "bundle")
-            with self.assertRaises(SystemExit) as e:
-                self.assertIn(EXE, place(root, src))
-            self.assertIn(CMD, str(e.exception))
-            self.assertIn("build_launcher.cmd", str(e.exception))
-            self.assertFalse(os.path.exists(root), "a missing file must not create the bundle folder")
+            for missing in (EXE, AG, CMD):
+                src = launcher_dir(os.path.join(d, "case", missing))
+                os.remove(os.path.join(src, missing))
+                root = os.path.join(d, "bundle", missing)
+                with self.assertRaises(SystemExit) as e:
+                    self.assertIn(EXE, place(root, src))
+                self.assertIn(missing, str(e.exception))
+                self.assertIn("build_launcher.cmd", str(e.exception))
+                self.assertFalse(os.path.exists(root), "a missing file must not create the bundle folder")
 
     def test_missing_file_leaves_an_existing_root_alone(self):
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "work", "launcher")
+            put(os.path.join(src, AG), b"MZ ag")
             put(os.path.join(src, CMD), b"@echo off\r\n")
             root = os.path.join(d, "bundle")
             put(os.path.join(root, EXE), b"old exe")
@@ -63,28 +91,32 @@ class TestPlaceLauncher(unittest.TestCase):
             self.assertEqual(read(os.path.join(root, CMD)), b"old cmd")
             self.assertEqual(sorted(os.listdir(root)), sorted((EXE, CMD)))
 
-    def test_both_files_copy_byte_identically(self):
+    def test_all_three_copy_byte_identically(self):
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "work", "launcher")
             put(os.path.join(src, EXE), bytes(range(256)) * 4)
+            put(os.path.join(src, AG), b"MZ twin" + bytes(range(256)))
             put(os.path.join(src, CMD), b"@echo off\r\n\"%~dp0Duskbloods PC.exe\" --collect-logs\r\n")
-            put(os.path.join(src, "ag_launcher.exe"), b"not copied")
+            put(os.path.join(src, "not copied.dll"), b"other")
             root = os.path.join(d, "bundle")
             self.assertIn(EXE, place(root, src))
-            self.assertEqual(sorted(os.listdir(root)), sorted((EXE, CMD)))
-            for f in (EXE, CMD):
+            self.assertEqual(sorted(os.listdir(root)), sorted((EXE, AG, CMD)))
+            for f in (EXE, AG, CMD):
                 self.assertEqual(read(os.path.join(root, f)), read(os.path.join(src, f)), f)
 
     def test_copy_not_link_a_rebuild_does_not_change_the_bundle(self):
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "work", "launcher")
             put(os.path.join(src, EXE), b"MZ first")
+            put(os.path.join(src, AG), b"MZ first ag")
             put(os.path.join(src, CMD), b"@echo off\r\n")
             root = os.path.join(d, "bundle")
             self.assertIn(EXE, place(root, src))
             put(os.path.join(src, EXE), b"MZ rebuilt, longer than before")
+            put(os.path.join(src, AG), b"MZ rebuilt ag, longer than before")
             put(os.path.join(src, CMD), b"@echo off\r\nrem rebuilt\r\n")
             self.assertEqual(read(os.path.join(root, EXE)), b"MZ first")
+            self.assertEqual(read(os.path.join(root, AG)), b"MZ first ag")
             self.assertEqual(read(os.path.join(root, CMD)), b"@echo off\r\n")
             self.assertNotEqual(os.stat(os.path.join(root, EXE)).st_ino,
                                 os.stat(os.path.join(src, EXE)).st_ino)
@@ -93,14 +125,542 @@ class TestPlaceLauncher(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "work", "launcher")
             put(os.path.join(src, EXE), b"MZ current")
+            put(os.path.join(src, AG), b"MZ current ag")
             put(os.path.join(src, CMD), b"@echo off\r\n")
             root = os.path.join(d, "bundle")
             put(os.path.join(root, EXE), b"old exe, longer than the new one")
+            put(os.path.join(root, AG), b"old ag, longer than the new one")
             put(os.path.join(root, CMD), b"old cmd")
             self.assertIn(EXE, place(root, src))
-            for f in (EXE, CMD):
+            for f in (EXE, AG, CMD):
                 self.assertEqual(read(os.path.join(root, f)), read(os.path.join(src, f)), f)
-            self.assertEqual(sorted(os.listdir(root)), sorted((EXE, CMD)))
+            self.assertEqual(sorted(os.listdir(root)), sorted((EXE, AG, CMD)))
+
+
+class TestMingwPieces(unittest.TestCase):
+    def test_runtime_dlls_only_the_libraries_the_link_names(self):
+        with tempfile.TemporaryDirectory() as d:
+            for f in SYSROOT_DLLS + ["ffmpeg.exe", "sdl2-config", "unrelated.dll"]:
+                put(os.path.join(d, f), b"x")
+            self.assertEqual(make_bundle.runtime_dlls(d, make_bundle.MINGW_LINK_LIBS), MINGW_DLLS)
+            self.assertEqual(make_bundle.runtime_dlls(d, ["-lSDL2", "-lopus"]), ["SDL2.dll", "libopus-0.dll"])
+            with self.assertRaises(SystemExit) as e:
+                make_bundle.runtime_dlls(d, ["-lzstd"])
+            self.assertIn("-lzstd", str(e.exception))
+            d2 = os.path.join(d, "two")
+            put(os.path.join(d2, "libfoo-1.dll"), b"x")
+            put(os.path.join(d2, "libfoo-2.dll"), b"x")
+            with self.assertRaises(SystemExit) as e:   # ambiguous: must not guess
+                make_bundle.runtime_dlls(d2, ["-lfoo"])
+            self.assertIn("libfoo-1.dll", str(e.exception))
+            self.assertIn("libfoo-2.dll", str(e.exception))
+
+    def test_runtime_dlls_missing_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(SystemExit) as e:
+                make_bundle.runtime_dlls(os.path.join(d, "nogone"), ["-lSDL2"])
+            self.assertIn("-lSDL2", str(e.exception))
+
+    def test_mingw_tool_finds_names_and_lld_alias(self):
+        with tempfile.TemporaryDirectory() as d:
+            put(os.path.join(d, "bin", "clang"), b"x")
+            put(os.path.join(d, "bin", "lld"), b"x")
+            self.assertEqual(make_bundle.mingw_tool(d, "clang"), os.path.join(d, "bin", "clang"))
+            self.assertEqual(make_bundle.mingw_tool(d, "ld.lld"), os.path.join(d, "bin", "lld"))
+            with self.assertRaises(SystemExit):
+                make_bundle.mingw_tool(d, "clang++")
+            put(os.path.join(d, "bin", "clang++.exe"), b"x")
+            self.assertEqual(make_bundle.mingw_tool(d, "clang++"), os.path.join(d, "bin", "clang++.exe"))
+            put(os.path.join(d, "bin", "clang.exe"), b"x")
+            self.assertEqual(make_bundle.mingw_tool(d, "clang"), os.path.join(d, "bin", "clang.exe"))
+
+    def test_flags_of_gen_and_sysroot_placeholders(self):
+        gen, sysroot = "/w/sa/gen", "/w/deps/win-sysroot"
+        cmd = ["/w/mingw/bin/clang", "--target=x86_64-w64-mingw32", "-mcx16", "-O2", "-I" + gen,
+               "-I" + sysroot + "/include", "-I" + sysroot + "/include/SDL2", "-march=x86-64-v3",
+               "-MD", "-MF", "/o/x.d", "-c", gen + "/a64_rt.c", "-o", "/o/a64_rt.o"]
+        self.assertEqual(make_bundle.flags_of(cmd, gen, sysroot),
+                         ["--target=x86_64-w64-mingw32", "-mcx16", "-O2", "-I{gen}", "-I{sysroot}/include",
+                          "-I{sysroot}/include/SDL2", "-march=x86-64-v3"])
+        self.assertEqual(make_bundle.flags_of(cmd, gen),
+                         ["--target=x86_64-w64-mingw32", "-mcx16", "-O2", "-I{gen}", "-I" + sysroot + "/include",
+                          "-I" + sysroot + "/include/SDL2", "-march=x86-64-v3"])
+
+    def test_flags_of_relative_sysroot_and_sibling_prefix(self):
+        cwd = os.getcwd()
+        with tempfile.TemporaryDirectory() as d:
+            os.chdir(d)
+            try:
+                gen = os.path.join(d, "work", "sa", "gen")
+                sysroot = os.path.join("deps", "win-sysroot")
+                sibling = os.path.join("deps", "win-sysroot2")
+                include = os.path.join(sysroot, "include")
+                inc_abs = os.path.abspath(os.path.join(sysroot, "include", "SDL2"))
+                sib_inc = os.path.join(sibling, "include")
+                cmd = ["/w/mingw/bin/clang", "-I" + gen, "-I" + include, "-I" + inc_abs,
+                       "-I" + sib_inc, "-MD", "-MF", "/o/x.d", "-c", "x.c", "-o", "x.o"]
+                want = ["-I{gen}", "-I{sysroot}/include", "-I{sysroot}/include/SDL2", "-I" + sib_inc]
+                self.assertEqual(make_bundle.flags_of(cmd, gen, sysroot), want)
+                cmd[4] = "-I" + os.path.abspath(sib_inc)
+                want[3] = cmd[4]
+                self.assertEqual(make_bundle.flags_of(cmd, gen, sysroot), want)
+            finally:
+                os.chdir(cwd)
+
+    def test_parse_dry_run_keeps_clang_and_clangxx_commands(self):
+        lines = [
+            "Overload check: 1 main PLT imports",
+            "Dry run (O2): 4 targets, obj_dir=/w/sa/build/obj_win_O2",
+            "/w/mingw/bin/clang --target=x86_64-w64-mingw32 -O2 -march=x86-64-v3 -MD -MF o.d -c c.c -o c.o",
+            "/w/mingw/bin/clang++ --target=x86_64-w64-mingw32 -std=c++17 -MD -MF o.d -c k.cpp -o k.o",
+            "clang --target=x86_64-w64-mingw32 -O2 -MD -MF o.d -c h.c -o h.o",
+            "python3 some/script.py --flag",
+            "/w/mingw/bin/clang -c incomplete.c",
+        ]
+        obj_dir, cmds = make_bundle.parse_dry_run(lines)
+        self.assertEqual(obj_dir, "/w/sa/build/obj_win_O2")
+        self.assertEqual([os.path.basename(c[0]) for c in cmds], ["clang", "clang++", "clang"])
+        self.assertTrue(all("-c" in c and "-o" in c for c in cmds))
+        with self.assertRaises(SystemExit):
+            make_bundle.parse_dry_run(["no head here"])
+        with self.assertRaises(SystemExit):
+            make_bundle.parse_dry_run(["Dry run (O2): 0 targets, obj_dir=/x", "python3 x.py"])
+
+    def _fake_mingw(self, d, exes=None, clang_versions=("23",), generic=True):
+        """a tiny AFTERGLOW_MINGW release: exes = extension ("" for a Linux release, ".exe" for a Windows one), the
+        tools present under bin/, clang_versions under lib/clang, and a separate generic-w64-mingw32 include tree
+        unless generic is False; returns (mroot, sysroot)"""
+        exes, tools = exes or ("", ("clang", "clang++", "lld", "llvm-cxxfilt", "llvm-windres", "llvm-rc"))
+        mroot, sysroot = os.path.join(d, "llvm-mingw"), os.path.join(d, "sysroot")
+        for t in tools:
+            put(os.path.join(mroot, "bin", t + exes), b"tool " + (t + exes).encode())
+        put(os.path.join(mroot, "bin", "mingw32-common.cfg"), b"-stdlib=libc++\n-rtlib=compiler-rt\n")
+        put(os.path.join(mroot, "bin", "x86_64-w64-windows-gnu.cfg"), b"-target x86_64-w64-mingw32\n@mingw32-common.cfg\n")
+        put(os.path.join(mroot, "licence", "placeholder"), b"")
+        put(os.path.join(mroot, "LICENSE.TXT"), b"Apache-2.0 WITH LLVM-exception")
+        for v in clang_versions:
+            put(os.path.join(mroot, "lib", "clang", v, "include", "stdint.h"), b"// clang header")
+            put(os.path.join(mroot, "lib", "clang", v, "lib", "windows", "libclang_rt.builtins-x86_64.a"), b"!<arch>\n")
+        put(os.path.join(mroot, "x86_64-w64-mingw32", "include", "placeholder"), b"")
+        put(os.path.join(mroot, "x86_64-w64-mingw32", "lib", "libc++.a"), b"!<arch>\n")
+        put(os.path.join(mroot, "x86_64-w64-mingw32", "lib", "libpthread.a"), b"!<arch>\n")
+        if generic:
+            put(os.path.join(mroot, "generic-w64-mingw32", "include", "windows.h"), b"// mingw header")
+        put(os.path.join(mroot, "aarch64-w64-mingw32", "lib", "libc++.a"), b"other arch")
+        put(os.path.join(sysroot, "include", "SDL2", "SDL.h"), b"// sdl")
+        put(os.path.join(sysroot, "include", "opus", "opus.h"), b"// opus")
+        put(os.path.join(sysroot, "LICENSE.txt"), b"LGPL")
+        put(os.path.join(sysroot, "share", "licenses", "openssl", "LICENSE"), b"Apache-2.0")
+        put(os.path.join(sysroot, "share", "licenses", "opus", "COPYING"), b"BSD-3-Clause")
+        put(os.path.join(sysroot, "share", "licenses", "SDL2", "LICENSE.txt"), b"zlib")
+        for f in SYSROOT_DLLS + ["ffmpeg.exe", "sdl2-config"]:
+            put(os.path.join(sysroot, "bin", f), b"MZ " + f.encode())
+        for f in MINGW_DLLS:
+            put(os.path.join(sysroot, "lib", "lib" + f[:-4] + ".dll.a"), b"!<arch>\n")
+        put(os.path.join(sysroot, "lib", "libpthread.a"), b"!<arch>\n")
+        put(os.path.join(sysroot, "lib", "ossl-modules", "legacy.dll"), b"module")
+        return mroot, sysroot
+
+    def _run_place_mingw(self, d, exes=None, tools=None, drop_licenses=False, clang_versions=("23",), generic=True):
+        mroot, sysroot = self._fake_mingw(d, (exes, tools) if tools else exes,
+                                          clang_versions=clang_versions, generic=generic)
+        if drop_licenses:
+            shutil.rmtree(os.path.join(sysroot, "share", "licenses"))
+        runtime_from = os.path.join(d, "build")
+        put(os.path.join(runtime_from, "afterglow_vk.dll"), b"MZ afterglow_vk")
+        lz4_src = os.path.join(d, "lz4src")
+        put(os.path.join(lz4_src, "lib", "lz4.c"), b"int x;")
+        conv = os.path.join(d, "bundle", "converter")
+        os.makedirs(conv, exist_ok=True)
+        man = {}
+        calls = []
+        env = {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot, "AG_LZ4_SRC": lz4_src}
+        with mock.patch.dict(os.environ, env), mock.patch.object(make_bundle, "run", calls.append):
+            with contextlib.redirect_stdout(io.StringIO()):
+                make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=runtime_from), man)
+        return conv, man, calls
+
+    def test_place_mingw_stages_x86_64_only_tree_and_manifest(self):
+        with tempfile.TemporaryDirectory() as d:
+            conv, man, calls = self._run_place_mingw(d)
+            self.assertEqual(man["toolchain"], "mingw")
+            self.assertEqual(man["tool_suffix"], "")
+            self.assertEqual(man["tools"], {"clang": "clang", "clangxx": "clang++", "lld": "ld.lld",
+                                            "cxxfilt": "llvm-cxxfilt", "windres": "llvm-windres", "rc": "llvm-rc"})
+            self.assertEqual(man["clang_major"], "23")
+            self.assertEqual(man["link_libs"], make_bundle.MINGW_LINK_LIBS)
+            self.assertEqual(man["link_syslibs"], make_bundle.MINGW_SYS_LIBS)
+            self.assertEqual(man["link_flags"], ["-Wl,--stack,0x800000"])
+            self.assertEqual(man["system_libs"], [])
+            self.assertEqual(man["libs"], [])
+            self.assertEqual(man["runtime"], ["afterglow_vk.dll"] + MINGW_DLLS)
+            # the tools are the release's binaries under the names the driver expects
+            for f in ("clang", "clang++", "ld.lld", "llvm-cxxfilt", "llvm-windres", "llvm-rc"):
+                self.assertTrue(os.path.isfile(os.path.join(conv, "bin", f)), f)
+            self.assertEqual(read(os.path.join(conv, "bin", "clang++")), b"tool clang++")
+            self.assertEqual(read(os.path.join(conv, "bin", "ld.lld")), b"tool lld")
+            # the driver's config files: C++ links then use libc++/libunwind/compiler-rt, not -lstdc++/-lgcc
+            self.assertEqual(read(os.path.join(conv, "bin", "mingw32-common.cfg")), b"-stdlib=libc++\n-rtlib=compiler-rt\n")
+            self.assertIn(b"@mingw32-common.cfg", read(os.path.join(conv, "bin", "x86_64-w64-windows-gnu.cfg")))
+            # the x86_64 tree only, plus clang's headers and the one builtins library
+            self.assertTrue(os.path.isfile(os.path.join(conv, "x86_64-w64-mingw32", "lib", "libc++.a")))
+            self.assertTrue(os.path.isfile(os.path.join(conv, "x86_64-w64-mingw32", "include", "placeholder")))
+            self.assertFalse(os.path.exists(os.path.join(conv, "generic-w64-mingw32")))
+            self.assertFalse(os.path.exists(os.path.join(conv, "aarch64-w64-mingw32")))
+            self.assertTrue(os.path.isfile(os.path.join(conv, "lib", "clang", "23", "include", "stdint.h")))
+            self.assertTrue(os.path.isfile(os.path.join(conv, "lib", "clang", "23", "lib", "windows",
+                                                        "libclang_rt.builtins-x86_64.a")))
+            self.assertTrue(os.path.isfile(os.path.join(conv, "llvm-mingw", "LICENSE.TXT")))
+            # RX_WIN_SYSROOT: headers, libraries and only the runtime DLLs the link names
+            self.assertTrue(os.path.isfile(os.path.join(conv, "sysroot", "include", "SDL2", "SDL.h")))
+            self.assertTrue(os.path.isfile(os.path.join(conv, "sysroot", "lib", "libSDL2.dll.a")))
+            self.assertTrue(os.path.isfile(os.path.join(conv, "sysroot", "lib", "ossl-modules", "legacy.dll")))
+            self.assertEqual(read(os.path.join(conv, "sysroot", "LICENSE.txt")), b"LGPL")
+            self.assertEqual(read(os.path.join(conv, "sysroot", "licenses", "openssl", "LICENSE")), b"Apache-2.0")
+            self.assertEqual(read(os.path.join(conv, "sysroot", "licenses", "opus", "COPYING")), b"BSD-3-Clause")
+            self.assertEqual(read(os.path.join(conv, "sysroot", "licenses", "SDL2", "LICENSE.txt")), b"zlib")
+            rt = sorted(os.listdir(os.path.join(conv, "prebuilt", "runtime")))
+            self.assertEqual(rt, sorted(["afterglow_vk.dll"] + MINGW_DLLS))
+            self.assertNotIn("avfilter-12.dll", rt)
+            self.assertEqual(read(os.path.join(conv, "prebuilt", "runtime", "afterglow_vk.dll")), b"MZ afterglow_vk")
+            # lz4.dll is built here with the release's clang, for the mingw target, into the bundle's bin
+            self.assertEqual(len(calls), 1)
+            cmd = calls[0]
+            self.assertEqual(os.path.basename(cmd[0]), "clang")
+            self.assertIn("--target=x86_64-w64-mingw32", cmd)
+            self.assertIn("-shared", cmd)
+            self.assertIn("-fuse-ld=lld", cmd)
+            self.assertEqual(cmd[-1], os.path.join(conv, "bin", "lz4.dll"))
+            self.assertTrue(cmd[-3].endswith("lz4.c"))
+
+    def test_place_mingw_windows_release_exes_and_missing_clangxx(self):
+        with tempfile.TemporaryDirectory() as d:
+            conv, man, calls = self._run_place_mingw(d, exes=".exe",
+                                                     tools=("clang", "lld", "llvm-cxxfilt",
+                                                            "llvm-windres", "llvm-rc"))
+            self.assertEqual(man["tool_suffix"], ".exe")
+            self.assertEqual(man["tools"]["clang"], "clang.exe")
+            self.assertEqual(man["tools"]["clangxx"], "clang++.exe")   # (no clang++.exe: clang.exe under that name)
+            self.assertEqual(man["tools"]["lld"], "ld.lld.exe")
+            self.assertEqual(read(os.path.join(conv, "bin", "clang++.exe")), b"tool clang.exe")
+            self.assertEqual(os.path.basename(calls[0][0]), "clang.exe")
+
+    def test_place_mingw_optional_sdl3_from_runtime_from(self):
+        with tempfile.TemporaryDirectory() as d:
+            mroot, sysroot = self._fake_mingw(d)
+            runtime_from = os.path.join(d, "build")
+            put(os.path.join(runtime_from, "afterglow_vk.dll"), b"MZ vk")
+            put(os.path.join(runtime_from, "SDL3.dll"), b"MZ sdl3")
+            lz4_src = os.path.join(d, "lz4src")
+            put(os.path.join(lz4_src, "lib", "lz4.c"), b"int x;")
+            conv = os.path.join(d, "bundle", "converter")
+            os.makedirs(conv)
+            man = {}
+            with mock.patch.dict(os.environ, {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot,
+                                              "AG_LZ4_SRC": lz4_src}), \
+                    mock.patch.object(make_bundle, "run", lambda cmd: None), contextlib.redirect_stdout(io.StringIO()):
+                make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=runtime_from), man)
+            self.assertEqual(man["runtime"][-1], "SDL3.dll")
+            self.assertEqual(read(os.path.join(conv, "prebuilt", "runtime", "SDL3.dll")), b"MZ sdl3")
+
+    def test_place_mingw_stages_a_linked_generic_include_tree_once(self):
+        # (llvm-mingw's x86_64-w64-mingw32/include is a symlink to ../generic-w64-mingw32/include; clang searches only
+        #  the x86_64 path, so the bundle keeps that copy and no second 100 MB generic-w64-mingw32/include)
+        with tempfile.TemporaryDirectory() as d:
+            mroot, sysroot = self._fake_mingw(d)
+            inc = os.path.join(mroot, "x86_64-w64-mingw32", "include")
+            os.remove(os.path.join(inc, "placeholder"))
+            os.rmdir(inc)
+            try:
+                os.symlink(os.path.join("..", "generic-w64-mingw32", "include"), inc,
+                           target_is_directory=os.name == "nt")
+            except OSError as e:
+                self.skipTest("no directory symlinks here: %s" % e)
+            runtime_from = os.path.join(d, "build")
+            put(os.path.join(runtime_from, "afterglow_vk.dll"), b"MZ afterglow_vk")
+            lz4_src = os.path.join(d, "lz4src")
+            put(os.path.join(lz4_src, "lib", "lz4.c"), b"int x;")
+            conv = os.path.join(d, "bundle", "converter")
+            os.makedirs(conv)
+            man = {}
+            env = {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot, "AG_LZ4_SRC": lz4_src}
+            with mock.patch.dict(os.environ, env), mock.patch.object(make_bundle, "run", lambda cmd: None), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=runtime_from), man)
+            self.assertEqual(read(os.path.join(conv, "x86_64-w64-mingw32", "include", "windows.h")), b"// mingw header")
+            self.assertFalse(os.path.exists(os.path.join(conv, "generic-w64-mingw32")))
+
+    def test_place_mingw_accepts_missing_generic_w64(self):
+        with tempfile.TemporaryDirectory() as d:
+            conv, man, calls = self._run_place_mingw(d, generic=False)
+            self.assertTrue(os.path.isfile(os.path.join(conv, "x86_64-w64-mingw32", "include", "placeholder")))
+            self.assertTrue(os.path.isfile(os.path.join(conv, "x86_64-w64-mingw32", "lib", "libc++.a")))
+            self.assertFalse(os.path.exists(os.path.join(conv, "generic-w64-mingw32")))
+
+    def test_place_mingw_sorts_clang_versions_numerically(self):
+        with tempfile.TemporaryDirectory() as d:
+            conv, man, calls = self._run_place_mingw(d, clang_versions=("9", "23"))
+            self.assertEqual(man["clang_major"], "23")
+            self.assertTrue(os.path.isfile(os.path.join(conv, "lib", "clang", "23", "include", "stdint.h")))
+            self.assertFalse(os.path.exists(os.path.join(conv, "lib", "clang", "9")))
+
+    def test_place_mingw_without_share_licenses(self):
+        with tempfile.TemporaryDirectory() as d:
+            conv, man, calls = self._run_place_mingw(d, drop_licenses=True)
+            self.assertTrue(os.path.isfile(os.path.join(conv, "sysroot", "LICENSE.txt")))
+            self.assertFalse(os.path.exists(os.path.join(conv, "sysroot", "licenses")))
+
+    def test_place_mingw_needs_the_env_folders(self):
+        with tempfile.TemporaryDirectory() as d:
+            conv = os.path.join(d, "bundle")
+            os.makedirs(conv)
+            with mock.patch.dict(os.environ, {"AFTERGLOW_MINGW": "", "RX_WIN_SYSROOT": ""}):
+                with self.assertRaises(SystemExit) as e:
+                    make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=d), {})
+                self.assertIn("AFTERGLOW_MINGW", str(e.exception))
+            with mock.patch.dict(os.environ, {"AFTERGLOW_MINGW": os.path.join(d, "m"), "RX_WIN_SYSROOT": ""}):
+                os.makedirs(os.path.join(d, "m", "bin"), exist_ok=True)
+                with self.assertRaises(SystemExit) as e:
+                    make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=d), {})
+                self.assertIn("RX_WIN_SYSROOT", str(e.exception))
+
+
+class TestMingwMainValidation(unittest.TestCase):
+    def _run_main(self, d, extra=(), env=None):
+        out = os.path.join(d, "bundle")
+        argv = ["make_bundle.py", "--out", out, "--runtime-from", d, "--mingw", "--no-freeze"] + list(extra)
+        err = io.StringIO()
+        with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, env or {}, clear=True), \
+             mock.patch.object(toolchain, "windows",
+                               lambda: os.environ.get("RX_TARGET", "").lower() == "windows"), \
+             mock.patch.object(make_bundle, "runtime_gen", side_effect=AssertionError("reached runtime_gen")) as rg, \
+             mock.patch.object(make_bundle, "dry_run", side_effect=AssertionError("reached dry_run")) as dr, \
+             contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                make_bundle.main()
+        return cm.exception.code, err.getvalue(), out, rg, dr
+
+    def test_mingw_requires_env_and_target_before_dry_run(self):
+        cases = [
+            ({"RX_WIN_SYSROOT": "/s", "RX_TARGET": "windows"}, "AFTERGLOW_MINGW"),
+            ({"AFTERGLOW_MINGW": "/m", "RX_TARGET": "windows"}, "RX_WIN_SYSROOT"),
+            ({"AFTERGLOW_MINGW": "/m", "RX_WIN_SYSROOT": "/s", "RX_TARGET": "linux"}, "RX_TARGET"),
+            ({"AFTERGLOW_MINGW": "/m", "RX_WIN_SYSROOT": "/s"}, "RX_TARGET"),
+        ]
+        with tempfile.TemporaryDirectory() as d:
+            for env, needle in cases:
+                code, err, out, rg, dr = self._run_main(d, env=env)
+                self.assertEqual(code, 2)
+                self.assertIn(needle, err)
+                self.assertFalse(os.path.exists(out))
+                rg.assert_not_called()
+                dr.assert_not_called()
+
+    def test_mingw_rejects_sysroot_msvc_before_compile(self):
+        env = {"AFTERGLOW_MINGW": "/m", "RX_WIN_SYSROOT": "/s", "RX_TARGET": "windows"}
+        with tempfile.TemporaryDirectory() as d:
+            code, err, out, rg, dr = self._run_main(d, extra=("--sysroot-msvc",), env=env)
+            self.assertEqual(code, 2)
+            self.assertIn("--sysroot-msvc", err)
+            self.assertFalse(os.path.exists(out))
+            rg.assert_not_called()
+            dr.assert_not_called()
+
+    def test_valid_mingw_env_passes_validation(self):
+        env = {"AFTERGLOW_MINGW": "/m", "RX_WIN_SYSROOT": "/s", "RX_TARGET": "windows",
+               "PATH": os.environ.get("PATH", "")}
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "bundle")
+            argv = ["make_bundle.py", "--out", out, "--runtime-from", d, "--mingw", "--no-freeze"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(toolchain, "windows",
+                                   lambda: os.environ.get("RX_TARGET", "").lower() == "windows"), \
+                 mock.patch.object(make_bundle, "runtime_gen", side_effect=RuntimeError("reached")) as rg:
+                with self.assertRaisesRegex(RuntimeError, "reached"):
+                    make_bundle.main()
+            rg.assert_called_once()
+
+    def test_valid_mingw_env_on_native_windows_needs_no_rx_target(self):
+        env = {"AFTERGLOW_MINGW": "/m", "RX_WIN_SYSROOT": "/s", "PATH": os.environ.get("PATH", "")}
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "bundle")
+            argv = ["make_bundle.py", "--out", out, "--runtime-from", d, "--mingw", "--no-freeze"]
+            with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, env, clear=True), \
+                 mock.patch.object(toolchain, "windows", return_value=True), \
+                 mock.patch.object(make_bundle, "runtime_gen", side_effect=RuntimeError("reached")) as rg:
+                with self.assertRaisesRegex(RuntimeError, "reached"):
+                    make_bundle.main()
+            rg.assert_called_once()
+
+
+class TestLz4Source(unittest.TestCase):
+    def test_flag_and_env_find_lib_lz4_c(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "lz4")
+            put(os.path.join(src, "lib", "lz4.c"), b"int x;")
+            with mock.patch.dict(os.environ, {"AG_LZ4_SRC": src}):
+                self.assertEqual(make_bundle.lz4_source(), os.path.join(src, "lib", "lz4.c"))
+                self.assertEqual(make_bundle.lz4_source(src), os.path.join(src, "lib", "lz4.c"))
+            other = os.path.join(d, "other")
+            put(os.path.join(other, "lib", "lz4.c"), b"int y;")
+            with mock.patch.dict(os.environ, {"AG_LZ4_SRC": src}):
+                self.assertEqual(make_bundle.lz4_source(other), os.path.join(other, "lib", "lz4.c"))
+
+    def test_missing_or_incomplete_source_is_a_clear_error(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.dict(os.environ, {"AG_LZ4_SRC": ""}):
+                with self.assertRaises(SystemExit) as e:
+                    make_bundle.lz4_source()
+                self.assertIn("--lz4-src", str(e.exception))
+                self.assertIn("AG_LZ4_SRC", str(e.exception))
+            with self.assertRaises(SystemExit) as e:
+                make_bundle.lz4_source(d)   # (a folder without lib/lz4.c)
+            self.assertIn("lz4.c", str(e.exception))
+
+    def test_place_mingw_prefers_explicit_lz4_src_over_env(self):
+        with tempfile.TemporaryDirectory() as d:
+            mroot, sysroot = self._fake_mingw(d)
+            runtime_from = os.path.join(d, "build")
+            put(os.path.join(runtime_from, "afterglow_vk.dll"), b"MZ vk")
+            explicit = os.path.join(d, "explicit-lz4")
+            put(os.path.join(explicit, "lib", "lz4.c"), b"int explicit_lz4;")
+            conv = os.path.join(d, "bundle", "converter")
+            os.makedirs(conv)
+            calls = []
+            env = {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot, "AG_LZ4_SRC": os.path.join(d, "missing")}
+            a = types.SimpleNamespace(runtime_from=runtime_from, lz4_src=explicit)
+            with mock.patch.dict(os.environ, env), mock.patch.object(make_bundle, "run", calls.append), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                make_bundle.place_mingw(conv, a, {})
+            self.assertEqual(calls[0][-3], os.path.join(explicit, "lib", "lz4.c"))
+
+    def _fake_mingw(self, d):
+        # (reuse the helpers of TestMingwPieces without depending on its test order)
+        t = TestMingwPieces()
+        return t._fake_mingw(d)
+
+
+class TestAgconvertMingw(unittest.TestCase):
+    def test_tool_names_by_manifest(self):
+        b = "/bundle/converter"
+        self.assertEqual(agconvert.tool({}, b, "clang"), os.path.join(b, "bin", "clang.exe"))
+        self.assertEqual(agconvert.tool({"tool_suffix": ".exe", "tools": {"clangxx": "clang++.exe"}}, b, "clangxx"),
+                         os.path.join(b, "bin", "clang++.exe"))
+        self.assertEqual(agconvert.tool({}, b, "lld"), os.path.join(b, "bin", "lld-link.exe"))
+        self.assertEqual(agconvert.tool({"tool_suffix": ".exe"}, b, "cxxfilt"), os.path.join(b, "bin", "llvm-cxxfilt.exe"))
+        mingw_man = {"toolchain": "mingw", "tool_suffix": "", "tools": {"clang": "clang", "clangxx": "clang++"}}
+        self.assertEqual(agconvert.tool(mingw_man, b, "clang"), os.path.join(b, "bin", "clang"))
+        self.assertEqual(agconvert.tool(mingw_man, b, "clangxx"), os.path.join(b, "bin", "clang++"))
+        self.assertTrue(agconvert.mingw(mingw_man))
+        self.assertFalse(agconvert.mingw({"toolchain": "msvc"}))
+        self.assertFalse(agconvert.mingw({}))
+
+    def test_mingw_link_cmd_order_and_rsp(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = os.path.join(d, "bundle")
+            out = os.path.join(d, "out")
+            rsp = os.path.join(out, "sa", "build", "converter_objs.rsp")
+            os.makedirs(os.path.dirname(rsp))
+            man = {"tools": {"clangxx": "clang++"}, "tool_suffix": "",
+                   "link_libs": ["-lSDL2", "-lcrypto"], "link_syslibs": ["-lws2_32", "-lkernel32"],
+                   "link_flags": ["-Wl,--stack,0x800000"]}
+            cmd = agconvert.mingw_link_cmd(b, man, out, ["C:\\x\\a.o", "/b/c.o"], ["D:\\p.o"], rsp, "game.exe")
+            with open(rsp, encoding="utf-8") as f:
+                text = f.read()
+            self.assertEqual(text, '"C:/x/a.o"\n"/b/c.o"\n"D:/p.o"\n')
+            expect = [os.path.join(b, "bin", "clang++"), "--target=x86_64-w64-mingw32", "-mcx16", "-fuse-ld=lld",
+                      "-static-libstdc++", "-static-libgcc", "@" + rsp, "-L" + os.path.join(b, "sysroot", "lib"),
+                      "-lSDL2", "-lcrypto", "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic", "-lws2_32", "-lkernel32",
+                      "-Wl,--stack,0x800000", "-o", "game.exe"]
+            self.assertEqual(cmd, expect)
+
+    def test_mingw_libs_used_resolves_in_bundle_order(self):
+        with tempfile.TemporaryDirectory() as d:
+            b = os.path.join(d, "bundle")
+            put(os.path.join(b, "sysroot", "lib", "libSDL2.dll.a"), b"!<arch>\n")
+            put(os.path.join(b, "sysroot", "lib", "libcrypto.dll.a"), b"!<arch>\n")
+            put(os.path.join(b, "x86_64-w64-mingw32", "lib", "libpthread.dll.a"), b"!<arch>\n")
+            put(os.path.join(b, "x86_64-w64-mingw32", "lib", "libpthread.a"), b"!<arch>\n")
+            put(os.path.join(b, "x86_64-w64-mingw32", "lib", "libws2_32.a"), b"!<arch>\n")
+            put(os.path.join(b, "x86_64-w64-mingw32", "lib", "libSDL2.a"), b"!<arch>\n")
+            man = {"link_libs": ["-lSDL2", "-lcrypto", "-lssl"], "link_syslibs": ["-lws2_32", "-lkernel32"]}
+            self.assertEqual(agconvert.mingw_libs_used(b, man),
+                             ["sysroot/lib/libSDL2.dll.a", "sysroot/lib/libcrypto.dll.a", "UNRESOLVED -lssl",
+                              "x86_64-w64-mingw32/lib/libpthread.a", "x86_64-w64-mingw32/lib/libws2_32.a",
+                              "UNRESOLVED -lkernel32"])
+
+
+class TestDryRunGate(unittest.TestCase):
+    def test_build_py_runtime_only_needs_dry_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "build.py"), "--runtime-only",
+                                "--work", d], capture_output=True, text=True)
+            self.assertNotEqual(r.returncode, 0)
+            self.assertIn("--runtime-only: only with --dry-run", r.stderr)
+
+    def test_build_py_accepts_runtime_only_with_dry_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "build.py"), "--dry-run",
+                                "--runtime-only", "--work", d], capture_output=True, text=True)
+            self.assertNotIn("only with --dry-run", r.stderr)
+            self.assertNotIn("--runtime-only", r.stderr)
+
+
+class TestToolchainHostWhich(unittest.TestCase):
+    def test_which_host_skips_the_cross_toolchain_but_plain_which_takes_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            mbin, hbin = os.path.join(d, "mingw", "bin"), os.path.join(d, "host", "bin")
+            put_exe(os.path.join(mbin, "clang++"), b"cross")
+            put_exe(os.path.join(hbin, "clang++"), b"host")
+            env = {"AFTERGLOW_MINGW": os.path.join(d, "mingw"), "PATH": mbin + os.pathsep + hbin}
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(toolchain.which("clang++"), os.path.join(mbin, "clang++"))
+                self.assertEqual(toolchain.which("clang++", host=True), os.path.join(hbin, "clang++"))
+
+    def test_which_host_picks_the_first_non_mingw_folder(self):
+        with tempfile.TemporaryDirectory() as d:
+            mbin, obin, hbin = (os.path.join(d, x, "bin") for x in ("mingw", "other", "host"))
+            for f in (os.path.join(mbin, "clang"), os.path.join(obin, "clang"), os.path.join(hbin, "clang")):
+                put_exe(f, b"x")
+            env = {"AFTERGLOW_MINGW": os.path.join(d, "mingw"), "PATH": os.pathsep.join([mbin, obin, hbin])}
+            with mock.patch.dict(os.environ, env):
+                self.assertEqual(toolchain.which("clang", host=True), os.path.join(obin, "clang"))
+
+    def test_which_host_none_when_only_the_cross_toolchain_has_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            mbin, hbin = os.path.join(d, "mingw", "bin"), os.path.join(d, "host", "bin")
+            put_exe(os.path.join(mbin, "clang"), b"cross")
+            put_exe(os.path.join(hbin, "readelf"), b"not clang")
+            env = {"AFTERGLOW_MINGW": os.path.join(d, "mingw"), "PATH": mbin + os.pathsep + hbin}
+            with mock.patch.dict(os.environ, env):
+                self.assertIsNone(toolchain.which("clang", host=True))
+                self.assertEqual(toolchain.which("clang"), os.path.join(mbin, "clang"))
+
+    def test_find_host_skips_afterglow_mingw_on_a_cross_build(self):
+        with tempfile.TemporaryDirectory() as d:
+            mbin, hbin = os.path.join(d, "mingw", "bin"), os.path.join(d, "host", "bin")
+            put_exe(os.path.join(mbin, "clang++"), b"cross")
+            put_exe(os.path.join(hbin, "clang++"), b"host")
+            env = {"AFTERGLOW_MINGW": os.path.join(d, "mingw"), "RX_TARGET": "windows", "EMSDK": "",
+                   "HOME": os.path.join(d, "empty-home"), "PATH": mbin + os.pathsep + hbin}
+            with mock.patch.dict(os.environ, env):
+                if os.name != "nt":
+                    self.assertEqual(toolchain.find("clang++", host=True), os.path.join(hbin, "clang++"))
+                self.assertEqual(toolchain.find("clang++", host=False), os.path.join(mbin, "clang++"))
+
+    def test_in_mingw_follows_symlinks(self):
+        with tempfile.TemporaryDirectory() as d:
+            mroot = os.path.join(d, "mingw")
+            put(os.path.join(mroot, "bin", "clang++"), b"x")
+            link = os.path.join(d, "link")
+            try:
+                os.symlink(mroot, link, target_is_directory=os.name == "nt")
+            except OSError as e:
+                self.skipTest("no directory symlinks here: %s" % e)
+            with mock.patch.dict(os.environ, {"AFTERGLOW_MINGW": link}):
+                self.assertTrue(toolchain.in_mingw(os.path.join(mroot, "bin", "clang++")))
+                self.assertTrue(toolchain.in_mingw(os.path.join(link, "bin", "clang++")))
+                self.assertFalse(toolchain.in_mingw(os.path.join(d, "elsewhere", "clang++")))
 
 
 if __name__ == "__main__":

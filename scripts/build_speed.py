@@ -44,6 +44,10 @@ import os
 import sys
 import re
 
+import env
+sys.path.insert(0, str(env.REPO / "third_party" / "a64-kit" / "tools"))
+import toolchain  # noqa: E402
+
 WIN = os.name == "nt"
 MAC = sys.platform == "darwin"   # (arm64: FMA is in the baseline; the separate roundings still must stay)
 
@@ -248,9 +252,10 @@ class Speed:
 
     def link_flags(self, exe_path, cache_dir):
         f = []
+        msvc = WIN and not toolchain.mingw()
         if self.lto or self.lto_host:
             lvl = "3" if self.o3 else "2"
-            if WIN:
+            if msvc:
                 f += ["-Wl,/opt:lldltojobs=%d" % self.lto_jobs, "-Wl,/opt:lldlto=" + lvl, "-Wl,/lldltocache:" + cache_dir,
                       "-Wl,/lldltocachepolicy:cache_size_bytes=4g"]   # (lld's default may fill 75 % of the free disk)
             else:
@@ -259,10 +264,10 @@ class Speed:
         if self.pgo_gen:
             f += ["-fprofile-generate"]   # (the clang driver adds clang_rt.profile-x86_64.lib)
         if self.order:
-            f += ["-Wl,/order:@" + self.order] if WIN else ["-Wl,--symbol-ordering-file=" + self.order]
+            f += ["-Wl,/order:@" + self.order] if msvc else ["-Wl,--symbol-ordering-file=" + self.order]
         if self.map:
             base = os.path.splitext(exe_path)[0]
-            f += ["-Wl,/MAP:" + base + ".map"] if WIN else ["-Wl,-Map=" + base + ".map"]
+            f += ["-Wl,/MAP:" + base + ".map"] if msvc else ["-Wl,-Map=" + base + ".map"]
         return f
 
     def check_pgo(self, gen_dir):

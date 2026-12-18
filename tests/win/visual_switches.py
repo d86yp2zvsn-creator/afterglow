@@ -19,6 +19,8 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
+sys.path.insert(0, os.path.join(REPO, "scripts"))
+import win_build  # noqa: E402
 VK = os.path.join(REPO, "gpu", "vk")
 
 fails = []
@@ -40,8 +42,8 @@ def dll_flags():
            os.path.join(REPO, "gpu", "third_party", "suyu"), os.path.join(VK, "sirit", "include"), os.path.join(VK, "sirit", "src"),
            os.path.join(spirv, "include"), os.path.join(spirv, "include", "spirv", "unified1"), os.path.join(headers, "include"),
            os.path.join(vma, "include"), VK, os.path.join(REPO, "third_party", "stb")]
-    return (["clang++", "--target=x86_64-pc-windows-msvc", "-fms-extensions", "-fms-runtime-lib=static", "-std=c++20", "-O0",
-             "-D_CRT_SECURE_NO_WARNINGS", "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING", "-DAGVK_INCLUDES=2", "-DNDEBUG",
+    return ([win_build.tool("clang++")] + win_build.target() + win_build.runtime_flags() +
+            ["-std=c++20", "-O0", "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING", "-DAGVK_INCLUDES=2", "-DNDEBUG",
              "-Wno-everything", "-Wformat"] + ["-I" + i for i in inc])
 
 
@@ -54,8 +56,9 @@ def main():
 
     print("RX_VK_INVARIANT: the choice per card")
     exe = os.path.join(a.work, "visual_switches_test.exe")
-    r = run(["clang++", "--target=x86_64-pc-windows-msvc", "-fms-runtime-lib=static", "-std=c++20", "-O1", "-Wall",
-             "-I" + os.path.join(VK, "eden"), os.path.join(HERE, "visual_switches_test.cpp"), "-o", exe, "-fuse-ld=lld"])
+    r = run([win_build.tool("clang++")] + win_build.target() + win_build.runtime_flags() +
+            ["-std=c++20", "-O1", "-Wall", "-I" + os.path.join(VK, "eden"),
+             os.path.join(HERE, "visual_switches_test.cpp"), "-o", exe, "-fuse-ld=lld"])
     check("build of visual_switches_test.cpp", r.returncode == 0, (r.stderr + r.stdout)[-2000:])
     if r.returncode == 0:
         r = run([exe])

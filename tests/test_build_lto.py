@@ -8,6 +8,7 @@ import os
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "scripts"))
 import build_speed  # noqa: E402
@@ -138,9 +139,40 @@ class TestSpeedGating(_EnvCase):
     def test_link_flags_keep_lldltojobs(self):
         os.environ.update(AFTERGLOW_LTO="thin", AFTERGLOW_LTO_TOP="1",
                           AFTERGLOW_LINK_ORDER=self._order(["f_00000001"]), AFTERGLOW_LTO_JOBS="4")
-        flags = build_speed.Speed("O2").link_flags("game.exe", "cache")
-        self.assertIn("-Wl,/opt:lldltojobs=4", flags)
-        self.assertIn("-Wl,/opt:lldlto=2", flags)
+        # MSVC Windows: AFTERGLOW_MINGW="" -> lld-link spellings
+        with mock.patch.object(build_speed, "WIN", True), \
+             mock.patch.dict(os.environ, {"AFTERGLOW_MINGW": "", "RX_TARGET": ""}, clear=False):
+            flags = build_speed.Speed("O2").link_flags("game.exe", "cache")
+            self.assertIn("-Wl,/opt:lldltojobs=4", flags)
+            self.assertIn("-Wl,/opt:lldlto=2", flags)
+            self.assertIn("-Wl,/order:@" + os.environ["AFTERGLOW_LINK_ORDER"], flags)
+        # MinGW cross build: RX_TARGET=windows selects the GNU driver spellings
+        with mock.patch.object(build_speed, "WIN", False), \
+             mock.patch.object(build_speed.toolchain, "windows",
+                               lambda: os.environ.get("RX_TARGET", "").lower() == "windows"), \
+             mock.patch.dict(os.environ, {"AFTERGLOW_MINGW": "/mingw", "RX_TARGET": "windows"}, clear=False):
+            self.assertTrue(build_speed.toolchain.mingw())
+            flags = build_speed.Speed("O2").link_flags("game.exe", "cache")
+            self.assertIn("-Wl,--thinlto-jobs=4", flags)
+            self.assertIn("-Wl,--lto-O2", flags)
+            self.assertIn("-Wl,--symbol-ordering-file=" + os.environ["AFTERGLOW_LINK_ORDER"], flags)
+        # MinGW on a native Windows host: toolchain.windows() True, no RX_TARGET needed
+        with mock.patch.object(build_speed, "WIN", True), \
+             mock.patch.object(build_speed.toolchain, "windows", return_value=True), \
+             mock.patch.dict(os.environ, {"AFTERGLOW_MINGW": "/mingw", "RX_TARGET": ""}, clear=False):
+            self.assertTrue(build_speed.toolchain.mingw())
+            flags = build_speed.Speed("O2").link_flags("game.exe", "cache")
+            self.assertIn("-Wl,--thinlto-jobs=4", flags)
+            self.assertNotIn("-Wl,/opt:lldltojobs=4", flags)
+        # Non-Windows without RX_TARGET: never MinGW, even if AFTERGLOW_MINGW is set
+        with mock.patch.object(build_speed, "WIN", False), \
+             mock.patch.object(build_speed.toolchain, "windows",
+                               lambda: os.environ.get("RX_TARGET", "").lower() == "windows"), \
+             mock.patch.dict(os.environ, {"AFTERGLOW_MINGW": "/mingw", "RX_TARGET": ""}, clear=False):
+            self.assertFalse(build_speed.toolchain.mingw())
+            flags = build_speed.Speed("O2").link_flags("game.exe", "cache")
+            self.assertIn("-Wl,--thinlto-jobs=4", flags)
+            self.assertNotIn("-Wl,/opt:lldltojobs=4", flags)
 
 
 if __name__ == "__main__":

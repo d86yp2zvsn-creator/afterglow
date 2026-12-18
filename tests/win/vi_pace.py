@@ -49,7 +49,7 @@ def main():
     out = tempfile.mkdtemp(prefix="vi_pace_")
     try:
         exe = os.path.join(out, "vi_pace_test.exe")
-        cmd = ["clang"] + win_build.target() + ["-O2", "-g0", "-Wall", "-Wextra", "-fuse-ld=lld",
+        cmd = [win_build.tool("clang")] + win_build.target() + ["-O2", "-g0", "-Wall", "-Wextra", "-fuse-ld=lld",
                                                 "-I" + os.path.join(REPO, "host"), os.path.join(HERE, "vi_pace_test.c"),
                                                 "-o", exe]
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -66,7 +66,7 @@ def main():
             expect("Lichii's format: " + l, bool(LICHII.match(l)), l)
 
         if os.path.exists(os.path.join(args.gen, "a64.h")):
-            cmd = ["clang"] + win_build.target() + ["-O2", "-g0", "-Wall", "-I" + args.gen, "-I" + os.path.join(REPO, "host"),
+            cmd = [win_build.tool("clang")] + win_build.target() + ["-O2", "-g0", "-Wall", "-I" + args.gen, "-I" + os.path.join(REPO, "host"),
                                                     "-I" + os.path.join(REPO, "third_party", "stb"), "-D_GNU_SOURCE",
                                                     "-DA64_WRITE_TRACK", "-fsyntax-only",
                                                     os.path.join(REPO, "host", "nn_vi.c")]

@@ -48,9 +48,9 @@ def run(exe, out, mode, report=None):
 
 
 def build(out):
-    cc = ["clang"] + win_build.target() + ["-fms-runtime-lib=static", "-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-Wall"]
-    cxx = ["clang++"] + win_build.target() + ["-fms-extensions", "-fms-runtime-lib=static", "-std=c++20", "-O2", "-g0",
-                                              "-D_CRT_SECURE_NO_WARNINGS", "-Wall", "-Wextra", "-fuse-ld=lld", "-I" + VK]
+    cc = [win_build.tool("clang")] + win_build.target() + win_build.runtime_flags() + ["-O2", "-g0", "-Wall"]
+    cxx = [win_build.tool("clang++")] + win_build.target() + win_build.runtime_flags() + [
+        "-std=c++20", "-O2", "-g0", "-Wall", "-Wextra", "-fuse-ld=lld", "-I" + VK]
     obj = os.path.join(out, "mem_report.o")
     test = os.path.join(HERE, "vk_mem_tags_test.cpp")
     with_exe, without_exe = os.path.join(out, "vk_mem_tags_test.exe"), os.path.join(out, "vk_mem_tags_noexp.exe")

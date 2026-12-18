@@ -13,6 +13,8 @@
 #include "vk_jobs.cpp"
 
 namespace agvk {
+thread_local bool tl_unit = false;
+thread_local const char* tl_unit_failed = nullptr;
 void logf(const char* fmt, ...) {
     static std::mutex lmu;
     std::lock_guard lk(lmu);

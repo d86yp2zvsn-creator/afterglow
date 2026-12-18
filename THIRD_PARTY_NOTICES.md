@@ -131,3 +131,30 @@ This project is licensed under the GNU General Public License, version 3 or (at 
 - Scope: 715 registry crates, each crate's SPDX expression read from its own `Cargo.toml` in the local registry/vendor cache; 0 crates without a license, 0 under a GPL-3.0-incompatible license.
 - License families: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC and 0BSD make up the bulk; the non-MIT/Apache families are `Unicode-3.0` (the `icu_*` crates), `Zlib` (`zlib-rs`, `miniz_oxide`, `foldhash`, `slotmap`, `bytemuck` and others), `MPL-2.0` (`cbindgen`, `dwrote`, `option-ext`), `BSL-1.0` (`ryu`, `xxhash-rust`), `CC0-1.0` (`dunce`, `imgref`, `notify`, `tiny-keccak`) and one `(MIT OR Apache-2.0) AND NCSA` case (`libfuzzer-sys`, build/dev only; NCSA is permissive and GPL-compatible).
 - Notice: MPL-2.0 files are consumed unmodified and their sources remain available from crates.io; every family above is compatible with this project's GPL-3.0-or-later.
+
+## llvm-mingw (20261117) and compiler runtime libraries
+- Source: https://github.com/mstorsjo/llvm-mingw/releases/tag/20261117 (bundle: `converter/bin`, `converter/lib/clang/23`, `converter/x86_64-w64-mingw32`, `converter/llvm-mingw/LICENSE.TXT`)
+- Components: LLVM/Clang 23.1.6, lld, compiler-rt builtins, libc++, libc++abi, libunwind (Apache License 2.0 WITH LLVM-exception); mingw-w64 headers/runtime and winpthreads (Zope Public License 2.1 / permissive per-file header licenses; winpthreads MIT); GNU libstdc++/libgcc are not shipped.
+- Notice: unmodified binaries and headers from the llvm-mingw 20261117 UCRT x86_64 release are staged into the converter bundle to compile and link the lifted game on the user's machine. This project's converter bundle does not modify them.
+
+## SDL2 / SDL3
+- SDL2 2.32.8: https://github.com/libsdl-org/SDL/releases/tag/release-2.32.8 (MSYS2 UCRT64 build mingw-w64-ucrt-x86_64-SDL2-2.32.8-1) — zlib License; DLL and headers in `converter/sysroot`.
+- SDL3 (optional): https://github.com/libsdl-org/SDL/releases/tag/release-3.4.14 — zlib License; copied beside the game as `SDL3.dll` only if present when the bundle is assembled; the game dlopens it for newer input support.
+
+## FFmpeg
+- Source: https://github.com/BtbN/FFmpeg-Builds/releases (`ffmpeg-master-latest-win64-lgpl-shared.zip`, snapshot N-129349-g67240ca40f-20261128; upstream git commit `67240ca40f` of https://git.ffmpeg.org/ffmpeg.git)
+- License: GNU Lesser General Public License v3.0 (`converter/sysroot/LICENSE.txt`); shipped shared libraries avcodec-63, avutil-61, swscale-10, swresample-7; headers and import libraries for avcodec/avutil/swscale/swresample (+ avdevice-63/avfilter-12/avformat-63 staged from the same build) in `converter/sysroot`.
+- Notice: unmodified shared build binaries; the corresponding source is available at the upstream URL/commit (or the BtbN build artifacts), dynamically linked by the game.
+
+## opus
+- Source: https://github.com/xiph/opus/releases/tag/v1.6.1 (MSYS2 UCRT64 mingw-w64-ucrt-x86_64-opus-1.6.1)
+- License: BSD 3-Clause (`share/licenses/opus/COPYING` upstream)
+- Component: `libopus-0.dll` and headers/import libs in `converter/sysroot`; unmodified.
+
+## lz4
+- Source: https://github.com/lz4/lz4/releases/tag/v1.11.1
+- License: BSD 2-Clause
+- Component: `lz4.dll` built from `lz4/lib/lz4.c` during bundle creation (`converter/bin/lz4.dll`), used by the lifter's lz4.block.
+
+## OpenSSL (Windows converter bundle)
+- The Windows llvm-mingw bundle stages OpenSSL 4.1.0 (https://github.com/openssl/openssl/releases/tag/openssl-4.1.0, MSYS2 UCRT64 mingw-w64-ucrt-x86_64-openssl-4.1.0-1, Apache License 2.0): `libcrypto-4-x64.dll`, `libssl-4-x64.dll`, headers/import libs, `etc/ssl`, `share/licenses/openssl/LICENSE`.

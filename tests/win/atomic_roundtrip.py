@@ -25,7 +25,7 @@ fails = []
 
 def build(out, gen):
     res = win_build.resources(out, None)
-    cc = ["clang"] + win_build.target() + ["-O1", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld"]
+    cc = [win_build.tool("clang")] + win_build.target() + ["-O1", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld"]
     jobs = [cc + ["-I" + os.path.join(REPO, "host"), "-I" + os.path.join(REPO, "third_party", "a64-kit", "rt"), "-I" + gen,
                   os.path.join(HERE, "save_atomic_test.c"), res, "-o", os.path.join(out, "save_atomic_test.exe")]]
     vk = os.path.join(REPO, "gpu", "vk")
@@ -35,9 +35,10 @@ def build(out, gen):
            os.path.join(spirv, "include"), os.path.join(spirv, "include", "spirv", "unified1"), os.path.join(headers, "include"),
            os.path.join(vma, "include"), vk, os.path.join(REPO, "third_party", "stb")]
     # (as scripts/build_vk.py compiles the DLL; the menu's drawing needs the renderer, which the test leaves unlinked)
-    jobs.append(["clang++", "--target=x86_64-pc-windows-msvc", "-fms-extensions", "-fms-runtime-lib=static", "-std=c++20",
-                 "-O1", "-D_CRT_SECURE_NO_WARNINGS", "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING", "-DAGVK_INCLUDES=2", "-DNDEBUG",
-                 "-Wno-everything", "-fuse-ld=lld", "-Wl,/FORCE:UNRESOLVED"] + ["-I" + i for i in inc] +
+    jobs.append([win_build.tool("clang++")] + win_build.target() + win_build.runtime_flags() +
+                ["-std=c++20", "-O1", "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING", "-DAGVK_INCLUDES=2", "-DNDEBUG",
+                 "-Wno-everything", "-fuse-ld=lld"] + win_build.unresolved_flags() + win_build.gc_sections() +
+                ["-I" + i for i in inc] +
                 [os.path.join(HERE, "options_atomic_test.cpp"), res, "-o", os.path.join(out, "options_atomic_test.exe"),
                  "-luser32", "-lgdi32"])
     for cmd in jobs:

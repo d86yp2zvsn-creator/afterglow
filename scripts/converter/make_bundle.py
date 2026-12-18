@@ -2,14 +2,21 @@
 """Packs the tester converter (agconvert) into a folder: the frozen tool, clang + lld-link, the prebuilt host, our source.
 
   scripts\\converter\\make_bundle.cmd --out <bundle folder> --deps <work dir>\\deps --runtime-from <folder>
-                                     [--launcher-from <work dir>\\launcher]
+                                     [--launcher-from <work dir>\\launcher] [--mingw] [--no-freeze]
+                                     [--lz4-src <lz4 source folder>]
 
 Reads no game file: the host objects are compiled here against the lifter's game-independent runtime headers
-(rtgen / a64_rtgen output), with build.py's own flags (taken from `build.py --dry-run`). --runtime-from names the
-folder holding the built SDL3.dll and afterglow_vk.dll; --deps the work dir's deps (opus.lib). --sysroot-msvc copies
-the MSVC / Windows SDK libraries the static link needs: a local prototype only, never to be handed out (see
-notes/afterglow/TESTER_CONVERTER.md). --launcher-from names the folder build_launcher.cmd wrote ("Duskbloods PC.exe",
-the window, and "Collect my logs.cmd"): they go at the bundle's top, beside Convert.
+(rtgen / a64_rtgen output), with build.py's own flags (taken from `build.py --dry-run --runtime-only`). --runtime-from
+names the folder holding the built afterglow_vk.dll (and SDL3.dll); --deps the MSVC work dir's deps (opus.lib).
+--sysroot-msvc copies the MSVC / Windows SDK libraries the static link needs: a local prototype only, never to be
+handed out (see notes/afterglow/TESTER_CONVERTER.md). --launcher-from names the folder build_launcher.cmd wrote
+("Duskbloods PC.exe", the window; ag_launcher.exe, its console twin; and "Collect my logs.cmd"): they go at the
+bundle's top, beside Convert.
+
+--mingw: the bundle uses llvm-mingw (AFTERGLOW_MINGW, the GNU ABI on the UCRT) and the Windows libraries in
+RX_WIN_SYSROOT (headers, import/static libraries, the DLLs that go beside the game) instead of clang's MSVC target and
+the MSVC / SDK libraries: nothing of Visual Studio is needed to build or link the game. --no-freeze: stage the bundle
+without PyInstaller (agconvert.py runs from the bundle's source; a cross build on another system, or a test).
 """
 import argparse
 import concurrent.futures
@@ -23,10 +30,20 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path[:0] = [os.path.join(REPO, "scripts")]
+import env  # noqa: E402
+sys.path.insert(0, str(env.REPO / "third_party" / "a64-kit" / "tools"))
+import toolchain  # noqa: E402
 GEN_GAME = ["a64_table.c", "a64_hooks.c", "a64_stubs.c", "hos_image.c", "nvn2_exports.c"]   # (made from the game)
 GEN_RUNTIME = {"a64.h", "a64_rt.c", "a64_suyu.h", "a64_suyu.c", "a64_fpx.h"}   # (made from the lifter alone)
-LAUNCHER_FILES = ("Duskbloods PC.exe", "Collect my logs.cmd")   # (tools\launcher\build_launcher.cmd's %WORK_DIR%\launcher)
-BELOW_NORMAL, NO_WINDOW = 0x4000, 0x08000000
+LAUNCHER_FILES = ("Duskbloods PC.exe", "ag_launcher.exe", "Collect my logs.cmd")   # (build_launcher.cmd's %WORK_DIR%\launcher)
+BELOW_NORMAL, NO_WINDOW = (0x4000, 0x08000000) if os.name == "nt" else (0, 0)
+MINGW_TOOLS = (("clang", "clang"), ("clangxx", "clang++"), ("lld", "ld.lld"), ("cxxfilt", "llvm-cxxfilt"),
+               ("windres", "llvm-windres"), ("rc", "llvm-rc"))
+# (as scripts/build.py's mingw link: the libraries, then the system libraries the C driver does not add itself)
+MINGW_LINK_LIBS = ["-lSDL2", "-lavcodec", "-lswscale", "-lswresample", "-lavutil", "-lopus", "-lssl", "-lcrypto"]
+MINGW_SYS_LIBS = ["-lws2_32", "-lwinmm", "-lole32", "-lavrt", "-lbcrypt", "-lpsapi", "-ldwmapi", "-lshlwapi",
+                  "-lgdi32", "-luser32", "-lkernel32", "-ladvapi32", "-lshell32",
+                  "-lsynchronization"]   # (WaitOnAddress / WakeByAddressSingle, host/hos_kwait.h)
 
 
 def run(cmd, **kw):
@@ -60,7 +77,7 @@ def place_tree(src, dst, keep=lambda rel: True, link=True):
 
 
 def place_launcher(root, src):
-    """the bundle's top: the launcher (the window) and the .cmd that runs it for "Collect my logs" """
+    """the bundle's top: the launcher (the window, its console twin) and the .cmd that runs it for "Collect my logs" """
     for f in LAUNCHER_FILES:
         if not os.path.isfile(os.path.join(src, f)):
             raise SystemExit("launcher: %s has no %s (tools\\launcher\\build_launcher.cmd makes it)" % (src, f))
@@ -110,42 +127,220 @@ def runtime_gen(scratch):
 
 
 def dry_run(scratch, deps):
-    link = os.path.join(scratch, "deps")
-    if not os.path.lexists(link):
-        subprocess.run(["cmd", "/c", "mklink", "/J", link, deps], check=True, stdout=subprocess.DEVNULL,
-                       creationflags=NO_WINDOW)
-    r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "build.py"), "--dry-run", "--work", scratch],
-                       capture_output=True, text=True, check=True)
-    lines = r.stdout.splitlines()
-    head = next(l for l in lines if l.startswith("Dry run"))
+    """build.py's dry run over a runtime-only gen: (obj dir, [compile commands]). deps: the MSVC work dir's deps
+    folder (a junction at <scratch>\\deps), None for --mingw (RX_WIN_SYSROOT holds the libraries)."""
+    if deps:
+        link = os.path.join(scratch, "deps")
+        if not os.path.lexists(link):
+            if os.name == "nt":
+                subprocess.run(["cmd", "/c", "mklink", "/J", link, deps], check=True, stdout=subprocess.DEVNULL,
+                               creationflags=NO_WINDOW)
+            else:
+                os.symlink(deps, link)
+    # (--runtime-only: the gen has no game chunks, so no ENTRY_HOOK, texpool or A62 fix5 sites to splice: --dry-run only)
+    r = subprocess.run([sys.executable, os.path.join(REPO, "scripts", "build.py"), "--dry-run", "--runtime-only",
+                        "--work", scratch], capture_output=True, text=True)
+    if r.returncode:
+        raise SystemExit("build.py --dry-run failed:\n%s%s" % (r.stdout[-2000:], r.stderr[-2000:]))
+    return parse_dry_run(r.stdout.splitlines())
+
+
+def parse_dry_run(lines):
+    """(obj dir, [compile commands]) from build.py --dry-run's stdout: the clang/clang++ commands with -c and -o,
+    whatever folder they came from (llvm-mingw names the path, the MSVC path the bare tool)"""
+    head = next((l for l in lines if l.startswith("Dry run")), None)
+    if head is None or "obj_dir=" not in head:
+        raise SystemExit("build.py --dry-run printed no 'Dry run ... obj_dir=' line:\n%s" % "\n".join(lines[:30]))
     obj_dir = head.split("obj_dir=", 1)[1].strip()
-    cmds = [l.split() for l in lines if l.startswith("clang ")]
+    cmds = [t for t in (l.split() for l in lines)
+            if t and os.path.basename(t[0]).lower() in ("clang", "clang++", "clang.exe", "clang++.exe")
+            and "-c" in t and "-o" in t]
+    if not cmds:
+        raise SystemExit("build.py --dry-run printed no clang compile commands:\n%s" % "\n".join(lines[:30]))
     return obj_dir, cmds
 
 
-def flags_of(cmd, gen):
+def flags_of(cmd, gen, sysroot=None):
+    """a compile command's flags with the bundle's placeholders: {gen}, and {sysroot} for the Windows libraries"""
     i = cmd.index("-MD")
-    return [("-I{gen}" if t == "-I" + gen else t) for t in cmd[1:i]]
+    sysroot_abs = os.path.normpath(os.path.abspath(sysroot)) if sysroot else None
+    out = []
+    for t in cmd[1:i]:
+        if t == "-I" + gen:
+            t = "-I{gen}"
+        elif sysroot_abs and t.startswith("-I"):
+            path = os.path.normpath(os.path.abspath(t[2:]))
+            try:
+                inside = os.path.commonpath([sysroot_abs, path]) == sysroot_abs
+            except ValueError:   # (another drive on Windows)
+                inside = False
+            if inside:
+                rel = os.path.relpath(path, sysroot_abs)
+                t = "-I{sysroot}" + ("" if rel == "." else "/" + rel.replace(os.sep, "/"))
+        out.append(t)
+    return out
+
+
+def mingw_tool(root, name):
+    """an llvm-mingw release's tool: name.exe on a Windows host release, name on a Linux one (ld.lld may be lld)"""
+    for n in ((name, "lld") if name == "ld.lld" else (name,)):
+        for ext in (".exe", ""):
+            path = os.path.join(root, "bin", n + ext)
+            if os.path.isfile(path):
+                return path
+    raise SystemExit("%s has no bin/%s: AFTERGLOW_MINGW needs an llvm-mingw release" % (root, name))
+
+
+def lz4_source(arg=None):
+    """lz4/lib/lz4.c from --lz4-src or AG_LZ4_SRC: the source pins lz4.dll lz4.block uses to read the lift"""
+    root = arg or os.environ.get("AG_LZ4_SRC", "")
+    path = os.path.join(root, "lib", "lz4.c") if root else ""
+    if not path or not os.path.isfile(path):
+        raise SystemExit("--lz4-src is not set to lz4's source folder (its lib\\lz4.c is missing): pass "
+                         "--lz4-src <lz4 folder> or set AG_LZ4_SRC (got %r)" % (root or None))
+    return path
+
+
+def runtime_dlls(bin_dir, libs):
+    """--mingw: the DLLs in bin_dir of the libraries the link names (-lavcodec: avcodec-63.dll, -lopus: libopus-0.dll):
+    the ones the game imports, not avdevice/avfilter/avformat or whatever else the sysroot carries"""
+    have = sorted(f for f in os.listdir(bin_dir) if f.lower().endswith(".dll")) if os.path.isdir(bin_dir) else []
+    out = []
+    for l in libs:
+        name = l[2:].lower()
+        hit = []
+        for f in have:
+            stem = f[:-4].lower()
+            short = stem[3:] if stem.startswith("lib") else stem
+            if name in (stem, short) or stem.startswith(name + "-") or short.startswith(name + "-"):
+                hit.append(f)
+        if len(hit) != 1:
+            raise SystemExit("--mingw: %s needs one DLL in %s (found %s)" % (l, bin_dir, ", ".join(hit) or "none"))
+        out.append(hit[0])
+    return out
+
+
+def place_mingw(conv, a, man):
+    """--mingw: llvm-mingw's x86_64 tools, headers and libraries (AFTERGLOW_MINGW), and RX_WIN_SYSROOT's Windows
+    libraries (SDL2, FFmpeg, OpenSSL, opus): headers, import/static libraries, and the DLLs that go beside the game.
+    No aarch64/armv7/i686 trees, no MSVC or Windows SDK library: the mingw driver links its own."""
+    mroot = os.environ.get("AFTERGLOW_MINGW", "")
+    sysroot = os.environ.get("RX_WIN_SYSROOT", "")
+    if not os.path.isdir(os.path.join(mroot, "bin")):
+        raise SystemExit("--mingw: set AFTERGLOW_MINGW to an llvm-mingw folder (got %r)" % mroot)
+    if not os.path.isdir(os.path.join(sysroot, "lib")):
+        raise SystemExit("--mingw: set RX_WIN_SYSROOT to the folder with include/ and lib/ of the Windows libraries "
+                         "(got %r)" % sysroot)
+    man["toolchain"] = "mingw"
+    man["system_libs"] = []          # (the mingw driver links its own system libraries)
+    man["libs"] = []                 # (the .dll.a/.a are in the bundle's sysroot/lib, named by man["link_libs"])
+    man["sysroot_libpaths"] = []
+    man["link_flags"] = ["-Wl,--stack,0x800000"]
+    man["link_libs"] = list(MINGW_LINK_LIBS)
+    man["link_syslibs"] = list(MINGW_SYS_LIBS)
+    man["tools"] = {}
+    for key, name in MINGW_TOOLS:
+        try:
+            src = mingw_tool(mroot, name)
+        except SystemExit:
+            if name != "clang++":
+                raise
+            src = mingw_tool(mroot, "clang")   # (the clang binary is clang++ run under that name)
+        base = name + (".exe" if src.lower().endswith(".exe") else "")   # (the name the driver is run under)
+        place(src, os.path.join(conv, "bin", base))
+        man["tools"][key] = base
+    # (bin\mingw32-common.cfg and the target .cfg beside clang: the driver reads them for -stdlib=libc++, -rtlib=
+    #  compiler-rt and -unwindlib=libunwind. Without them a C++ link asks lld for -lstdc++ / -lgcc, which llvm-mingw
+    #  does not ship)
+    for f in sorted(os.listdir(os.path.join(mroot, "bin"))):
+        if f.lower().endswith(".cfg"):
+            place(os.path.join(mroot, "bin", f), os.path.join(conv, "bin", f), link=False)
+    man["tool_suffix"] = ".exe" if man["tools"]["clang"].endswith(".exe") else ""
+    # clang's headers and compiler-rt builtins for the mingw target (the release's lib/clang/<major>, sorted numerically:
+    # 9 < 23, not lexicographically)
+    versions = [v for v in os.listdir(os.path.join(mroot, "lib", "clang"))
+                if any(p.isdigit() for p in v.split("."))]
+    major = max(versions, key=lambda v: [int(p) for p in v.split(".") if p.isdigit()])
+    man["clang_major"] = major
+    res = os.path.join(mroot, "lib", "clang", major)
+    place_tree(os.path.join(res, "include"), os.path.join(conv, "lib", "clang", major, "include"))
+    builtins = "libclang_rt.builtins-x86_64.a"
+    place(os.path.join(res, "lib", "windows", builtins),
+          os.path.join(conv, "lib", "clang", major, "lib", "windows", builtins))
+    # the mingw target's own headers and libraries (x86_64 only). On a Unix release x86_64-w64-mingw32/include links to
+    # generic-w64-mingw32/include, but clang's x86_64 driver searches only the x86_64 path (and a Windows zip extract
+    # flattens the symlink into two trees): stage the x86_64 tree only, never a second generic-w64-mingw32/include.
+    for rel in ("x86_64-w64-mingw32/include", "x86_64-w64-mingw32/lib"):
+        src = os.path.join(mroot, *rel.split("/"))
+        if not os.path.isdir(src):
+            raise SystemExit("--mingw: %s is missing in %s (not an llvm-mingw release?)" % (rel, mroot))
+        place_tree(src, os.path.join(conv, *rel.split("/")))
+    place(os.path.join(mroot, "LICENSE.TXT"), os.path.join(conv, "llvm-mingw", "LICENSE.TXT"), link=False)
+    # RX_WIN_SYSROOT: headers, import/static libraries, and the runtime DLLs
+    for rel in ("include", "lib"):
+        src = os.path.join(sysroot, rel)
+        if not os.path.isdir(src):
+            raise SystemExit("--mingw: %s has no %s/" % (sysroot, rel))
+        place_tree(src, os.path.join(conv, "sysroot", rel))
+    lic = os.path.join(sysroot, "LICENSE.txt")
+    if os.path.isfile(lic):
+        place(lic, os.path.join(conv, "sysroot", "LICENSE.txt"), link=False)
+    lic_dir = os.path.join(sysroot, "share", "licenses")
+    if os.path.isdir(lic_dir):
+        place_tree(lic_dir, os.path.join(conv, "sysroot", "licenses"), link=False)
+    runtime = ["afterglow_vk.dll"]
+    bin_dir = os.path.join(sysroot, "bin")
+    for f in runtime_dlls(bin_dir, MINGW_LINK_LIBS):
+        place(os.path.join(bin_dir, f), os.path.join(conv, "prebuilt", "runtime", f))
+        runtime.append(f)
+    place(os.path.join(a.runtime_from, "afterglow_vk.dll"), os.path.join(conv, "prebuilt", "runtime", "afterglow_vk.dll"))
+    sdl3 = os.path.join(a.runtime_from, "SDL3.dll")
+    if os.path.isfile(sdl3):   # (hos_sdl.c dlopens SDL3 beside the game: newer input, optional)
+        place(sdl3, os.path.join(conv, "prebuilt", "runtime", "SDL3.dll"))
+        runtime.append("SDL3.dll")
+    man["runtime"] = runtime
+    # lz4.dll for the lift's lz4.block: the same toolchain, the mingw target
+    lz4 = lz4_source(getattr(a, "lz4_src", None))
+    run([mingw_tool(mroot, "clang"), "--target=x86_64-w64-mingw32", "-mcx16", "-O2", "-shared", "-fuse-ld=lld",
+         "-DLZ4_DLL_EXPORT=1", lz4, "-o", os.path.join(conv, "bin", "lz4.dll")])
+    print("mingw: %d tools, libs and headers, and %d runtime DLLs" % (len(man["tools"]), len(runtime)))
 
 
 def main():
     p = argparse.ArgumentParser()
     p.add_argument("--out", required=True, help="bundle folder (made or refreshed)")
-    p.add_argument("--deps", required=True, help="a work dir's deps folder (opus)")
-    p.add_argument("--runtime-from", required=True, help="folder with the built SDL3.dll and afterglow_vk.dll")
-    p.add_argument("--launcher-from", help="folder with the built Duskbloods PC.exe and Collect my logs.cmd")
+    p.add_argument("--deps", help="a work dir's deps folder (opus.lib); the MSVC bundle's, not needed with --mingw")
+    p.add_argument("--runtime-from", required=True,
+                   help="folder with the built afterglow_vk.dll (an MSVC bundle's SDL3.dll; a --mingw bundle's optional SDL3.dll)")
+    p.add_argument("--launcher-from",
+                   help="folder with the built Duskbloods PC.exe, ag_launcher.exe and Collect my logs.cmd")
     p.add_argument("--sysroot-msvc", action="store_true", help="copy the MSVC / SDK libraries (local prototype only)")
+    p.add_argument("--mingw", action="store_true",
+                   help="use llvm-mingw (AFTERGLOW_MINGW) and RX_WIN_SYSROOT's Windows libraries instead of clang's MSVC "
+                        "target and the MSVC / SDK libraries")
+    p.add_argument("--no-freeze", action="store_true",
+                   help="stage without PyInstaller: agconvert.py runs from the bundle's source (a cross build, or a test)")
+    p.add_argument("--lz4-src", default=os.environ.get("AG_LZ4_SRC"),
+                   help="lz4 source folder (its lib\\lz4.c builds the bundle's lz4.dll; default: AG_LZ4_SRC)")
     p.add_argument("--jobs", type=int, default=2)
     a = p.parse_args()
+    if a.mingw:
+        if a.sysroot_msvc:
+            p.error("--sysroot-msvc is for the MSVC bundle; --mingw links with the library files in RX_WIN_SYSROOT")
+        missing = [k for k in ("AFTERGLOW_MINGW", "RX_WIN_SYSROOT") if not os.environ.get(k)]
+        if not toolchain.windows():
+            missing.append("RX_TARGET=windows")
+        if missing:
+            p.error("--mingw needs " + ", ".join(missing))
+    elif not a.deps:
+        p.error("--deps is needed unless --mingw (RX_WIN_SYSROOT supplies the libraries)")
     root = os.path.abspath(a.out)
     conv = os.path.join(root, "converter")
     scratch = os.path.join(root, "_make")
     os.makedirs(conv, exist_ok=True)
     os.makedirs(scratch, exist_ok=True)
     import win_build
-    llvm = os.path.dirname(os.path.dirname(shutil.which("clang")))
-    major = sorted(os.listdir(os.path.join(llvm, "lib", "clang")))[-1]
-    man = {"game_build": "14925e87e1acd4d5", "gen_game": GEN_GAME, "clang_major": major,
+    man = {"game_build": "14925e87e1acd4d5", "gen_game": GEN_GAME,
            "system_libs": win_build.SYSTEM_LIBS, "link_flags": ["/SUBSYSTEM:CONSOLE", "/STACK:0x800000"],
            "runtime": ["SDL3.dll", "afterglow_vk.dll"], "gb_per_job": 3.5, "disk_need_gb": 4}
     r = subprocess.run(["git", "-C", REPO, "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
@@ -155,11 +350,12 @@ def main():
 
     # 1. flags and host objects: build.py's dry run over a runtime-only gen
     gen = runtime_gen(scratch)
-    obj_dir, cmds = dry_run(scratch, os.path.abspath(a.deps))
+    obj_dir, cmds = dry_run(scratch, None if a.mingw else os.path.abspath(a.deps))
     man["obj_subdir"] = os.path.basename(obj_dir)
     chunk = next(c for c in cmds if c[c.index("-c") + 1].endswith("code_000.c"))
     genh = next(c for c in cmds if c[c.index("-c") + 1].endswith("a64_rt.c"))
-    man["flags"] = {"chunk": flags_of(chunk, gen), "gen": flags_of(genh, gen)}
+    sysroot = os.environ.get("RX_WIN_SYSROOT", "") if a.mingw else None
+    man["flags"] = {"chunk": flags_of(chunk, gen, sysroot), "gen": flags_of(genh, gen, sysroot)}
     pre_obj = os.path.join(conv, "prebuilt", "obj")
     os.makedirs(pre_obj, exist_ok=True)
     host = []
@@ -178,34 +374,45 @@ def main():
     man["prebuilt_objs"] = sorted(os.path.basename(c[-1]) for c in host)
     print("host and runtime objects: %d" % len(host))
 
-    # 2. libraries the link names (FFmpeg, OpenSSL, opus; compiler-rt goes with clang below)
-    _, libs = win_build.deps(scratch, make=False)
-    man["libs"] = []
-    for l in libs:
-        if "clang_rt.builtins" in l:
-            continue
-        place(l, os.path.join(conv, "prebuilt", "lib", os.path.basename(l)))
-        man["libs"].append(os.path.basename(l))
-    man["libs"].append("clang_rt.builtins-x86_64.lib")
-    for f in man["runtime"]:
-        place(os.path.join(a.runtime_from, f), os.path.join(conv, "prebuilt", "runtime", f))
+    if a.mingw:
+        # 2-3. llvm-mingw's tools, headers and libraries, and RX_WIN_SYSROOT's Windows libraries
+        place_mingw(conv, a, man)
+    else:
+        # 2. libraries the link names (FFmpeg, OpenSSL, opus; compiler-rt goes with clang below)
+        llvm = os.path.dirname(os.path.dirname(shutil.which("clang")))
+        major = sorted(os.listdir(os.path.join(llvm, "lib", "clang")))[-1]
+        man["clang_major"] = major
+        _, libs = win_build.deps(scratch, make=False)
+        man["libs"] = []
+        for l in libs:
+            if "clang_rt.builtins" in l:
+                continue
+            place(l, os.path.join(conv, "prebuilt", "lib", os.path.basename(l)))
+            man["libs"].append(os.path.basename(l))
+        man["libs"].append("clang_rt.builtins-x86_64.lib")
+        for f in man["runtime"]:
+            place(os.path.join(a.runtime_from, f), os.path.join(conv, "prebuilt", "runtime", f))
 
-    # 3. tools: clang, lld-link, llvm-cxxfilt, clang's own headers and compiler-rt builtins; lz4.dll from lz4's source
-    for t in ("clang.exe", "lld-link.exe", "llvm-cxxfilt.exe"):
-        place(os.path.join(llvm, "bin", t), os.path.join(conv, "bin", t))
-    res = os.path.join(llvm, "lib", "clang", major)
-    place_tree(os.path.join(res, "include"), os.path.join(conv, "lib", "clang", major, "include"))
-    place(os.path.join(res, "lib", "windows", "clang_rt.builtins-x86_64.lib"),
-          os.path.join(conv, "lib", "clang", major, "lib", "windows", "clang_rt.builtins-x86_64.lib"))
-    lz4 = os.path.join(os.environ["AG_LZ4_SRC"], "lib", "lz4.c")
-    run(["clang", "--target=x86_64-pc-windows-msvc", "-O2", "-shared", "-fuse-ld=lld", "-DLZ4_DLL_EXPORT=1", lz4,
-         "-o", os.path.join(conv, "bin", "lz4.dll")])
-    for f in ("lz4.lib", "lz4.exp"):
-        try:
-            os.remove(os.path.join(conv, "bin", f))
-        except OSError:
-            pass
-    place_tree(os.path.join(HERE, "sysinc"), os.path.join(conv, "sysinc"), link=False)
+        # 3. tools: clang, clang++, lld-link, llvm-cxxfilt, clang's own headers and compiler-rt builtins; lz4.dll
+        man["toolchain"] = "msvc"
+        man["tool_suffix"] = ".exe"
+        man["tools"] = {"clang": "clang.exe", "clangxx": "clang++.exe", "lld": "lld-link.exe",
+                        "cxxfilt": "llvm-cxxfilt.exe"}
+        for t in man["tools"].values():
+            place(os.path.join(llvm, "bin", t), os.path.join(conv, "bin", t))
+        res = os.path.join(llvm, "lib", "clang", major)
+        place_tree(os.path.join(res, "include"), os.path.join(conv, "lib", "clang", major, "include"))
+        place(os.path.join(res, "lib", "windows", "clang_rt.builtins-x86_64.lib"),
+              os.path.join(conv, "lib", "clang", major, "lib", "windows", "clang_rt.builtins-x86_64.lib"))
+        lz4 = lz4_source(a.lz4_src)
+        run(["clang", "--target=x86_64-pc-windows-msvc", "-O2", "-shared", "-fuse-ld=lld", "-DLZ4_DLL_EXPORT=1", lz4,
+             "-o", os.path.join(conv, "bin", "lz4.dll")])
+        for f in ("lz4.lib", "lz4.exp"):
+            try:
+                os.remove(os.path.join(conv, "bin", f))
+            except OSError:
+                pass
+        place_tree(os.path.join(HERE, "sysinc"), os.path.join(conv, "sysinc"), link=False)
 
     # 4. our source: what the lift reads (scripts, lifter, a64-kit, host), a64emit.dll built here, and the whole tree
     #    as a zip (the GPL's corresponding source of everything prebuilt)
@@ -233,7 +440,7 @@ def main():
     man["lift_sig"] = sha_files(lifter_files)
 
     # 5. (prototype only) the MSVC C runtime and Windows SDK libraries of this PC, for the static link
-    man["sysroot_libpaths"] = []
+    man.setdefault("sysroot_libpaths", [])
     if a.sysroot_msvc:
         for i, d in enumerate(x for x in os.environ["LIB"].split(";") if x):
             name = ("msvc", "ucrt", "um")[i] if i < 3 else "lib%d" % i
@@ -242,25 +449,39 @@ def main():
             man["sysroot_libpaths"].append(os.path.join("sysroot", name))
             print("sysroot %s: %d libraries from %s" % (name, n, d))
 
-    # 6. the tool itself, frozen (PyInstaller, one folder)
-    pyi = os.path.join(scratch, "pyi")
-    with open(os.path.join(root, "pyinstaller.log"), "w") as log:
-        run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--onedir", "--console", "--name", "agconvert",
-             "--distpath", conv, "--workpath", pyi, "--specpath", pyi, os.path.join(HERE, "agconvert.py")],
-            stdout=log, stderr=subprocess.STDOUT)
+    # 6. the tool itself, frozen (PyInstaller, one folder), or --no-freeze: agconvert.py run from the source tree
+    man["frozen"] = not a.no_freeze
+    if a.no_freeze:
+        place(os.path.join(HERE, "agconvert.py"), os.path.join(conv, "agconvert.py"), link=False)
+        print("tool: --no-freeze, not frozen: python %s --bundle %s" % (os.path.join(conv, "agconvert.py"), conv))
+    else:
+        pyi = os.path.join(scratch, "pyi")
+        with open(os.path.join(root, "pyinstaller.log"), "w") as log:
+            run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--onedir", "--console", "--name", "agconvert",
+                 "--distpath", conv, "--workpath", pyi, "--specpath", pyi, os.path.join(HERE, "agconvert.py")],
+                stdout=log, stderr=subprocess.STDOUT)
     with open(os.path.join(conv, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(man, f, indent=1)
-    with open(os.path.join(HERE, "Convert.cmd"), encoding="utf-8") as f:   # (CRLF: cmd.exe's labels need it)
-        text = f.read().replace("\r\n", "\n")
-    with open(os.path.join(root, "Convert Duskbloods (your own game).cmd"), "w", newline="\r\n") as f:
-        f.write(text)
-    if a.launcher_from:   # (beside Convert: the window, and the .cmd that runs it for "Collect my logs")
+    if not a.no_freeze:
+        with open(os.path.join(HERE, "Convert.cmd"), encoding="utf-8") as f:   # (CRLF: cmd.exe's labels need it)
+            text = f.read().replace("\r\n", "\n")
+        with open(os.path.join(root, "Convert Duskbloods (your own game).cmd"), "w", newline="\r\n") as f:
+            f.write(text)
+    if a.launcher_from:   # (beside Convert: the window, its console twin, and the .cmd that runs it for "Collect my logs")
         place_launcher(root, os.path.abspath(a.launcher_from))
-    r = subprocess.run([os.path.join(conv, "agconvert", "agconvert.exe"), "--selftest"], capture_output=True, text=True)
+    if a.no_freeze:
+        r = subprocess.run([sys.executable, os.path.join(conv, "agconvert.py"), "--selftest", "--bundle", conv],
+                           capture_output=True, text=True)
+    else:
+        r = subprocess.run([os.path.join(conv, "agconvert", "agconvert.exe"), "--selftest"], capture_output=True, text=True)
     print(r.stdout.strip() or r.stderr.strip())
     if r.returncode:
         raise SystemExit("selftest failed")
-    os.rmdir(os.path.join(scratch, "deps"))   # (the junction itself, never what it points to)
+    link = os.path.join(scratch, "deps")   # (the junction itself, never what it points to)
+    if os.path.islink(link):
+        os.remove(link)
+    elif os.path.isdir(link):
+        os.rmdir(link)
     shutil.rmtree(scratch, ignore_errors=True)
     print("bundle: %s (version %s)" % (root, man["version"]))
 

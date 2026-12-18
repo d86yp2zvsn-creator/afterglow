@@ -38,7 +38,7 @@ def main():
     out = tempfile.mkdtemp(prefix="wait_buckets_")
     try:
         exe = os.path.join(out, "wait_buckets_test.exe")
-        cmd = ["clang"] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-w",
+        cmd = [win_build.tool("clang")] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-w",
                                                 "-I" + gen, "-I" + os.path.join(REPO, "host"),
                                                 os.path.join(HERE, "wait_buckets_test.c"),
                                                 os.path.join(HERE, "wait_buckets_stubs.c"),

@@ -13,17 +13,16 @@ import sys
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(HERE)), "scripts"))
 import env  # noqa: E402
+import win_build  # noqa: E402
 
 TOO_LONG = "too long for the game (the longest counts"
 
 
 def default_launcher():
-    """(the Rust port's cargo output first, then the C++ build_launcher.cmd's)"""
-    repo = os.path.dirname(os.path.dirname(HERE))
-    for p in (os.path.join(repo, "tools", "launcher", "target", "x86_64-pc-windows-gnu", "debug", "ag_launcher.exe"),
-              os.path.join(env.WORK_DIR, "launcher", "ag_launcher.exe")):
-        if os.path.isfile(p):
-            return p
+    """(cargo's build first: MSVC release from build_launcher.cmd, or a debug/GNU build; then WORK_DIR\\launcher)"""
+    p = win_build.cargo_exe("ag_launcher.exe")
+    if p:
+        return p
     return os.path.join(env.WORK_DIR, "launcher", "ag_launcher.exe")
 
 def long_name(p):
@@ -64,7 +63,8 @@ def main():
     a = ap.parse_args()
     a.launcher = a.launcher or default_launcher()
     if not os.path.isfile(a.launcher):
-        sys.exit("no %s: build it (cargo build --target x86_64-pc-windows-gnu, or tools\\launcher\\build_launcher.cmd)" % a.launcher)
+        sys.exit("no %s: build it (tools\\launcher\\build_launcher.cmd: cargo build --release --target "
+                 "x86_64-pc-windows-msvc, or cargo build --target x86_64-pc-windows-gnu)" % a.launcher)
     base = os.path.join(os.path.dirname(os.path.abspath(a.launcher)), "launcher_paths_test")
     shutil.rmtree(long_name(base), ignore_errors=True)
     fails = 0

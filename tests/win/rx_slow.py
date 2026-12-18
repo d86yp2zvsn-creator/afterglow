@@ -49,7 +49,7 @@ def backend_checks(gen):
     if not os.path.exists(os.path.join(gen, "a64.h")):
         print("skip the rx_backend.c compile: no lift's a64.h in %s (pass --work)" % gen)
         return
-    cmd = ["clang"] + win_build.target() + ["-mcx16", "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS", "-O2", "-g0",
+    cmd = [win_build.tool("clang")] + win_build.target() + ["-mcx16", "-fms-extensions", "-D_CRT_SECURE_NO_WARNINGS", "-O2", "-g0",
                                             "-I" + gen, "-I" + os.path.join(REPO, "host"), "-Wall", "-fsyntax-only",
                                             os.path.join(REPO, "host", "rx_backend.c")]
     r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -65,7 +65,7 @@ def main():
     out = tempfile.mkdtemp(prefix="rx_slow_")
     try:
         exe = os.path.join(out, "rx_slow_test.exe")
-        cmd = ["clang"] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wall",
+        cmd = [win_build.tool("clang")] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wall",
                                                 "-I" + os.path.join(REPO, "host"), os.path.join(HERE, "rx_slow_test.c"),
                                                 "-o", exe]
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")

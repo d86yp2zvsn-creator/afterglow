@@ -150,10 +150,12 @@ def base_env(extra=None):
 
 def build_stand_ins(bin_dir):
     os.makedirs(bin_dir, exist_ok=True)
-    t = win_build.target() + ["-O1", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld"]
-    for src, exe, extra in (("fake_agconvert.c", "agconvert.exe", []),
-                            ("stub_game.c", "stub_game.exe", ["-Wl,/subsystem:windows"])):
-        r = subprocess.run(["clang"] + t + [os.path.join(HERE, src)] + extra + ["-o", os.path.join(bin_dir, exe)],
+    t = win_build.target() + ["-O1", "-fuse-ld=lld"]
+    for src, exe, extra in (("fake_agconvert.c", "agconvert.exe", win_build.unicode_entry()),
+                            ("stub_game.c", "stub_game.exe",
+                             win_build.gui_subsystem() + win_build.unicode_entry())):
+        r = subprocess.run([win_build.tool("clang")] + t + [os.path.join(HERE, src)] + extra +
+                           ["-o", os.path.join(bin_dir, exe)],
                            capture_output=True, text=True, errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
         if r.returncode:
             raise SystemExit("build of %s failed:\n%s" % (src, (r.stderr + r.stdout)[-3000:]))
@@ -246,11 +248,10 @@ def has(text, *parts):
 # ---- part 1: the stand-in converter ---------------------------------------------------------------------------------
 
 def default_exe(work, name):
-    """(the Rust port's cargo output first, then the C++ build_launcher.cmd's)"""
-    for p in (os.path.join(REPO, "tools", "launcher", "target", "x86_64-pc-windows-gnu", "debug", name),
-              os.path.join(work, "launcher", name)):
-        if os.path.isfile(p):
-            return p
+    """(cargo's build first: MSVC release from build_launcher.cmd, or a debug/GNU build; then WORK_DIR\\launcher)"""
+    p = win_build.cargo_exe(name)
+    if p:
+        return p
     return os.path.join(work, "launcher", name)
 
 CLI = os.path.join("launcher", "ag_launcher.exe")     # (set in main: the launcher's exe)
@@ -935,6 +936,12 @@ def part2(launcher_dir, base, bundle):
     cli = CLI
     win = GUI
     tool = os.path.join(bundle, "converter", "agconvert", "agconvert.exe")
+    if not os.path.isfile(tool):
+        nf = os.path.join(bundle, "converter", "agconvert.py")
+        why = ("a --no-freeze bundle has converter/agconvert.py, not the frozen converter/agconvert/agconvert.exe"
+               if os.path.isfile(nf) else "no converter/agconvert/agconvert.exe in the bundle")
+        check(False, "real converter: --bundle needs a frozen converter bundle (agconvert.exe)", why)
+        return
     out = os.path.join(base, "out.txt")
     e = base_env()
     code, o = run([tool, "--help"], e, out, timeout=300)
@@ -1028,7 +1035,8 @@ def main():
         GUI = default_exe(a.work, "Duskbloods PC.exe")
     for exe in (CLI, GUI):
         if not os.path.isfile(exe):
-            raise SystemExit("no %s: build it (cargo build --target x86_64-pc-windows-gnu, or tools\\launcher\\build_launcher.cmd)" % exe)
+            raise SystemExit("no %s: build it (tools\\launcher\\build_launcher.cmd: cargo build --release --target "
+                             "x86_64-pc-windows-msvc, or cargo build --target x86_64-pc-windows-gnu)" % exe)
     base = os.path.join(a.work, "launcher_convert_test")
     shutil.rmtree(base, ignore_errors=True)
     bin_dir = os.path.join(base, "bin")

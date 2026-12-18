@@ -39,7 +39,7 @@ DEF(vkCreateFence) DEF(vkWaitForFences) DEF(vkResetFences) DEF(vkGetFenceStatus)
 DEF(vkGetImageMemoryRequirements) DEF(vkAllocateMemory) DEF(vkBindImageMemory) DEF(vkCreateBuffer)
 DEF(vkGetBufferMemoryRequirements) DEF(vkBindBufferMemory) DEF(vkCmdClearColorImage) DEF(vkCmdFillBuffer) DEF(vkCmdCopyBuffer)
 DEF(vkCmdPipelineBarrier) DEF(vkDeviceWaitIdle) DEF(vkCreateQueryPool) DEF(vkCmdResetQueryPool) DEF(vkCmdWriteTimestamp2)
-DEF(vkGetQueryPoolResults)
+DEF(vkGetQueryPoolResults) DEF(vkDestroyQueryPool)
 #undef DEF
 }  // namespace vkx
 

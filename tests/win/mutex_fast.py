@@ -137,7 +137,7 @@ def main():
         gen = os.path.join(args.work, "sa", "gen")
         if not os.path.exists(os.path.join(gen, "a64_suyu.h")):
             raise SystemExit("no lift's a64.h / a64_suyu.h in %s: pass --work <a lift's work folder>" % gen)
-        cmd = ["clang"] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wall",
+        cmd = [win_build.tool("clang")] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wall",
                                                 "-I" + gen, "-I" + os.path.join(REPO, "host"),
                                                 os.path.join(HERE, "mutex_fast_test.c"),
                                                 os.path.join(REPO, "host", "nn_os_sync.c"),

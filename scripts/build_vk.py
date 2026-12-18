@@ -79,12 +79,34 @@ MAC = sys.platform == "darwin"   # (Apple silicon: Homebrew's Vulkan headers and
 
 
 def get_win_paths():
-    """(windows) the header folders from the environment, never nix-build; the loader is not linked (vk_main.cpp loads vulkan-1.dll)"""
+    """(windows) the header folders from the environment, or under RX_WIN_SYSROOT (vulkan, spirv, vma); a cross build
+    on Linux falls back to the Linux build's Nix headers. The loader is not linked (vk_main.cpp loads vulkan-1.dll)"""
     keys = ("VULKAN_HEADERS_DIR", "SPIRV_HEADERS_DIR", "VMA_DIR")
-    missing = [k for k in keys if not os.environ.get(k)]
-    if missing:
-        sys.exit("build_vk.py: set " + ", ".join(missing) + " (scripts/build_vk_win.cmd does)")
-    return tuple(os.environ[k] for k in keys) + (os.environ.get("VULKAN_LOADER_DIR", ""),)
+    root = os.environ.get("RX_WIN_SYSROOT", "")
+    got = []
+    missing = []
+    for k, sub in zip(keys, ("vulkan", "spirv", "vma")):
+        path = os.environ.get(k, "")
+        if path:
+            if not os.path.isdir(path):
+                sys.exit("build_vk.py: %s is not a folder (%r)" % (k, path))
+        elif root:
+            path = os.path.join(root, sub)
+            if not os.path.isdir(path):
+                path = ""
+        got.append(path)
+        if not path:
+            missing.append((k, sub))
+    if not missing:
+        return tuple(got) + (os.environ.get("VULKAN_LOADER_DIR", ""),)
+    if not WINDOWS:
+        nix = get_nix_paths()
+        if not any(got):
+            return nix
+        return tuple(g or n for g, n in zip(got, nix[:3])) + \
+            (os.environ.get("VULKAN_LOADER_DIR") or nix[3],)
+    k, sub = missing[0]
+    sys.exit("build_vk.py: set %s, or put a %s folder under RX_WIN_SYSROOT (%r)" % (k, sub, root))
 
 def get_mac_paths(repo):
     """(macOS) Homebrew's vulkan-headers, spirv-headers and vulkan-loader; VMA from VMA_DIR, else this repository's
@@ -183,6 +205,11 @@ def needs_build(src, obj, force=False):
 PROGRESS = None
 
 
+def rsp_text(paths, forward=False):
+    """link response file: GNU clang (llvm-mingw) reads backslashes as escapes, so Windows paths use forward slashes"""
+    return "\n".join('"%s"' % (p.replace("\\", "/") if forward else p) for p in paths) + "\n"
+
+
 def main():
     global PROGRESS
     args = parse_args()
@@ -201,8 +228,8 @@ def main():
     out_so = os.path.join(args.work, "afterglow_vk.dll" if (win_msvc or win_mingw) else
                           "afterglow_vk.dylib" if MAC else "afterglow_vk.so")
 
-    vk_headers, spirv_headers, vma, vk_loader = (get_win_paths() if win_msvc else get_mac_paths(args.repo) if MAC
-                                                 else get_nix_paths())
+    vk_headers, spirv_headers, vma, vk_loader = (get_win_paths() if (win_msvc or win_mingw)
+                                                 else get_mac_paths(args.repo) if MAC else get_nix_paths())
 
     includes = [
         "-I" + os.path.join(vk_dir, "compat"),
@@ -224,6 +251,8 @@ def main():
         toolchain.find("clang++") if toolchain.mingw() else (shutil.which("x86_64-w64-mingw32-clang++") or "clang++")
     )
     win_target = toolchain.native_target() if toolchain.mingw() else ["--target=x86_64-w64-mingw32", "-fms-extensions"]
+    if win_mingw:   # (-mcx16: the 16-byte CAS inline, as the MSVC target's -mcx16; llvm-mingw ships no libatomic)
+        win_target = win_target + ["-mcx16"]
     if win_msvc:   # (static C and C++ runtime, as -static-libstdc++ on Linux: the DLL needs no runtime DLLs)
         cxx_flags = [
             "clang++", "--target=x86_64-pc-windows-msvc", "-fms-extensions", "-fms-runtime-lib=static",
@@ -350,7 +379,7 @@ def main():
     print(f"Linking {out_so} from {len(all_objs)} objects...")
     rsp = os.path.join(args.work, "vk_build", "vk_objs.rsp")
     with open(rsp, "w") as f:
-        f.write("\n".join(f'"{o}"' for o in all_objs) + "\n")
+        f.write(rsp_text(all_objs, bool(toolchain.mingw())))
 
     if win_msvc:   # (the objects name their runtime libraries themselves; vcvars' LIB finds them; agvk_init is the one export)
         link_cmd = [
@@ -364,7 +393,7 @@ def main():
     elif win_mingw:
         link_cmd = [win_cxx, "-shared"] + win_target + [
             "-fuse-ld=lld", "-Wl,--gc-sections",
-            "-static-libstdc++", "-static-libgcc",
+            "-static",   # (libc++, libunwind and winpthread inside the DLL: no toolchain DLLs beside the game)
             "@" + rsp,
             "-lkernel32", "-luser32", "-lgdi32",
             "-o", out_so

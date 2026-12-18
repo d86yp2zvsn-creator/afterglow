@@ -14,10 +14,10 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
 sys.path.insert(0, os.path.join(REPO, "scripts"))
 import env  # noqa: E402
+import win_build  # noqa: E402
 
 VK = os.path.join(REPO, "gpu", "vk")
-BASE = ["clang++", "--target=x86_64-pc-windows-msvc", "-fms-extensions", "-fms-runtime-lib=static", "-std=c++20",
-        "-D_CRT_SECURE_NO_WARNINGS"]
+BASE = [win_build.tool("clang++")] + win_build.target() + win_build.runtime_flags() + ["-std=c++20"]
 
 
 def includes():
