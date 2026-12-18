@@ -104,23 +104,78 @@ pub fn romfs_of(g: &Path) -> PathBuf {
     PathBuf::new()
 }
 
-/// A packaged binary's own folder: a Nix store path, which is read-only and holds
-/// no game, so no run may take it for the folder to work in.
+/// Whether a path lives inside a packaged install prefix: a Nix store path, an
+/// FHS prefix (/usr, /opt, /bin, /sbin, /lib, /lib64), an AppImage mount
+/// (/tmp/.mount_*) or the given APPIMAGE/APPDIR values. Such folders are
+/// read-only or hold no game, so no run may take one for its work folder.
+pub fn packaged_prefix(p: &Path, appdir: &str, appimage: &str) -> bool {
+    const FIXED: [&str; 8] = ["/nix/store", "/usr", "/opt", "/bin", "/sbin", "/lib", "/lib64", "/run/current-system"];
+    if FIXED.iter().any(|pre| p.starts_with(pre)) {
+        return true;
+    }
+    // /tmp/.mount_<name> is one component, so a plain starts_with("/tmp/.mount_") misses it.
+    let mut comps = p.components();
+    if matches!(comps.next(), Some(std::path::Component::RootDir))
+        && comps.next().and_then(|c| c.as_os_str().to_str()) == Some("tmp")
+        && comps
+            .next()
+            .and_then(|c| c.as_os_str().to_str())
+            .map_or(false, |s| s.starts_with(".mount_"))
+    {
+        return true;
+    }
+    for e in [appdir, appimage] {
+        let e = e.trim();
+        if !e.is_empty() && p.starts_with(Path::new(e)) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Whether `here` is inside a packaged prefix (Nix store, FHS /usr or /opt,
+/// AppImage mount or $APPDIR/$APPIMAGE).
 pub fn under_store(p: &Path) -> bool {
-    p.starts_with("/nix/store")
+    packaged_prefix(p, &crate::util::env("APPDIR"), &crate::util::env("APPIMAGE"))
+}
+
+/// A folder the current user may write to. Non-Unix has no access(2); treat as writable.
+#[cfg(unix)]
+fn writable_dir(p: &Path) -> bool {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn access(path: *const std::os::raw::c_char, mode: std::os::raw::c_int) -> std::os::raw::c_int;
+    }
+    const W_OK: std::os::raw::c_int = 2;
+    match CString::new(p.as_os_str().as_bytes()) {
+        Ok(c) => unsafe { access(c.as_ptr(), W_OK) == 0 },
+        Err(_) => false,
+    }
+}
+
+#[cfg(not(unix))]
+fn writable_dir(_p: &Path) -> bool {
+    true
+}
+
+/// A packaged folder: an install prefix, or an existing folder that is read-only
+/// for this user (an extracted bundle on a read-only medium, a system install).
+fn packaged_dir(p: &Path) -> bool {
+    under_store(p) || (is_dir(p) && !writable_dir(p))
 }
 
 /// The folder a standalone (packaged) launcher works in when nobody said where:
 /// WORK_DIR, else the working directory, else $XDG_DATA_HOME/afterglow. None when
-/// the executable is not a store path (a source build keeps its own folder).
+/// the executable is not packaged (a source build keeps its own folder).
 pub fn standalone_root(here: &Path, cwd: Option<&Path>, work: Option<&Path>) -> Option<PathBuf> {
-    if !under_store(here) {
+    if !packaged_dir(here) {
         return None;
     }
     if let Some(w) = work.filter(|w| !w.as_os_str().is_empty()) {
         return Some(full(w));
     }
-    if let Some(c) = cwd.filter(|c| !under_store(c)) {
+    if let Some(c) = cwd.filter(|c| !packaged_dir(c)) {
         return Some(full(c));
     }
     let data = crate::util::env("XDG_DATA_HOME");
@@ -427,6 +482,79 @@ mod tests {
         assert!(!under_store(&from_data.unwrap()));
         // A source build keeps its own folder.
         assert_eq!(standalone_root(Path::new("/home/me/build/bin"), Some(Path::new("/home/me/proj")), None), None);
+    }
+
+    #[test]
+    fn packaged_prefix_covers_store_fhs_and_appimage() {
+        for p in [
+            "/nix/store/abc-afterglow-0/bin",
+            "/usr/bin/afterglow-launcher",
+            "/usr/lib/afterglow",
+            "/opt/afterglow/bin",
+            "/bin",
+            "/lib/x86_64-linux-gnu",
+            "/tmp/.mount_AftergAbC/usr/bin",
+        ] {
+            assert!(packaged_prefix(Path::new(p), "", ""), "{p}");
+        }
+        // Component-wise: a folder merely starting with "/usr" is not /usr.
+        assert!(!packaged_prefix(Path::new("/usr-local/bin"), "", ""));
+        assert!(!packaged_prefix(Path::new("/home/me/build/bin"), "", ""));
+        assert!(packaged_prefix(Path::new("/home/me/build/bin"), "/home/me/build", ""));
+        assert!(packaged_prefix(Path::new("/tmp/app/AppDir/usr/bin"), "/tmp/app/AppDir", "/tmp/app/Afterglow.AppImage"));
+        assert!(packaged_prefix(Path::new("/tmp/app/Afterglow.AppImage"), "", "/tmp/app/Afterglow.AppImage"));
+    }
+
+    #[test]
+    fn writable_source_and_bundle_dirs_keep_their_own_root() {
+        let d = crate::util::TestDir::new("layout_source");
+        let bin = d.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        assert!(!under_store(&bin));
+        assert_eq!(standalone_root(&bin, Some(Path::new("/home/me/proj")), None), None);
+    }
+
+    #[test]
+    fn appimage_appdir_is_packaged_and_never_the_work_folder() {
+        let d = crate::util::TestDir::new("layout_appimage");
+        let appdir = d.join("AppDir");
+        let bin = appdir.join("usr").join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        let proj = d.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        assert_eq!(standalone_root(&bin, Some(&proj), None), None);
+        let old = std::env::var("APPDIR").ok();
+        std::env::set_var("APPDIR", &appdir);
+        assert!(under_store(&bin));
+        assert_eq!(standalone_root(&bin, Some(&proj), None), Some(crate::util::full(&proj)));
+        // The working directory is no better when it is inside $APPDIR too.
+        if let Some(root) = standalone_root(&bin, Some(&bin), None) {
+            assert!(!root.starts_with(&appdir), "{}", root.display());
+        }
+        match old {
+            Some(v) => std::env::set_var("APPDIR", v),
+            None => std::env::remove_var("APPDIR"),
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_only_existing_folder_counts_as_packaged() {
+        use std::os::unix::fs::PermissionsExt;
+        extern "C" {
+            fn geteuid() -> u32;
+        }
+        if unsafe { geteuid() } == 0 {
+            return;
+        }
+        let d = crate::util::TestDir::new("layout_readonly");
+        let ro = d.join("bundle");
+        std::fs::create_dir_all(&ro).unwrap();
+        let proj = d.join("proj");
+        std::fs::create_dir_all(&proj).unwrap();
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o555)).unwrap();
+        assert_eq!(standalone_root(&ro, Some(&proj), None), Some(crate::util::full(&proj)));
+        std::fs::set_permissions(&ro, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
 
     #[test]

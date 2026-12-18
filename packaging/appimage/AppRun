@@ -1,0 +1,80 @@
+#!/bin/sh
+# Afterglow AppImage entry point (AppRun).
+#
+# The AppImage is mounted read-only at /tmp/.mount_AftergXXXXXX; APPDIR names it
+# (the launcher's layout.rs detects /tmp/.mount_* and $APPDIR as a packaged
+# prefix and works in WORK_DIR or ~/.local/share/afterglow, never in the mount).
+#
+# Usage:
+#   afterglow-<ver>-linux-x86_64.AppImage                 open the launcher window
+#   afterglow-<ver>-linux-x86_64.AppImage lift|build|run  the packaged scripts
+#                                             (WORK_DIR; GAME_DIR for lift/run)
+#   afterglow-<ver>-linux-x86_64.AppImage --help
+#
+# Everything the scripts need is inside the bundle: clang/clang++/ld.lld and
+# llvm-cxxfilt (usr/bin wrappers around usr/lib/llvm-18), a baseline glibc
+# sysroot under usr/lib/llvm-18/sysroot (headers, crt*.o, libatomic.a, .pc,
+# FFmpeg/Opus/OpenSSL/SDL2 libraries), portable python3 with lz4 (AG_PYTHON),
+# and the share tree with the prebuilt liba64emit.so. The host supplies glibc,
+# the Vulkan loader/driver, and the desktop libraries the launcher and NVIDIA/
+# Mesa drivers use (libvulkan.so.1, libwayland-client, libxkbcommon, libX11,
+# libxcb, libfontconfig, libfreetype, libasound, libstdc++/libgcc_s).
+set -eu
+
+if [ -z "${APPDIR:-}" ]; then   # run from an extracted AppDir, not an AppImage
+    APPDIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+    export APPDIR
+fi
+
+usage() {
+    cat <<'EOF'
+usage: afterglow-<ver>-linux-x86_64.AppImage [lift|build|run [args]]
+  no argument      open the Afterglow launcher
+  lift|build|run   lift your own dump, build the native game, or run it
+                   (WORK_DIR; GAME_DIR with exefs/ and romfs/ for lift/run)
+  --help           this text
+EOF
+}
+
+# The bundled tools, headers and libraries first; host libraries stay available
+# through the default loader search after LD_LIBRARY_PATH.
+export PATH="$APPDIR/usr/bin${PATH:+:$PATH}"
+export LD_LIBRARY_PATH="$APPDIR/usr/lib:$APPDIR/usr/lib/afterglow${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export AFTERGLOW_BUNDLE_RUNTIME="$APPDIR/usr/lib"
+export LIBRARY_PATH="$APPDIR/usr/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
+export PKG_CONFIG_PATH="$APPDIR/usr/lib/llvm-18/sysroot/usr/lib/x86_64-linux-gnu/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"
+export HOS_GCC_DIR="$APPDIR/usr/lib/gcc"
+export AFTERGLOW_PACKAGED_REPO="$APPDIR/usr/share/afterglow"
+export AFTERGLOW_PACKAGED_VK="$APPDIR/usr/lib/afterglow/afterglow_vk.so"
+export AFTERGLOW_A64EMIT="$APPDIR/usr/share/afterglow/third_party/a64-kit/lift/liba64emit.so"
+if [ -x "$APPDIR/usr/bin/python3" ]; then
+    export AG_PYTHON="$APPDIR/usr/bin/python3"
+fi
+# build_vk.py: all four set -> uses these, never nix-build; VULKAN_LOADER_DIR only
+# supplies its (empty) lib/ for -L; the loader itself is the host's libvulkan.so.1.
+# build_vk.py drops the loader rpath when AFTERGLOW_BUNDLE_RUNTIME is set.
+export VULKAN_HEADERS_DIR="$APPDIR/usr/lib/llvm-18/sysroot/usr/vulkan"
+export SPIRV_HEADERS_DIR="$APPDIR/usr/lib/llvm-18/sysroot/usr/spirv-headers"
+export VMA_DIR="$APPDIR/usr/lib/llvm-18/sysroot/usr/vma"
+export VULKAN_LOADER_DIR="$APPDIR/usr/lib/llvm-18/sysroot/usr/vulkan-loader"
+export PYTHONDONTWRITEBYTECODE=1
+
+case "${1:-}" in
+    -h|--help)
+        usage
+        exit 0
+        ;;
+    lift|build|run)
+        if [ ! -x "$APPDIR/usr/bin/afterglow" ]; then
+            echo "afterglow: this bundle has no CLI wrapper (usr/bin/afterglow)" >&2
+            exit 1
+        fi
+        exec "$APPDIR/usr/bin/afterglow" "$@"
+        ;;
+esac
+
+if [ ! -x "$APPDIR/usr/bin/afterglow-launcher" ]; then
+    echo "afterglow: usr/bin/afterglow-launcher is missing from the AppImage" >&2
+    exit 1
+fi
+exec "$APPDIR/usr/bin/afterglow-launcher" "$@"

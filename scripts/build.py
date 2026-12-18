@@ -526,6 +526,77 @@ def build_a62_fix5_chunks(gen_dir, hook_dir, src_paths, already=None):
     return out
 
 
+def bundled_runtime_dir():
+    """AFTERGLOW_BUNDLE_RUNTIME: the AppImage's usr/lib, set by AppRun; empty in a source checkout."""
+    return os.environ.get("AFTERGLOW_BUNDLE_RUNTIME", "").strip()
+
+
+def linux_static_libgcc():
+    """-static-libgcc for a bundled runtime so duskbloods_game needs no libgcc_s.so.1."""
+    return ["-static-libgcc"] if bundled_runtime_dir() else []
+
+
+def linux_rpath_flags(pkg_libs):
+    """-Wl,-rpath flags for the Linux link: with a bundled runtime the game finds its libraries
+    beside the binary ($ORIGIN/lib), never at pkg-config's /tmp/.mount_* or sysroot paths."""
+    if bundled_runtime_dir():
+        return ["-Wl,-rpath,$ORIGIN/lib"]
+    return [f"-Wl,-rpath,{arg[2:]}" for arg in pkg_libs if arg.startswith("-L")]
+
+
+def copy_bundled_runtime(runtime_dir, work_dir):
+    """Copy runtime_dir's *.so* (real files and SONAME symlinks) into <work_dir>/lib and return
+    the number of entries copied. Symlinks stay relative to the library folder."""
+    runtime = os.path.abspath(runtime_dir)
+    if not os.path.isdir(runtime):
+        print(f"Warning: AFTERGLOW_BUNDLE_RUNTIME={runtime_dir} is not a directory", file=sys.stderr)
+        return 0
+    libdir = os.path.join(work_dir, "lib")
+    os.makedirs(libdir, exist_ok=True)
+    names = [n for n in sorted(os.listdir(runtime)) if ".so" in n]
+    copied = set()
+
+    def copy_real(path):
+        base = os.path.basename(path)
+        if base in copied:
+            return
+        dst = os.path.join(libdir, base)
+        if os.path.lexists(dst):
+            os.unlink(dst)
+        shutil.copy2(path, dst)
+        copied.add(base)
+
+    for name in names:   # real files first, so a symlink's target is already in libdir
+        src = os.path.join(runtime, name)
+        if not os.path.islink(src) and os.path.isfile(src):
+            copy_real(src)
+    links = 0
+    for name in names:
+        src = os.path.join(runtime, name)
+        if not os.path.islink(src):
+            continue
+        real = os.path.realpath(src)
+        if not os.path.isfile(real):
+            continue
+        target = os.readlink(src)
+        try:
+            inside = os.path.commonpath([runtime, real]) == runtime
+        except ValueError:
+            inside = False
+        if inside and not os.path.isabs(target):
+            pass   # relative SONAME link already points at a copied file
+        else:
+            if not inside:
+                copy_real(real)
+            target = os.path.relpath(real, runtime) if inside else os.path.basename(real)
+        dst = os.path.join(libdir, name)
+        if os.path.lexists(dst):
+            os.unlink(dst)
+        os.symlink(target, dst)
+        links += 1
+    return len(copied) + links
+
+
 def find_static_libatomic(pkg_libs):
     # Locate static libatomic.a from wt/env.sh toolchain; fail if missing, no store scans
     gcc_dir = os.environ.get("HOS_GCC_DIR", "/nix/store/rp1zq1p0rjfdg99rb2cfs14871y6cqaj-gcc-16.2.0")
@@ -1073,11 +1144,12 @@ def main():
             "-o", exe_path
         ]
     else:
-        rpaths = [f"-Wl,-rpath,{arg[2:]}" for arg in pkg_libs if arg.startswith("-L")]
+        rpaths = linux_rpath_flags(pkg_libs)
         atomic_link = [find_static_libatomic(pkg_libs)]
         link_cmd = [
             "clang",
             "-fuse-ld=lld",
+            *linux_static_libgcc(),
             "@" + rsp_path,
             "-lSDL2", "-lpthread", "-ldl", "-lm",
             # win32_posix.c and afterglow_vk.so find these through dlsym: unexported, pool imports failed on RADV and
@@ -1118,6 +1190,9 @@ def main():
     speed.write_stamp(exe_path, gen_dir, opt_tag, speed.chunk_flags(chunk_base) + chunk_tail)
     exe_size_mb = os.path.getsize(exe_path) / (1024 * 1024)
     print(f"Successfully linked {exe_path} ({exe_size_mb:.1f} MB) in {time.time() - t_link:.2f}s")
+    if not win_any and not MAC and bundled_runtime_dir():
+        n = copy_bundled_runtime(os.environ["AFTERGLOW_BUNDLE_RUNTIME"], args.work)
+        print(f"Bundled {n} runtime library entries into {os.path.join(args.work, 'lib')}")
     if win_msvc and args.gui:   # (same objects; with no console, hos_main.c sends stderr to afterglow_log.txt)
         gui_path = exe_path[:-len(".exe")] + "_gui.exe"
         gui_cmd = ["-Wl,/SUBSYSTEM:WINDOWS" if a == "-Wl,/SUBSYSTEM:CONSOLE" else a

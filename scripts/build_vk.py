@@ -202,6 +202,20 @@ def needs_build(src, obj, force=False):
     return False
 
 
+def linux_loader_rpath(loader_lib):
+    """-Wl,-rpath for the Vulkan loader dir: skipped for an AppImage bundle (the host supplies
+    libvulkan.so.1, which the renderer dlopens) and when the directory has no shared library."""
+    if os.environ.get("AFTERGLOW_BUNDLE_RUNTIME", "").strip():
+        return []
+    try:
+        names = os.listdir(loader_lib)
+    except OSError:
+        return []
+    if not any(".so" in n and os.path.isfile(os.path.join(loader_lib, n)) for n in names):
+        return []
+    return ["-Wl,-rpath," + loader_lib]
+
+
 PROGRESS = None
 
 
@@ -414,7 +428,7 @@ def main():
             "clang++", "-fuse-ld=lld", "-shared",
             "-Wl,-Bsymbolic", "-Wl,--gc-sections",
             "-static-libstdc++", "-static-libgcc",
-            "-Wl,-rpath," + loader_lib,
+            *linux_loader_rpath(loader_lib),
             "-L" + loader_lib,
             "@" + rsp,
             "-ldl", "-lpthread", "-lm",

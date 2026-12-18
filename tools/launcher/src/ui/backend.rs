@@ -896,7 +896,7 @@ pub fn check_work_dir(dir: &Path, dump: Option<&Path>) -> FolderCheck {
         return FolderCheck::Unset;
     }
     if crate::layout::under_store(dir) {
-        return FolderCheck::Bad("read-only store path".to_string());
+        return FolderCheck::Bad("read-only packaged path".to_string());
     }
     if is_file(dir) {
         return FolderCheck::Bad("not a folder".to_string());
@@ -929,20 +929,32 @@ pub fn check_work_dir(dir: &Path, dump: Option<&Path>) -> FolderCheck {
     FolderCheck::Good("Valid".to_string())
 }
 
-/// Copy the Nix-packaged afterglow_vk.so when the share tree has headers only.
+/// The packaged afterglow_vk.so: AFTERGLOW_PACKAGED_VK, else <prefix>/lib/afterglow/
+/// beside the executable (Nix store, FHS /usr, AppImage $APPDIR/usr), else the
+/// same prefix reached from the share tree (<prefix>/share/afterglow).
+fn packaged_vk_from(exe: Option<&Path>, repo: &Path, vk_env: &str) -> Option<PathBuf> {
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if !vk_env.trim().is_empty() {
+        candidates.push(PathBuf::from(vk_env.trim()));
+    }
+    if let Some(prefix) = exe.and_then(Path::parent).and_then(Path::parent) {
+        candidates.push(prefix.join("lib").join("afterglow").join("afterglow_vk.so"));
+    }
+    candidates.push(repo.join("..").join("..").join("lib").join("afterglow").join("afterglow_vk.so"));
+    candidates.into_iter().find(|c| is_file(c)).map(crate::util::full)
+}
+
+/// Copy the packaged afterglow_vk.so when the share tree has headers only.
 fn install_packaged_vk(paths: &BuildPaths, tx: &Sender<Event>) -> bool {
     let repo = paths.host_dir.parent().unwrap_or(&paths.host_dir);
     if is_file(&repo.join("gpu").join("vk").join("vk_main.cpp")) {
         return false;
     }
-    let vk_src = env("AFTERGLOW_PACKAGED_VK");
-    if vk_src.trim().is_empty() {
+    let exe = std::env::current_exe().ok();
+    let Some(src) = packaged_vk_from(exe.as_deref(), repo, &env("AFTERGLOW_PACKAGED_VK")) else {
         return false;
-    }
-    let src = Path::new(vk_src.trim());
-    if !is_file(src) {
-        return false;
-    }
+    };
+    let src = src.as_path();
     let dst = paths.vk_lib();
     if let Some(parent) = dst.parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -975,16 +987,19 @@ pub fn find_repo_with(
         candidates.push(root.join("converter").join("src"));
         candidates.push(root.to_path_buf());
     }
+    // An installed launcher (<prefix>/bin/afterglow-launcher: Nix store, FHS /usr,
+    // AppImage $APPDIR/usr) finds its own share tree before walking ancestors into
+    // whatever checkout the install prefix happens to live under.
+    if let Some(exe_dir) = exe.and_then(Path::parent) {
+        if let Some(prefix) = exe_dir.parent() {
+            candidates.push(prefix.join("share").join("afterglow"));
+        }
+    }
     for start in [exe.and_then(Path::parent).map(Path::to_path_buf), cwd.map(Path::to_path_buf)].into_iter().flatten() {
         let mut p: Option<&Path> = Some(&start);
         while let Some(dir) = p {
             candidates.push(dir.to_path_buf());
             p = dir.parent();
-        }
-    }
-    if let Some(exe_dir) = exe.and_then(Path::parent) {
-        if let Some(prefix) = exe_dir.parent() {
-            candidates.push(prefix.join("share").join("afterglow"));
         }
     }
     if !packaged_env.trim().is_empty() {
@@ -1834,6 +1849,39 @@ GAME_DIR=/repo/dump
         assert!(backend.is_cancelled());
         let _ = jh.join();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn packaged_prefixes_and_vk_fallback_work_without_env_overrides() {
+        use crate::util::TestDir;
+        for p in ["/usr/bin", "/opt/afterglow/bin", "/tmp/.mount_Afterg123/usr/bin", "/lib/x86_64-linux-gnu"] {
+            assert!(matches!(check_work_dir(Path::new(p), None), FolderCheck::Bad(_)), "{p}");
+        }
+        let d = TestDir::new("backend_packaged_vk");
+        let prefix = d.join("usr");
+        let repo = prefix.join("share").join("afterglow");
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("lib").join("afterglow")).unwrap();
+        std::fs::create_dir_all(repo.join("scripts")).unwrap();
+        std::fs::create_dir_all(repo.join("host")).unwrap();
+        std::fs::write(repo.join("scripts").join("build.py"), "").unwrap();
+        let exe = prefix.join("bin").join("afterglow-launcher");
+        std::fs::write(&exe, b"").unwrap();
+        let vk = prefix.join("lib").join("afterglow").join("afterglow_vk.so");
+        std::fs::write(&vk, b"vk").unwrap();
+
+        // The launcher under <prefix>/bin finds <prefix>/share/afterglow.
+        assert_eq!(find_repo_with(None, "", "", Some(&exe), None), Some(repo.clone()));
+        // The packaged renderer sits beside the executable's prefix or the share tree's prefix.
+        assert_eq!(packaged_vk_from(Some(&exe), &repo, ""), Some(vk.clone()));
+        assert_eq!(packaged_vk_from(None, &repo, ""), Some(vk.clone()));
+        // AFTERGLOW_PACKAGED_VK still wins when set.
+        let alt = d.join("alt.so");
+        std::fs::write(&alt, b"alt").unwrap();
+        assert_eq!(packaged_vk_from(Some(&exe), &repo, alt.to_str().unwrap()), Some(alt));
+        // Nothing when neither exists.
+        std::fs::remove_file(&vk).unwrap();
+        assert_eq!(packaged_vk_from(Some(&exe), &repo, ""), None);
     }
 
     #[test]

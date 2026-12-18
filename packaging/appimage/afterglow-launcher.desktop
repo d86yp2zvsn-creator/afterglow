@@ -1,0 +1,9 @@
+[Desktop Entry]
+Type=Application
+Name=Afterglow
+Comment=Afterglow launcher
+Exec=afterglow-launcher
+Icon=afterglow-launcher
+StartupWMClass=afterglow-launcher
+Terminal=false
+Categories=Game;
