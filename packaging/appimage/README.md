@@ -45,12 +45,18 @@ usr/lib/python-standalone/              pinned python-build-standalone 3.12 + lz
 usr/lib/gcc/lib/libatomic.a             HOS_GCC_DIR ($HOS_GCC_DIR/lib/libatomic.a)
 ```
 
-`AppRun` sets `PATH`, `LD_LIBRARY_PATH`, `AFTERGLOW_BUNDLE_RUNTIME`,
+`AppRun` sets `PATH`, `AFTERGLOW_BUNDLE_RUNTIME`,
 `LIBRARY_PATH`, `PKG_CONFIG_PATH`, `HOS_GCC_DIR`, `AFTERGLOW_PACKAGED_REPO`,
 `AFTERGLOW_PACKAGED_VK`, `AFTERGLOW_A64EMIT`, `AG_PYTHON`,
 `PYTHONDONTWRITEBYTECODE=1`, and the four
 `VULKAN_HEADERS_DIR`/`SPIRV_HEADERS_DIR`/`VMA_DIR`/`VULKAN_LOADER_DIR` paths
-`scripts/build_vk.py` needs (so it never calls `nix-build`). With no argument
+`scripts/build_vk.py` needs (so it never calls `nix-build`). `AppRun` leaves
+`LD_LIBRARY_PATH` alone: host GPU drivers and child processes keep the host
+search path, and the bundled binaries carry `DT_RUNPATH` instead (`patchelf
+--set-rpath` at build time: `$ORIGIN/../lib` for `usr/bin` and
+`usr/lib/llvm-18/bin` binaries, `$ORIGIN` for the `*.so*` in `usr/lib` and
+`usr/lib/llvm-18/lib`, which also resolves their `DT_NEEDED` entries because
+RUNPATH is per-object). With no argument
 it execs `usr/bin/afterglow-launcher`; `lift|build|run` exec `usr/bin/afterglow`.
 
 The launcher side needs no env overrides: `layout.rs` now treats `/nix/store`,
@@ -73,7 +79,11 @@ sudo apt-get install -y clang-18 lld-18 llvm-18 libclang-common-18-dev \
   libc6-dev libgcc-13-dev libstdc++-13-dev linux-libc-dev binutils \
   pkg-config libvulkan-dev spirv-headers \
   libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
-  libopus-dev libssl-dev libsdl2-dev squashfs-tools unzip curl
+  libopus-dev libssl-dev libsdl2-dev squashfs-tools unzip curl patchelf file
+# noble's libvulkan-dev is 1.3.275, too old for gpu/vk/vk_main.cpp:276-281
+# (VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_*_2 needs VK_HEADER_VERSION >= 400).
+# Install Vulkan-Headers >= 1.4 (here 1.4.363) before building afterglow_vk.so,
+# e.g. copy their include/ over /usr/include; those headers also enter the sysroot.
 # optional: libvulkan-dev, spirv-headers, vulkan-memory-allocator-dev (or let the
 # script fall back to the repo's gpu/vk/compat/vma_direct/include/vk_mem_alloc.h)
 packaging/appimage/make_appimage.sh --plan      # dry run: inputs, per-file bytes, misses
@@ -85,8 +95,11 @@ packaging/appimage/make_appimage.sh --skip-toolchain  # GUI-only AppDir (no lift
 Inputs default to `tools/launcher/target/release/afterglow-launcher` (+
 `ag_launcher`), `work/afterglow_vk.so`, `third_party/a64-kit/lift/liba64emit.so`;
 override with `--launcher/--ag-launcher/--vk/--a64emit`. `--root DIR` and
-`--python-dir DIR` exist for offline/synthetic-root tests. The script never
-touches `/nix/store` on a real host root.
+`--python-dir DIR` exist for offline/synthetic-root tests. `--src` must be a git
+checkout: the `scripts`, `lifter`, `host`, `third_party` and `branding` share
+trees are copied with `git ls-files` + `tar` (tracked files only), so a
+gitignored `scripts/.env` and `__pycache__` stay out; a sparse file missing on
+disk is reported. The script never touches `/nix/store` on a real host root.
 
 ## Pinned downloads (sha256 checked)
 
@@ -110,16 +123,31 @@ Bundled in `usr/lib` (game and launcher `DT_NEEDED`/dlopen): FFmpeg
 non-host `ldd` closure. Static `.a` copies of those eight are in the sysroot for
 an optional fully static link.
 
-Host-supplied on purpose (do **not** bundle, per design):
+Host-supplied on purpose (`is_host_lib`, do **not** bundle):
+- glibc (`ld-linux`, `libc.so.6`, `libm`, merged `libpthread`/`libdl`/`librt`,
+  `libresolv`): loader and libc must come from the host; the image is linked
+  against 2.39 as the floor.
+- `libstdc++.so.6`, `libgcc_s.so.1`: Mesa/NVIDIA userspace drivers use the host
+  C++ runtime; a different bundled copy breaks them. (clang's own private
+  libstdc++/libgcc_s stay under `usr/lib/llvm-18/lib`, reached only by its own
+  RUNPATH.)
+- desktop/WSI shared with the compositor: `libwayland-*`, `libxkbcommon`,
+  `libX11*`, `libxcb*`, `libXau*`, `libXdmcp*`.
+- GPU driver stack (Mesa/NVIDIA dlopen and NEEDED): `libvulkan.so.1`,
+  `libdrm*`, `libgbm*`, `libEGL*`, `libGL*`, `libglapi*`, `libLLVM*`, `libelf*`,
+  `libudev*`, `libxshmfence*`, `libexpat*`.
+- generic runtime libs present on every desktop: `libzstd*`, `libz.so*`,
+  `liblzma*`, `libbz2*`, `libffi*`, `libfontconfig*`, `libfreetype*`,
+  `libasound*`.
 
-| host library | why |
-|---|---|
-| glibc (`ld-linux`, `libc.so.6`, `libm`, merged `libpthread`/`libdl`/`librt`, `libresolv`) | loader and libc must come from the host; image is linked against 2.39 as the floor |
-| `libvulkan.so.1` + GPU drivers (Mesa/NVIDIA) | kernel/GPU driver ABI; `afterglow_vk.so` dlopens the loader |
-| `libstdc++.so.6`, `libgcc_s.so.1` | Mesa/NVIDIA userspace drivers use the host C++ runtime; bundling a different one in the global library path breaks them. (clang's own private libstdc++/libgcc_s are bundled separately under `usr/lib/llvm-18/lib` and reached only by the tool wrappers.) |
-| `libwayland-client` (+ `libwayland-*`), `libxkbcommon`, `libX11`, `libxcb` | desktop session and WSI integration, same libraries as the compositor/Mesa |
-| `libfontconfig`, `libfreetype` | system font configuration |
-| `libasound` | audio stack |
+`is_host_lib` was checked against the noble `mesa-vulkan-drivers` 24.0.5 ICDs
+(libvulkan_{intel,intel_hasvk,lvp,radeon,virtio}.so) and the bundle's runtime
+depends closure (`libdisplay-info` did not appear in it on noble). Known residual:
+`libxml2.so.2` stays bundled because
+`librsvg-2.so.2` (a `libavcodec60` dependency) links it; a host Mesa ICD that
+loads a same-soname `libxml2.so.2` would pick up the bundled copy (libxml2
+soname differs per distro). The NVIDIA proprietary ICD could not be inspected
+(no NVIDIA JSON on the analysis host).
 
 `scripts/check_content.sh` is unaffected (no `.bin`, keys, game code or
 generated `code_*.c` in packaging).
@@ -141,7 +169,14 @@ downloads (the script's `--plan` prints the exact per-file total on the CI host)
 
 ## Runtime linking (`scripts/build.py` / `scripts/build_vk.py`)
 
-`AppRun` exports `AFTERGLOW_BUNDLE_RUNTIME="$APPDIR/usr/lib"`.
+`AppRun` exports `AFTERGLOW_BUNDLE_RUNTIME="$APPDIR/usr/lib"` and no
+`LD_LIBRARY_PATH`. `make_appimage.sh` runs `patchelf --set-rpath` on the copied
+binaries and libs (`set_runpath`/the final sweep): `$ORIGIN/../lib` for
+`usr/bin/{afterglow-launcher,ag_launcher,pkg-config}` and
+`usr/lib/llvm-18/bin/{clang,clang++,ld.lld,llvm-cxxfilt}`, `$ORIGIN` for
+`usr/lib/*.so*` and `usr/lib/llvm-18/lib/*.so*`. The generated clang wrappers
+just exec the binary; `afterglow_vk.so` (usr/lib/afterglow) needs no RUNPATH for
+its host deps.
 
 1. `scripts/build.py` links the Linux `duskbloods_game` with `-Wl,-rpath,$ORIGIN/lib`
    instead of the pkg-config `-L` paths, so no `/tmp/.mount_*` or sysroot path is

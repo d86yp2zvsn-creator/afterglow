@@ -4,7 +4,8 @@
 # Runs on an Ubuntu 24.04 (noble, glibc 2.39) host or CI runner, NOT inside Nix:
 # the AppImage must be linked against the baseline distro glibc and must carry a
 # baseline toolchain, not /nix/store paths. The host only supplies the copied
-# files and its packaging tools (tar, unzip, coreutils, binutils' readelf).
+# files and its packaging tools (git, tar, unzip, patchelf, coreutils,
+# binutils' readelf).
 #
 # Layout built in $WORK/Afterglow.AppDir:
 #   AppRun                        runtime entry (see packaging/appimage/AppRun)
@@ -38,7 +39,7 @@
 #     libc6-dev libgcc-13-dev libstdc++-13-dev linux-libc-dev binutils \
 #     pkg-config libvulkan-dev spirv-headers \
 #     libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
-#     libopus-dev libssl-dev libsdl2-dev squashfs-tools unzip curl
+#     libopus-dev libssl-dev libsdl2-dev squashfs-tools unzip curl patchelf
 #
 # Usage: packaging/appimage/make_appimage.sh [options]
 set -euo pipefail
@@ -118,6 +119,7 @@ while [ $# -gt 0 ]; do
 done
 
 REPO=$(CDPATH= cd -- "$REPO" && pwd)
+git -C "$REPO" rev-parse --show-toplevel >/dev/null 2>&1 || die "--src must be a git checkout: $REPO"
 LAUNCHER=${LAUNCHER:-$REPO/tools/launcher/target/release/afterglow-launcher}
 AG_LAUNCHER=${AG_LAUNCHER:-$(dirname -- "$LAUNCHER")/ag_launcher}
 VK_SO=${VK_SO:-$REPO/work/afterglow_vk.so}
@@ -140,6 +142,18 @@ COUNT=0
 note() { echo "make_appimage: $*" >&2; }
 die() { echo "make_appimage: $*" >&2; exit 1; }
 rp() { printf '%s%s' "$HOST_ROOT" "$1"; }   # host path for an absolute path
+if [ "$PLAN" = 0 ]; then
+    command -v patchelf >/dev/null 2>&1 || die "patchelf not found on PATH (apt-get install patchelf)"
+fi
+# RUNPATH for a bundled ELF so no global LD_LIBRARY_PATH is needed
+set_runpath() { # set_runpath <appdir-rel> <rpath>
+    local f="$APPDIR/$1"
+    [ "$PLAN" = 0 ] || return 0
+    [ -f "$f" ] && [ ! -L "$f" ] || return 0
+    case "$(readelf -l "$f" 2>/dev/null || true)" in
+        *DYNAMIC*) patchelf --set-rpath "$2" "$f" ;;
+    esac
+}
 record() { # record <bytes> <what>
     TOTAL=$((TOTAL + $1))
     COUNT=$((COUNT + 1))
@@ -150,14 +164,16 @@ record() { # record <bytes> <what>
 size_of() { du -sb -- "$1" 2>/dev/null | cut -f1; }
 missing() { MISSING+=("$*"); }
 take_file() { # take_file <appdir-rel> <src>
-    local dest="$1" src="$2"
+    local dest="$1" src="$2" real
     if [ ! -e "$src" ]; then missing "$dest <- $src"; return 0; fi
     if [ -n "${TAKEN[$dest]+x}" ]; then return 0; fi
     TAKEN[$dest]=1
-    record "$(size_of "$src")" "$dest"
+    real=$(readlink -f -- "$src")
+    record "$(size_of "$real")" "$dest"
     if [ "$PLAN" = 0 ]; then
         mkdir -p "$APPDIR/$(dirname -- "$dest")"
-        cp -a "$src" "$APPDIR/$dest"
+        # resolve the source but keep the destination name: clang and the wrappers read argv[0]
+        cp -a -- "$real" "$APPDIR/$dest"
     fi
 }
 take_dir() {
@@ -171,18 +187,44 @@ take_dir() {
         cp -a "$src" "$APPDIR/$dest"
     fi
 }
+# copy a repo dir's tracked files only: gitignored scripts/.env and __pycache__ stay out
+take_tree() {
+    local dest=$1 rel=$2 f bytes=0
+    local -a files=() present=() absent=()
+    if [ ! -d "$REPO/$rel" ]; then missing "$dest/ <- $REPO/$rel/"; return 0; fi
+    if [ -n "${TAKEN[$dest]+x}" ]; then return 0; fi
+    mapfile -d '' -t files < <(git -C "$REPO" ls-files -z -- "$rel")
+    for f in "${files[@]}"; do
+        if [ -e "$REPO/$f" ] || [ -L "$REPO/$f" ]; then present+=("$f"); else absent+=("$f"); fi
+    done
+    if [ ${#absent[@]} -gt 0 ]; then
+        note "take_tree: $rel: ${#present[@]}/${#files[@]} tracked files on disk; skipping ${absent[*]:0:5}"
+    fi
+    if [ ${#present[@]} -eq 0 ]; then missing "$dest/ <- git ls-files $rel in $REPO"; return 0; fi
+    TAKEN[$dest]=1
+    for f in "${present[@]}"; do bytes=$((bytes + $(size_of "$REPO/$f"))); done
+    record "$bytes" "$dest/"
+    if [ "$PLAN" = 0 ]; then
+        # tar member names keep their $rel/ prefix; extract beside $dest so
+        # usr/share/afterglow/scripts gets scripts/build.py, not scripts/scripts/
+        mkdir -p "$APPDIR/$(dirname -- "$dest")"
+        printf '%s\0' "${present[@]}" | tar -C "$REPO" --null -T - -cf - | tar -C "$APPDIR/$(dirname -- "$dest")" -xf -
+    fi
+}
 take_optional() {
     if [ -e "$2" ]; then take_file "$1" "$2"; fi
 }
 
-# true when a shared library is supplied by the host (glibc, graphics and
-# desktop stack, libstdc++/libgcc_s: the brief's host list)
+# true when the host supplies the shared library: glibc, libstdc++/libgcc_s, the
+# desktop/WSI stack and the GPU driver stack (see README "Libraries: bundled vs host")
 is_host_lib() {
     case "$1" in
         ld-linux*|linux-vdso*|libc.so*|libm.so*|libmvec.so*|libpthread.so*|libdl.so*|librt.so*| \
         libresolv.so*|libutil.so*|libanl.so*|libnsl.so*|libthread_db.so*|libBrokenLocale.so*| \
         libstdc++.so*|libgcc_s.so*) return 0 ;;
         libvulkan.so*|libwayland-*|libxkbcommon*|libX11*|libxcb*|libfontconfig*|libfreetype*|libasound*) return 0 ;;
+        libdrm*|libgbm*|libEGL*|libGL*|libglapi*|libLLVM*|libelf*|libudev*|libxshmfence*| \
+        libexpat*|libzstd*|libz.so*|liblzma*|libbz2*|libffi*|libXau*|libXdmcp*) return 0 ;;
     esac
     return 1
 }
@@ -230,7 +272,8 @@ bundle_closure() {
                 *) continue ;;
             esac
             take_file "$destdir/$base" "$real"
-            if [ "$mode" = runtime ] && [ "$PLAN" = 0 ]; then
+            # SONAME link in both modes: private deps (libLLVM-18.so.1, ...) load by SONAME too
+            if [ "$PLAN" = 0 ]; then
                 local soname
                 soname=$(soname_of "$real")
                 if [ -n "$soname" ] && [ "$soname" != "$base" ]; then
@@ -259,13 +302,15 @@ take_file "afterglow-launcher.desktop" "$SCRIPT_DIR/afterglow-launcher.desktop"
 take_file "afterglow-launcher.svg" "$REPO/branding/afterglow-sigil.svg"
 take_file "usr/bin/afterglow-launcher" "$LAUNCHER"
 take_file "usr/bin/ag_launcher" "$AG_LAUNCHER"
-# launcher binaries can link non-host libraries (for example libzstd); bundle them too
+set_runpath "usr/bin/afterglow-launcher" "\$ORIGIN/../lib"
+set_runpath "usr/bin/ag_launcher" "\$ORIGIN/../lib"
+# bundle non-host libraries the launcher binaries need; host-list libraries stay on the host
 bundle_closure runtime "$LAUNCHER"
 bundle_closure runtime "$AG_LAUNCHER"
 take_file "usr/lib/afterglow/afterglow_vk.so" "$VK_SO"
 
-# share/afterglow exactly as flake.nix installPhase builds it
-for d in scripts lifter host third_party branding; do take_dir "usr/share/afterglow/$d" "$REPO/$d"; done
+# share/afterglow exactly as flake.nix installPhase builds it (tracked files only)
+for d in scripts lifter host third_party branding; do take_tree "usr/share/afterglow/$d" "$d"; done
 for f in gpu/vk/vk_api.h gpu/render/rx_nvn.h gpu/render/nvn_api.h gpu/render/rx_bc7_block.h; do
     take_file "usr/share/afterglow/$f" "$REPO/$f"
 done
@@ -317,7 +362,14 @@ else
     if [ -n "$CLANGXX" ]; then take_file "usr/lib/llvm-18/bin/clang++" "$CLANGXX"; bundle_closure private "$CLANGXX"; fi
     if [ -n "$LDLLD" ]; then take_file "usr/lib/llvm-18/bin/ld.lld" "$LDLLD"; bundle_closure private "$LDLLD"; fi
     if [ -n "$CXXFILT" ]; then take_file "usr/lib/llvm-18/bin/llvm-cxxfilt" "$CXXFILT"; bundle_closure private "$CXXFILT"; fi
-    if [ -n "$PKGCONF" ]; then take_file "usr/bin/pkg-config" "$PKGCONF"; bundle_closure runtime "$PKGCONF"; fi
+    if [ -n "$PKGCONF" ]; then
+        take_file "usr/bin/pkg-config" "$PKGCONF"
+        set_runpath "usr/bin/pkg-config" "\$ORIGIN/../lib"
+        bundle_closure runtime "$PKGCONF"
+    fi
+    for n in clang clang++ ld.lld llvm-cxxfilt; do
+        set_runpath "usr/lib/llvm-18/bin/$n" "\$ORIGIN/../lib"
+    done
 
     # clang resource headers: /usr/lib/llvm-18/lib/clang/18/include
     take_dir "usr/lib/llvm-18/lib/clang/18/include" "$(rp "/usr/lib/llvm-18/lib/clang/18/include")"
@@ -331,8 +383,7 @@ else
 #!/bin/sh
 # generated by packaging/appimage/make_appimage.sh: bundled $name
 here=\$(CDPATH= cd -- "\$(dirname -- "\$0")/.." && pwd)
-LD_LIBRARY_PATH="\$here/lib/llvm-18/lib\${LD_LIBRARY_PATH:+:\$LD_LIBRARY_PATH}" \\
-    exec "\$here/lib/llvm-18/bin/$name"$extra "\$@"
+exec "\$here/lib/llvm-18/bin/$name"$extra "\$@"
 EOF
         chmod 755 "$dest"
         record 200 "usr/bin/$name (wrapper)"
@@ -344,12 +395,16 @@ EOF
 
     # ── 3. baseline sysroot: headers, glibc/gcc link inputs, .pc, Vulkan ────
     take_dir "$SYSREL/usr/include" "$(rp /usr/include)"
+    # /usr/include/clang/{18,18.1.3}/include are relative symlinks into
+    # /usr/lib/llvm-18/lib/clang that dangle inside the sysroot; clang reads its
+    # resource dir at usr/lib/llvm-18/lib/clang/18/include in the AppDir instead
+    if [ "$PLAN" = 0 ]; then rm -rf "$SYS/usr/include/clang"; fi
     SYS_LIB="$SYS/usr/lib/x86_64-linux-gnu"
     SYS_GCC="$SYS/usr/lib/gcc/x86_64-linux-gnu/13"
     sys_lib() { take_file "$SYSREL/usr/lib/x86_64-linux-gnu/$1" "$(rp "/usr/lib/x86_64-linux-gnu/$1")"; }
     sys_gcc() { take_file "$SYSREL/usr/lib/gcc/x86_64-linux-gnu/13/$1" "$(rp "/usr/lib/gcc/x86_64-linux-gnu/13/$1")"; }
     for f in crt1.o crti.o crtn.o Scrt1.o gcrt1.o rcrt1.o libc.so libc_nonshared.a \
-             libc.so.6 libm.so libm.so.6 libmvec.so.1 libmvec.so \
+             libc.so.6 libm.so libm.so.6 libmvec.so.1 libmvec.so ld-linux-x86-64.so.2 \
              libpthread.a libdl.a librt.a libresolv.a libutil.a libanl.a \
              libpthread.so.0 libdl.so.2 librt.so.1 libm.a; do
         sys_lib "$f"
@@ -358,6 +413,13 @@ EOF
              libgcc.a libgcc_eh.a libatomic.a libstdc++.a; do
         sys_gcc "$f"
     done
+    # Ubuntu's libc.so/libm.so linker scripts name /lib/... and /lib64/ld-linux-*.so.2;
+    # lld prepends --sysroot to those, so the sysroot needs both roots as links
+    if [ "$PLAN" = 0 ]; then
+        mkdir -p "$SYS/lib" "$SYS/lib64"
+        ln -sfn ../usr/lib/x86_64-linux-gnu "$SYS/lib/x86_64-linux-gnu"
+        ln -sfn ../usr/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2 "$SYS/lib64/ld-linux-x86-64.so.2"
+    fi
     # HOS_GCC_DIR for scripts/build.py: <dir>/lib/libatomic.a
     take_file "usr/lib/gcc/lib/libatomic.a" "$(rp /usr/lib/gcc/x86_64-linux-gnu/13/libatomic.a)"
 
@@ -485,6 +547,15 @@ if [ "$PLAN" = 1 ]; then
     echo "plan: $COUNT entries, $TOTAL bytes ($((TOTAL / 1048576)) MiB) before downloads/compression"
     exit 0
 fi
+
+# bundled libs resolve each other through their own DT_RUNPATH ($ORIGIN), never a global
+# LD_LIBRARY_PATH; build.py copies these files into <work>/lib, so the game's lib dir inherits it
+for d in usr/lib usr/lib/llvm-18/lib; do
+    [ -d "$APPDIR/$d" ] || continue
+    while IFS= read -r -d '' f; do
+        set_runpath "${f#"$APPDIR/"}" "\$ORIGIN"
+    done < <(find "$APPDIR/$d" -maxdepth 1 -type f \( -name '*.so' -o -name '*.so.*' \) -print0)
+done
 
 # AppRun mode bit (cp -a kept the checked-in mode; make sure)
 chmod 755 "$APPDIR/AppRun" "$APPDIR/usr/bin/afterglow-launcher" "$APPDIR/usr/bin/ag_launcher" "$APPDIR/usr/bin/afterglow"

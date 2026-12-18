@@ -36,10 +36,9 @@ usage: afterglow-<ver>-linux-x86_64.AppImage [lift|build|run [args]]
 EOF
 }
 
-# The bundled tools, headers and libraries first; host libraries stay available
-# through the default loader search after LD_LIBRARY_PATH.
+# LD_LIBRARY_PATH is left alone so host drivers and children keep the host search
+# path; bundled binaries carry DT_RUNPATH ($ORIGIN, $ORIGIN/../lib) instead.
 export PATH="$APPDIR/usr/bin${PATH:+:$PATH}"
-export LD_LIBRARY_PATH="$APPDIR/usr/lib:$APPDIR/usr/lib/afterglow${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export AFTERGLOW_BUNDLE_RUNTIME="$APPDIR/usr/lib"
 export LIBRARY_PATH="$APPDIR/usr/lib${LIBRARY_PATH:+:$LIBRARY_PATH}"
 export PKG_CONFIG_PATH="$APPDIR/usr/lib/llvm-18/sysroot/usr/lib/x86_64-linux-gnu/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}"

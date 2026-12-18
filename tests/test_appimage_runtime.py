@@ -6,6 +6,8 @@ shared libraries into <work>/lib. build_vk.py drops the loader rpath for a bundl
 an empty loader directory. Without the variable both scripts keep their old flags.
 """
 import os
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -102,6 +104,56 @@ class TestBuildVkLoaderRpath(_EnvCase):
         open(os.path.join(loader, "libvulkan.so.1"), "wb").close()
         os.environ["AFTERGLOW_BUNDLE_RUNTIME"] = os.path.join(self.tmp, "bundle")
         self.assertEqual(build_vk.linux_loader_rpath(loader), [])
+
+
+APPIMAGE_DIR = Path(__file__).resolve().parent.parent / "packaging" / "appimage"
+
+
+class TestAppRunEnvironment(unittest.TestCase):
+    """AppRun must not put the bundle's usr/lib into LD_LIBRARY_PATH: host drivers and
+    processes the launcher starts have to keep the host's library search path."""
+
+    def _appdir(self, entry):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        appdir = Path(tmp.name) / "AppDir"
+        (appdir / "usr" / "bin").mkdir(parents=True)
+        shutil.copy2(APPIMAGE_DIR / "AppRun", appdir / "AppRun")
+        (appdir / "AppRun").chmod(0o755)
+        script = appdir / "usr" / "bin" / entry
+        script.write_text('#!/bin/sh\nprintf "%s|%s\n" "${LD_LIBRARY_PATH-unset}" "$0"\n')
+        script.chmod(0o755)
+        return appdir
+
+    def _run(self, appdir, args, ld_library_path):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
+        if ld_library_path is not None:
+            env["LD_LIBRARY_PATH"] = ld_library_path
+        r = subprocess.run([str(appdir / "AppRun"), *args], capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_launcher_keeps_host_ld_library_path(self):
+        appdir = self._appdir("afterglow-launcher")
+        self.assertEqual(self._run(appdir, [], None), "unset|" + str(appdir / "usr" / "bin" / "afterglow-launcher"))
+        self.assertEqual(self._run(appdir, [], "/host/lib"),
+                         "/host/lib|" + str(appdir / "usr" / "bin" / "afterglow-launcher"))
+
+    def test_cli_keeps_host_ld_library_path(self):
+        appdir = self._appdir("afterglow")
+        self.assertEqual(self._run(appdir, ["lift"], "/host/lib"),
+                         "/host/lib|" + str(appdir / "usr" / "bin" / "afterglow"))
+
+    def test_tool_env_still_set(self):
+        appdir = self._appdir("afterglow-launcher")
+        script = appdir / "usr" / "bin" / "afterglow-launcher"
+        script.write_text('#!/bin/sh\nprintf "%s|%s|%s\n" "$AFTERGLOW_BUNDLE_RUNTIME" '
+                          '"$AFTERGLOW_PACKAGED_REPO" "$PATH"\n')
+        out = self._run(appdir, [], None)
+        runtime, repo, path = out.split("|", 2)
+        self.assertEqual(runtime, str(appdir / "usr" / "lib"))
+        self.assertEqual(repo, str(appdir / "usr" / "share" / "afterglow"))
+        self.assertEqual(path.split(":")[0], str(appdir / "usr" / "bin"))
 
 
 if __name__ == "__main__":
