@@ -88,8 +88,8 @@ impl BuildPaths {
         }
     }
 
-    pub fn exe(&self) -> PathBuf { self.work_dir.join("duskbloods_game") }
-    pub fn vk_lib(&self) -> PathBuf { self.work_dir.join("afterglow_vk.so") }
+    pub fn exe(&self) -> PathBuf { self.work_dir.join(crate::layout::con_name()) }
+    pub fn vk_lib(&self) -> PathBuf { self.work_dir.join(crate::layout::vk_name()) }
     pub fn build_json(&self) -> PathBuf { self.work_dir.join("duskbloods_game.build.json") }
     pub fn gen_dir(&self) -> PathBuf { self.work_dir.join("sa/gen") }
     pub fn image(&self) -> PathBuf { self.work_dir.join("sa/image/image.bin") }
@@ -1121,10 +1121,10 @@ mod tests {
         std::fs::write(w.join("sa/image/image.bin"), "x").unwrap();
         let s = p.inspect();
         assert!(!s.needs_lift && s.needs_vk && s.needs_build && !s.ready);
-        std::fs::write(w.join("afterglow_vk.so"), "x").unwrap();
+        std::fs::write(w.join(crate::layout::vk_name()), "x").unwrap();
         let s = p.inspect();
         assert!(!s.needs_lift && !s.needs_vk && s.needs_build && !s.ready);
-        std::fs::write(w.join("duskbloods_game"), "x").unwrap();
+        std::fs::write(w.join(crate::layout::con_name()), "x").unwrap();
         std::fs::write(w.join("duskbloods_game.build.json"), "{}").unwrap();
         assert!(p.inspect().ready);
         let _ = std::fs::remove_dir_all(&w);

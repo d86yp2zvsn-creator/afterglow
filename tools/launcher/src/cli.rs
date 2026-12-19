@@ -44,6 +44,7 @@ pub struct Args {
     pub standin: Option<String>,
     pub test_online: Option<String>,
     pub online_real: bool,
+    pub check_update: bool,
     pub bad: String,
 }
 
@@ -93,6 +94,7 @@ pub fn parse(args: &[String]) -> Args {
             "--online-plugin" => a.online_plugin = value(args, &mut i, &mut a.bad, &s),
             "--online-bridge" => a.online_bridge = value(args, &mut i, &mut a.bad, &s),
             "--online-real" => a.online_real = true,
+            "--check-update" => a.check_update = true,
             "--online-client" => a.online_client = value(args, &mut i, &mut a.bad, &s),
             "--online-switches" => a.online_switches = value(args, &mut i, &mut a.bad, &s),
             "--standin" => a.standin = value(args, &mut i, &mut a.bad, &s),
@@ -148,6 +150,10 @@ pub const USAGE_LINES: &[&str] = &[
     "  --converter <exe>      the converter, instead of converter/agconvert/agconvert",
     "  --collect-logs         put the logs into \"Duskbloods PC logs.zip\" in <game>/logs, this PC's details hidden in them;",
     "                         nothing is uploaded (the window's \"Collect my logs\")",
+    "  --check-update         ask the release feed once and print whether a newer build exists; nothing is downloaded or",
+    "                         changed (exit 0 up to date, 1 update available, 2 unavailable or failed). AG_UPDATE_CHANNEL",
+    "                         picks stable (default) or prerelease; AG_UPDATE_URL overrides the feed; AG_AUTO_UPDATE=1",
+    "                         checks at start (off by default)",
     "  --test-click           (tests) the window is never shown: it presses its button once, logs what it says and closes;",
     "                         it never opens the folder picker",
     "  --test-collect         (tests) the same with the \"Collect my logs\" button",
@@ -171,7 +177,7 @@ pub const USAGE_LINES: &[&str] = &[
 ];
 
 pub fn usage() -> String {
-    format!("Duskbloods PC launcher {}\n{}", crate::VERSION, USAGE_LINES.join("\n"))
+    format!("Duskbloods PC launcher {}\n{}", crate::version_string(), USAGE_LINES.join("\n"))
 }
 
 // ---- log and output ----
@@ -995,8 +1001,17 @@ pub fn run_args(args: Vec<String>) -> i32 {
     NO_CONSOLE.store(env("AG_LAUNCHER_NO_CONSOLE") == "1", Ordering::Relaxed); // (before launcher_env.txt)
     std::env::remove_var("AG_LAUNCHER_NO_CONSOLE");
     let a = parse(&args);
+    if a.check_update && a.bad.is_empty() && !a.help {
+        // Read-only: asks the feed once and prints the verdict; nothing is downloaded or changed.
+        return crate::updater::cli_check();
+    }
+    crate::updater::startup_cleanup();
     NO_LOG.store(a.simulate && !a.test_click, Ordering::Relaxed); // (--test-click: the log is the test's answer)
     let l = find_layout(&a);
+    // A Windows update script writes _update/error.txt when it could not swap; say so once.
+    if let Some(err) = crate::updater::startup_update_error() {
+        say(&l, &err);
+    }
     if let Some(d) = a.dump.as_deref() {
         if let Ok(mut g) = DUMP.lock() {
             *g = Some(full(d));
@@ -1102,7 +1117,8 @@ mod tests {
     #[test]
     fn usage_names_every_option() {
         let u = usage();
-        assert!(u.starts_with("Duskbloods PC launcher 0.3.6\n  (no option)"), "{:?}", &u[..40]);
+        let head = format!("Duskbloods PC launcher {}\n  (no option)", crate::version_string());
+        assert!(u.starts_with(&head), "{:?}", &u[..head.len().min(60)]);
         for line in [
             "  --play                 start at once, no window",
             "  --simulate             print what a start would do; nothing is written or started",

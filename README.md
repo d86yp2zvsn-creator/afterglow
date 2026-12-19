@@ -133,6 +133,27 @@ The Settings window edits `config/afterglow_options.ini` the way the overlay doe
 
 Online play is optional: the window's **Online package** row takes the folder of a tester package and keeps the choice in `config/launcher_env.txt` (`--online-package <tester package>` does the same from the command line; `--online-real` allows servers off this PC, owner gate G-real). The values a package supplies are never shown or written. `--test-controller` reads the controllers and keys as the game does, and `--collect-logs` puts the logs into `logs/Duskbloods PC logs.zip` inside the game folder with this PC's details hidden; nothing is uploaded.
 
+### Verify a download
+
+Every release published after manifest signing was added carries `afterglow-manifest.json` with the SHA-256 of each asset and `afterglow-manifest.json.sig`, an Ed25519 signature over the manifest's exact bytes; the launcher refuses an update that lacks either. Older releases (and the rolling `prerelease` before it) do not have a `.sig`. To check a download by hand, with the release's files in the current folder:
+
+```sh
+TAG=v0.3.7 VER=0.3.7
+curl -fsSLO https://git.duskbluds.com/extremelysry/afterglow/releases/download/$TAG/afterglow-manifest.json
+curl -fsSLO https://git.duskbluds.com/extremelysry/afterglow/releases/download/$TAG/afterglow-manifest.json.sig
+cat > afterglow-pub.pem <<'EOF'
+-----BEGIN PUBLIC KEY-----
+MCowBQYDK2VwAyEAtsuwu/ohxMNOr0nMDHkyJnXMB/az034a1A020B60pgY=
+-----END PUBLIC KEY-----
+EOF
+openssl base64 -d -in afterglow-manifest.json.sig -out afterglow-manifest.json.sig.bin
+openssl pkeyutl -verify -pubin -inkey afterglow-pub.pem -rawin -in afterglow-manifest.json -sigfile afterglow-manifest.json.sig.bin
+sha256sum afterglow-$VER-linux-x86_64.AppImage   # or afterglow-$VER-windows-x86_64.zip
+grep -A1 "afterglow-$VER-linux-x86_64.AppImage" afterglow-manifest.json
+```
+
+`Signature Verified Successfully` means the manifest came from the release key; the `sha256sum` line must match the `sha256` the manifest lists for that file.
+
 ### With Nix
 
 `nix build .#afterglow-launcher` packages the launcher, and `packages.default` ships it beside the game, so a plain `nix build` installs `bin/afterglow-launcher` next to `bin/afterglow`. The window links Wayland, X11, Vulkan, fontconfig and freetype at run time, and the packaged wrapper puts them on `LD_LIBRARY_PATH`. It needs Rust 1.100.0 (`gpui` 0.3.0 uses `trim_prefix_suffix` and `drop_guard`, stable since then), which the flake pins with rust-overlay; `nix develop` has the same toolchain and the mingw linker for the Windows target.

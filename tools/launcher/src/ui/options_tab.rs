@@ -60,6 +60,18 @@ impl SelectItem for ChoiceItem {
     }
 }
 
+/// The release-channel choice: stable (default) or prerelease.
+pub fn update_channel_items() -> Vec<ChoiceItem> {
+    vec![ChoiceItem::new(0, "stable"), ChoiceItem::new(1, "prerelease")]
+}
+
+pub fn update_channel_index(channel: crate::updater::Channel) -> usize {
+    match channel {
+        crate::updater::Channel::Stable => 0,
+        crate::updater::Channel::Prerelease => 1,
+    }
+}
+
 /// The dropdown's entries for a row: the menu's own steps, without its empty ones.
 pub fn gpu_items(names: Option<&[String]>) -> Vec<ChoiceItem> {
     let mut items = vec![ChoiceItem::new(0, "Auto")];
@@ -212,6 +224,8 @@ pub struct OptionsView {
     check: Option<Result<String, String>>,
     /// The check that runs; dropping it drops its answer.
     check_task: Option<Task<()>>,
+    /// The Advanced tab's release channel dropdown (`AG_UPDATE_CHANNEL`).
+    channel_select: Entity<SelectState<SearchableVec<ChoiceItem>>>,
     controls_page: bool,
     rows_scroll: ScrollHandle,
     control_selects: Vec<(
@@ -279,6 +293,14 @@ impl OptionsView {
         model.adopt_local_server(setting("HOS_LOCAL_SERVER").trim() != "0");
         let launch_args = setting("AG_LAUNCH_ARGS").replace(['\r', '\n'], " ").trim().to_string();
         model.adopt_launch_args(launch_args.clone());
+        let auto_update = {
+            let v = setting("AG_AUTO_UPDATE");
+            let v = v.trim();
+            v == "1" || v.eq_ignore_ascii_case("true")
+        };
+        model.adopt_auto_update(auto_update);
+        let update_channel = crate::updater::Channel::parse(&setting("AG_UPDATE_CHANNEL"));
+        model.adopt_update_channel(update_channel);
         for knob in ADV_KNOBS.iter() {
             model.adopt_knob(knob.key, knob.is_active(&setting(knob.key)));
         }
@@ -328,6 +350,30 @@ impl OptionsView {
                 subscriptions.push(sub);
             }
         }
+        let channel_select = cx.new(|cx| {
+            SelectState::new(
+                SearchableVec::new(update_channel_items()),
+                Some(IndexPath::new(update_channel_index(update_channel))),
+                window,
+                cx,
+            )
+        });
+        subscriptions.push(cx.subscribe_in(
+            &channel_select,
+            window,
+            move |this: &mut Self, _state, event: &SelectEvent<SearchableVec<ChoiceItem>>, window, cx| {
+                let SelectEvent::Confirm(Some(value)) = event else { return };
+                let channel = if *value == 1 {
+                    crate::updater::Channel::Prerelease
+                } else {
+                    crate::updater::Channel::Stable
+                };
+                if this.model.set_update_channel(channel) {
+                    this.sync_controls(window, cx, true);
+                }
+                cx.notify();
+            },
+        ));
         let input_text = fps_text(&model);
         let fps_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -379,6 +425,7 @@ impl OptionsView {
             door_input,
             check: None,
             check_task: None,
+            channel_select,
             controls_page: false,
             rows_scroll: ScrollHandle::default(),
             control_selects: Vec::new(),
@@ -542,6 +589,12 @@ impl OptionsView {
                     }
                 }
             }
+        }
+        let want_channel = update_channel_index(self.model.update_channel());
+        if self.channel_select.read(cx).selected_index(cx).map(|ix| ix.row) != Some(want_channel) {
+            self.channel_select.update(cx, |state, cx| {
+                state.set_selected_index(Some(IndexPath::new(want_channel)), window, cx);
+            });
         }
         if rewrite_fps_text {
             let want = fps_text(&self.model);
@@ -1270,6 +1323,37 @@ impl OptionsView {
             rows.push(self.knob_row(cx, knob));
             rows.push(Separator::horizontal().into_any_element());
         }
+        let auto_switch = Switch::new(ElementId::Name("switch-AG_AUTO_UPDATE".into()))
+            .checked(self.model.auto_update())
+            .disabled(self.model.running)
+            .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                if this.model.set_auto_update(*checked) {
+                    this.sync_controls(window, cx, true);
+                }
+                cx.notify();
+            }));
+        rows.push(self.setting_row(
+            cx,
+            "AG_AUTO_UPDATE",
+            "Check for updates on launch",
+            "Off by default: when on, a start asks the release feed once. On writes AG_AUTO_UPDATE=1 to config/launcher_env.txt.",
+            1.0,
+            auto_switch.into_any_element(),
+        ));
+        rows.push(Separator::horizontal().into_any_element());
+        rows.push(self.setting_row(
+            cx,
+            "AG_UPDATE_CHANNEL",
+            "Update channel",
+            "stable takes released versions; prerelease follows the rolling prerelease tag. Saved as AG_UPDATE_CHANNEL in config/launcher_env.txt.",
+            1.0,
+            Select::new(&self.channel_select)
+                .small()
+                .w(px(130.))
+                .disabled(self.model.running)
+                .into_any_element(),
+        ));
+        rows.push(Separator::horizontal().into_any_element());
         rows.push(self.setting_row(
             cx,
             "AG_LAUNCH_ARGS",

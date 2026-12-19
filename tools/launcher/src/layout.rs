@@ -22,6 +22,17 @@ pub fn gui_name() -> &'static str {
     }
 }
 
+/// The Vulkan renderer shared library's file name (scripts/build_vk.py).
+pub fn vk_name() -> &'static str {
+    if cfg!(windows) {
+        "afterglow_vk.dll"
+    } else if cfg!(target_os = "macos") {
+        "afterglow_vk.dylib"
+    } else {
+        "afterglow_vk.so"
+    }
+}
+
 fn converter_name() -> &'static str {
     if cfg!(windows) {
         "agconvert.exe"

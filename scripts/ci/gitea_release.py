@@ -1,22 +1,27 @@
 #!/usr/bin/env python3
-"""Publish the five locked Afterglow release assets to Gitea's release API.
+"""Publish the six Afterglow release assets to Gitea's release API.
 
-Gitea does not replace attachments by name and defaults to MaxFiles=5, so the
-old attachments are deleted before the five are uploaded.
+Gitea does not replace attachments by name, so the old attachments are deleted
+before the new ones are uploaded. afterglow-manifest.json is signed with the
+Ed25519 key in UPDATE_SIGNING_KEY and uploaded as afterglow-manifest.json.sig.
 """
 import argparse
+import base64
 import datetime
 import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 
 ASSET_KEYS = ("linux-x86_64-appimage", "windows-x86_64")
+MANIFEST_SIG = "afterglow-manifest.json.sig"
 
 
 def sha256_file(path):
@@ -32,11 +37,115 @@ def expected_names(version):
     windows = f"afterglow-{version}-windows-x86_64.zip"
     return {
         appimage: None, appimage + ".sha256": None, windows: None, windows + ".sha256": None,
-        "afterglow-manifest.json": None,
+        "afterglow-manifest.json": None, MANIFEST_SIG: None,
     }, appimage, windows
 
 
-def prepare_dist(dist, version, channel, commit, published, prerelease):
+def require_openssl():
+    """OpenSSL 3.x on PATH: `pkeyutl -sign -rawin` (Ed25519 one-shot) is 3.0+."""
+    exe = shutil.which("openssl")
+    if not exe:
+        raise SystemExit("openssl is not on PATH: cannot sign afterglow-manifest.json")
+    r = subprocess.run([exe, "version"], capture_output=True, text=True)
+    m = re.match(r"OpenSSL (\d+)\.", r.stdout.strip())
+    if r.returncode or not m or int(m.group(1)) < 3:
+        raise SystemExit(f"openssl 3 or newer is needed for `pkeyutl -sign -rawin`, got {r.stdout.strip()!r}")
+    return exe
+
+
+def built_in_pubkeys(repo_dir):
+    """The 32-byte Ed25519 keys compiled into the launcher: UPDATE_PUBKEYS in tools/launcher/src/update_sig.rs."""
+    src_path = os.path.join(repo_dir, "tools", "launcher", "src", "update_sig.rs")
+    try:
+        with open(src_path, encoding="utf-8") as fh:
+            src = fh.read()
+    except OSError as e:
+        raise SystemExit(f"cannot read {src_path}: {e}")
+    m = re.search(r"pub const UPDATE_PUBKEYS\s*:\s*&\[\[u8;\s*32\]\]\s*=\s*&\[(.*?)\]\s*;", src, re.S)
+    if not m:
+        raise SystemExit(f"{src_path} has no `pub const UPDATE_PUBKEYS: &[[u8; 32]] = &[...];` declaration")
+    body = re.sub(r"//[^\n]*", "", m.group(1))
+    keys = []
+    for grp in re.findall(r"\[([^\[\]]*)\]", body):
+        toks = [t.strip() for t in grp.split(",") if t.strip()]
+        try:
+            raw = bytes(int(t, 0) for t in toks)
+        except ValueError as e:
+            raise SystemExit(f"unparsable byte in UPDATE_PUBKEYS ({e})")
+        if len(raw) != 32:
+            raise SystemExit(f"UPDATE_PUBKEYS entry has {len(raw)} bytes, expected 32")
+        keys.append(raw)
+    return keys
+
+
+def check_signing_key(openssl, key_pem, repo_dir):
+    """Refuse a key whose public half is not in UPDATE_PUBKEYS: no launcher would verify the manifest it signs."""
+    r = subprocess.run([openssl, "pkey", "-pubout", "-outform", "DER"], input=key_pem.encode(), capture_output=True)
+    der = r.stdout
+    if r.returncode or len(der) != 44 or der[:12] != bytes.fromhex("302a300506032b6570032100"):
+        err = r.stderr.decode("utf-8", "replace").strip()
+        raise SystemExit(f"UPDATE_SIGNING_KEY is not an Ed25519 private key (openssl pkey: {err or 'unexpected key encoding'})")
+    pub = der[12:]
+    keys = built_in_pubkeys(repo_dir)
+    if not keys:
+        raise SystemExit("tools/launcher/src/update_sig.rs UPDATE_PUBKEYS is empty: no launcher would verify this release")
+    if pub not in keys:
+        raise SystemExit(
+            "UPDATE_SIGNING_KEY does not match any UPDATE_PUBKEYS key in tools/launcher/src/update_sig.rs "
+            f"(this key's public half is {pub.hex()}): refusing to publish a manifest no launcher verifies"
+        )
+    return pub
+
+
+def sign_manifest(dist, key_pem):
+    """Sign the manifest bytes with the PEM Ed25519 key -> afterglow-manifest.json.sig (base64, one line).
+
+    The key goes through a 0600 temp file, is never printed, and is unlinked even on failure.
+    """
+    if not key_pem.strip():
+        raise SystemExit("UPDATE_SIGNING_KEY is empty: refusing to publish an unsigned manifest")
+    openssl = require_openssl()
+    manifest = os.path.join(dist, "afterglow-manifest.json")
+    key_path = sig_path = None
+    try:
+        fd, key_path = tempfile.mkstemp(prefix="afterglow-signing-", suffix=".pem")
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "w", encoding="ascii", newline="\n") as fh:
+            fh.write(key_pem if key_pem.endswith("\n") else key_pem + "\n")
+        fd, sig_path = tempfile.mkstemp(prefix="afterglow-sig-", suffix=".bin")
+        os.close(fd)
+        r = subprocess.run(
+            [openssl, "pkeyutl", "-sign", "-rawin", "-inkey", key_path, "-in", manifest, "-out", sig_path],
+            capture_output=True, text=True,
+        )
+        if r.returncode:
+            raise SystemExit(f"signing afterglow-manifest.json failed: {r.stderr.strip() or r.stdout.strip()}")
+        with open(sig_path, "rb") as fh:
+            sig = fh.read()
+        if len(sig) != 64:
+            raise SystemExit(f"openssl produced a {len(sig)}-byte signature, expected 64")
+        out = os.path.join(dist, MANIFEST_SIG)
+        with open(out, "w", encoding="ascii", newline="\n") as fh:
+            fh.write(base64.b64encode(sig).decode("ascii") + "\n")
+        return out
+    finally:
+        for tmp in (key_path, sig_path):
+            if tmp and os.path.exists(tmp):
+                os.unlink(tmp)
+
+
+def commit_time_of(repo_dir, commit):
+    """Unix seconds of the release commit (`git log -1 --format=%ct`), read from the commit itself."""
+    r = subprocess.run(
+        ["git", "-C", repo_dir, "log", "-1", "--format=%ct", commit], capture_output=True, text=True,
+    )
+    out = r.stdout.strip()
+    if r.returncode or not out.isdigit():
+        raise SystemExit(f"cannot read the commit time of {commit} in {repo_dir}: {r.stderr.strip() or out!r}")
+    return int(out)
+
+
+def prepare_dist(dist, version, channel, commit, published, prerelease, commit_time, signing_key):
     names, appimage, windows = expected_names(version)
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", version) or ".." in version:
         raise SystemExit(f"invalid version {version!r}")
@@ -46,6 +155,8 @@ def prepare_dist(dist, version, channel, commit, published, prerelease):
         raise SystemExit(f"published must be ISO8601 UTC (YYYY-MM-DDTHH:MM:SSZ), got {published!r}")
     if channel not in ("stable", "prerelease"):
         raise SystemExit(f"channel must be stable or prerelease, got {channel!r}")
+    if not isinstance(commit_time, int) or isinstance(commit_time, bool) or commit_time <= 0:
+        raise SystemExit(f"commit_time must be positive unix seconds, got {commit_time!r}")
     for n in (appimage, windows):
         p = os.path.join(dist, n)
         if not os.path.isfile(p) or os.path.getsize(p) == 0:
@@ -60,6 +171,7 @@ def prepare_dist(dist, version, channel, commit, published, prerelease):
         "channel": channel,
         "commit": commit,
         "published": published,
+        "commit_time": commit_time,
         "assets": {
             "linux-x86_64-appimage": {"name": appimage, "sha256": linux_hex},
             "windows-x86_64": {"name": windows, "sha256": win_hex},
@@ -68,6 +180,7 @@ def prepare_dist(dist, version, channel, commit, published, prerelease):
     with open(os.path.join(dist, "afterglow-manifest.json"), "w", encoding="utf-8", newline="\n") as fh:
         json.dump(manifest, fh, indent=2)
         fh.write("\n")
+    sign_manifest(dist, signing_key)
     return names
 
 
@@ -195,23 +308,32 @@ def main():
     p.add_argument("--published", default=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
     p.add_argument("--move-tag", action="store_true", help="force tag to --commit before release update (rolling prerelease)")
     p.add_argument("--repo-dir", default=".")
+    p.add_argument("--commit-time", type=int, default=None,
+                   help="unix seconds of the release commit (default: git log -1 --format=%%ct <commit>)")
     p.add_argument("--release-body", default=None)
     a = p.parse_args()
     token = os.environ.get("GITEA_TOKEN", "")
     server = os.environ.get("GITEA_SERVER_URL", "").rstrip("/")
     repo = os.environ.get("GITEA_REPOSITORY", "")
+    signing_key = os.environ.get("UPDATE_SIGNING_KEY", "")
     if not token or not server or not repo:
         raise SystemExit("set GITEA_TOKEN, GITEA_SERVER_URL and GITEA_REPOSITORY")
+    if not signing_key.strip():
+        raise SystemExit("set UPDATE_SIGNING_KEY to the Ed25519 private key (PEM) that signs afterglow-manifest.json")
+    openssl = require_openssl()
+    check_signing_key(openssl, signing_key, a.repo_dir)
     prerelease = a.channel == "prerelease"
-    names = prepare_dist(a.dist, a.version, a.channel, a.commit, a.published, prerelease)
+    commit_time = a.commit_time if a.commit_time is not None else commit_time_of(a.repo_dir, a.commit)
+    names = prepare_dist(a.dist, a.version, a.channel, a.commit, a.published, prerelease, commit_time, signing_key)
     if a.move_tag:
         move_tag(a.repo_dir, server, repo, token, a.tag, a.commit)
     api = Api(server, repo, token)
     publish(api, a.dist, a.tag, a.commit, a.version, prerelease, a.release_body)
     manifest = json.load(open(os.path.join(a.dist, "afterglow-manifest.json"), encoding="utf-8"))
-    assert set(manifest) == {"version", "channel", "commit", "published", "assets"}
+    assert set(manifest) == {"version", "channel", "commit", "published", "commit_time", "assets"}
+    assert isinstance(manifest["commit_time"], int) and manifest["commit_time"] > 0
     assert set(manifest["assets"]) == set(ASSET_KEYS)
-    assert len(names) == 5
+    assert len(names) == 6
     print("manifest:", json.dumps(manifest, separators=(",", ":")))
 
 

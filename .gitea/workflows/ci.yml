@@ -273,6 +273,8 @@ jobs:
           '@
           $out | python -c $py $exe
   macos:
+    # GitHub's macOS arm64 pool often has no runner, so the job queues forever. Set the repo variable MACOS_CI=1 to run it.
+    if: vars.MACOS_CI == '1'
     runs-on: github-hosted-macos
     steps:
       - uses: actions/checkout@v4

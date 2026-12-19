@@ -126,10 +126,44 @@ This project is licensed under the GNU General Public License, version 3 or (at 
 - Components used: selecting the GPUI platform backend as a Cargo dependency of `tools/launcher` (`afterglow-launcher`), not vendored or modified.
 - Notice: Apache-2.0 is compatible with GPL-3.0; the combined launcher binary is distributed under GPL-3.0-or-later.
 
+## Update client crates (launcher self-update)
+These crates are resolved in `tools/launcher/Cargo.lock` and consumed unmodified from crates.io; nothing is vendored into the tree.
+
+### ureq
+- Source: https://github.com/algesten/ureq (crates.io `ureq` 3.6.0)
+- License: MIT OR Apache-2.0
+- Components used: HTTPS client for the release feed and asset download (`default-features = false`, features `json`, `rustls-no-provider`, `rustls-webpki-roots`).
+- Notice: MIT and Apache-2.0 are compatible with GPL-3.0. Its dependency `ureq-proto` 0.7.2 and `untrusted` 0.9.0 are the same permissive families (MIT OR Apache-2.0, ISC).
+
+### rustls
+- Source: https://github.com/rustls/rustls (crates.io `rustls` 0.23.49, `rustls-pki-types` 1.16.0, `rustls-webpki` 0.103.17)
+- License: rustls Apache-2.0 OR ISC OR MIT; rustls-pki-types MIT OR Apache-2.0; rustls-webpki ISC
+- Components used: TLS 1.2/1.3 client with the `ring` provider (`ring` feature, `std`, `tls12`), not `aws-lc-rs`.
+- Notice: all three families are permissive and compatible with GPL-3.0.
+
+### webpki-roots
+- Source: https://github.com/rustls/webpki-roots (crates.io `webpki-roots` 1.0.12)
+- License: CDLA-Permissive-2.0 (data-only root certificate list)
+- Components used: TLS root certificates for the update client.
+- Notice: permissive data license, compatible with GPL-3.0.
+
+### ring
+- Source: https://github.com/briansmith/ring (crates.io `ring` 0.17.14)
+- License: ISC-style for new code (`LICENSE`); BoringSSL/OpenSSL-derived code under ISC and Apache-2.0 (`LICENSE-BoringSSL`); Brian Gladman's assembly and other bits under their permissive terms (`LICENSE-other-bits`); bundled `once_cell` polyfill under MIT OR Apache-2.0.
+- Components used: cryptography backend for rustls (`ring` provider) and `ring::signature::ED25519` to verify the Ed25519 signature over `afterglow-manifest.json` before the launcher trusts its sha256; built from the crate's shipped pregenerated assembly, not modified.
+- Notice: the BoringSSL/OpenSSL-derived portions are ISC/Apache-2.0, both GPL-3.0-compatible; no `NOTICE` file is shipped with the crate.
+
+### base64
+- Source: https://github.com/marshallpierce/rust-base64 (crates.io `base64` 0.23.1)
+- License: MIT OR Apache-2.0
+- Components used: decoding the base64 `afterglow-manifest.json.sig` attachment (`default-features = false`, feature `std`); not modified.
+- Notice: MIT and Apache-2.0 are compatible with GPL-3.0.
+
+
 ## Cargo dependencies (Rust launcher)
 - Source: crates.io, resolved in `tools/launcher/Cargo.lock`; nothing is vendored into the tree.
-- Scope: 715 registry crates, each crate's SPDX expression read from its own `Cargo.toml` in the local registry/vendor cache; 0 crates without a license, 0 under a GPL-3.0-incompatible license.
-- License families: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC and 0BSD make up the bulk; the non-MIT/Apache families are `Unicode-3.0` (the `icu_*` crates), `Zlib` (`zlib-rs`, `miniz_oxide`, `foldhash`, `slotmap`, `bytemuck` and others), `MPL-2.0` (`cbindgen`, `dwrote`, `option-ext`), `BSL-1.0` (`ryu`, `xxhash-rust`), `CC0-1.0` (`dunce`, `imgref`, `notify`, `tiny-keccak`) and one `(MIT OR Apache-2.0) AND NCSA` case (`libfuzzer-sys`, build/dev only; NCSA is permissive and GPL-compatible).
+- Scope: 729 registry crates, each crate's SPDX expression read from its own `Cargo.toml` in the local registry/vendor cache; 0 crates without a license, 0 under a GPL-3.0-incompatible license.
+- License families: MIT, Apache-2.0, BSD-2-Clause, BSD-3-Clause, ISC and 0BSD make up the bulk; the non-MIT/Apache families are `Unicode-3.0` (the `icu_*` crates), `Zlib` (`zlib-rs`, `miniz_oxide`, `foldhash`, `slotmap`, `bytemuck` and others), `MPL-2.0` (`cbindgen`, `dwrote`, `option-ext`), `BSL-1.0` (`ryu`, `xxhash-rust`), `CC0-1.0` (`dunce`, `imgref`, `notify`, `tiny-keccak`), `CDLA-Permissive-2.0` (`webpki-roots`, permissive data-only license) and one `(MIT OR Apache-2.0) AND NCSA` case (`libfuzzer-sys`, build/dev only; NCSA is permissive and GPL-compatible).
 - Notice: MPL-2.0 files are consumed unmodified and their sources remain available from crates.io; every family above is compatible with this project's GPL-3.0-or-later.
 
 ## llvm-mingw (20261117) and compiler runtime libraries

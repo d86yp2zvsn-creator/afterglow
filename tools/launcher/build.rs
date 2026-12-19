@@ -141,9 +141,68 @@ fn windows_resources(here: &Path, repo: &Path) {
     }
 }
 
+// The commit a binary was built from: AFTERGLOW_GIT_COMMIT (CI/Nix) first, else `git rev-parse HEAD` of the repo above
+// tools/launcher (+ "-dirty" when the work tree has changes); no `.git` (Nix lib.fileset) is "unknown", never a failure.
+fn git_commit(repo: &Path) -> String {
+    println!("cargo:rerun-if-env-changed=AFTERGLOW_GIT_COMMIT");
+    if let Ok(c) = std::env::var("AFTERGLOW_GIT_COMMIT") {
+        let c = c.trim();
+        if !c.is_empty() {
+            return c.to_string();
+        }
+    }
+    let git = repo.join(".git");
+    if !git.exists() {
+        return "unknown".to_string();
+    }
+    println!("cargo:rerun-if-changed={}", git.join("HEAD").display());
+    if let Ok(head) = std::fs::read_to_string(git.join("HEAD")) {
+        if let Some(r) = head.trim().strip_prefix("ref: ") {
+            println!("cargo:rerun-if-changed={}", git.join(r).display());
+        }
+    }
+    let run = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(repo).args(args).output().ok();
+    let sha = match run(&["rev-parse", "HEAD"]) {
+        Some(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
+        _ => return "unknown".to_string(),
+    };
+    if sha.is_empty() {
+        return "unknown".to_string();
+    }
+    let dirty = run(&["status", "--porcelain"]).is_some_and(|o| o.status.success() && !o.stdout.is_empty());
+    if dirty {
+        format!("{}-dirty", sha)
+    } else {
+        sha
+    }
+}
+
+// Unix time of the release commit: AFTERGLOW_GIT_COMMIT_TIME (CI) first, else `git log -1 --format=%ct`; unknown stays unset.
+fn git_commit_time(repo: &Path) -> Option<u64> {
+    println!("cargo:rerun-if-env-changed=AFTERGLOW_GIT_COMMIT_TIME");
+    if let Ok(t) = std::env::var("AFTERGLOW_GIT_COMMIT_TIME") {
+        let t = t.trim();
+        if !t.is_empty() {
+            return Some(t.parse().unwrap_or_else(|_| panic!("AFTERGLOW_GIT_COMMIT_TIME is not unix seconds: {t}")));
+        }
+    }
+    if !repo.join(".git").exists() {
+        return None;
+    }
+    let out = std::process::Command::new("git").arg("-C").arg(repo).args(["log", "-1", "--format=%ct"]).output().ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    String::from_utf8_lossy(&out.stdout).trim().parse().ok()
+}
+
 fn main() {
     let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()); // <repo>/tools/launcher
     let repo = here.parent().unwrap().parent().unwrap().to_path_buf();
+    println!("cargo:rustc-env=AG_GIT_SHA={}", git_commit(&repo));
+    if let Some(t) = git_commit_time(&repo) {
+        println!("cargo:rustc-env=AG_GIT_COMMIT_TIME={}", t);
+    }
     let ooz = repo.join("third_party").join("ooz");
     for f in [here.join("botmatch_text.cpp"), ooz.join("kraken.cpp"), ooz.join("stdafx.h")] {
         println!("cargo:rerun-if-changed={}", f.display());

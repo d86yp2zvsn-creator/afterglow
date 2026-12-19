@@ -38,6 +38,20 @@ pub enum Event {
     OptionsSaved,
     /// Open the controller check window from the Settings Controls tab.
     OpenPads,
+    /// A release-feed check finished (off the UI thread).
+    UpdateChecked(Result<crate::updater::CheckOutcome, String>),
+    /// A verified download/install finished: AppImage replaced or Windows script staged and started.
+    UpdateInstalled(Result<UpdateInstallResult, String>),
+}
+
+/// One update install's result: the plan, the target it went to, bytes downloaded and the
+/// PowerShell script when a Windows bundle was staged.
+#[derive(Clone, Debug)]
+pub struct UpdateInstallResult {
+    pub plan: crate::updater::UpdatePlan,
+    pub kind: crate::updater::TargetKind,
+    pub bytes: u64,
+    pub script: Option<PathBuf>,
 }
 
 /// The live model behind the window: the layout the command line found and the
@@ -374,6 +388,38 @@ impl LiveBackend {
         });
     }
 
+    /// Where a self-update could install for this process: AppImage, Windows bundle or read-only.
+    pub fn update_target(&self) -> crate::updater::TargetKind {
+        let here = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(Path::to_path_buf))
+            .unwrap_or_default();
+        crate::updater::detect_target(&here)
+    }
+
+    /// Ask the release feed about the configured channel, off the UI thread.
+    pub fn start_update_check(&self, tx: Sender<Event>) {
+        let cfg = crate::updater::config(&self.layout);
+        thread::spawn(move || {
+            let res = crate::updater::check(&cfg.feed, cfg.channel);
+            let _ = tx.send(Event::UpdateChecked(res));
+        });
+    }
+
+    /// Download, verify and install `plan` for `target`, off the UI thread.
+    pub fn start_update_install(
+        &self,
+        plan: crate::updater::UpdatePlan,
+        target: crate::updater::TargetKind,
+        parent_pid: u32,
+        tx: Sender<Event>,
+    ) {
+        thread::spawn(move || {
+            let res = install_update(&plan, &target, parent_pid, &tx);
+            let _ = tx.send(Event::UpdateInstalled(res));
+        });
+    }
+
     /// Prepare, start and wait for the game. The wait keeps this worker alive,
     /// so the view's button stays disabled for exactly as long as the game runs.
     /// `way` is the window's selected online mode.
@@ -552,6 +598,25 @@ impl LiveBackend {
             };
             if !ok {
                 return Err("AG_LAUNCH_ARGS could not be written to config/launcher_env.txt.".to_string());
+            }
+        }
+        if let Some(on) = changes.auto_update {
+            let ok = if on {
+                crate::envfile::remember(&self.layout, "AG_AUTO_UPDATE", "1")
+            } else {
+                let rm = crate::envfile::forget(&self.layout, "AG_AUTO_UPDATE");
+                if rm {
+                    std::env::remove_var("AG_AUTO_UPDATE");
+                }
+                rm
+            };
+            if !ok {
+                return Err("AG_AUTO_UPDATE could not be written to config/launcher_env.txt.".to_string());
+            }
+        }
+        if let Some(channel) = changes.update_channel {
+            if !crate::envfile::remember(&self.layout, "AG_UPDATE_CHANNEL", channel.as_str()) {
+                return Err("AG_UPDATE_CHANNEL could not be written to config/launcher_env.txt.".to_string());
             }
         }
         for (key, on) in &changes.knobs {
@@ -775,6 +840,43 @@ impl LiveBackend {
             *guard = None;
         }
         ok
+    }
+}
+
+/// Download to a `.part`, verify sha256, then swap: AppImage rename, or Windows payload
+/// extraction + `apply.ps1` start. Runs on the install worker thread.
+fn install_update(
+    plan: &crate::updater::UpdatePlan,
+    target: &crate::updater::TargetKind,
+    parent_pid: u32,
+    tx: &Sender<Event>,
+) -> Result<UpdateInstallResult, String> {
+    use crate::updater::TargetKind;
+    match target {
+        TargetKind::AppImage { path } => {
+            let _ = tx.send(Event::Log(format!("update: downloading {} ...", plan.asset_name)));
+            let bytes = crate::updater::install_appimage(&plan.asset_url, &plan.sha256, path)?;
+            Ok(UpdateInstallResult { plan: plan.clone(), kind: target.clone(), bytes, script: None })
+        }
+        TargetKind::WindowsBundle { dir } => {
+            let ver = crate::updater::script_version(&plan.version)?;
+            let zip = dir.join("_update").join(&ver).join("update.zip");
+            let _ = tx.send(Event::Log(format!("update: downloading {} ...", plan.asset_name)));
+            let bytes = crate::updater::download_verified(&plan.asset_url, &plan.sha256, &zip)?;
+            let script = match crate::updater::stage_windows_update(dir, &ver, &zip, parent_pid) {
+                Ok(s) => s,
+                Err(e) => {
+                    let _ = std::fs::remove_file(&zip);
+                    return Err(e);
+                }
+            };
+            let _ = std::fs::remove_file(&zip);
+            crate::updater::spawn_apply_script(&script)?;
+            Ok(UpdateInstallResult { plan: plan.clone(), kind: target.clone(), bytes, script: Some(script) })
+        }
+        TargetKind::ReadOnly { reason } => {
+            Err(format!("this build cannot install an update in place: {}", reason))
+        }
     }
 }
 
@@ -1986,8 +2088,8 @@ GAME_DIR=/repo/dump
         std::fs::create_dir_all(work.join("sa/image")).unwrap();
         std::fs::write(work.join("sa/gen/code_000.c"), "void f(void){}\n").unwrap();
         std::fs::write(work.join("sa/image/image.bin"), b"x").unwrap();
-        std::fs::write(work.join("afterglow_vk.so"), b"x").unwrap();
-        std::fs::write(work.join("duskbloods_game"), b"x").unwrap();
+        std::fs::write(work.join(crate::layout::vk_name()), b"x").unwrap();
+        std::fs::write(work.join(crate::layout::con_name()), b"x").unwrap();
         std::fs::write(work.join("duskbloods_game.build.json"), "{}").unwrap();
 
         let mut backend = LiveBackend::default();
@@ -2177,4 +2279,98 @@ GAME_DIR=/repo/dump
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+
+    #[test]
+    fn save_launcher_writes_auto_update_and_channel() {
+        let dir = temp_dir("upd-settings");
+        let user = dir.join("user");
+        std::fs::create_dir_all(&user).unwrap();
+        std::fs::write(user.join("launcher_env.txt"), "").unwrap();
+        std::env::remove_var("AG_AUTO_UPDATE");
+        std::env::remove_var("AG_UPDATE_CHANNEL");
+        let mut args = Args::default();
+        args.game = Some(dir.to_string_lossy().into_owned());
+        args.user = Some(user.to_string_lossy().into_owned());
+        let mut backend = LiveBackend { args, ..Default::default() };
+        backend.refresh();
+        assert_eq!(crate::envfile::setting(&backend.layout, "AG_AUTO_UPDATE"), "");
+        assert_eq!(crate::envfile::setting(&backend.layout, "AG_UPDATE_CHANNEL"), "");
+        assert!(!crate::updater::auto_check_enabled(&backend.layout));
+        assert_eq!(crate::updater::config(&backend.layout).channel, crate::updater::Channel::Stable);
+
+        backend
+            .save_launcher(&LauncherChanges {
+                auto_update: Some(true),
+                update_channel: Some(crate::updater::Channel::Prerelease),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(crate::envfile::setting(&backend.layout, "AG_AUTO_UPDATE"), "1");
+        assert_eq!(crate::envfile::setting(&backend.layout, "AG_UPDATE_CHANNEL"), "prerelease");
+        assert!(crate::updater::auto_check_enabled(&backend.layout));
+        assert_eq!(crate::updater::config(&backend.layout).channel, crate::updater::Channel::Prerelease);
+
+        // Turning it off forgets the line; stable is written back explicitly.
+        backend
+            .save_launcher(&LauncherChanges {
+                auto_update: Some(false),
+                update_channel: Some(crate::updater::Channel::Stable),
+                ..Default::default()
+            })
+            .unwrap();
+        assert_eq!(crate::envfile::setting(&backend.layout, "AG_AUTO_UPDATE"), "");
+        assert!(!crate::updater::auto_check_enabled(&backend.layout));
+        assert_eq!(crate::envfile::setting(&backend.layout, "AG_UPDATE_CHANNEL"), "stable");
+        let text = std::fs::read_to_string(&backend.layout.env_file).unwrap();
+        assert!(!text.contains("AG_AUTO_UPDATE"), "{}", text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn install_update_appimage_loopback() {
+        use sha2::{Digest, Sha256};
+        use std::net::TcpListener;
+        let payload = b"ELF fake appimage update payload".repeat(128);
+        let sha = format!("{:x}", Sha256::digest(&payload));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let body = payload.clone();
+        let server = thread::spawn(move || {
+            for _ in 0..1 {
+                let Ok((mut sock, _)) = listener.accept() else { break };
+                let mut buf = [0u8; 4096];
+                let n = sock.read(&mut buf).unwrap_or(0);
+                let req = String::from_utf8_lossy(&buf[..n]);
+                assert!(req.contains("/afterglow-9.9.9.AppImage"), "{}", req);
+                let head = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len());
+                let _ = sock.write_all(head.as_bytes());
+                let _ = sock.write_all(&body);
+            }
+        });
+        let dir = temp_dir("upd-install");
+        let target_path = dir.join("afterglow.AppImage");
+        std::fs::write(&target_path, b"old").unwrap();
+        let plan = crate::updater::UpdatePlan {
+            channel: crate::updater::Channel::Stable,
+            version: "9.9.9".to_string(),
+            tag: "v9.9.9".to_string(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            published_at: "2026-12-17T12:00:00Z".to_string(),
+            asset_name: "afterglow-9.9.9.AppImage".to_string(),
+            asset_url: format!("http://127.0.0.1:{}/afterglow-9.9.9.AppImage", port),
+            sha256: sha,
+            notes: String::new(),
+        };
+        let target = crate::updater::TargetKind::AppImage { path: target_path.clone() };
+        let (tx, rx) = mpsc::channel();
+        let done = install_update(&plan, &target, 0, &tx).unwrap();
+        server.join().unwrap();
+        assert_eq!(done.bytes as usize, payload.len());
+        assert!(done.script.is_none());
+        assert_eq!(std::fs::read(&target_path).unwrap(), payload);
+        // The worker reports progress lines while it downloads.
+        assert!(rx.try_iter().any(|e| matches!(e, Event::Log(l) if l.contains("downloading"))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

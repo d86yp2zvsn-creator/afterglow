@@ -20,6 +20,7 @@ fn main() {
     // their own and the headless start. --test-click keeps the window for every flag.
     if !a.bad.is_empty()
         || a.help
+        || a.check_update
         || a.test_controller
         || (a.collect && !a.test_click)
         || (a.botmatch.is_some() && !a.test_click)

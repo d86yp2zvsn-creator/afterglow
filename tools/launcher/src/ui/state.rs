@@ -400,6 +400,12 @@ pub enum ActionRequest {
     CollectLogs,
     TestPads,
     OpenOptions,
+    /// Ask the release feed about available updates (read-only, off the UI thread).
+    CheckUpdate,
+    /// Download, verify and install the available update.
+    InstallUpdate,
+    /// Respawn the installed AppImage and exit so the new build runs.
+    RestartUpdate,
 }
 
 /// Tracks how the dump folder was selected.
@@ -430,6 +436,22 @@ impl FolderCheck {
     }
 }
 
+/// What the update banner shows.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UpdateUiState {
+    /// Nothing checked yet (auto-check off and no manual check).
+    Idle,
+    Checking,
+    UpToDate { version: String },
+    Available(crate::updater::UpdatePlan),
+    Unavailable(String),
+    Failed(String),
+    Installing(crate::updater::UpdatePlan),
+    InstallFailed { plan: crate::updater::UpdatePlan, error: String },
+    /// Installed in place (AppImage) or staged (Windows): a restart finishes it.
+    RestartReady(crate::updater::UpdatePlan),
+}
+
 /// The Play & Setup view's state.
 #[derive(Clone, Debug)]
 pub struct LauncherModel {
@@ -456,6 +478,10 @@ pub struct LauncherModel {
     pub missing_work: bool,
     /// True when valid folders and built game binaries exist even if `--check` errored.
     pub can_play: bool,
+    /// The self-update status the banner shows.
+    pub update: UpdateUiState,
+    /// A failed staged Windows update (`_update/error.txt` without `applied`), shown as a warning.
+    pub update_error: Option<String>,
 }
 
 impl Default for LauncherModel {
@@ -481,6 +507,8 @@ impl Default for LauncherModel {
             convert_offered: true,
             missing_work: false,
             can_play: false,
+            update: UpdateUiState::Idle,
+            update_error: None,
         }
     }
 }
@@ -488,6 +516,88 @@ impl Default for LauncherModel {
 impl LauncherModel {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Start an update check; false when a check, install or pending restart owns the banner.
+    pub fn begin_update_check(&mut self) -> bool {
+        if matches!(
+            self.update,
+            UpdateUiState::Checking | UpdateUiState::Installing(_) | UpdateUiState::RestartReady(_)
+        ) {
+            return false;
+        }
+        self.update = UpdateUiState::Checking;
+        true
+    }
+
+    /// Take a check answer and return the log line for it. A late answer cannot
+    /// overwrite an install that already moved the banner on.
+    pub fn apply_update_check(&mut self, res: Result<crate::updater::CheckOutcome, String>) -> Option<String> {
+        use crate::updater::CheckOutcome;
+        if matches!(self.update, UpdateUiState::Installing(_) | UpdateUiState::RestartReady(_)) {
+            return None;
+        }
+        let (state, line) = match res {
+            Ok(CheckOutcome::UpToDate { detail, .. }) => (
+                UpdateUiState::UpToDate { version: crate::VERSION.to_string() },
+                format!("update: {}", detail),
+            ),
+            Ok(CheckOutcome::Available(plan)) => {
+                let line = format!(
+                    "update: {} is available (asset {}, sha256 {})",
+                    plan.version, plan.asset_name, plan.sha256
+                );
+                (UpdateUiState::Available(plan), line)
+            }
+            Ok(CheckOutcome::Unavailable { version, tag, reason }) => (
+                UpdateUiState::Unavailable(format!("{}: {}", version, reason)),
+                format!("update: {} (tag {}) is not installable: {}", version, tag, reason),
+            ),
+            Err(e) => (UpdateUiState::Failed(e.clone()), format!("update: check failed: {}", e)),
+        };
+        self.update = state;
+        Some(line)
+    }
+
+    /// Why an install must be refused right now, if it must: the game, a build,
+    /// a lift, a conversion or a log collection is running.
+    pub fn install_blocked_reason(&self) -> Option<&'static str> {
+        self.install_blocked_for(crate::ini::game_running())
+    }
+
+    /// Same, with the outside-game probe passed in so callers and tests do not
+    /// re-read the process table between two decisions.
+    pub fn install_blocked_for(&self, external_running: bool) -> Option<&'static str> {
+        if self.running || self.game_running || external_running {
+            Some("cannot install while the game or a build/lift/convert job is running")
+        } else {
+            None
+        }
+    }
+
+    /// Stage an install: Installing, with the plan kept for a retry message.
+    pub fn begin_update_install(&mut self, plan: crate::updater::UpdatePlan) {
+        self.update = UpdateUiState::Installing(plan);
+    }
+
+    /// An install finished: RestartReady, with the log line for it.
+    pub fn apply_update_install_ok(&mut self, plan: crate::updater::UpdatePlan, bytes: u64) -> String {
+        let line = format!("update: {} installed ({} bytes); restart the launcher to use it", plan.version, bytes);
+        self.update = UpdateUiState::RestartReady(plan);
+        line
+    }
+
+    /// An install failed: keep the plan so the banner can offer a retry.
+    pub fn apply_update_install_err(&mut self, error: String) -> String {
+        let plan = match &self.update {
+            UpdateUiState::Installing(plan) => Some(plan.clone()),
+            _ => None,
+        };
+        self.update = match plan {
+            Some(plan) => UpdateUiState::InstallFailed { plan, error: error.clone() },
+            None => UpdateUiState::Failed(error.clone()),
+        };
+        format!("update: install failed: {}", error)
     }
 
     /// A `build.py --check` answer arrived.
@@ -1313,6 +1423,10 @@ pub struct LauncherChanges {
     pub local_server: Option<bool>,
     /// Custom launch arguments (`AG_LAUNCH_ARGS`), when changed.
     pub launch_args: Option<String>,
+    /// Startup update check (`AG_AUTO_UPDATE`, default off), when changed.
+    pub auto_update: Option<bool>,
+    /// Release channel (`AG_UPDATE_CHANNEL`, stable default), when changed.
+    pub update_channel: Option<crate::updater::Channel>,
     /// The Advanced switches that moved, with their new state.
     pub knobs: Vec<(&'static str, bool)>,
 }
@@ -1323,6 +1437,8 @@ impl LauncherChanges {
             && self.online.is_none()
             && self.local_server.is_none()
             && self.launch_args.is_none()
+            && self.auto_update.is_none()
+            && self.update_channel.is_none()
             && self.knobs.is_empty()
     }
 }
@@ -1500,6 +1616,12 @@ pub struct OptionsModel {
     /// Wrapper/flags applied to the game command (`AG_LAUNCH_ARGS`), staged.
     launch_args: String,
     saved_launch_args: String,
+    /// Startup update check (`AG_AUTO_UPDATE`, default off), staged.
+    auto_update: bool,
+    saved_auto_update: bool,
+    /// Release channel (`AG_UPDATE_CHANNEL`, stable default), staged.
+    update_channel: crate::updater::Channel,
+    saved_update_channel: crate::updater::Channel,
     /// The Advanced tab's switches, by `ADV_KNOBS` index.
     knobs: Vec<bool>,
     saved_knobs: Vec<bool>,
@@ -1535,6 +1657,10 @@ impl Default for OptionsModel {
             saved_local_server: true,
             launch_args: String::new(),
             saved_launch_args: String::new(),
+            auto_update: false,
+            saved_auto_update: false,
+            update_channel: crate::updater::Channel::Stable,
+            saved_update_channel: crate::updater::Channel::Stable,
             knobs: vec![false; ADV_KNOBS.len()],
             saved_knobs: vec![false; ADV_KNOBS.len()],
             pad,
@@ -1762,6 +1888,44 @@ impl OptionsModel {
         self.saved_launch_args = args;
     }
 
+    /// Whether a start checks the release feed (`AG_AUTO_UPDATE`).
+    pub fn auto_update(&self) -> bool {
+        self.auto_update
+    }
+
+    /// Stage the startup update check; false when it did not change.
+    pub fn set_auto_update(&mut self, on: bool) -> bool {
+        if self.auto_update == on {
+            return false;
+        }
+        self.auto_update = on;
+        true
+    }
+
+    pub fn adopt_auto_update(&mut self, on: bool) {
+        self.auto_update = on;
+        self.saved_auto_update = on;
+    }
+
+    /// The release channel a check follows (`AG_UPDATE_CHANNEL`).
+    pub fn update_channel(&self) -> crate::updater::Channel {
+        self.update_channel
+    }
+
+    /// Stage the release channel; false when it did not change.
+    pub fn set_update_channel(&mut self, channel: crate::updater::Channel) -> bool {
+        if self.update_channel == channel {
+            return false;
+        }
+        self.update_channel = channel;
+        true
+    }
+
+    pub fn adopt_update_channel(&mut self, channel: crate::updater::Channel) {
+        self.update_channel = channel;
+        self.saved_update_channel = channel;
+    }
+
     /// An Advanced tab switch, as its row shows it.
     pub fn knob(&self, key: &str) -> bool {
         ADV_KNOBS
@@ -1800,6 +1964,8 @@ impl OptionsModel {
             online,
             local_server: (self.local_server != self.saved_local_server).then_some(self.local_server),
             launch_args: (self.launch_args != self.saved_launch_args).then(|| self.launch_args.clone()),
+            auto_update: (self.auto_update != self.saved_auto_update).then_some(self.auto_update),
+            update_channel: (self.update_channel != self.saved_update_channel).then_some(self.update_channel),
             knobs: self.knob_changes(),
         }
     }
@@ -1948,6 +2114,12 @@ impl OptionsModel {
         if self.launch_args != self.saved_launch_args {
             out.push("Launch arguments");
         }
+        if self.auto_update != self.saved_auto_update {
+            out.push("Check for updates on launch");
+        }
+        if self.update_channel != self.saved_update_channel {
+            out.push("Update channel");
+        }
         for (i, row) in CONTROL_ROWS.iter().enumerate() {
             if (i < 16 && self.pad[i] != self.saved_pad[i]) || self.keys[i] != self.saved_keys[i] {
                 out.push(row.name);
@@ -2011,6 +2183,8 @@ impl OptionsModel {
         self.saved_online_use = self.online_use;
         self.saved_local_server = self.local_server;
         self.saved_launch_args = self.launch_args.clone();
+        self.saved_auto_update = self.auto_update;
+        self.saved_update_channel = self.update_channel;
         self.saved_knobs = self.knobs.clone();
         Ok(SaveOutcome { ini, bindings, direct, launcher })
     }
@@ -2027,6 +2201,8 @@ impl OptionsModel {
         self.direct = DirectOnline::default();
         self.local_server = true;
         self.launch_args.clear();
+        self.auto_update = false;
+        self.update_channel = crate::updater::Channel::Stable;
         self.reset_controls();
         for on in self.knobs.iter_mut() {
             *on = false;
@@ -2509,6 +2685,8 @@ mod tests {
                 online: Some((Some(PathBuf::from("/pkg")), true)),
                 local_server: None,
                 launch_args: None,
+                auto_update: None,
+                update_channel: None,
                 knobs: vec![("RX_VK_PRECOMPILE", true)],
             }
         );
@@ -2540,6 +2718,8 @@ mod tests {
                 online: Some((None, false)),
                 local_server: Some(true),
                 launch_args: Some(String::new()),
+                auto_update: None,
+                update_channel: None,
                 knobs: vec![("RX_VK_MIRROR", false)],
             }
         );
@@ -3013,5 +3193,118 @@ mod tests {
         assert_eq!(o.key_binding(16), [87, 0]);
         assert_eq!(o.value("Layout preset"), Some(0));
         assert!(o.is_dirty());
+    }
+
+    fn update_plan() -> crate::updater::UpdatePlan {
+        crate::updater::UpdatePlan {
+            channel: crate::updater::Channel::Stable,
+            version: "9.9.9".to_string(),
+            tag: "v9.9.9".to_string(),
+            commit: "0123456789abcdef0123456789abcdef01234567".to_string(),
+            published_at: "2026-12-17T12:00:00Z".to_string(),
+            asset_name: "afterglow-9.9.9-linux-x86_64.AppImage".to_string(),
+            asset_url: "http://127.0.0.1:1/app.AppImage".to_string(),
+            sha256: "0".repeat(64),
+            notes: "notes".to_string(),
+        }
+    }
+
+    #[test]
+    fn options_model_stages_update_settings_until_saved() {
+        let mut o = OptionsModel::new();
+        assert!(!o.auto_update(), "AG_AUTO_UPDATE defaults off");
+        assert_eq!(o.update_channel(), crate::updater::Channel::Stable);
+        assert!(!o.set_auto_update(false));
+        assert!(!o.set_update_channel(crate::updater::Channel::Stable));
+        assert!(o.set_auto_update(true));
+        assert!(o.set_update_channel(crate::updater::Channel::Prerelease));
+        assert!(o.is_dirty());
+        assert_eq!(o.dirty_rows(), vec!["Check for updates on launch", "Update channel"]);
+        assert_eq!(
+            o.launcher_changes(),
+            LauncherChanges {
+                auto_update: Some(true),
+                update_channel: Some(crate::updater::Channel::Prerelease),
+                ..Default::default()
+            }
+        );
+        // A running game refuses the save, keeping the staging.
+        o.running = true;
+        assert_eq!(o.save(), Err(SaveError::GameRunning));
+        o.running = false;
+        let saved = o.save().unwrap();
+        assert_eq!(saved.launcher.auto_update, Some(true));
+        assert_eq!(saved.launcher.update_channel, Some(crate::updater::Channel::Prerelease));
+        assert!(!o.is_dirty());
+        assert_eq!(o.save(), Err(SaveError::NothingChanged));
+
+        // Adopt reads the values back from the env file without dirtying.
+        let mut o = OptionsModel::new();
+        o.adopt_auto_update(true);
+        o.adopt_update_channel(crate::updater::Channel::Prerelease);
+        assert!(!o.is_dirty());
+        assert!(o.auto_update());
+        assert_eq!(o.update_channel(), crate::updater::Channel::Prerelease);
+        o.reset();
+        assert!(!o.auto_update());
+        assert_eq!(o.update_channel(), crate::updater::Channel::Stable);
+    }
+
+    #[test]
+    fn launcher_model_update_transitions_and_install_guard() {
+        let plan = update_plan();
+        let mut m = LauncherModel::new();
+        assert!(matches!(m.update, UpdateUiState::Idle));
+        // The probe is passed in, so the assertions stay deterministic while other
+        // tests spawn dummy game processes concurrently.
+        assert!(m.install_blocked_for(false).is_none());
+        assert!(m.install_blocked_for(true).is_some());
+
+        assert!(m.begin_update_check());
+        assert!(matches!(m.update, UpdateUiState::Checking));
+        assert!(!m.begin_update_check(), "one check at a time");
+        let line = m.apply_update_check(Ok(crate::updater::CheckOutcome::Available(plan.clone()))).unwrap();
+        assert!(line.contains("9.9.9") && line.contains("available"), "{}", line);
+        assert!(matches!(&m.update, UpdateUiState::Available(p) if *p == plan));
+
+        // A failed check says so.
+        let line = m.apply_update_check(Err("offline".to_string())).unwrap();
+        assert!(line.contains("offline"), "{}", line);
+        assert!(matches!(&m.update, UpdateUiState::Failed(e) if e == "offline"));
+
+        // Unavailable carries the reason.
+        let line = m
+            .apply_update_check(Ok(crate::updater::CheckOutcome::Unavailable {
+                version: "prerelease".to_string(),
+                tag: "prerelease".to_string(),
+                reason: "no asset".to_string(),
+            }))
+            .unwrap();
+        assert!(line.contains("no asset"), "{}", line);
+        assert!(matches!(&m.update, UpdateUiState::Unavailable(s) if s.contains("no asset")));
+
+        // Install is refused while the game or a job is running.
+        m.running = true;
+        assert!(m.install_blocked_reason().is_some());
+        m.running = false;
+        m.game_running = true;
+        assert!(m.install_blocked_reason().is_some());
+        m.game_running = false;
+        assert!(m.install_blocked_for(false).is_none());
+
+        m.begin_update_install(plan.clone());
+        assert!(matches!(&m.update, UpdateUiState::Installing(p) if *p == plan));
+        let line = m.apply_update_install_err("disk full".to_string());
+        assert!(line.contains("disk full"), "{}", line);
+        assert!(matches!(&m.update, UpdateUiState::InstallFailed { plan: p, error } if *p == plan && error == "disk full"));
+
+        m.begin_update_install(plan.clone());
+        let line = m.apply_update_install_ok(plan.clone(), 4096);
+        assert!(line.contains("4096") && line.contains("restart"), "{}", line);
+        assert!(matches!(&m.update, UpdateUiState::RestartReady(p) if *p == plan));
+        // A late check answer does not overwrite the installed banner.
+        assert!(m.apply_update_check(Err("late".to_string())).is_none());
+        assert!(matches!(&m.update, UpdateUiState::RestartReady(_)));
+        assert!(!m.begin_update_check(), "no check after the install");
     }
 }

@@ -42,6 +42,8 @@ pub struct LauncherView {
     pub model: LauncherModel,
     /// The command line's folders and the source tree the build scripts live in.
     pub backend: LiveBackend,
+    /// Where a self-update could install for this build, probed once at start.
+    update_target: crate::updater::TargetKind,
     /// A folder the picker returns without opening a dialog: `--test-*` and
     /// headless runs set it, so no window system is needed to finish a flow.
     pub stub_folder: Option<PathBuf>,
@@ -86,9 +88,11 @@ impl LauncherView {
         model.missing_work = backend.has_dump_files() && !backend.work_check().is_good();
         let focus = cx.focus_handle();
         focus.focus(window, cx);
-        let view = LauncherView {
+        let update_target = backend.update_target();
+        let mut view = LauncherView {
             model,
             backend,
+            update_target,
             stub_folder,
             on_request: None,
             test_mode: None,
@@ -100,6 +104,15 @@ impl LauncherView {
             log_panel: LogPanel::new(),
         };
         view.start_check();
+        if crate::updater::auto_check_enabled(&view.backend.layout) {
+            view.start_update_check();
+        }
+        // A plain GUI start skips cli::run_args, so clean up after an applied update here.
+        crate::updater::startup_cleanup();
+        if let Some(err) = crate::updater::startup_update_error() {
+            view.model.log.push(err.clone());
+            view.model.update_error = Some(err);
+        }
         cx.spawn_in(window, async move |this, cx| {
             loop {
                 cx.background_executor().timer(Duration::from_millis(80)).await;
@@ -123,6 +136,15 @@ impl LauncherView {
             // `Checked` carries the lines: sending Log first would repeat them.
             let _ = tx.send(Event::Checked(badge, lines));
         });
+    }
+
+    /// Ask the release feed once, off the UI thread. Auto at start only when AG_AUTO_UPDATE says so.
+    fn start_update_check(&mut self) {
+        if !self.model.begin_update_check() {
+            return;
+        }
+        self.model.log.push("window: Check for updates".to_string());
+        self.backend.start_update_check(self.events_tx.clone());
     }
 
     fn poll_events(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -217,6 +239,28 @@ impl LauncherView {
                 self.model.log.push(notice.clone());
                 self.model.notice = notice;
                 self.model.notice_path = None;
+            }
+            Event::UpdateChecked(res) => {
+                if let Some(line) = self.model.apply_update_check(res) {
+                    self.model.log.push(line.clone());
+                    self.model.notice = line;
+                }
+            }
+            Event::UpdateInstalled(res) => {
+                let (line, windows) = match res {
+                    Ok(done) => {
+                        let windows = matches!(done.kind, crate::updater::TargetKind::WindowsBundle { .. });
+                        (self.model.apply_update_install_ok(done.plan, done.bytes), windows)
+                    }
+                    Err(e) => (self.model.apply_update_install_err(e), false),
+                };
+                self.model.log.push(line.clone());
+                self.model.notice = line;
+                if windows {
+                    // apply.ps1 waits for this process to exit, swaps the bundle and relaunches the game.
+                    self.model.log.push("window: closing so the Windows update script can swap files".to_string());
+                    cx.quit();
+                }
             }
         }
         let _ = cx;
@@ -346,6 +390,67 @@ impl LauncherView {
                 self.model.running = true;
                 self.model.log.push("window: Collect my logs".to_string());
                 self.backend.start_logs(self.events_tx.clone());
+            }
+            ActionRequest::CheckUpdate => {
+                if matches!(self.model.update, UpdateUiState::RestartReady(_)) {
+                    self.model.log.push("update: already installed, restart to use it".to_string());
+                } else if !self.model.begin_update_check() {
+                    self.model.log.push("update: a check or install is already running".to_string());
+                } else {
+                    self.model.log.push("window: Check for updates".to_string());
+                    self.backend.start_update_check(self.events_tx.clone());
+                }
+            }
+            ActionRequest::InstallUpdate => {
+                let plan = match &self.model.update {
+                    UpdateUiState::Available(plan) => Some(plan.clone()),
+                    UpdateUiState::InstallFailed { plan, .. } => Some(plan.clone()),
+                    _ => None,
+                };
+                let Some(plan) = plan else {
+                    self.model.log.push("update: nothing to install".to_string());
+                    cx.notify();
+                    return;
+                };
+                if let Some(reason) = self.model.install_blocked_reason() {
+                    let line = format!("update: {}", reason);
+                    self.model.log.push(line);
+                    self.model.notice =
+                        "Close the game and wait for the running job before installing the update.".to_string();
+                    cx.notify();
+                    return;
+                }
+                let target = self.update_target.clone();
+                if !target.can_install() {
+                    let line = format!("update: cannot install in place: {}", target.label());
+                    self.model.log.push(line.clone());
+                    self.model.notice = line;
+                    cx.notify();
+                    return;
+                }
+                self.model.begin_update_install(plan.clone());
+                self.model.log.push(format!("window: Install update {}", plan.version));
+                self.backend.start_update_install(plan, target, std::process::id(), self.events_tx.clone());
+            }
+            ActionRequest::RestartUpdate => {
+                if matches!(self.model.update, UpdateUiState::RestartReady(_)) {
+                    let appimage = std::env::var("APPIMAGE").unwrap_or_default();
+                    let appimage = appimage.trim().to_string();
+                    if !appimage.is_empty() {
+                        self.model.log.push(format!("window: restarting {}", appimage));
+                        match std::process::Command::new(&appimage).spawn() {
+                            Ok(_) => cx.quit(),
+                            Err(e) => {
+                                let line = format!("update: could not restart {}: {}", appimage, e);
+                                self.model.log.push(line.clone());
+                                self.model.notice = line;
+                            }
+                        }
+                    } else {
+                        // Windows: apply.ps1 was started at install time; exit so it can swap.
+                        cx.quit();
+                    }
+                }
             }
         }
         cx.notify();
@@ -824,6 +929,83 @@ impl LauncherView {
             .into_any_element()
     }
 
+    /// The update status banner: manual Check for updates, Install update and Restart controls.
+    fn update_banner(&self, cx: &mut Context<Self>) -> AnyElement {
+        let muted = cx.theme().muted_foreground;
+        let danger = cx.theme().danger;
+        let fg = cx.theme().foreground;
+        let target = &self.update_target;
+        let (status, tone) = match &self.model.update {
+            UpdateUiState::Idle => ("Updates: not checked.".to_string(), muted),
+            UpdateUiState::Checking => ("Checking for updates...".to_string(), muted),
+            UpdateUiState::UpToDate { version } => (format!("Up to date ({}).", version), muted),
+            UpdateUiState::Available(plan) => {
+                if target.can_install() {
+                    (format!("Update {} is available ({}).", plan.version, plan.channel.as_str()), fg)
+                } else {
+                    (format!("Update {} is available, but {}.", plan.version, target.label()), muted)
+                }
+            }
+            UpdateUiState::Unavailable(reason) => (format!("No installable update: {}", reason), muted),
+            UpdateUiState::Failed(e) => (format!("Update check failed: {}", e), danger),
+            UpdateUiState::Installing(plan) => (format!("Installing update {}...", plan.version), muted),
+            UpdateUiState::InstallFailed { plan, error } => {
+                (format!("Update {} did not install: {}", plan.version, error), danger)
+            }
+            UpdateUiState::RestartReady(plan) => {
+                (format!("Update {} installed: restart the launcher to use it.", plan.version), fg)
+            }
+        };
+        let checking = matches!(self.model.update, UpdateUiState::Checking | UpdateUiState::Installing(_));
+        let mut row = gpui_component::h_flex().gap_2().items_center().child(
+            div().flex_1().min_w(px(0.)).text_xs().text_color(tone).child(status),
+        );
+        let installable = matches!(
+            self.model.update,
+            UpdateUiState::Available(_) | UpdateUiState::InstallFailed { .. }
+        ) && target.can_install();
+        if installable {
+            // Kept clickable while a job runs: the handler logs and shows the refusal.
+            row = row.child(
+                Button::new("install-update")
+                    .label("Install update")
+                    .small()
+                    .primary()
+                    .disabled(checking)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.handle(ActionRequest::InstallUpdate, window, cx);
+                    })),
+            );
+        }
+        if matches!(self.model.update, UpdateUiState::RestartReady(_)) {
+            row = row.child(
+                Button::new("restart-update")
+                    .label("Restart")
+                    .small()
+                    .primary()
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.handle(ActionRequest::RestartUpdate, window, cx);
+                    })),
+            );
+        } else {
+            row = row.child(
+                Button::new("check-update")
+                    .label(if checking { "Checking..." } else { "Check for updates" })
+                    .small()
+                    .ghost()
+                    .disabled(checking)
+                    .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                        this.handle(ActionRequest::CheckUpdate, window, cx);
+                    })),
+            );
+        }
+        let mut col = v_flex().gap_1().child(row);
+        if let Some(err) = &self.model.update_error {
+            col = col.child(div().text_xs().text_color(danger).child(err.clone()));
+        }
+        theme::card().child(col).into_any_element()
+    }
+
     /// The logs toggle bar, with Collect my logs on the right when expanded.
     fn log_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let lines = self.model.log.len();
@@ -913,6 +1095,7 @@ impl Render for LauncherView {
             .gap_3()
             .text_sm()
             .child(self.header(cx))
+            .child(self.update_banner(cx))
             .child(theme::card().child(self.steps(cx)))
             .child(theme::card().child(self.folder_row(cx)).child(self.progress_row(cx)))
             .child(self.primary_row(cx))

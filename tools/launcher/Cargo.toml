@@ -36,7 +36,14 @@ crc32fast = "1"
 hmac = "0.12"
 sha2 = "0.10"
 hex = "0.4"
+# update signing: Ed25519 verify over the manifest, the same ring the rustls provider already builds
+ring = "0.17"
+# the manifest signature asset is base64, one line
+base64 = { version = "0.23", default-features = false, features = ["std"] }
 serde_json = "1"
+# update check: ureq over rustls with ring + webpki-roots; no aws-lc-rs, so no cmake
+ureq = { version = "3.6", default-features = false, features = ["json", "rustls-no-provider", "rustls-webpki-roots"] }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 
 # macOS: text is drawn only with font-kit, and runtime_shaders compiles the Metal shaders at start-up (no Xcode needed)
 [target.'cfg(target_os = "macos")'.dependencies]
