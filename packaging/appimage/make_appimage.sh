@@ -44,6 +44,9 @@
 # Usage: packaging/appimage/make_appimage.sh [options]
 set -euo pipefail
 
+note() { echo "make_appimage: $*" >&2; }
+die() { echo "make_appimage: $*" >&2; exit 1; }
+
 SCRIPT_DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 REPO=$(CDPATH= cd -- "$SCRIPT_DIR/../.." && pwd)
 WORK="$REPO/.appimage-build"
@@ -139,8 +142,6 @@ declare -A TAKEN=()
 TOTAL=0
 COUNT=0
 
-note() { echo "make_appimage: $*" >&2; }
-die() { echo "make_appimage: $*" >&2; exit 1; }
 rp() { printf '%s%s' "$HOST_ROOT" "$1"; }   # host path for an absolute path
 if [ "$PLAN" = 0 ]; then
     command -v patchelf >/dev/null 2>&1 || die "patchelf not found on PATH (apt-get install patchelf)"

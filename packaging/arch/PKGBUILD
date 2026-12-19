@@ -1,0 +1,79 @@
+# Maintainer: Afterglow packagers <github.cope930@passmail.com>
+# shellcheck shell=bash
+# shellcheck disable=SC2034,SC2154
+pkgname=afterglow
+pkgver=0.3.6
+pkgrel=1
+pkgdesc="Native port of The Duskbloods by static recompilation (bring your own game dump)"
+arch=('x86_64')
+url="https://git.duskbluds.com/extremelysry/afterglow"
+license=('GPL-3.0-or-later')
+depends=(
+  'bash'
+  # Runtime compilation toolchain and Python modules (users lift/build at run time).
+  'python' 'python-lz4' 'clang' 'lld' 'llvm' 'pkgconf' 'gcc'
+  # Shared libraries and headers used by the launcher and the runtime build.
+  'sdl2-compat' 'sdl3' 'ffmpeg' 'opus' 'openssl'
+  'vulkan-headers' 'spirv-headers' 'vulkan-icd-loader'
+  'wayland' 'libxkbcommon' 'libxkbcommon-x11'
+  'fontconfig' 'freetype2' 'libxcb' 'libx11' 'alsa-lib' 'zstd'
+)
+makedepends=('rust')
+options=('!lto')
+source=("$pkgname-$pkgver.tar.gz::https://git.duskbluds.com/extremelysry/afterglow/archive/v$pkgver.tar.gz")
+sha256sums=('SKIP') # replace with the release tarball sha256 before publishing
+
+prepare() {
+  cd "$pkgname" || return 1
+  export CARGO_HOME="$srcdir/cargo-home"
+  # Vendor the locked launcher dependency set; build() and check() stay offline.
+  mkdir -p .cargo
+  cargo vendor --locked --manifest-path tools/launcher/Cargo.toml "$srcdir/vendor" \
+    > "$srcdir/vendor-config.toml"
+  cat "$srcdir/vendor-config.toml" > .cargo/config.toml
+}
+
+build() {
+  cd "$pkgname" || return 1
+  export CARGO_HOME="$srcdir/cargo-home"
+  export CARGO_NET_OFFLINE=true
+  export CARGO_TARGET_DIR="$srcdir/cargo-target"
+  export VULKAN_HEADERS_DIR=/usr
+  export SPIRV_HEADERS_DIR=/usr
+  export VMA_DIR="$PWD/gpu/vk/compat/vma_direct"
+  export WORK_DIR="$PWD/work"
+  mkdir -p "$WORK_DIR/vk-loader-empty/lib"
+  export VULKAN_LOADER_DIR="$WORK_DIR/vk-loader-empty"
+
+  python3 scripts/build_vk.py -j "$(nproc)"
+  python3 -c 'import sys; sys.path[:0] = ["third_party/a64-kit/lift"]; import build_emit; build_emit.build()'
+  cargo build --release --locked --offline --manifest-path tools/launcher/Cargo.toml
+}
+
+check() {
+  cd "$pkgname" || return 1
+  python3 -m unittest tests.test_pac
+
+  local atomic
+  atomic="$(gcc -print-file-name=libatomic.a)"
+  [[ "$atomic" == /* && -f "$atomic" ]] || {
+    echo "libatomic.a not found (gcc -print-file-name=libatomic.a -> $atomic)" >&2
+    return 1
+  }
+
+  CARGO_HOME="$srcdir/cargo-home" CARGO_TARGET_DIR="$srcdir/cargo-target" \
+    cargo test --release --locked --offline --manifest-path tools/launcher/Cargo.toml
+}
+
+package() {
+  cd "$pkgname" || return 1
+  packaging/fhs/install_fhs.sh \
+    --destdir "$pkgdir" \
+    --prefix /usr \
+    --libdir /usr/lib \
+    --repo "$PWD" \
+    --work "$PWD/work" \
+    --launcher-dir "$srcdir/cargo-target/release" \
+    --vk-so "$PWD/work/afterglow_vk.so" \
+    --a64emit-so "$PWD/third_party/a64-kit/lift/liba64emit.so"
+}

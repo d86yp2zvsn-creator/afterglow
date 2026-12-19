@@ -750,9 +750,20 @@ def unit_start_checks(text, rep, bpid, seen, pkg, user, fs, lb):
           "the game ended: stopping" in blog)
     addr = ["127.0.0.1:%d" % fs.fd_port, "%s:%d" % (fs.relay_ip, fs.relay_port)]
     ports = [str(fs.fd_port), str(fs.relay_port)]
-    lk = leaks(blog + text, pkg, addr) + [p for p in ports if re.search(r"(?<!\d)%s(?!\d)" % p, blog)]
+    # The launcher and bridge name the bridge's own loopback ports (and the game socket's): their numbers can
+    # coincide with the package's across TCP/UDP, so strip just that announcement before looking for a leak.
+    # Only loopback literals the bridge can announce; a real address stays visible to the leak check.
+    loop = r"(?:127\.\d{1,3}\.\d{1,3}\.\d{1,3}|\[::1\]|::1)"
+    own = [r"front door on 127\.0\.0\.1:\d+, relay on 127\.0\.0\.1:\d+",
+           r"(?:listening on|udp on) " + loop + r":\d+ \(port \d+\)", r"a game socket \(loopback port \d+\)"]
+    def scrub(s):
+        for o in own:
+            s = re.sub(o, "", s)
+        return s
+    lk = leaks(scrub(blog) + scrub(text), pkg, addr) + [
+        p for p in ports if re.search(r"(?<!\d)%s(?!\d)" % p, scrub(blog))]
     check("no made-up value, server address or server port in the driver's output or the bridge's log", not lk,
-          "%d found" % len(lk))
+          "%d found: %s" % (len(lk), ", ".join(lk)))
     check("the fake front door saw the bridge from 127.0.0.1", fs.tcp_peers and set(fs.tcp_peers) == {"127.0.0.1"})
     check("the fake relay saw the bridge from 127.0.0.1", fs.udp_sources == {"127.0.0.1"}, str(fs.udp_sources))
     check("every socket of ag_bridge on loopback (netstat)", seen and all(on_loopback(s) for s in seen),
