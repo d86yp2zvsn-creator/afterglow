@@ -1,6 +1,6 @@
 [package]
 name = "afterglow-launcher"
-version = "0.3.6"
+version = "0.0.0"
 edition = "2021"
 license = "GPL-3.0-only"
 description = "Duskbloods PC launcher (afterglow): the game's folders, the Bot Match text mod, and the start"
