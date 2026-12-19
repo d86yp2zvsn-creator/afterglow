@@ -135,7 +135,7 @@ Online play is optional: the window's **Online package** row takes the folder of
 
 ### Verify a download
 
-Every release published after manifest signing was added carries `afterglow-manifest.json` with the SHA-256 of each asset and `afterglow-manifest.json.sig`, an Ed25519 signature over the manifest's exact bytes; the launcher refuses an update that lacks either. Older releases (and the rolling `prerelease` before it) do not have a `.sig`. To check a download by hand, with the release's files in the current folder:
+Every release published after manifest signing was added carries `afterglow-manifest.json` with the SHA-256 of each asset and `afterglow-manifest.json.sig`, an Ed25519 signature over the manifest's exact bytes; the launcher refuses an update that lacks either. Older releases published before manifest signing was added, including the old rolling `prerelease`, do not have a `.sig`. To check a download by hand, with the release's files in the current folder:
 
 ```sh
 TAG=v0.3.7 VER=0.3.7
@@ -307,6 +307,7 @@ Coding agents should read `AGENTS.md` first.
 You must own the game and dump it yourself. Do not open issues or pull requests that contain game files, keys or generated C. `scripts/check_content.sh` checks the tree for them.
 
 Licensed under GPL-3.0-or-later; see `LICENSE`. Third-party code and its licenses are listed in `THIRD_PARTY_NOTICES.md`.
+Release downloads include a plain-text `SOURCE` file (the Windows zip's root and `usr/share/licenses/afterglow/SOURCE` in the AppImage) naming the exact commit and release tag of the build and linking to the repository archive `.tar.gz` and `.zip` for that commit. The source archive is not bundled inside the release.
 The overlay's serif face is EB Garamond, embedded in the renderer under the SIL Open Font License 1.1 (see `THIRD_PARTY_NOTICES.md`).
 
 *The Duskbloods* is a trademark of its owners. This project is not affiliated with or endorsed by them.

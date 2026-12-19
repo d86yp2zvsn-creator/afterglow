@@ -69,6 +69,23 @@ LAUNCHER_BIN="$LAUNCHER_DIR/afterglow-launcher"
 AG_LAUNCHER_BIN="$LAUNCHER_DIR/ag_launcher"
 
 [ -d "$REPO" ] || die "source checkout not found: $REPO"
+EXCLUDE_FILE="$REPO/packaging/release_exclude.txt"
+[ -f "$EXCLUDE_FILE" ] || die "missing release exclude list: $EXCLUDE_FILE"
+EXCLUDES=()
+while IFS= read -r line || [ -n "$line" ]; do
+  line="${line#"${line%%[![:space:]]*}"}"
+  line="${line%"${line##*[![:space:]]}"}"
+  case "$line" in ''|'#'*) continue ;; esac
+  EXCLUDES+=("$line")
+done < "$EXCLUDE_FILE"
+is_excluded() {
+  local path=$1 pat
+  for pat in "${EXCLUDES[@]}"; do
+    # shellcheck disable=SC2053
+    if [[ "$path" == $pat ]]; then return 0; fi
+  done
+  return 1
+}
 # only a checkout whose own root is a git work tree gets the tracked-files-only copy
 GIT_TOP=""
 if [ "$(git -C "$REPO" rev-parse --show-toplevel 2>/dev/null || true)" = "$(cd -- "$REPO" && pwd -P)" ]; then
@@ -77,6 +94,7 @@ fi
 for f in \
   "$REPO/scripts/afterglow.sh" \
   "$REPO/LICENSE" \
+  "$REPO/THIRD_PARTY_NOTICES.md" \
   "$REPO/packaging/common/afterglow-launcher.desktop" \
   "$REPO/branding/afterglow-sigil.svg" \
   "$REPO/gpu/vk/vk_api.h" \
@@ -107,19 +125,27 @@ install -d \
 # Copy a repo subtree by its relative path: a git work tree ships tracked files only, so a dev
 # checkout's gitignored scripts/.env and *.so never reach the package; a release tarball keeps cp -a.
 copy_tree() {
-  local rel="$1" dst="$2" slashes depth
+  local rel="$1" dst="$2" slashes depth f
   mkdir -p "$dst"
   if [ -n "$GIT_TOP" ]; then
     slashes="${rel//[!\/]/}"   # $rel keeps its slashes only, so this is the strip depth - 1
     depth=$(( ${#slashes} + 1 ))
-    git -C "$REPO" ls-files -z -- "$rel" \
+    while IFS= read -r -d '' f; do
+      is_excluded "$f" || printf '%s\0' "$f"
+    done < <(git -C "$REPO" ls-files -z -- "$rel") \
       | tar -C "$REPO" --null -T - --ignore-failed-read -cf - \
       | tar -C "$dst" --strip-components="$depth" -xf -
   else
     cp -a "$REPO/$rel/." "$dst/"
+    while IFS= read -r -d '' f; do
+      f="${f#"$dst/"}"
+      if is_excluded "$rel/$f"; then rm -f -- "$dst/$f"; fi
+    done < <(find "$dst" -type f -print0)
+    find "$dst" -mindepth 1 -type d -empty -delete
   fi
   find "$dst" -type d -name __pycache__ -prune -exec rm -rf {} +
   find "$dst" -type f \( -name '*.pyc' -o -name '*.pyo' \) -delete
+  find "$dst" -type f -name '*.md' -delete
 }
 
 copy_tree scripts "$ROOT$SHAREDIR/scripts"
@@ -145,6 +171,7 @@ install -Dm644 "$REPO/packaging/common/afterglow-launcher.desktop" \
 install -Dm644 "$REPO/branding/afterglow-sigil.svg" \
   "$ROOT$ICONDIR/afterglow-launcher.svg"
 install -Dm644 "$REPO/LICENSE" "$ROOT$LICENSEDIR/LICENSE"
+install -Dm644 "$REPO/THIRD_PARTY_NOTICES.md" "$ROOT$LICENSEDIR/THIRD_PARTY_NOTICES.md"
 
 emit_export() {
   printf "export %s=\"\${%s:-%s}\"\n" "$1" "$1" "$2"

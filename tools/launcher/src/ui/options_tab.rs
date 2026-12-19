@@ -60,9 +60,9 @@ impl SelectItem for ChoiceItem {
     }
 }
 
-/// The release-channel choice: stable (default) or prerelease.
+/// The release-channel choice: Stable (default) or Pre-release; the values are the saved AG_UPDATE_CHANNEL spellings.
 pub fn update_channel_items() -> Vec<ChoiceItem> {
-    vec![ChoiceItem::new(0, "stable"), ChoiceItem::new(1, "prerelease")]
+    vec![ChoiceItem::new(0, "Stable"), ChoiceItem::new(1, "Pre-release")]
 }
 
 pub fn update_channel_index(channel: crate::updater::Channel) -> usize {
@@ -1345,7 +1345,7 @@ impl OptionsView {
             cx,
             "AG_UPDATE_CHANNEL",
             "Update channel",
-            "stable takes released versions; prerelease follows the rolling prerelease tag. Saved as AG_UPDATE_CHANNEL in config/launcher_env.txt.",
+            "Stable takes released versions; Pre-release follows the newest pre-release build (vX.Y.Z-<sha>). Saved as AG_UPDATE_CHANNEL in config/launcher_env.txt.",
             1.0,
             Select::new(&self.channel_select)
                 .small()
@@ -1551,7 +1551,7 @@ impl Render for OptionsView {
 
 #[cfg(test)]
 mod tests {
-    use super::{binding_pos, dropdown_items, dropdown_width, fps_items, fps_label, fps_text, gpu_items, key_choice_items, launch_args_examples, pad_choice_items, parse_fps, ChoiceItem, FpsTyped};
+    use super::{binding_pos, dropdown_items, dropdown_width, fps_items, fps_label, fps_text, gpu_items, key_choice_items, launch_args_examples, pad_choice_items, parse_fps, update_channel_index, update_channel_items, ChoiceItem, FpsTyped};
     use super::super::state::{OptionsModel, OptionsRow, RowKind, OPTIONS_ROWS};
 
     fn row(name: &str) -> &'static OptionsRow {
@@ -1560,6 +1560,24 @@ mod tests {
 
     fn values(items: &[ChoiceItem]) -> Vec<i32> {
         items.iter().map(|i| i.value).collect()
+    }
+
+    #[test]
+    fn update_channel_labels_are_stable_and_prerelease_and_round_trip_by_value() {
+        use crate::updater::Channel;
+        let items = update_channel_items();
+        assert_eq!(values(&items), vec![0, 1]);
+        assert_eq!(items[0].label.as_ref(), "Stable");
+        assert_eq!(items[1].label.as_ref(), "Pre-release");
+        // the select's value (not its label) maps to the Channel, and the saved spelling stays stable/prerelease
+        for (i, ch) in [Channel::Stable, Channel::Prerelease].into_iter().enumerate() {
+            assert_eq!(update_channel_index(ch), i);
+            assert_eq!(items[update_channel_index(ch)].value, i as i32);
+            assert_eq!(Channel::parse(ch.as_str()), ch);
+            assert_eq!((items[i].value == 1).then_some(Channel::Prerelease).unwrap_or(Channel::Stable), ch);
+        }
+        assert_eq!(Channel::Stable.as_str(), "stable");
+        assert_eq!(Channel::Prerelease.as_str(), "prerelease");
     }
 
     #[test]

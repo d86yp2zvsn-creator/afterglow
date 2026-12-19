@@ -16,6 +16,7 @@
 #   usr/lib/afterglow/afterglow_vk.so
 #   usr/share/afterglow/          scripts, lifter, host, third_party (+ prebuilt
 #                                 liba64emit.so), branding, gpu headers (like flake.nix)
+#   usr/share/licenses/afterglow/ LICENSE, THIRD_PARTY_NOTICES.md and SOURCE
 #   usr/lib/llvm-18/bin/          real clang, clang++, ld.lld, llvm-cxxfilt
 #   usr/lib/llvm-18/lib/          LLVM/clang libraries and their private deps
 #   usr/lib/llvm-18/lib/clang/18/include/   clang resource headers
@@ -143,6 +144,24 @@ TOTAL=0
 COUNT=0
 
 rp() { printf '%s%s' "$HOST_ROOT" "$1"; }   # host path for an absolute path
+# release content excludes: shared list, one shell glob per line (repo-relative paths)
+EXCLUDE_FILE="$REPO/packaging/release_exclude.txt"
+[ -f "$EXCLUDE_FILE" ] || die "missing release exclude list: $EXCLUDE_FILE"
+EXCLUDES=()
+while IFS= read -r line || [ -n "$line" ]; do
+    line="${line#"${line%%[![:space:]]*}"}"
+    line="${line%"${line##*[![:space:]]}"}"
+    case "$line" in ''|'#'*) continue ;; esac
+    EXCLUDES+=("$line")
+done < "$EXCLUDE_FILE"
+is_excluded() {
+    local path=$1 pat
+    for pat in "${EXCLUDES[@]}"; do
+        # shellcheck disable=SC2053
+        if [[ "$path" == $pat ]]; then return 0; fi
+    done
+    return 1
+}
 if [ "$PLAN" = 0 ]; then
     command -v patchelf >/dev/null 2>&1 || die "patchelf not found on PATH (apt-get install patchelf)"
 fi
@@ -188,18 +207,32 @@ take_dir() {
         cp -a "$src" "$APPDIR/$dest"
     fi
 }
+# release bundles ship no docs; THIRD_PARTY_NOTICES.md is the one .md exception (with LICENSE)
+is_release_doc() {
+    case "$1" in
+        *.md) [ "$(basename -- "$1")" != "THIRD_PARTY_NOTICES.md" ] ;;
+        *) return 1 ;;
+    esac
+}
 # copy a repo dir's tracked files only: gitignored scripts/.env and __pycache__ stay out
 take_tree() {
     local dest=$1 rel=$2 f bytes=0
-    local -a files=() present=() absent=()
+    local -a files=() wanted=() present=() absent=()
     if [ ! -d "$REPO/$rel" ]; then missing "$dest/ <- $REPO/$rel/"; return 0; fi
     if [ -n "${TAKEN[$dest]+x}" ]; then return 0; fi
     mapfile -d '' -t files < <(git -C "$REPO" ls-files -z -- "$rel")
     for f in "${files[@]}"; do
-        if [ -e "$REPO/$f" ] || [ -L "$REPO/$f" ]; then present+=("$f"); else absent+=("$f"); fi
+        if is_excluded "$f"; then continue; fi
+        wanted+=("$f")
+    done
+    for f in "${wanted[@]}"; do
+        if [ -e "$REPO/$f" ] || [ -L "$REPO/$f" ]; then
+            if is_release_doc "$f"; then continue; fi
+            present+=("$f")
+        else absent+=("$f"); fi
     done
     if [ ${#absent[@]} -gt 0 ]; then
-        note "take_tree: $rel: ${#present[@]}/${#files[@]} tracked files on disk; skipping ${absent[*]:0:5}"
+        note "take_tree: $rel: ${#present[@]}/${#wanted[@]} tracked files on disk; skipping ${absent[*]:0:5}"
     fi
     if [ ${#present[@]} -eq 0 ]; then missing "$dest/ <- git ls-files $rel in $REPO"; return 0; fi
     TAKEN[$dest]=1
@@ -321,6 +354,18 @@ fi
 take_file "usr/share/afterglow/third_party/a64-kit/lift/liba64emit.so" "$A64EMIT"
 take_file "usr/share/icons/hicolor/scalable/apps/afterglow-launcher.svg" "$REPO/branding/afterglow-sigil.svg"
 take_file "usr/share/applications/afterglow-launcher.desktop" "$SCRIPT_DIR/afterglow-launcher.desktop"
+take_file "usr/share/licenses/afterglow/LICENSE" "$REPO/LICENSE"
+take_file "usr/share/licenses/afterglow/THIRD_PARTY_NOTICES.md" "$REPO/THIRD_PARTY_NOTICES.md"
+# Generated where the exact source for this build can be downloaded from.
+SOURCE_DEST="usr/share/licenses/afterglow/SOURCE"
+if [ "$PLAN" = 1 ]; then
+    source_bytes=$(python3 "$REPO/scripts/ci/source_notice.py" --repo "$REPO" | wc -c) || die "SOURCE generation failed"
+    record "$source_bytes" "$SOURCE_DEST"
+else
+    mkdir -p "$APPDIR/usr/share/licenses/afterglow"
+    python3 "$REPO/scripts/ci/source_notice.py" --repo "$REPO" --out "$APPDIR/$SOURCE_DEST" || die "SOURCE generation failed"
+    record "$(size_of "$APPDIR/$SOURCE_DEST")" "$SOURCE_DEST"
+fi
 
 # usr/bin/afterglow: scripts/afterglow.sh with @share@/@lib@ as the runtime APPDIR
 if [ -f "$REPO/scripts/afterglow.sh" ]; then

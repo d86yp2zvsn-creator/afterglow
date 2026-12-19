@@ -1,6 +1,12 @@
 # Afterglow packaging
 
-This directory holds the distribution recipes around one shared FHS stage:
+This directory holds the distribution recipes around one shared FHS stage.
+The Windows converter bundle and the AppImage generate a `SOURCE` notice with
+`scripts/ci/source_notice.py`: it names the exact build commit (from
+`AFTERGLOW_GIT_COMMIT` or `git rev-parse HEAD`) and links to that commit's
+`.tar.gz`/`.zip` archives at `AFTERGLOW_SOURCE_URL` (or the git remote, then
+`https://git.duskbluds.com/extremelysry/afterglow`).
+
 
 - `fhs/install_fhs.sh` stages a built tree into `DESTDIR` (`PREFIX=/usr`,
   `LIBDIR=/usr/lib` or `/usr/lib64`): wrappers in `/usr/bin` with the runtime

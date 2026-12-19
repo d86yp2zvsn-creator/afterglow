@@ -171,6 +171,7 @@ pub fn tag_version(tag: &str) -> String {
 }
 
 /// Picks the newest published stable release (`vX.Y.Z`, not prerelease) only when it is newer than `current_version`.
+/// A `-suffix` tag (`v0.4.0-rc1`) is never stable: `parse_semver` rejects it even with `prerelease` false.
 pub fn stable_candidate<'a>(releases: &'a [Release], current_version: &str) -> Option<&'a Release> {
     let current = parse_semver(current_version).unwrap_or((0, 0, 0));
     let mut best: Option<((u64, u64, u64), &Release)> = None;
@@ -186,11 +187,22 @@ pub fn stable_candidate<'a>(releases: &'a [Release], current_version: &str) -> O
     best.filter(|(v, _)| *v > current).map(|(_, r)| r)
 }
 
-/// Picks the rolling prerelease: `tag_name == "prerelease"` (as CI publishes), newest by publish time/id.
+/// `vX.Y.Z-<suffix>`: the tag a prerelease is published under (e.g. `v0.3.6-ccfe35d`).
+pub fn is_prerelease_tag(tag: &str) -> bool {
+    let s = tag.trim();
+    let s = s.strip_prefix(['v', 'V']).unwrap_or(s);
+    let Some((base, suffix)) = s.split_once('-') else { return false };
+    parse_semver(base).is_some()
+        && !suffix.is_empty()
+        && suffix.chars().all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+}
+
+/// Picks the newest published prerelease (`vX.Y.Z-<suffix>`, `prerelease: true`), newest by publish time/id.
+/// The suffix is a commit hash and does not sort; `check_build` compares manifest `commit_time` instead.
 pub fn prerelease_candidate<'a>(releases: &'a [Release]) -> Option<&'a Release> {
     releases
         .iter()
-        .filter(|r| !r.draft && r.tag == "prerelease")
+        .filter(|r| !r.draft && r.prerelease && is_prerelease_tag(&r.tag))
         .max_by(|a, b| (a.published_at.as_str(), a.id).cmp(&(b.published_at.as_str(), b.id)))
 }
 
@@ -1187,23 +1199,55 @@ mod tests {
 
     #[test]
     fn prerelease_pick_and_commit_compare() {
-        let mut a = release("prerelease", true, vec![]);
-        a.published_at = "2026-12-01T00:00:00Z".into();
-        let mut b = release("v0.3.9", true, vec![]);
-        b.published_at = "2026-12-02T00:00:00Z".into();
-        let mut d = release("prerelease", true, vec![]);
-        d.draft = true;
-        d.published_at = "2026-12-03T00:00:00Z".into();
-        let c = release("v0.3.10", false, vec![]);
-        let rs = vec![a, b, c, d];
-        let pick = prerelease_candidate(&rs).unwrap();
-        assert_eq!(pick.tag, "prerelease"); // only the rolling tag counts; newer flagged/draft releases are ignored
-        assert!(prerelease_candidate(&[release("v0.3.9", true, vec![])]).is_none());
+        // only a `vX.Y.Z-<suffix>` tagged prerelease=true counts; the old rolling tag and plain vX.Y.Z do not
+        let mut legacy = release("prerelease", true, vec![]);
+        legacy.published_at = "2026-12-01T00:00:00Z".into();
+        let mut nosuffix = release("v0.3.9", true, vec![]);
+        nosuffix.published_at = "2026-12-02T00:00:00Z".into();
+        let mut unflagged = release("v0.3.6-ccfe35d", false, vec![]);
+        unflagged.published_at = "2026-12-03T00:00:00Z".into();
+        let mut draft = release("v0.3.6-ddddddd", true, vec![]);
+        draft.draft = true;
+        draft.published_at = "2026-12-04T00:00:00Z".into();
+        for r in [legacy, nosuffix, unflagged, draft, release("v0.3.10", false, vec![])] {
+            assert!(prerelease_candidate(std::slice::from_ref(&r)).is_none(), "{}", r.tag);
+        }
+        assert!(is_prerelease_tag("v0.3.6-ccfe35d"));
+        assert!(is_prerelease_tag("0.3.6-ccfe35d"));
+        assert!(!is_prerelease_tag("v0.3.6"));
+        assert!(!is_prerelease_tag("prerelease"));
+        assert!(!is_prerelease_tag("v0.3.6-"));
         assert!(sha_prefix_matches("A1B2C3D4E5F60718293a4b5c6d7e8f9012345678", "a1b2c3d"));
         assert!(sha_prefix_matches("a1b2c3d", "a1b2c3d4e5f60718293a4b5c6d7e8f9012345678"));
         assert!(!sha_prefix_matches("a1b2c3d", "a1b2c3e"));
         assert!(!sha_prefix_matches("unknown", "a1b2c3d"));
         assert!(!sha_prefix_matches("a1b2c3", "a1b2c3d")); // shorter than 7 is not a commit
+    }
+
+    #[test]
+    fn prerelease_pick_is_newest_by_publish_time() {
+        // several v0.3.6-<sha7> prereleases: the newest published_at wins even when its id is lower
+        let mut older = release("v0.3.6-aaaaaaa", true, vec![]);
+        older.id = 12;
+        older.published_at = "2026-12-01T00:00:00Z".into();
+        let mut mid = release("v0.3.6-bbbbbbb", true, vec![]);
+        mid.id = 20;
+        mid.published_at = "2026-12-10T00:00:00Z".into();
+        let mut newest = release("v0.3.6-ccfe35d", true, vec![]);
+        newest.id = 7;
+        newest.published_at = "2026-12-18T00:00:00Z".into();
+        let mut draft = release("v0.3.6-ddddddd", true, vec![]);
+        draft.draft = true;
+        draft.published_at = "2026-12-19T00:00:00Z".into();
+        let mut stable = release("v0.4.0", false, vec![]);
+        stable.id = 30;
+        stable.published_at = "2026-12-20T00:00:00Z".into();
+        let rs = vec![older, mid, draft, newest, stable];
+        assert_eq!(prerelease_candidate(&rs).unwrap().tag, "v0.3.6-ccfe35d");
+        // a newer stable release is offered on the stable channel only, never on the prerelease channel
+        assert_eq!(stable_candidate(&rs, "0.3.6").unwrap().tag, "v0.4.0");
+        // and a `-rc` tag is never stable, even with prerelease false
+        assert!(stable_candidate(&[release("v0.4.0-rc1", false, vec![])], "0.3.6").is_none());
     }
 
     const TEST_SHA: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
@@ -1354,9 +1398,9 @@ mod tests {
 
     fn prerelease_manifest(commit: &str, commit_time: u64) -> String {
         format!(
-            r#"{{"version":"prerelease","channel":"prerelease","commit":"{}","published":"2026-12-17T12:00:00Z","commit_time":{},
-                "assets":{{"linux-x86_64-appimage":{{"name":"afterglow-prerelease-linux-x86_64.AppImage","sha256":"{}"}},
-                            "windows-x86_64":{{"name":"afterglow-prerelease-windows-x86_64.zip","sha256":"{}"}}}}}}"#,
+            r#"{{"version":"0.3.6-ccfe35d","channel":"prerelease","commit":"{}","published":"2026-12-17T12:00:00Z","commit_time":{},
+                "assets":{{"linux-x86_64-appimage":{{"name":"afterglow-0.3.6-ccfe35d-linux-x86_64.AppImage","sha256":"{}"}},
+                            "windows-x86_64":{{"name":"afterglow-0.3.6-ccfe35d-windows-x86_64.zip","sha256":"{}"}}}}}}"#,
             commit, commit_time, TEST_SHA, TEST_SHA
         )
     }
@@ -1374,11 +1418,11 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let rel_json = format!(
-            r#"[{{"id":9,"tag_name":"prerelease","draft":false,"prerelease":true,"published_at":"2026-12-17T12:00:00Z","body":"","assets":[
+            r#"[{{"id":9,"tag_name":"v0.3.6-ccfe35d","draft":false,"prerelease":true,"published_at":"2026-12-17T12:00:00Z","body":"","assets":[
                 {{"name":"afterglow-manifest.json","browser_download_url":"http://127.0.0.1:{port}/m","size":10}},
                 {{"name":"afterglow-manifest.json.sig","browser_download_url":"http://127.0.0.1:{port}/m.sig","size":10}},
-                {{"name":"afterglow-prerelease-linux-x86_64.AppImage","browser_download_url":"http://127.0.0.1:{port}/app","size":10}},
-                {{"name":"afterglow-prerelease-windows-x86_64.zip","browser_download_url":"http://127.0.0.1:{port}/win","size":10}}]}}]"#
+                {{"name":"afterglow-0.3.6-ccfe35d-linux-x86_64.AppImage","browser_download_url":"http://127.0.0.1:{port}/app","size":10}},
+                {{"name":"afterglow-0.3.6-ccfe35d-windows-x86_64.zip","browser_download_url":"http://127.0.0.1:{port}/win","size":10}}]}}]"#
         );
         spawn_server(
             listener,
@@ -1418,11 +1462,15 @@ mod tests {
             prerelease_check(&pair, key, other_sha, 1_000, own_sha, Some(1_000)),
             CheckOutcome::Available(_)
         ));
-        // a newer prerelease is offered
-        assert!(matches!(
-            prerelease_check(&pair, key, other_sha, 1_001, own_sha, Some(1_000)),
-            CheckOutcome::Available(_)
-        ));
+        // a newer prerelease is offered, versioned from the manifest (not the old literal "prerelease")
+        match prerelease_check(&pair, key, other_sha, 1_001, own_sha, Some(1_000)) {
+            CheckOutcome::Available(plan) => {
+                assert_eq!(plan.version, "0.3.6-ccfe35d");
+                assert_eq!(plan.tag, "v0.3.6-ccfe35d");
+                assert!(plan.asset_name.starts_with("afterglow-0.3.6-ccfe35d-"), "{}", plan.asset_name);
+            }
+            other => panic!("expected Available, got {:?}", other),
+        }
         // unknown own time (Nix or no-.git AppImage) refuses a different commit
         match prerelease_check(&pair, key, other_sha, 999, own_sha, None) {
             CheckOutcome::Unavailable { reason, .. } => {

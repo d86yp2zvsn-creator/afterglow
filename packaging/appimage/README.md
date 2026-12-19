@@ -22,6 +22,7 @@ usr/bin/{clang,clang++,ld.lld,llvm-cxxfilt}   wrappers around usr/lib/llvm-18/bi
 usr/bin/pkg-config                      host pkgconf binary
 usr/bin/python3 -> ../lib/python-standalone/bin/python3
 usr/lib/afterglow/afterglow_vk.so       prebuilt renderer (skips GPU sources in share)
+usr/share/licenses/afterglow/           LICENSE, THIRD_PARTY_NOTICES.md and generated SOURCE
 usr/share/afterglow/                    scripts/, lifter/, host/, third_party/ (+ prebuilt
                                         liba64emit.so), branding/, gpu headers; same set
                                         as flake.nix installPhase
@@ -99,7 +100,11 @@ override with `--launcher/--ag-launcher/--vk/--a64emit`. `--root DIR` and
 checkout: the `scripts`, `lifter`, `host`, `third_party` and `branding` share
 trees are copied with `git ls-files` + `tar` (tracked files only), so a
 gitignored `scripts/.env` and `__pycache__` stay out; a sparse file missing on
-disk is reported. The script never touches `/nix/store` on a real host root.
+disk is reported. The generated `usr/share/licenses/afterglow/SOURCE` file uses
+`AFTERGLOW_GIT_COMMIT` (else `HEAD`), `AFTERGLOW_SOURCE_URL` (else the git
+remote, then `https://git.duskbluds.com/extremelysry/afterglow`) and
+`AFTERGLOW_SOURCE_TAG` (else an exact tag on `HEAD`). The script never touches
+`/nix/store` on a real host root.
 
 ## Pinned downloads (sha256 checked)
 

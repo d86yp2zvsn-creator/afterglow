@@ -1,6 +1,6 @@
 # Third Party Notices
 
-This project is licensed under the GNU General Public License, version 3 or (at your option) any later version (GPL-3.0-or-later); the full text of version 3 is in `LICENSE`. It references and adapts components from the following third party projects.
+This project is licensed under the GNU General Public License, version 3 or (at your option) any later version (GPL-3.0-or-later); the full text of version 3 is in `LICENSE`. Release downloads ship a generated `SOURCE` file beside `LICENSE` (at the Windows bundle root and in `usr/share/licenses/afterglow/` in the AppImage) that names the full commit and release tag of the build and links to the repository's `.tar.gz` and `.zip` archives for that commit. It references and adapts components from the following third party projects.
 
 ## Hookshot
 - Source: https://git.notrexed.dev/Hookshot/Hookshot (github.com/NotRexed/Hookshot is gone)

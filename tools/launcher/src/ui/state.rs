@@ -3275,8 +3275,8 @@ mod tests {
         // Unavailable carries the reason.
         let line = m
             .apply_update_check(Ok(crate::updater::CheckOutcome::Unavailable {
-                version: "prerelease".to_string(),
-                tag: "prerelease".to_string(),
+                version: "0.3.6-ccfe35d".to_string(),
+                tag: "v0.3.6-ccfe35d".to_string(),
                 reason: "no asset".to_string(),
             }))
             .unwrap();

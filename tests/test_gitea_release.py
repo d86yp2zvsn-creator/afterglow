@@ -56,8 +56,10 @@ def _update_sig_source(pub):
 
 
 class MockState:
-    def __init__(self, release=None, assets=None):
+    def __init__(self, release=None, assets=None, releases=None, tags=None):
         self.release = release
+        self.releases = list(releases) if releases is not None else ([release] if release else [])
+        self.tags = set(tags or [])
         self.assets = list(assets or [])
         self.next_asset_id = 100
         self.release_id = 7
@@ -86,19 +88,26 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
         u = urllib.parse.urlsplit(self.path)
         path = u.path
+        qs = urllib.parse.parse_qs(u.query)
         st = self.server.state
-        st.calls.append(("GET", path, None))
+        st.calls.append(("GET", self.path, None))
         if "/releases/tags/" in path:
             tag = urllib.parse.unquote(path.rsplit("/", 1)[1])
-            if st.release is None or st.release.get("tag_name") != tag:
+            found = next((r for r in st.releases if r.get("tag_name") == tag), None)
+            if found is None:
                 self._send(404, {"message": "not found"})
             else:
-                self._send(200, st.release)
+                self._send(200, found)
         elif path.endswith("/assets"):
             assets = list(st.assets)
             if st.extra_on_final_list and st.upload_count >= 5:
                 assets.append({"id": 999, "name": "extra.bin"})
             self._send(200, assets)
+        elif path.endswith("/releases"):
+            page = int(qs.get("page", ["1"])[0])
+            limit = int(qs.get("limit", ["10"])[0])
+            start = (page - 1) * limit
+            self._send(200, st.releases[start:start + limit])
         else:
             self._send(404, {"message": "unexpected GET"})
 
@@ -119,6 +128,9 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
                 "prerelease": data.get("prerelease", False),
                 "target_commitish": data.get("target_commitish"),
             }
+            st.releases = [r for r in st.releases if r.get("id") != st.release["id"]] + [st.release]
+            if data.get("tag_name"):
+                st.tags.add(data["tag_name"])   # Gitea creates the tag from target_commitish
             self._send(201, st.release)
         elif path.endswith("/assets"):
             name = urllib.parse.parse_qs(u.query).get("name", ["?"])[0]
@@ -136,23 +148,50 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
         data = json.loads(self._body().decode("utf-8"))
         st = self.server.state
         st.calls.append(("PATCH", u.path, data))
-        if st.release is None:
+        try:
+            rid = int(u.path.rsplit("/", 1)[1])
+        except ValueError:
+            self._send(404, {"message": "bad release id"})
+            return
+        target = next((r for r in st.releases if r.get("id") == rid), None)
+        if target is None:
             self._send(404, {"message": "not found"})
             return
-        st.release.update({k: v for k, v in data.items() if k in ("name", "body", "draft", "prerelease", "target_commitish")})
-        self._send(200, st.release)
+        target.update({k: v for k, v in data.items() if k in ("name", "body", "draft", "prerelease", "target_commitish")})
+        st.release = target
+        self._send(200, target)
 
     def do_DELETE(self):
         u = urllib.parse.urlsplit(self.path)
+        path = u.path
         st = self.server.state
-        st.calls.append(("DELETE", u.path, None))
-        try:
-            aid = int(u.path.rsplit("/", 1)[1])
-        except ValueError:
-            self._send(404, {"message": "bad asset id"})
-            return
-        st.assets = [a for a in st.assets if a["id"] != aid]
-        self._send(204)
+        st.calls.append(("DELETE", path, None))
+        if "/assets/" in path:
+            try:
+                aid = int(path.rsplit("/", 1)[1])
+            except ValueError:
+                self._send(404, {"message": "bad asset id"})
+                return
+            st.assets = [a for a in st.assets if a["id"] != aid]
+            self._send(204)
+        elif "/tags/" in path:
+            tag = urllib.parse.unquote(path.rsplit("/", 1)[1])
+            if tag in st.tags:
+                st.tags.discard(tag)
+                self._send(204)
+            else:
+                self._send(404, {"message": "not found"})
+        else:
+            try:
+                rid = int(path.rsplit("/", 1)[1])
+            except ValueError:
+                self._send(404, {"message": "bad release id"})
+                return
+            before = len(st.releases)
+            st.releases = [r for r in st.releases if r.get("id") != rid]
+            if st.release and st.release.get("id") == rid:
+                st.release = None
+            self._send(204 if len(st.releases) < before else 404)
 
 
 class GiteaReleaseTest(unittest.TestCase):
@@ -243,21 +282,27 @@ class GiteaReleaseTest(unittest.TestCase):
         with self.assertRaises(SystemExit):
             gitea_release.prepare_dist(str(self.dist), "0.3.6", "stable", COMMIT, PUBLISHED, False, COMMIT_TIME, self._key())
 
-    def test_publish_creates_release_when_tag_lookup_is_404(self):
+    def test_publish_creates_prerelease_with_version_tag_and_name(self):
         state = MockState(release=None)
         server, api = self._mock(state)
-        names = self._prepare("prerelease", "prerelease")
-        gitea_release.publish(api, str(self.dist), "prerelease", COMMIT, "prerelease", True)
+        version = "0.3.6-0123456"
+        tag = "v" + version
+        names = self._prepare(version, "prerelease")
+        rid = gitea_release.publish(api, str(self.dist), tag, COMMIT, version, True)
+        self.assertEqual(rid, 7)
         posts = [c for c in state.calls if c[0] == "POST" and c[1].endswith("/releases")]
         self.assertEqual(len(posts), 1)
         body = posts[0][2]
-        self.assertEqual(body["tag_name"], "prerelease")
+        self.assertEqual(body["tag_name"], tag)
+        self.assertEqual(body["name"], "Afterglow 0.3.6-0123456")
         self.assertEqual(body["target_commitish"], COMMIT)
         self.assertEqual(body["prerelease"], True)
         self.assertEqual(body["draft"], False)
         self.assertEqual(sorted(a["name"] for a in state.assets), sorted(names))
         self.assertEqual(len(state.assets), 6)
         self.assertFalse(any(c[0] == "PATCH" for c in state.calls))
+        # the release create with target_commitish creates the tag on that commit
+        self.assertEqual(state.tags, {tag})
 
     def test_publish_updates_existing_release_deletes_old_assets_then_uploads_six(self):
         old_assets = [{"id": 1, "name": "old-AppImage"}, {"id": 2, "name": "old.zip"}]
@@ -273,6 +318,8 @@ class GiteaReleaseTest(unittest.TestCase):
         self.assertEqual(len(patches), 1)
         self.assertEqual(patches[0][1], "/api/v1/repos/owner/repo/releases/7")
         self.assertEqual(patches[0][2]["target_commitish"], COMMIT)
+        self.assertEqual(patches[0][2]["name"], "Afterglow v0.3.6")
+        self.assertEqual(patches[0][2]["prerelease"], False)
         deletes = [c for c in state.calls if c[0] == "DELETE"]
         self.assertEqual(len(deletes), 2)
         uploads = [c for c in state.calls if c[0] == "POST_ASSET"]
@@ -333,6 +380,114 @@ class GiteaReleaseTest(unittest.TestCase):
         self._prepare("0.3.6", "stable")
         with self.assertRaises(SystemExit):
             gitea_release.publish(api, str(self.dist), "v0.3.6", COMMIT, "0.3.6", False)
+
+    @staticmethod
+    def _release(rid, tag, prerelease, created_at):
+        return {"id": rid, "tag_name": tag, "name": "Afterglow " + tag, "draft": False,
+                "prerelease": prerelease, "created_at": created_at, "published_at": created_at}
+
+    def _prerelease_fixture(self):
+        # 12 prereleases v0.3.7-<sha> (oldest id 101, newest 112), 2 stable, 1 legacy rolling release
+        pre = [self._release(101 + i, f"v0.3.7-a00000{i}", True,
+                             f"2026-01-01T00:{i:02d}:00Z") for i in range(12)]
+        stable = [self._release(201, "v0.3.5", False, "2025-12-01T00:00:00Z"),
+                  self._release(202, "v0.3.6", False, "2025-12-15T00:00:00Z")]
+        legacy = self._release(301, "prerelease", True, "2025-06-01T00:00:00Z")
+        releases = pre + stable + [legacy]
+        tags = {r["tag_name"] for r in releases}
+        return releases, tags, pre
+
+    def test_prune_keeps_newest_ten_prereleases_deletes_oldest_and_legacy(self):
+        releases, tags, pre = self._prerelease_fixture()
+        state = MockState(releases=releases, tags=tags)
+        server, api = self._mock(state)
+        deleted = gitea_release.prune(api, 10)
+        self.assertEqual(deleted, 3)
+        remaining = {r["id"] for r in state.releases}
+        expected_remaining = {r["id"] for r in pre[2:]} | {201, 202}
+        self.assertEqual(remaining, expected_remaining)
+        # both stable releases and their tags are untouched
+        self.assertIn("v0.3.5", state.tags)
+        self.assertIn("v0.3.6", state.tags)
+        # the two oldest prereleases and the legacy release + tag are gone
+        deleted_ids = [int(c[1].rsplit("/", 1)[1]) for c in state.calls
+                       if c[0] == "DELETE" and c[1].endswith(tuple(str(i) for i in (101, 102, 301)))]
+        self.assertEqual(deleted_ids, [101, 102, 301])
+        delete_paths = [c[1] for c in state.calls if c[0] == "DELETE"]
+        for tag in ("v0.3.7-a000000", "v0.3.7-a000001", "prerelease"):
+            self.assertIn("/api/v1/repos/owner/repo/tags/" + tag, delete_paths)
+            self.assertNotIn(tag, state.tags)
+        for keep in pre[2:]:
+            self.assertIn(keep["tag_name"], state.tags)
+        # each release is deleted before its tag; the legacy tag is deleted once
+        for rid, tag in ((101, "v0.3.7-a000000"), (102, "v0.3.7-a000001"), (301, "prerelease")):
+            ri = delete_paths.index(f"/api/v1/repos/owner/repo/releases/{rid}")
+            ti = delete_paths.index("/api/v1/repos/owner/repo/tags/" + tag)
+            self.assertLess(ri, ti)
+        self.assertEqual(delete_paths.count("/api/v1/repos/owner/repo/tags/prerelease"), 1)
+        self.assertFalse(any(c[0] == "DELETE" and ("201" in c[1] or "202" in c[1]) for c in state.calls))
+
+    def test_select_pruned_counts_current_release_as_newest(self):
+        releases, _, pre = self._prerelease_fixture()
+        doomed = gitea_release.select_pruned(releases, 10, current_id=101, current_tag=pre[0]["tag_name"])
+        doomed_ids = {r["id"] for r in doomed}
+        self.assertEqual(doomed_ids, {102, 103, 301})
+        self.assertNotIn(101, doomed_ids)
+        # oldest beyond keep first, legacy last
+        self.assertEqual([r["id"] for r in doomed], [102, 103, 301])
+
+    def test_select_pruned_sorts_by_created_at_not_id_and_ignores_stable(self):
+        rels = [
+            self._release(9, "v0.4.0-aaaaaaa", True, "2026-01-01T00:00:01Z"),   # older, higher id
+            self._release(2, "v0.4.0-bbbbbbb", True, "2026-01-01T00:00:03Z"),   # newest, lowest id
+            self._release(5, "v0.4.0-ccccccc", True, "2026-01-01T00:00:02Z"),   # middle
+            self._release(1, "v0.3.9", False, "2020-01-01T00:00:00Z"),          # stable, ancient: never deleted
+            self._release(3, "v0.4.0", True, "2019-01-01T00:00:00Z"),           # no '-' tag: not v*-*
+            self._release(4, "nightly-1", True, "2018-01-01T00:00:00Z"),        # not a v tag
+        ]
+        doomed = gitea_release.select_pruned(rels, 2)
+        self.assertEqual([r["id"] for r in doomed], [9])
+
+    def test_prune_deletes_legacy_tag_even_without_a_release(self):
+        state = MockState(releases=[self._release(201, "v0.3.6", False, "2025-12-15T00:00:00Z")],
+                          tags={"v0.3.6", "prerelease"})
+        server, api = self._mock(state)
+        self.assertEqual(gitea_release.prune(api, 10), 0)
+        self.assertEqual(state.tags, {"v0.3.6"})
+        deletes = [c for c in state.calls if c[0] == "DELETE"]
+        self.assertEqual([c[1] for c in deletes], ["/api/v1/repos/owner/repo/tags/prerelease"])
+        self.assertEqual([r["id"] for r in state.releases], [201])
+
+    def test_prune_keeps_stable_and_matching_decoys_even_when_more_than_old(self):
+        # only prerelease-flagged v*-* releases are retention candidates
+        state = MockState(releases=[
+            self._release(1, "v0.3.6", False, "2020-01-01T00:00:00Z"),
+            self._release(2, "v0.3.7", True, "2020-01-02T00:00:00Z"),
+            self._release(3, "v0.3.8-abc1234", True, "2026-01-01T00:00:00Z"),
+            self._release(4, "prerelease", True, "2020-01-03T00:00:00Z"),
+        ], tags={"v0.3.6", "v0.3.7", "v0.3.8-abc1234", "prerelease"})
+        server, api = self._mock(state)
+        self.assertEqual(gitea_release.prune(api, 10), 1)
+        self.assertEqual(sorted(r["id"] for r in state.releases), [1, 2, 3])
+        self.assertEqual(state.tags, {"v0.3.6", "v0.3.7", "v0.3.8-abc1234"})
+
+    def test_list_releases_paginates_across_pages(self):
+        rels = [self._release(i, f"v0.3.7-a{i:06d}", True, f"2026-01-01T00:00:{i % 60:02d}Z") for i in range(1, 56)]
+        state = MockState(releases=rels)
+        server, api = self._mock(state)
+        got = gitea_release.list_releases(api)
+        self.assertEqual(len(got), 55)
+        self.assertEqual({r["id"] for r in got}, set(range(1, 56)))
+        gets = [c for c in state.calls if c[0] == "GET"]
+        self.assertEqual([p for _, p, *_ in gets],
+                         ["/api/v1/repos/owner/repo/releases?page=1&limit=50",
+                          "/api/v1/repos/owner/repo/releases?page=2&limit=50",
+                          "/api/v1/repos/owner/repo/releases?page=3&limit=50"])
+
+    def test_keep_must_be_positive(self):
+        server, api = self._mock(MockState())
+        with self.assertRaises(ValueError):
+            gitea_release.prune(api, 0)
 
 
 if __name__ == "__main__":

@@ -1,6 +1,8 @@
 name: Release
 
-# Gitea Actions: pushes to main or workflow_dispatch publish the rolling `prerelease` tag, pushed vX.Y.Z tags publish the stable release.
+# Gitea Actions: a push to main publishes the prerelease v<base>-<sha7> when a changed file affects a release
+# asset (docs, tests, *.md, .gitea/workflows/ci.yml and packaging/{arch,fedora,deb,fhs,common} alone skip it),
+# workflow_dispatch publishes the same version, and a pushed vX.Y.Z tag publishes the stable release.
 # Set the repository Actions secret RELEASE_TOKEN to a PAT with write access to code and releases if the automatic token is restricted.
 on:
   push:
@@ -19,7 +21,31 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  changes:
+    runs-on: github-hosted
+    outputs:
+      release: ${{ steps.gate.outputs.release }}
+      version: ${{ steps.gate.outputs.version }}
+      tag: ${{ steps.gate.outputs.tag }}
+      channel: ${{ steps.gate.outputs.channel }}
+      commit_time: ${{ steps.gate.outputs.commit_time }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether this run releases and its version
+        id: gate
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: python3 scripts/ci/release_gate.py --repo "$PWD"
+
   linux-release:
+    needs: changes
+    if: needs.changes.outputs.release == 'true'
     runs-on: github-hosted
     steps:
       - uses: actions/checkout@v4
@@ -36,22 +62,10 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Resolve release version
-        id: meta
-        env:
-          REF: ${{ github.ref }}
-        run: |
-          if [[ "$REF" == refs/tags/v* ]]; then
-            echo "version=${REF#refs/tags/v}" >> "$GITHUB_OUTPUT"
-          else
-            echo "version=prerelease" >> "$GITHUB_OUTPUT"
-          fi
-          echo "commit_time=$(git log -1 --format=%ct)" >> "$GITHUB_OUTPUT"
-
       - name: Check launcher version matches the release tag
         env:
           REF: ${{ github.ref }}
-          VER: ${{ steps.meta.outputs.version }}
+          VER: ${{ needs.changes.outputs.version }}
         run: |
           if [[ "$REF" == refs/tags/v* ]]; then
             CARGO_VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' tools/launcher/Cargo.toml | head -n 1)"
@@ -86,7 +100,7 @@ jobs:
         working-directory: tools/launcher
         env:
           AFTERGLOW_GIT_COMMIT: ${{ github.sha }}
-          AFTERGLOW_GIT_COMMIT_TIME: ${{ steps.meta.outputs.commit_time }}
+          AFTERGLOW_GIT_COMMIT_TIME: ${{ needs.changes.outputs.commit_time }}
         run: cargo build --release
 
       - name: Install pinned Vulkan-Headers 1.4.345 (noble ships 1.3.275)
@@ -111,7 +125,10 @@ jobs:
 
       - name: Assemble the Linux AppImage
         env:
-          VER: ${{ steps.meta.outputs.version }}
+          VER: ${{ needs.changes.outputs.version }}
+          AFTERGLOW_GIT_COMMIT: ${{ github.sha }}
+          AFTERGLOW_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          AFTERGLOW_SOURCE_TAG: ${{ needs.changes.outputs.tag }}
         run: |
           if [ ! -f packaging/appimage/make_appimage.sh ]; then
             echo "::error::packaging/appimage/make_appimage.sh is missing (packaging/appimage contract)"
@@ -137,6 +154,8 @@ jobs:
           if-no-files-found: error
 
   windows-release:
+    needs: changes
+    if: needs.changes.outputs.release == 'true'
     runs-on: github-hosted-windows
     env:
       WORK_DIR: '${{ github.workspace }}\work'
@@ -155,26 +174,11 @@ jobs:
           restore-keys: |
             ${{ runner.os }}-cargo-
 
-      - name: Resolve release version
-        id: meta
-        shell: pwsh
-        env:
-          REF: ${{ github.ref }}
-        run: |
-          if ($env:REF -like 'refs/tags/v*') {
-            $ver = $env:REF.Substring('refs/tags/v'.Length)
-          } else {
-            $ver = 'prerelease'
-          }
-          "version=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-          $ct = (git log -1 --format=%ct).Trim()
-          "commit_time=$ct" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-
       - name: Check launcher version matches the release tag
         shell: pwsh
         env:
           REF: ${{ github.ref }}
-          VER: ${{ steps.meta.outputs.version }}
+          VER: ${{ needs.changes.outputs.version }}
         run: |
           if ($env:REF -like 'refs/tags/v*') {
             $line = Select-String -Path "tools/launcher/Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
@@ -196,7 +200,7 @@ jobs:
         shell: pwsh
         env:
           AFTERGLOW_GIT_COMMIT: ${{ github.sha }}
-          AFTERGLOW_GIT_COMMIT_TIME: ${{ steps.meta.outputs.commit_time }}
+          AFTERGLOW_GIT_COMMIT_TIME: ${{ needs.changes.outputs.commit_time }}
         run: |
           $env:RUSTFLAGS = "-C target-feature=+crt-static"
           Push-Location tools/launcher
@@ -246,6 +250,10 @@ jobs:
 
       - name: Build the Windows converter bundle (frozen)
         shell: pwsh
+        env:
+          AFTERGLOW_GIT_COMMIT: ${{ github.sha }}
+          AFTERGLOW_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          AFTERGLOW_SOURCE_TAG: ${{ needs.changes.outputs.tag }}
         run: |
           python -m pip install pyinstaller
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -255,7 +263,7 @@ jobs:
       - name: Zip the Windows bundle
         shell: pwsh
         env:
-          VER: ${{ steps.meta.outputs.version }}
+          VER: ${{ needs.changes.outputs.version }}
         run: |
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $zip = "dist/afterglow-$($env:VER)-windows-x86_64.zip"
@@ -270,7 +278,8 @@ jobs:
           if-no-files-found: error
 
   publish:
-    needs: [linux-release, windows-release]
+    needs: [changes, linux-release, windows-release]
+    if: needs.changes.outputs.release == 'true'
     runs-on: github-hosted
     steps:
       - uses: actions/checkout@v4
@@ -288,46 +297,29 @@ jobs:
           name: windows-release
           path: dist
 
-      - name: Resolve release metadata
+      - name: Stamp the publish time
         id: meta
-        env:
-          REF: ${{ github.ref }}
-        run: |
-          if [[ "$REF" == refs/tags/v* ]]; then
-            TAG="${REF#refs/tags/}"
-            VER="${TAG#v}"
-            CHANNEL=stable
-            MOVE=false
-          else
-            TAG=prerelease
-            VER=prerelease
-            CHANNEL=prerelease
-            MOVE=true
-          fi
-          {
-            echo "tag=$TAG"
-            echo "version=$VER"
-            echo "channel=$CHANNEL"
-            echo "move_tag=$MOVE"
-            echo "published=$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-          } >> "$GITHUB_OUTPUT"
+        run: echo "published=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
 
-      - name: Generate, sign and publish the six release assets
+      - name: Generate, sign and publish the six release assets and prune old prereleases
         env:
           GITEA_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
           GITEA_SERVER_URL: ${{ github.server_url }}
           GITEA_REPOSITORY: ${{ github.repository }}
-          RELEASE_TAG: ${{ steps.meta.outputs.tag }}
-          RELEASE_VERSION: ${{ steps.meta.outputs.version }}
-          RELEASE_CHANNEL: ${{ steps.meta.outputs.channel }}
-          RELEASE_MOVE_TAG: ${{ steps.meta.outputs.move_tag }}
+          RELEASE_TAG: ${{ needs.changes.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.changes.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.changes.outputs.channel }}
+          RELEASE_COMMIT_TIME: ${{ needs.changes.outputs.commit_time }}
           RELEASE_PUBLISHED: ${{ steps.meta.outputs.published }}
         run: |
-          ARGS=(--dist dist --tag "$RELEASE_TAG" --version "$RELEASE_VERSION"
-                --channel "$RELEASE_CHANNEL" --commit "$GITHUB_SHA"
-                --published "$RELEASE_PUBLISHED" --repo-dir "$PWD")
-          if [ "$RELEASE_MOVE_TAG" = "true" ]; then
-            ARGS+=(--move-tag)
-          fi
-          python3 scripts/ci/gitea_release.py "${ARGS[@]}"
+          python3 scripts/ci/gitea_release.py \
+            --dist dist \
+            --tag "$RELEASE_TAG" \
+            --version "$RELEASE_VERSION" \
+            --channel "$RELEASE_CHANNEL" \
+            --commit "$GITHUB_SHA" \
+            --commit-time "$RELEASE_COMMIT_TIME" \
+            --published "$RELEASE_PUBLISHED" \
+            --repo-dir "$PWD" \
+            --keep 10

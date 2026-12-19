@@ -156,5 +156,67 @@ class TestAppRunEnvironment(unittest.TestCase):
         self.assertEqual(path.split(":")[0], str(appdir / "usr" / "bin"))
 
 
+class TestAppImagePlan(unittest.TestCase):
+    """--plan lists the license files and generated SOURCE at usr/share/licenses/afterglow/."""
+
+    @unittest.skipUnless(shutil.which("git"), "git is not on PATH")
+    def test_plan_lists_licenses_and_notices(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        repo = root / "repo"
+        files = {
+            "LICENSE": "GPL-3.0-or-later\n",
+            "THIRD_PARTY_NOTICES.md": "Third-party notices\n",
+            "packaging/release_exclude.txt": "scripts/extra_entries.py\nscripts/win/routes/*\nscripts/ci/*\n",
+            "scripts/ci/source_notice.py": (Path(__file__).resolve().parent.parent / "scripts" / "ci" / "source_notice.py").read_text(),
+            "scripts/afterglow.sh": "#!/bin/sh\n",
+            "scripts/keep_me.py": "# stub\n",
+            "scripts/extra_entries.py": "# stub\n",
+            "scripts/win/routes/probe.route": "route\n",
+            "scripts/lift.py": "# stub\n",
+            "lifter/lift.py": "# stub\n",
+            "host/host.c": "/* stub */\n",
+            "third_party/x/y.txt": "stub\n",
+            "branding/afterglow-sigil.svg": "<svg/>\n",
+            "gpu/vk/vk_api.h": "/* stub */\n",
+            "gpu/render/rx_nvn.h": "/* stub */\n",
+            "gpu/render/nvn_api.h": "/* stub */\n",
+            "gpu/render/rx_bc7_block.h": "/* stub */\n",
+        }
+        for rel, text in files.items():
+            dst = repo / rel
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            dst.write_text(text)
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
+        stubs = {}
+        for name in ("launcher", "ag_launcher", "vk.so", "a64emit.so"):
+            path = root / name
+            path.write_bytes(b"stub")
+            stubs[name] = str(path)
+        env = dict(os.environ)
+        env.update({
+            "AFTERGLOW_GIT_COMMIT": "ccfe35d719652a98d6cfdcbc379dd1dadc235aa5",
+            "AFTERGLOW_SOURCE_URL": "https://git.duskbluds.com/extremelysry/afterglow",
+            "AFTERGLOW_SOURCE_TAG": "v0.3.7",
+        })
+        r = subprocess.run(
+            ["bash", str(APPIMAGE_DIR / "make_appimage.sh"), "--plan", "--skip-toolchain",
+             "--src", str(repo), "--work", str(root / "work"),
+             "--launcher", stubs["launcher"], "--ag-launcher", stubs["ag_launcher"],
+             "--vk", stubs["vk.so"], "--a64emit", stubs["a64emit.so"]],
+            capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("usr/share/licenses/afterglow/LICENSE", r.stdout)
+        self.assertIn("usr/share/licenses/afterglow/THIRD_PARTY_NOTICES.md", r.stdout)
+        self.assertIn("usr/share/licenses/afterglow/SOURCE", r.stdout)
+        self.assertRegex(r.stdout, r"(?m)^\s+\d+\s+usr/share/licenses/afterglow/SOURCE$")
+        # scripts/ bytes = afterglow.sh (10) + lift.py (7) + keep_me.py (7);
+        # excluded extra_entries.py (7) and routes/probe.route (6) must not count
+        self.assertRegex(r.stdout, r"(?m)^\s+24\s+usr/share/afterglow/scripts/$")
+        self.assertNotIn("missing:", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

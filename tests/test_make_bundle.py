@@ -22,6 +22,8 @@ sys.path.insert(0, os.path.join(REPO, "third_party", "a64-kit", "tools"))
 import make_bundle  # noqa: E402
 import agconvert  # noqa: E402
 import toolchain  # noqa: E402
+sys.path.insert(0, os.path.join(REPO, "scripts", "ci"))
+import source_notice  # noqa: E402
 
 EXE, AG, CMD = "Duskbloods PC.exe", "ag_launcher.exe", "Collect my logs.cmd"
 
@@ -58,6 +60,80 @@ def launcher_dir(d):
     put(os.path.join(src, AG), b"MZ console twin")
     put(os.path.join(src, CMD), b"@echo off\r\n")
     return src
+
+
+class TestSourceDocs(unittest.TestCase):
+    def test_source_tree_drops_docs_but_keeps_notices_and_code(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = os.path.join(d, "src"), os.path.join(d, "dst")
+            files = ["README.md", "third_party/README.md", "docs/guide.md", "THIRD_PARTY_NOTICES.md",
+                     "third_party/a64-kit/README.a64-kit.md", "third_party/a64-kit/NOTICE.TOTKPort.md",
+                     "lift.py", "liba64emit.so", "build.exe", "data/config.txt"]
+            for rel in files:
+                put(os.path.join(src, rel), rel.encode())
+            n = make_bundle.place_tree(src, dst, keep=make_bundle.keep_source, link=False)
+            kept = sorted(os.path.relpath(os.path.join(dp, f), dst)
+                          for dp, _, fs in os.walk(dst) for f in fs)
+            self.assertEqual(kept, ["THIRD_PARTY_NOTICES.md", "data/config.txt", "liba64emit.so", "lift.py"])
+            self.assertEqual(n, 4)
+
+    def test_source_root_copies_only_license_and_notices(self):
+        self.assertEqual(tuple(make_bundle.SOURCE_ROOT_FILES), ("LICENSE", "THIRD_PARTY_NOTICES.md"))
+
+    def test_bundle_writes_source_notice_with_sha_url_and_no_source_dir(self):
+        sha = "ccfe35d719652a98d6cfdcbc379dd1dadc235aa5"
+        env = {
+            "AFTERGLOW_GIT_COMMIT": sha,
+            "AFTERGLOW_SOURCE_URL": "https://git.duskbluds.com/extremelysry/afterglow",
+            "AFTERGLOW_SOURCE_TAG": "v0.3.7",
+        }
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.dict(os.environ, env, clear=True):
+                make_bundle.write_source_notice(d)
+            self.assertEqual(sorted(os.listdir(d)), ["SOURCE"])
+            self.assertFalse(os.path.exists(os.path.join(d, "source")))
+            expected = source_notice.source_text(sha, env["AFTERGLOW_SOURCE_URL"], env["AFTERGLOW_SOURCE_TAG"])
+            self.assertEqual(read(os.path.join(d, "SOURCE")).decode("utf-8"), expected)
+            self.assertIn("/archive/%s.tar.gz" % sha, expected)
+            self.assertIn("/archive/%s.zip" % sha, expected)
+
+    def test_shared_exclude_list_filters_with_directory_prefix(self):
+        self.assertTrue(make_bundle.release_excludes())
+        cases = [
+            ("ab_run.py", "scripts/win", False),
+            ("routes/probe.route", "scripts/win", False),
+            ("lz4/block.py", "scripts/win", True),
+            ("svg_icon.cpp", "scripts/win", True),
+            ("extra_entries.py", "scripts", False),
+            ("online_standin.py", "scripts", False),
+            ("lift.py", "scripts", True),
+            ("ci/release_gate.py", "scripts", False),
+            ("converter/agconvert.py", "scripts", True),
+            ("converter/make_bundle.py", "scripts", False),
+            ("converter/sysinc/stdlib.h", "scripts", False),
+            ("a64-kit/tests/insn_test.py", "third_party", False),
+            ("a64-kit/tools/survey.py", "third_party", False),
+            ("a64-kit/lift/lift.py", "third_party", True),
+            ("generate_sigil.py", "branding", False),
+            ("afterglow-sigil.svg", "branding", True),
+        ]
+        for rel, prefix, keep in cases:
+            with self.subTest(rel=rel, prefix=prefix):
+                self.assertEqual(make_bundle.keep_source(rel, prefix), keep)
+                self.assertEqual(make_bundle.release_excluded(prefix + "/" + rel), not keep)
+
+    def test_place_tree_with_prefixed_keep_drops_excluded_files(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, dst = os.path.join(d, "src"), os.path.join(d, "dst")
+            for rel in ("win/ab_run.py", "win/lz4/block.py", "converter/agconvert.py",
+                        "converter/make_bundle.py", "hooks/speed.txt"):
+                put(os.path.join(src, rel), rel.encode())
+            prefix = "scripts"
+            n = make_bundle.place_tree(src, dst, keep=lambda r: make_bundle.keep_source(r, prefix), link=False)
+            kept = sorted(os.path.relpath(os.path.join(dp, f), dst)
+                          for dp, _, fs in os.walk(dst) for f in fs)
+            self.assertEqual(kept, ["converter/agconvert.py", "hooks/speed.txt", "win/lz4/block.py"])
+            self.assertEqual(n, 3)
 
 
 class TestPlaceLauncher(unittest.TestCase):

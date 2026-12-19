@@ -20,6 +20,7 @@ without PyInstaller (agconvert.py runs from the bundle's source; a cross build o
 """
 import argparse
 import concurrent.futures
+import fnmatch
 import hashlib
 import json
 import os
@@ -29,8 +30,9 @@ import sys
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
-sys.path[:0] = [os.path.join(REPO, "scripts")]
+sys.path[:0] = [os.path.join(REPO, "scripts"), os.path.join(REPO, "scripts", "ci")]
 import env  # noqa: E402
+import source_notice  # noqa: E402
 sys.path.insert(0, str(env.REPO / "third_party" / "a64-kit" / "tools"))
 import toolchain  # noqa: E402
 GEN_GAME = ["a64_table.c", "a64_hooks.c", "a64_stubs.c", "hos_image.c", "nvn2_exports.c"]   # (made from the game)
@@ -64,6 +66,41 @@ def place(src, dst, link=True):
         shutil.copy2(src, dst)
 
 
+SOURCE_ROOT_FILES = ("LICENSE", "THIRD_PARTY_NOTICES.md")
+RELEASE_EXCLUDE_FILE = os.path.join(REPO, "packaging", "release_exclude.txt")
+_RELEASE_EXCLUDES = None
+
+
+def release_excludes():
+    """repo-relative globs from packaging/release_exclude.txt (shared with the AppImage/FHS packagers)"""
+    global _RELEASE_EXCLUDES
+    if _RELEASE_EXCLUDES is None:
+        try:
+            with open(RELEASE_EXCLUDE_FILE, encoding="utf-8") as f:
+                _RELEASE_EXCLUDES = tuple(line.strip() for line in f
+                                          if line.strip() and not line.lstrip().startswith("#"))
+        except OSError as e:
+            raise SystemExit("release exclude list: %s" % e)
+    return _RELEASE_EXCLUDES
+
+
+def release_excluded(rel):
+    rel = rel.replace(os.sep, "/")
+    return any(fnmatch.fnmatchcase(rel, pat) for pat in release_excludes())
+
+
+def keep_source(rel, prefix=""):
+    """Our source tree in the bundle carries no docs; THIRD_PARTY_NOTICES.md stays (with LICENSE)."""
+    if rel.endswith(".md"):
+        return os.path.basename(rel) == "THIRD_PARTY_NOTICES.md"
+    if rel.endswith((".exe", ".lib", ".exp", ".pyc", ".dll", ".sha1")):
+        return False
+    rel = rel.replace(os.sep, "/")
+    if prefix:
+        rel = prefix.strip("/") + "/" + rel
+    return not release_excluded(rel)
+
+
 def place_tree(src, dst, keep=lambda rel: True, link=True):
     n = 0
     for d, dirs, files in os.walk(src):
@@ -74,6 +111,14 @@ def place_tree(src, dst, keep=lambda rel: True, link=True):
                 place(os.path.join(d, f), os.path.join(dst, rel), link)
                 n += 1
     return n
+
+
+def write_source_notice(root):
+    """write SOURCE beside LICENSE and THIRD_PARTY_NOTICES.md at the bundle root"""
+    try:
+        return source_notice.write_notice(os.path.join(root, "SOURCE"), REPO)
+    except (source_notice.SourceNoticeError, OSError) as e:
+        raise SystemExit("source notice: %s" % e)
 
 
 def place_launcher(root, src):
@@ -418,8 +463,8 @@ def main():
                 pass
         place_tree(os.path.join(HERE, "sysinc"), os.path.join(conv, "sysinc"), link=False)
 
-    # 4. our source: what the lift reads (scripts, lifter, a64-kit, host), a64emit.dll built here, and the whole tree
-    #    as a zip (the GPL's corresponding source of everything prebuilt)
+    # 4. our source: what the lift reads (scripts, lifter, a64-kit, host), a64emit.dll built here, and a SOURCE
+    #    notice pointing at the GPL's corresponding source for everything prebuilt
     sys.path[:0] = [os.path.join(REPO, "third_party", "a64-kit", "lift")]
     import build_emit
     dll = build_emit.build()
@@ -427,18 +472,17 @@ def main():
     if os.path.isdir(src):
         shutil.rmtree(src)
     for rel in ("scripts", "lifter", os.path.join("third_party", "a64-kit"), "host"):
+        prefix = rel.replace(os.sep, "/")
         place_tree(os.path.join(REPO, rel), os.path.join(src, rel),
-                   keep=lambda r: not r.endswith((".exe", ".lib", ".exp", ".pyc", ".dll", ".sha1")), link=False)
-    for f in ("LICENSE", "THIRD_PARTY_NOTICES.md", "README.md"):
+                   keep=lambda r, p=prefix: keep_source(r, p), link=False)
+    for f in SOURCE_ROOT_FILES:
         place(os.path.join(REPO, f), os.path.join(src, f), link=False)
+        place(os.path.join(REPO, f), os.path.join(root, f), link=False)
     place(dll, os.path.join(src, "third_party", "a64-kit", "lift", os.path.basename(dll)), link=False)
     place(dll + ".sha1", os.path.join(src, "third_party", "a64-kit", "lift", os.path.basename(dll) + ".sha1"), link=False)
-    shutil.rmtree(os.path.join(root, "source"), ignore_errors=True)   # (one zip: the source of this bundle only)
-    os.makedirs(os.path.join(root, "source"))
-    zipf = os.path.join(root, "source", "afterglow-%s.zip" % man["version"].replace("+", "-"))
-    run(["git", "-C", REPO, "archive", "--format=zip", "-o", zipf, "HEAD"])
-    if man["version"].endswith("+changes"):   # (the zip holds HEAD, not the uncommitted changes the bundle was built from)
-        print("bundle: WARNING uncommitted changes: the source zip does not match this bundle; never hand it out")
+    write_source_notice(root)
+    if dirty:
+        print("bundle: WARNING uncommitted changes: SOURCE names HEAD, not this dirty tree")
     lifter_files = (files_under("lifter", os.path.join("third_party", "a64-kit"), "host") +
                     [os.path.join(REPO, "scripts", f) for f in ("lift.py", "env.py", "overload_check.py")])
     man["lift_sig"] = sha_files(lifter_files)

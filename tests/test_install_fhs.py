@@ -2,7 +2,9 @@
 
 A git checkout must ship tracked files only: a gitignored scripts/.env (local
 paths) and a stale *.sha1/*.so never reach DESTDIR, while the built
-liba64emit.so and the launcher binaries are installed on top. The generated
+liba64emit.so and the launcher binaries are installed on top. Shared release
+exclusions from packaging/release_exclude.txt are dropped in git and tarball
+trees alike, while runtime files such as scripts/win/lz4/ stay. The generated
 /usr/bin wrappers must export the packaged runtime paths.
 """
 import os
@@ -29,6 +31,33 @@ TRACKED = {
     "gpu/render/rx_bc7_block.h": "/* stub */\n",
     "gpu/vk/compat/vma_direct/include/vk_mem_alloc.h": "/* stub */\n",
     "LICENSE": "GPL-3.0-or-later\n",
+    "THIRD_PARTY_NOTICES.md": "Third-party notices\n",
+    "packaging/release_exclude.txt": (
+        "# fixture list\n"
+        "scripts/win/prof_run.py\n"
+        "scripts/win/routes/*\n"
+        "scripts/extra_entries.py\n"
+        "scripts/ci/*\n"
+        "branding/generate_sigil.py\n"
+        "third_party/a64-kit/tests/*\n"
+        "third_party/a64-kit/tools/survey.py\n"
+    ),
+}
+# tracked files the shared exclude list keeps out of staged packages
+EXCLUDED = {
+    "scripts/win/prof_run.py": "# dev tool\n",
+    "scripts/win/routes/probe.route": "route\n",
+    "scripts/extra_entries.py": "# dev tool\n",
+    "scripts/ci/pipeline.py": "# ci tool\n",
+    "branding/generate_sigil.py": "# generator\n",
+    "third_party/a64-kit/tests/insn_test.py": "# test\n",
+    "third_party/a64-kit/tools/survey.py": "# survey\n",
+}
+# runtime files near excluded ones that must still ship
+KEPT_BESIDE_EXCLUDED = {
+    "scripts/win/lz4/block.py": "# lz4 runtime\n",
+    "scripts/win/svg_icon.cpp": "// icon helper\n",
+    "third_party/a64-kit/lift/lift.py": "# kit runtime\n",
 }
 # local-only files a dev checkout carries; none of them may be staged
 DECOYS = {
@@ -57,6 +86,8 @@ def _write(path, data):
 
 def _make_tree(root):
     for rel, text in TRACKED.items():
+        _write(os.path.join(root, rel), text)
+    for rel, text in {**EXCLUDED, **KEPT_BESIDE_EXCLUDED}.items():
         _write(os.path.join(root, rel), text)
     for rel, data in BUILT.items():
         _write(os.path.join(root, rel), data)
@@ -129,15 +160,25 @@ class TestGitCheckout(_Case):
 
         staged = os.path.join(self.stage, "usr/share/afterglow")
         for rel in TRACKED:
-            # LICENSE goes to the licensedir, the desktop entry to applications/
-            if rel.startswith(("packaging/", "LICENSE")):
+            # LICENSE and notices go to the licensedir, the desktop entry to applications/; .md docs are dropped
+            if rel.startswith(("packaging/", "LICENSE")) or rel.endswith(".md"):
                 continue
             self.assertTrue(os.path.isfile(os.path.join(staged, rel)), rel)
-        self.assertTrue(os.path.isfile(os.path.join(self.stage, "usr/share/licenses/afterglow/LICENSE")))
+        licensedir = os.path.join(self.stage, "usr/share/licenses/afterglow")
+        self.assertTrue(os.path.isfile(os.path.join(licensedir, "LICENSE")))
+        self.assertTrue(os.path.isfile(os.path.join(licensedir, "THIRD_PARTY_NOTICES.md")))
+        self.assertFalse(os.path.lexists(os.path.join(staged, "third_party/README.md")))
+        self.assertEqual([f for d, _, fs in os.walk(staged) for f in fs if f.endswith(".md")], [])
         self.assertTrue(os.path.isfile(os.path.join(self.stage, "usr/share/applications/afterglow-launcher.desktop")))
         self.assertTrue(os.path.isfile(os.path.join(self.stage, "usr/share/icons/hicolor/scalable/apps/afterglow-launcher.svg")))
         for rel in DECOYS:
             self.assertFalse(os.path.lexists(os.path.join(staged, rel)), rel)
+        for rel in EXCLUDED:
+            self.assertFalse(os.path.lexists(os.path.join(staged, rel)), rel)
+        for rel in KEPT_BESIDE_EXCLUDED:
+            self.assertTrue(os.path.isfile(os.path.join(staged, rel)), rel)
+        self.assertFalse(os.path.exists(os.path.join(staged, "scripts/ci")))
+        self.assertFalse(os.path.exists(os.path.join(staged, "scripts/win/routes")))
         # the built emitter replaces whatever the tree carried, and no stale checksum ships
         self.assertEqual(_read(os.path.join(staged, "third_party/a64-kit/lift/liba64emit.so")),
                          BUILT["third_party/a64-kit/lift/liba64emit.so"])
@@ -172,7 +213,7 @@ class TestGitCheckout(_Case):
 
 
 class TestReleaseTarball(_Case):
-    def test_non_git_tree_keeps_everything(self):
+    def test_non_git_tree_keeps_runtime_and_drops_exclusions(self):
         _make_tree(self.repo)
         self.install()
         staged = os.path.join(self.stage, "usr/share/afterglow")
@@ -181,16 +222,27 @@ class TestReleaseTarball(_Case):
                 continue
             self.assertTrue(os.path.isfile(os.path.join(staged, rel)), rel)
         self.assertFalse(os.path.lexists(os.path.join(staged, BYTECODE)))
+        self.assertFalse(os.path.lexists(os.path.join(staged, "third_party/README.md")))
+        for rel in EXCLUDED:
+            self.assertFalse(os.path.lexists(os.path.join(staged, rel)), rel)
+        for rel in KEPT_BESIDE_EXCLUDED:
+            self.assertTrue(os.path.isfile(os.path.join(staged, rel)), rel)
+        self.assertFalse(os.path.exists(os.path.join(staged, "scripts/win/routes")))
+        self.assertTrue(os.path.isfile(os.path.join(self.stage, "usr/share/licenses/afterglow/THIRD_PARTY_NOTICES.md")))
         self.assert_exports(os.path.join(self.stage, "usr/bin/afterglow"))
 
     def test_missing_required_file_fails_loudly(self):
-        _make_tree(self.repo)
-        os.unlink(os.path.join(self.repo, "gpu/vk/vk_api.h"))
-        done = subprocess.run(["bash", INSTALLER, "--destdir", self.stage, "--repo", self.repo],
-                              env=self.env(), capture_output=True, text=True)
-        self.assertNotEqual(done.returncode, 0)
-        self.assertIn("missing required file", done.stderr)
-        self.assertFalse(os.path.exists(os.path.join(self.stage, "usr/bin/afterglow")))
+        for rel in ("gpu/vk/vk_api.h", "THIRD_PARTY_NOTICES.md"):
+            with self.subTest(rel=rel):
+                shutil.rmtree(self.repo, ignore_errors=True)
+                shutil.rmtree(self.stage, ignore_errors=True)
+                _make_tree(self.repo)
+                os.unlink(os.path.join(self.repo, rel))
+                done = subprocess.run(["bash", INSTALLER, "--destdir", self.stage, "--repo", self.repo],
+                                      env=self.env(), capture_output=True, text=True)
+                self.assertNotEqual(done.returncode, 0)
+                self.assertIn("missing required file", done.stderr)
+                self.assertFalse(os.path.exists(os.path.join(self.stage, "usr/bin/afterglow")))
 
 
 if __name__ == "__main__":

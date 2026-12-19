@@ -4,6 +4,8 @@
 Gitea does not replace attachments by name, so the old attachments are deleted
 before the new ones are uploaded. afterglow-manifest.json is signed with the
 Ed25519 key in UPDATE_SIGNING_KEY and uploaded as afterglow-manifest.json.sig.
+After publishing, older prerelease releases (v*-*, plus the legacy `prerelease` tag)
+are deleted and their tags removed, keeping the newest --keep of them.
 """
 import argparse
 import base64
@@ -231,22 +233,94 @@ def multipart_file(path, field="attachment"):
     return head + file_data + tail, "multipart/form-data; boundary=" + boundary
 
 
-def move_tag(repo_dir, server, repo, token, tag, commit):
-    """Force the rolling prerelease tag to commit without putting the token in URL or argv."""
-    env = os.environ.copy()
-    env.update({
-        "GIT_CONFIG_COUNT": "1",
-        "GIT_CONFIG_KEY_0": "http.extraheader",
-        "GIT_CONFIG_VALUE_0": "Authorization: token " + token,
-    })
-    def git(*args):
-        r = subprocess.run(["git", "-C", repo_dir, *args], env=env, capture_output=True, text=True)
-        if r.returncode:
-            raise SystemExit(f"git {' '.join(args)} failed: {r.stderr.strip() or r.stdout.strip()}")
-        return r.stdout.strip()
-    git("tag", "-f", tag, commit)
-    remote = server.rstrip("/") + "/" + repo + ".git"
-    git("push", "--force", remote, f"refs/tags/{tag}")
+LEGACY_TAG = "prerelease"
+
+
+def is_prerelease_version_tag(tag):
+    """The contract's v*-* prerelease tag shape (v0.3.6-ccfe35d; plain vX.Y.Z is stable)."""
+    return isinstance(tag, str) and tag.startswith("v") and "-" in tag[1:]
+
+
+def _created_key(rel):
+    raw = str(rel.get("created_at") or rel.get("published_at") or "")
+    try:
+        dt = datetime.datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+    except ValueError:
+        dt = datetime.datetime.min.replace(tzinfo=datetime.timezone.utc)
+    return (dt, int(rel.get("id") or 0))
+
+
+def select_pruned(releases, keep, current_id=None, current_tag=None):
+    """Releases to delete, oldest first then the legacy `prerelease` release.
+
+    Only prerelease-flagged v*-* releases beyond the newest `keep` are selected (the just-published
+    release counts as newest), plus any release tagged `prerelease`; stable releases never are.
+    """
+    if keep < 1:
+        raise ValueError(f"keep must be at least 1, got {keep}")
+    legacy = []
+    prereleases = []
+    for rel in releases:
+        tag = rel.get("tag_name")
+        if tag == LEGACY_TAG:
+            legacy.append(rel)
+        elif rel.get("prerelease") is True and is_prerelease_version_tag(tag):
+            prereleases.append(rel)
+    prereleases.sort(key=_created_key, reverse=True)
+
+    def is_current(rel):
+        return ((current_id is not None and rel.get("id") == current_id) or
+                (current_tag is not None and rel.get("tag_name") == current_tag))
+
+    ordered = [r for r in prereleases if is_current(r)] + [r for r in prereleases if not is_current(r)]
+    doomed = list(reversed(ordered[keep:]))
+    return doomed + legacy
+
+
+def list_releases(api, per_page=50):
+    """All releases across pages; Gitea clamps the page size, so stop on an empty page."""
+    releases = []
+    page = 1
+    while page <= 200:
+        st, batch = api.call("GET", f"/releases?page={page}&limit={per_page}")
+        if st != 200 or not isinstance(batch, list):
+            raise SystemExit(f"list releases failed: HTTP {st}: {batch}")
+        if not batch:
+            return releases
+        releases.extend(batch)
+        page += 1
+    raise SystemExit("list releases: runaway pagination")
+
+
+def delete_tag(api, tag):
+    """Delete a git tag; 404 means it is already gone."""
+    st, body = api.call("DELETE", "/tags/" + urllib.parse.quote(tag, safe=""))
+    if st not in (200, 204, 404):
+        raise SystemExit(f"delete tag {tag!r} failed: HTTP {st}: {body}")
+    return st != 404
+
+
+def prune(api, keep, current_id=None, current_tag=None):
+    """Delete old prerelease releases and their tags, plus the legacy `prerelease` release and tag."""
+    releases = list_releases(api)
+    doomed = select_pruned(releases, keep, current_id=current_id, current_tag=current_tag)
+    attempted_tags = set()
+    for rel in doomed:
+        rid = rel.get("id")
+        tag = rel.get("tag_name")
+        st, body = api.call("DELETE", f"/releases/{rid}")
+        if st not in (200, 204, 404):
+            raise SystemExit(f"delete release {rid} ({tag}) failed: HTTP {st}: {body}")
+        if tag and tag not in attempted_tags:
+            attempted_tags.add(tag)
+            delete_tag(api, tag)
+        print(f"pruned release {rid} for tag {tag}")
+    if LEGACY_TAG not in attempted_tags:
+        delete_tag(api, LEGACY_TAG)
+    print(f"retention: kept the newest {keep} prerelease release(s), deleted {len(doomed)} release(s)")
+    return len(doomed)
 
 
 def upload_file(api, release_id, path, filename):
@@ -260,7 +334,8 @@ def upload_file(api, release_id, path, filename):
 def publish(api, dist, tag, commit, version, prerelease, release_body=None):
     status, rel = api.call("GET", "/releases/tags/" + urllib.parse.quote(tag, safe=""))
     data = {
-        "name": "Afterglow " + ("prerelease" if tag == "prerelease" else tag),
+        # stable vX.Y.Z keeps "Afterglow v0.3.6"; a prerelease is "Afterglow <base>-<sha7>" (no leading v)
+        "name": "Afterglow " + (version if prerelease else tag),
         "body": release_body if release_body is not None else "Afterglow build assets",
         "draft": False,
         "prerelease": bool(prerelease),
@@ -296,6 +371,7 @@ def publish(api, dist, tag, commit, version, prerelease, release_body=None):
     if st != 200 or got != sorted(names):
         raise SystemExit(f"attachment verification failed: expected {sorted(names)}, got {got}")
     print(f"published release {release_id} for tag {tag}: {', '.join(got)}")
+    return release_id
 
 
 def main():
@@ -306,7 +382,8 @@ def main():
     p.add_argument("--channel", required=True, choices=("stable", "prerelease"))
     p.add_argument("--commit", required=True)
     p.add_argument("--published", default=datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    p.add_argument("--move-tag", action="store_true", help="force tag to --commit before release update (rolling prerelease)")
+    p.add_argument("--keep", type=int, default=10,
+                   help="keep the newest N prerelease releases (v*-*) and delete older ones with their tags (default: 10)")
     p.add_argument("--repo-dir", default=".")
     p.add_argument("--commit-time", type=int, default=None,
                    help="unix seconds of the release commit (default: git log -1 --format=%%ct <commit>)")
@@ -324,11 +401,13 @@ def main():
     check_signing_key(openssl, signing_key, a.repo_dir)
     prerelease = a.channel == "prerelease"
     commit_time = a.commit_time if a.commit_time is not None else commit_time_of(a.repo_dir, a.commit)
+    if a.keep < 1:
+        raise SystemExit(f"--keep must be at least 1, got {a.keep}")
     names = prepare_dist(a.dist, a.version, a.channel, a.commit, a.published, prerelease, commit_time, signing_key)
-    if a.move_tag:
-        move_tag(a.repo_dir, server, repo, token, a.tag, a.commit)
     api = Api(server, repo, token)
-    publish(api, a.dist, a.tag, a.commit, a.version, prerelease, a.release_body)
+    # creating a release with target_commitish also creates its tag on that commit; existing tags never move
+    release_id = publish(api, a.dist, a.tag, a.commit, a.version, prerelease, a.release_body)
+    prune(api, a.keep, current_id=release_id, current_tag=a.tag)
     manifest = json.load(open(os.path.join(a.dist, "afterglow-manifest.json"), encoding="utf-8"))
     assert set(manifest) == {"version", "channel", "commit", "published", "commit_time", "assets"}
     assert isinstance(manifest["commit_time"], int) and manifest["commit_time"] > 0

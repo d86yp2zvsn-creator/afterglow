@@ -1,0 +1,58 @@
+# Release-content exclusions, one shell glob per line against repo-relative paths.
+# Shared by packaging/appimage/make_appimage.sh, scripts/converter/make_bundle.py
+# and packaging/fhs/install_fhs.sh. Exclude-list only: anything not named here
+# (including future runtime scripts) still ships.
+#
+# scripts/win dev/analysis tools and test routes (keep scripts/win/lz4/ and svg_icon.cpp)
+scripts/win/ab_run.py
+scripts/win/audio_summary.py
+scripts/win/gpu_passes_read.py
+scripts/win/gx_frame_read.py
+scripts/win/handoff_window.py
+scripts/win/headless_run.py
+scripts/win/mem_report_read.py
+scripts/win/nocpu_ab_check.py
+scripts/win/parity_read.py
+scripts/win/pgo_merge.py
+scripts/win/pipe_key_census.py
+scripts/win/prof_report.py
+scripts/win/prof_run.py
+scripts/win/program_walks.py
+scripts/win/spin_scan.py
+scripts/win/stall_report.py
+scripts/win/routes/*
+#
+# top-level dev/analysis scripts and templates
+scripts/capture_lichii_gdb.py
+scripts/capture_lichii_memory.py
+scripts/check_translation_env.py
+scripts/compare_memory.py
+scripts/extract_all_cgsb.py
+scripts/extract_cgsb.py
+scripts/extra_entries.py
+scripts/insn_check.py
+scripts/knob_diff.py
+scripts/marks_keep.py
+scripts/online_standin.py
+scripts/sample_estimate.py
+scripts/verify_trace.py
+scripts/trace_explained.json
+scripts/.env.example
+scripts/check_content.sh
+#
+# CI and release tooling
+scripts/ci/*
+#
+# converter build/packaging helpers (agconvert.py itself stays; see make_bundle.py)
+scripts/converter/make_bundle.py
+scripts/converter/make_bundle.cmd
+scripts/converter/Convert.cmd
+scripts/converter/sysinc/*
+#
+# vendored kit tests and survey tool
+third_party/a64-kit/tests/*
+third_party/a64-kit/tools/survey.py
+#
+# branding generator and the Windows-only .ico (excluded from Linux release trees only)
+branding/generate_sigil.py
+branding/afterglow.ico
