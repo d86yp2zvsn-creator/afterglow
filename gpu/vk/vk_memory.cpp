@@ -3788,8 +3788,19 @@ bool mirror_make(Pool& pool) {
                     barrier_done = true;
                 }
                 const uint64_t a = std::max(r.lo, p->lo), b = std::min(r.hi, p->hi);
-                const VkBufferCopy part{a - r.lo, a - p->lo, b - a};
-                vkCmdCopyBuffer(upload_command_buffer(), r.mirror, p->mirror, 1, &part);
+                std::vector<VkBufferCopy> parts;
+                if (r.synced_epoch == mirror_epoch) {
+                    parts.push_back({a - r.lo, a - p->lo, b - a});   // current this submission
+                } else {
+                    for (uint64_t pg = a >> kPageShift; pg < (b + 4095) >> kPageShift; pg++) {
+                        if (page_gen(pg) > r.synced_gen && !(protect_bare_on() && prot_page_since(pg, r.synced_gen))) continue;   // CPU is newer: keep the guest copy
+                        const uint64_t x = std::max(pg << kPageShift, a);
+                        const uint64_t y = std::min((pg + 1) << kPageShift, b);
+                        append_capture_copy(parts, {x - r.lo, x - p->lo, y - x});
+                    }
+                }
+                if (!parts.empty())
+                    vkCmdCopyBuffer(upload_command_buffer(), r.mirror, p->mirror, (uint32_t)parts.size(), parts.data());
                 r.inherit_pending = false;
                 r.retired_value = std::max(r.retired_value, mem_rec_value);   // (in use by this upload until it is done)
                 inherited++;

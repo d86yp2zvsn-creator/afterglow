@@ -6143,7 +6143,23 @@ void fill_replay_table(AgVkRenderer& t) {
     t.nvn_register_texture = register_texture_queued;
     t.nvn_event_signal = event_signal_queued;
     t.option = [](int id) -> int {   // (the ids are the host's: 0 the game's time, 1 the menu, 4 the controllers, 6-8 the mouse, 16-17 the camera)
-        return id == 0 ? opts.realtime : id == 1 ? menu_is_open() : id == 4 ? opts.pad_background : id == 6 ? opts.mouse_native :
+        if (id == 1) {
+            if (menu_is_open()) return 1;
+#ifdef _WIN32
+            static const bool scripted = getenv("HOS_INPUT_SCRIPT") != nullptr || getenv("HOS_INPUT_LIVE") != nullptr;
+            if (!scripted) {
+                extern HWND app_window();
+                const HWND mw = app_window();
+                const HWND fg = GetForegroundWindow();
+                if (mw && fg && fg != mw) {
+                    const LONG_PTR ex = GetWindowLongPtrA(fg, GWL_EXSTYLE);
+                    if ((ex & (WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE)) == 0) return 1;
+                }
+            }
+#endif
+            return 0;
+        }
+        return id == 0 ? opts.realtime : id == 4 ? opts.pad_background : id == 6 ? opts.mouse_native :
                id == 7 ? opts.mouse_sens : id == 8 ? opts.mouse_invert : id == 16 ? opts.invert_cam_x : id == 17 ? opts.invert_cam_y : 0;
     };
     t.option_set = menu_option_set;

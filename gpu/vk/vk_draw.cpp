@@ -5986,6 +5986,145 @@ bool movie_box_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d
 // whole target as its x and stretch its u into proportion (u' = 0.5 + (u - 0.5) * w / bw): the middle keeps its own scale, and
 // each strip asks for u outside 0..1, which the layer's sampler must clamp (sampler_edge_for) so it repeats the layer's own edge
 // column - the dim when a popup is up, nothing when it is not.
+// (afterglow 4K) RX_VK_UI_4K_SCALE=1: scale 1920x1080 UI composite quad and squished overlay cards at >1080p
+static bool ui_4k_scale_enabled() {
+    static const bool on = getenv("RX_VK_UI_4K_SCALE") && atoi(getenv("RX_VK_UI_4K_SCALE")) != 0;
+    return on;
+}
+static bool is_f32_vec2plus(VkFormat f) {
+    return f == VK_FORMAT_R32G32_SFLOAT || f == VK_FORMAT_R32G32B32_SFLOAT || f == VK_FORMAT_R32G32B32A32_SFLOAT;
+}
+bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d, const Targets& at, const Program& p) {
+    if (at.width <= 1920 || at.height <= 1080) return false;
+    if (d.indirect || d.indexed || d.instances > 1 || s.nvattr == 0 || d.count < 4 || d.count > 8 || d.first < 0) return false;
+    if (d.prim == NVN_DRAW_PRIMITIVE_QUADS && d.count != 4) return false;
+    if (tl_unit) throw UnitAbandon{};
+    const nvn_va_st a0 = *reinterpret_cast<const nvn_va_st*>(&s.vattr[0]);
+    const uint32_t s0 = a0.stream & 15, o0 = a0.offset & 0x3FFF;
+    const uint32_t stride = s0 < 15 ? s.vstream[s0].stride : 0;
+    if (s0 >= 15 || !s.vbuf[s0].address || stride < o0 + 8 || !is_f32_vec2plus(vertex_format(a0.fmt))) return false;
+    const uint32_t n = (uint32_t)d.count;
+    thread_local std::vector<uint8_t> raw;
+    raw.resize((size_t)n * stride);
+    if (!memory_read_as_submitted(s.vbuf[s0].address + (uint64_t)d.first * stride, raw.data(), raw.size())) return false;
+    float xmin = 1e9f, xmax = -1e9f, ymin = 1e9f, ymax = -1e9f;
+    for (uint32_t i = 0; i < n; i++) {
+        const float* q = reinterpret_cast<const float*>(raw.data() + (size_t)i * stride + o0);
+        xmin = std::min(xmin, q[0]), xmax = std::max(xmax, q[0]);
+        ymin = std::min(ymin, q[1]), ymax = std::max(ymax, q[1]);
+    }
+    const float hw_bug = 1920.0f / (float)at.width;
+    if (xmin < -hw_bug - 0.02f || xmax > hw_bug + 0.02f || xmax <= xmin || ymax <= ymin) return false;
+    const float target_16_9 = std::min((float)at.width, (float)at.height * 16.0f / 9.0f);
+    const float kx = target_16_9 / 1920.0f;
+    if (kx <= 1.01f) return false;
+    const bool fullscreen = std::fabs(xmin + hw_bug) < 0.02f && std::fabs(xmax - hw_bug) < 0.02f &&
+                            std::fabs(ymin + 1.0f) < 0.02f && std::fabs(ymax - 1.0f) < 0.02f;
+    // Note: RX_VK_UI_4K_SCALE and RX_VK_UI_EDGE_FILL are mutually exclusive on >1080p ultrawide (scaling the 1920px quad to the 16:9 band).
+    if (!fullscreen) {
+        // Only scale sub-rect overlay cards whose drawn aspect is actually squished by ~kx relative to their
+        // sampled texture UV region; leave 1:1 center-screen prompts (interaction prompts, enemy health bars) alone.
+        Texture* tex = nullptr;
+        for (const auto& st : p.stages) {
+            if (st.vk_stage != VK_SHADER_STAGE_FRAGMENT_BIT) continue;
+            for (const auto& td : st.info.texture_descriptors) {
+                if (!td.count) continue;
+                const uint32_t handle = handle_of(s, st, td, 0);
+                if (handle) {
+                    texture_view_of(handle, view_type(td.type), ViewUse::Sample, VK_FORMAT_UNDEFINED, &tex);
+                    if (tex) break;
+                }
+            }
+            if (tex) break;
+        }
+        if (!tex || !tex->width || !tex->height) return false;
+        float du = 0.0f, dv = 0.0f;
+        thread_local std::vector<uint8_t> r2;
+        for (uint32_t j = 1; j < s.nvattr && j < 16; j++) {
+            const nvn_va_st aj = *reinterpret_cast<const nvn_va_st*>(&s.vattr[j]);
+            const uint32_t sj = aj.stream & 15, oj = aj.offset & 0x3FFF;
+            const uint32_t stj = sj < 15 ? s.vstream[sj].stride : 0;
+            if (sj >= 15 || !s.vbuf[sj].address || oj + 8 > stj || !is_f32_vec2plus(vertex_format(aj.fmt))) continue;
+            r2.resize((size_t)n * stj);
+            if (!memory_read_as_submitted(s.vbuf[sj].address + (uint64_t)d.first * stj, r2.data(), r2.size())) continue;
+            float ulo = 1e9f, uhi = -1e9f, vlo = 1e9f, vhi = -1e9f;
+            for (uint32_t i = 0; i < n; i++) {
+                const float* q = reinterpret_cast<const float*>(r2.data() + (size_t)i * stj + oj);
+                ulo = std::min(ulo, q[0]), uhi = std::max(uhi, q[0]);
+                vlo = std::min(vlo, q[1]), vhi = std::max(vhi, q[1]);
+            }
+            if (ulo >= -0.01f && uhi <= 1.01f && vlo >= -0.01f && vhi <= 1.01f && uhi - ulo > 1e-4f && vhi - vlo > 1e-4f) {
+                du = uhi - ulo, dv = vhi - vlo;
+                break;
+            }
+        }
+        if (du <= 1e-4f)
+            for (uint32_t oq = o0 + 8; oq + 8 <= stride; oq += 4) {
+                float ulo = 1e9f, uhi = -1e9f, vlo = 1e9f, vhi = -1e9f;
+                for (uint32_t i = 0; i < n; i++) {
+                    const float* q = reinterpret_cast<const float*>(raw.data() + (size_t)i * stride + oq);
+                    ulo = std::min(ulo, q[0]), uhi = std::max(uhi, q[0]);
+                    vlo = std::min(vlo, q[1]), vhi = std::max(vhi, q[1]);
+                }
+                if (ulo >= -0.01f && uhi <= 1.01f && vlo >= -0.01f && vhi <= 1.01f && uhi - ulo > 1e-4f && vhi - vlo > 1e-4f) {
+                    du = uhi - ulo, dv = vhi - vlo;
+                    break;
+                }
+            }
+        if (du <= 1e-4f || dv <= 1e-4f) return false;
+        const float src_w = du * (float)tex->width;
+        const float src_h = dv * (float)tex->height;
+        const float dst_w = (xmax - xmin) * 0.5f * (float)at.width;
+        const float dst_h = (ymax - ymin) * 0.5f * (float)at.height;
+        const float ratio = (dst_h / src_h) / (dst_w / src_w);
+        const float lo_ratio = std::max(0.5f * (1.0f + kx), kx * 0.80f);
+        const float hi_ratio = kx * 1.25f;
+        if (ratio < lo_ratio || ratio > hi_ratio) return false;
+    }
+    VkBuffer vbufs[16];
+    VkDeviceSize voffs[16], vsizes[16], vstrides[16];
+    collect_guest_vbufs(s, vbufs, voffs, vsizes, vstrides);
+    if (d.first != 0) {
+        for (uint32_t b = 0; b < 15; b++) {
+            if (b == s0 || !s.vbuf[b].address) continue;
+            const uint64_t shift = (uint64_t)d.first * vstrides[b];
+            if (vsizes[b] != VK_WHOLE_SIZE && vsizes[b] <= shift) return false;
+            voffs[b] += shift;
+            if (vsizes[b] != VK_WHOLE_SIZE) vsizes[b] -= shift;
+        }
+    }
+    for (uint32_t i = 0; i < n; i++) {
+        float* q = reinterpret_cast<float*>(raw.data() + (size_t)i * stride + o0);
+        q[0] *= kx;
+    }
+    const bool quads = d.prim == NVN_DRAW_PRIMITIVE_QUADS;
+    // Reserve once so the second stream_alloc cannot roll over cur->stream and invalidate ai.
+    if (!stream_reserve((uint64_t)raw.size() + (quads ? 24ull + 16ull : 0ull), 16)) return false;
+    const uint64_t ai = quads ? stream_alloc(6 * 4, 16) : UINT64_MAX;
+    const uint64_t av = stream_alloc((uint64_t)raw.size(), 16);
+    if (av == UINT64_MAX || (quads && ai == UINT64_MAX)) return false;
+    std::memcpy(cur->mapped + av, raw.data(), raw.size());
+    if (quads) {
+        const uint32_t tri[6] = {0, 1, 2, 0, 2, 3};
+        std::memcpy(cur->mapped + ai, tri, sizeof tri);
+    }
+    vbufs[s0] = cur->stream, voffs[s0] = (VkDeviceSize)av, vsizes[s0] = (VkDeviceSize)raw.size(), vstrides[s0] = stride;
+    vkCmdBindVertexBuffers2(cmd, 0, 16, vbufs, voffs, vsizes, vstrides);
+    last_vb_valid = false;
+    vertex_set.on = false;
+    if (quads) {
+        bind_index(cmd, cur->stream, ai, VK_INDEX_TYPE_UINT32);
+        vkCmdDrawIndexed(cmd, 6, 1, 0, 0, 0);
+    } else {
+        vkCmdDraw(cmd, n, 1, 0, 0);
+    }
+    static int logged_4k;
+    if (logged_4k++ < 4)
+        logf("vk: ui 4k scale %016llx: %u verts x %.4f..%.4f -> x%g (target %ux%u)",
+             (unsigned long long)p.key, n, xmin, xmax, kx, at.width, at.height);
+    return true;
+}
+
 bool ui_edge_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d, const Targets& at, uint64_t key) {
     static int logged;
     float bx, by, bw, bh;
@@ -6934,6 +7073,10 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (g_fine) fine_ns[FT_VERTEX] += prof_now() - fine_vertex_t0;
     const VkIndexType itype = d.itype == 0 ? VK_INDEX_TYPE_UINT8_EXT : d.itype == 1 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
     if (d.indexed && d.itype == 0 && !dev.index_uint8) SKIP_HERE();
+    if (ui_4k_scale_enabled() && p.key == ui_edge_key() && ui_4k_scale_rewrite(cmd, s, d, at, p)) {
+        st_draws++, pass.draws++;
+        return;
+    }
     if (ui_edge_widen_now() && p.key == ui_edge_key() && ui_edge_rewrite(cmd, s, d, at, p.key)) {
         st_draws++, pass.draws++;
         return;

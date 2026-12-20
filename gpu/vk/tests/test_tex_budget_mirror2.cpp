@@ -152,6 +152,38 @@ int main() {
         CHECK(!eligible(u) && u.refused);
     }
 
+    // Adaptive default_pct by VRAM tier: 65% on <= 6.5 GiB, 48% on > 6.5 GiB.
+    CHECK(default_pct(4096 * mib) == 65);
+    CHECK(default_pct(6144 * mib) == 65);
+    CHECK(default_pct(6656 * mib) == 65);
+    CHECK(default_pct(8192 * mib) == 48);
+    CHECK(default_pct(12288 * mib) == 48);
+    CHECK(default_pct(0) == 48);
+
+    // 4 GB card under 97% hard pressure: must still squeeze even when block_free >= 1 GiB and recent_60 is small.
+    {
+        const uint64_t allowed = 3584 * mib;   // ~3.5 GiB
+        const uint64_t budget = 2200 * mib;
+        const uint64_t total = 1600 * mib;
+        const uint64_t used = 3550 * mib;      // > 97% of 3584 MiB (3476 MiB)
+        const uint64_t block_free = 1200 * mib; // >= 1 GiB free inside VMA blocks
+        const uint64_t recent_60 = 900 * mib;
+        const uint64_t squeezed = apply_pressure(budget, total, used, allowed, block_free, recent_60, false);
+        CHECK(squeezed < total);
+        CHECK(squeezed >= recent_60);
+    }
+    // 12 GB card under 90% working-set pressure: soft floor respects recent_60 + 256 MiB (capped at allowed / 2).
+    {
+        const uint64_t allowed = 11000 * mib;
+        const uint64_t budget = 5280 * mib;
+        const uint64_t total = 5000 * mib;
+        const uint64_t used = 10500 * mib;     // pressure = 10200 > 9900 (90%)
+        const uint64_t block_free = 300 * mib;
+        const uint64_t recent_60 = 4900 * mib;
+        const uint64_t squeezed = apply_pressure(budget, total, used, allowed, block_free, recent_60, false);
+        CHECK(squeezed == 5156 * mib);         // recent_60 + 256 MiB = 5156 < budget (5280) and < allowed/2 (5500)
+    }
+
     if (fails) {
         std::printf("%d check(s) failed\n", fails);
         return 1;

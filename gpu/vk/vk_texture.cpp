@@ -4322,13 +4322,19 @@ void texture_frame(uint64_t completed) {
     }
     // A budget: RX_VK_VRAM_MB of textures (default 4096), and less when the driver says the process is near what it
     // may have (other programs use the GPU too). The least recently used go first, down to the low-water mark.
-    // (RX_VK_TEX_BUDGET_PCT drops the fixed 6144 MB cap: a 12 GB card's 70% is 7.8 GB, and its idle 4.8 GB is wasted.
-    // On by default at 85% of the driver's allowance, evicting down to 97% of the budget; 0 is the old 70%-of-6144 rule.)
+    // (RX_VK_TEX_BUDGET_PCT drops the fixed 6144 MB cap: on by default at 65% on <=6.5 GB cards and 48% on >6.5 GB
+    // cards, evicting down to 92% of the budget; 0 is the old 70%-of-6144 rule.)
     static const texbudget::Knobs tb{[] {
         const char* e = getenv("RX_VK_TEX_BUDGET_MB");
         return e ? (int64_t)atoll(e) : (int64_t)0;
-    }(), getenv("RX_VK_TEX_BUDGET_PCT") ? atoi(getenv("RX_VK_TEX_BUDGET_PCT")) : 85,
-        getenv("RX_VK_EVICT_LOW_PCT") ? atoi(getenv("RX_VK_EVICT_LOW_PCT")) : 97};
+    }(), [] {
+        if (const char* e = getenv("RX_VK_TEX_BUDGET_PCT")) return atoi(e);
+        uint64_t vram = 0;
+        for (uint32_t h = 0; h < dev.memory.memoryHeapCount; h++)
+            if (dev.memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT)
+                vram = std::max(vram, (uint64_t)dev.memory.memoryHeaps[h].size);
+        return texbudget::default_pct(vram);
+    }(), getenv("RX_VK_EVICT_LOW_PCT") ? atoi(getenv("RX_VK_EVICT_LOW_PCT")) : 92};
     static uint64_t own = 0;
     if (frame_no % 10) return;
     uint64_t used = 0, allowed = 0, block_free = 0;
@@ -4358,13 +4364,12 @@ void texture_frame(uint64_t completed) {
     // out. RX_VK_BUDGET_BY_BLOCKS=1: as before)
     static const bool by_blocks = getenv("RX_VK_BUDGET_BY_BLOCKS") != nullptr;
     const uint64_t pressure = by_blocks ? used : used - std::min(used, block_free);
-    if (known && pressure > allowed / 10 * 9) {
-        const uint64_t over = pressure - allowed / 10 * 9;
-        budget = std::min(budget, total_bytes > over ? total_bytes - over : 0);
-    }
-    if (known && !by_blocks && used > allowed / 100 * 97) {
-        const uint64_t over = used - allowed / 100 * 97;
-        budget = std::min(budget, total_bytes > over ? total_bytes - over : 0);
+    if (known && (pressure > allowed / 10 * 9 || (!by_blocks && used > allowed / 100 * 97))) {
+        uint64_t recent_60 = 0;
+        for (const auto& kv : textures) {
+            if (frame_no - kv.second->last_frame < 60) recent_60 += kv.second->bytes;
+        }
+        budget = texbudget::apply_pressure(budget, total_bytes, used, allowed, block_free, recent_60, by_blocks);
     }
     const uint64_t low = texbudget::low_water(budget, tb);
     if (frame_no % 600 == 0) {
@@ -4578,10 +4583,12 @@ void texture_frame(uint64_t completed) {
         // past the write-back's size, ...): its image is the only copy, and one made again over that storage is not uploaded (the
         // memory counts as the GPU's), so it showed whatever its new memory held: the rainbow/garbled textures that spread over play
         // time on 4-8 GB cards (issue 993)? Up to 256 MB of such textures each stay; bigger ones (a whole area left behind) go as
-        // before. OPT-IN (RX_VK_KEEP_UNFLUSHABLE=1) until a tester confirms it helps: a forced-eviction test here could not show it
-        // (the texture that came back empty there was one the game had finalized), and keeping them costs VRAM on small cards.
-        static const bool evict_unflushable = getenv("RX_VK_KEEP_UNFLUSHABLE") == nullptr;
-        if (!overwritten && tex->gpu_written && !tex->released && !evict_unflushable && tex->bytes < (256ull << 20) && !flushable(*tex)) {
+        // before. Opt-in via RX_VK_KEEP_UNFLUSHABLE=1.
+        static const bool keep_unflushable = [] {
+            const char* v = getenv("RX_VK_KEEP_UNFLUSHABLE");
+            return v && atoi(v) != 0;
+        }();
+        if (!overwritten && tex->gpu_written && !tex->released && keep_unflushable && tex->bytes < (256ull << 20) && !flushable(*tex)) {
             static std::atomic<int> kept_logged{0};
             if (kept_logged.fetch_add(1) < 40)
                 logf("vk: texture #%u %#llx %ux%u x%u NVN %#x the GPU drew kept, not evicted: its texels cannot be written back",

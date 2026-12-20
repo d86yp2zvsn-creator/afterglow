@@ -1888,7 +1888,12 @@ void menu_tick() {
     HWND fg = GetForegroundWindow();
     DWORD pid = 0;
     if (fg) GetWindowThreadProcessId(fg, &pid);
+#ifdef _WIN32
+    const HWND main_w = app_window();
+    const bool mine = main_w ? (fg == main_w) : (pid == GetCurrentProcessId());
+#else
     const bool mine = pid == GetCurrentProcessId();
+#endif
     bool press[K_N] = {};
     for (int i = 0; i < K_N; i++) {
         const bool down = mine && (GetAsyncKeyState(keys[i]) & 0x8000) != 0;
