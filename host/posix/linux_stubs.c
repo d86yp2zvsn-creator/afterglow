@@ -41,6 +41,7 @@ void wgr_nvn_write_texels(const nvn_tex *t, unsigned level, unsigned layer0, con
     (void)t, (void)level, (void)layer0, (void)r, (void)src, (void)row, (void)img;
 }
 void wgr_nvn_invalidate(uint64_t gpu, uint64_t size) { (void)gpu, (void)size; }
+void wgr_nvn_invalidate_texels(uint64_t gpu, uint64_t size) { (void)gpu, (void)size; }
 /* (gpu/render/rx_core.cpp's, for the soft write watch's other consumer) */
 uint32_t *rx_collect_written(int64_t *count) { *count = -1; return NULL; }
 /* (gpu/render's debugging commands: host/nn_hid.c's live input "!dump", "!shots", "!rdoc", "!flasharm") */

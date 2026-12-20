@@ -39,6 +39,7 @@
 #include "vk_shader.h"
 #include "vk_state.h"
 #include "vk_texture.h"
+#include "readback_ring.h"
 #include "vk_xfer.h"
 #include "vk_present_rect.h"
 
@@ -4221,7 +4222,7 @@ bool tex_pages_any(uint64_t gpu, uint64_t size) {
 }
 void texture_created_of(const nvn_tex* t) { tex_pages_add(t, +1); }
 uint64_t fence();
-void invalidate(uint64_t gpu, uint64_t size) {
+void invalidate_impl(uint64_t gpu, uint64_t size, bool own_small) {
     static const bool log_inv = getenv("RX_VK_LOG_INVALIDATE") != nullptr;
     static std::atomic<int> logged{0};
     if (log_inv && logged++ < 400) {
@@ -4352,7 +4353,7 @@ void invalidate(uint64_t gpu, uint64_t size) {
                     logf("vk: invalidate %#llx +%#llx: textures there; the catch-ups waited %.2f ms each, of it the replay lock "
                          "%.2f (300 calls)", (unsigned long long)gpu, (unsigned long long)size, ns.exchange(0) / 300.0 / 1e6,
                          lock_ns.exchange(0) / 300.0 / 1e6);
-                texture_flush_to_guest(gpu, size);
+                texture_flush_to_guest(gpu, size, own_small);
             }
             return;
         }
@@ -4364,8 +4365,10 @@ void invalidate(uint64_t gpu, uint64_t size) {
     unit_no_replay();
     std::lock_guard lk(replay_mu);
     UnitsExclusive units_ex;
-    texture_flush_to_guest(gpu, size);
+    texture_flush_to_guest(gpu, size, own_small);
 }
+void invalidate(uint64_t gpu, uint64_t size) { invalidate_impl(gpu, size, false); }
+void invalidate_texels(uint64_t gpu, uint64_t size) { invalidate_impl(gpu, size, true); }
 void do_texture_released(const nvn_tex* t) {
     unit_no_replay();
     std::lock_guard lk(replay_mu);
@@ -5555,11 +5558,11 @@ void read_texels(const nvn_tex* t, unsigned level, unsigned layer0, const NVNcop
                                                      : "uploaded");
         }
     }
-    // (RX_VK_READ_TEXELS_FLUSH=1) a small texture the GPU wrote (an exposure ring slot the CPU polls): its texels into its
-    // memory first, so the read below returns what the GPU shows and not whatever bytes it held last (lichii a831d50e)
-    static const bool flush_reads = getenv("RX_VK_READ_TEXELS_FLUSH") && atoi(getenv("RX_VK_READ_TEXELS_FLUSH")) != 0;
+    // (RX_VK_READ_TEXELS_FLUSH, on by default; =0 turns it off) a small texture the GPU wrote (an exposure ring slot the
+    // CPU polls): its texels into its memory first, so the read below returns what the GPU shows and not stale bytes (lichii a831d50e)
+    static const bool flush_reads = rb::on(getenv("RX_VK_READ_TEXELS_FLUSH"));
     if (flush_reads && t && t->L.size <= 0x1000) {
-        // (RX_VK_READ_TEXELS_ASYNC=1: its texels were copied into the ring with the submission that wrote them, and that is
+        // (RX_VK_READ_TEXELS_ASYNC: its texels were copied into the ring with the submission that wrote them, and that is
         // done by now: from the mapping. 0: no copy ready, so the read-back below, which submits and waits)
         if (texture_flush_from_ring(t) != 1 && !no_catchup) texture_flush_for_cpu(t, true, true);
     }
@@ -6170,6 +6173,7 @@ void fill_replay_table(AgVkRenderer& t) {
     t.nvn_read_texels = read_texels;
     t.nvn_write_texels = write_texels;
     t.nvn_invalidate = invalidate;
+    t.nvn_invalidate_texels = invalidate_texels;
     t.nvn_pool_created = memory_pool_created;
     t.guest_imported = memory_guest_imported;
     t.nvn_vmap_changing = vmap_changing;

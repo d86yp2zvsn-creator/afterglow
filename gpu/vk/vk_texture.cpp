@@ -3515,11 +3515,11 @@ bool texture_gpu_written_in(uint64_t lo, uint64_t size) {
     return false;
 }
 
-// (RX_VK_READ_TEXELS_OWN=1) a CPU read of the texels is the texture's content: pages a neighbour's write-back marked as
-// CPU-written do not keep their bytes over it
+// (RX_VK_READ_TEXELS_OWN, on by default; =0 turns it off) a CPU read of the texels is the texture's content: pages a
+// neighbour's write-back marked as CPU-written do not keep their bytes over it
 static bool read_texels_own() {
-    static const int on = getenv("RX_VK_READ_TEXELS_OWN") ? atoi(getenv("RX_VK_READ_TEXELS_OWN")) != 0 : 0;
-    return on != 0;
+    static const bool on = rb::on(getenv("RX_VK_READ_TEXELS_OWN"));
+    return on;
 }
 
 namespace {
@@ -3530,7 +3530,7 @@ void async_readback_forget(uint32_t id);
 // no copy of it is ready, and the caller's flush_texture writes it, as before. Defined below, with the ring)
 bool async_remap_flush(Texture& t, uint64_t lo, uint64_t hi, bool keep_cpu);
 
-int texture_flush_to_guest(uint64_t lo, uint64_t size) {
+int texture_flush_to_guest(uint64_t lo, uint64_t size, bool own_small) {
     const uint64_t hi = lo + size;
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<Texture*> todo;
@@ -3551,7 +3551,7 @@ int texture_flush_to_guest(uint64_t lo, uint64_t size) {
     int64_t from_ring = 0;
     double from_ring_ms = 0;
     for (Texture* t : todo) {
-        const bool own = read_texels_own() && t->guest_size <= 0x1000;   // (a shared 4 KiB page: not a CPU write)
+        const bool own = own_small && read_texels_own() && t->guest_size <= 0x1000;   // (a shared 4 KiB page: not a CPU write)
         const auto r0 = std::chrono::steady_clock::now();
         const bool ring = async_remap_flush(*t, lo, hi, !own);
         if (!ring && !flush_texture(*t, lo, hi, !own)) continue;
@@ -3606,7 +3606,7 @@ int texture_flush_for_cpu(const nvn_tex* nt, bool flush, bool read) {
         char why[200];
         if (!flush)
             snprintf(why, sizeof why, "%s",
-                     read ? " (RX_VK_READ_TEXELS_FLUSH=1: they are written into it first)"
+                     read ? " (RX_VK_READ_TEXELS_FLUSH=0: disabled)"
                           : " (RX_VK_WRITE_TEXELS_FLUSH=1: they are written into it first)");
         else if (read)
             snprintf(why, sizeof why, " (not flushable: stays so)");
@@ -3640,9 +3640,9 @@ int texture_flush_for_cpu(const nvn_tex* nt, bool flush, bool read) {
     return 1;
 }
 
-// ---- (afterglow, RX_VK_READ_TEXELS_ASYNC=1) a small texture's texels into a ring with the submission that wrote them ----
+// ---- (afterglow, RX_VK_READ_TEXELS_ASYNC) a small texture's texels into a ring with the submission that wrote them ----
 // The game writes an exposure ring slot on frame N and reads that slot's texels on frame N+3 (nvnTextureReadTexels).
-// RX_VK_READ_TEXELS_FLUSH=1 makes that read the GPU's texels, and its flush_texture recorded a command buffer of its own,
+// RX_VK_READ_TEXELS_FLUSH makes that read the GPU's texels, and its flush_texture recorded a command buffer of its own,
 // submitted it and waited on its fence: 2.2-3.0 ms a frame here. The same texels copied at the end of the submission that
 // wrote them cost nothing then, and by the read that submission is done: the read takes the mapping, memcpy and unswizzle.
 // Not a flush of its own: flush_texture's write-back with the bytes staged, so the same pages, the same content.
@@ -3653,12 +3653,12 @@ bool async_readback_on() {
     static const bool said = [] {
         if (!on) return true;
         if (rb::parallel(getenv("RX_VK_PARALLEL")))
-            logf("vk: RX_VK_READ_TEXELS_ASYNC=1: RX_VK_PARALLEL=%s records a submission on several threads; the texels of "
+            logf("vk: RX_VK_READ_TEXELS_ASYNC: RX_VK_PARALLEL=%s records a submission on several threads; the texels of "
                  "textures of %u KiB and less it wrote are copied into the ring in the recording after its segments, "
                  "submitted after them, by the replay thread (one thread, before that submit)",
                  getenv("RX_VK_PARALLEL"), rb::max_texture >> 10);
         else
-            logf("vk: RX_VK_READ_TEXELS_ASYNC=1: the texels of textures of %u KiB and less the GPU writes are copied into a ring "
+            logf("vk: RX_VK_READ_TEXELS_ASYNC: the texels of textures of %u KiB and less the GPU writes are copied into a ring "
                  "with their submission; a CPU read of one takes that copy, no submit and no fence",
                  rb::max_texture >> 10);
         return true;
@@ -3696,12 +3696,12 @@ bool ring_ensure() {
 
 // RX_VK_REMAP_FLUSH_DIAG (diagnostics): where a small texture's copy into the ring is left out
 std::atomic<int64_t> rbd_evicted{0}, rbd_entry{0}, rbd_norec{0}, rbd_unw{0}, rbd_dup{0}, rbd_dropped{0}, rbd_nocmd{0}, rbd_par{0}, rbd_noted{0}, rbd_made{0}, rbd_noslot{0}, rbd_gone{0}, rbd_parts{0}, rbd_ends{0};
-/// RX_VK_READ_TEXELS_RING_EVICT=1 (with RX_VK_READ_TEXELS_ASYNC=1; off by default): a full ring gives up its oldest copy
-/// for a new one (readback_ring.h, evict_oldest). Without it a ring filled by copies nobody reads records nothing more.
+/// RX_VK_READ_TEXELS_RING_EVICT (with RX_VK_READ_TEXELS_ASYNC; on by default, =0 turns it off): a full ring gives up its
+/// oldest copy for a new one (readback_ring.h, evict_oldest). Without it a ring filled by copies nobody reads records nothing more.
 bool ring_evict_on() {
     static const bool on = [] {
         const bool v = rb::on(getenv("RX_VK_READ_TEXELS_RING_EVICT"));
-        if (v) logf("vk: RX_VK_READ_TEXELS_RING_EVICT=1: a full read-back ring gives its oldest copy's slot to a new copy");
+        if (v) logf("vk: RX_VK_READ_TEXELS_RING_EVICT: a full read-back ring gives its oldest copy's slot to a new copy");
         return v;
     }();
     return on;
@@ -3766,7 +3766,8 @@ void texture_async_readback_end(VkCommandBuffer cmd, uint64_t value) {
     if (notes.empty() || !cmd || !async_readback_on()) return;
     std::lock_guard lk(ring_mu);
     if (!ring_ensure()) return;
-    ring.reclaim(completed_value, ring_table);
+    const uint64_t done = vk_timeline_completed();
+    ring.reclaim(done, ring_table);
     std::vector<FlushPart> parts;
     std::vector<VkBufferImageCopy> c;
     int made = 0;
@@ -3775,9 +3776,9 @@ void texture_async_readback_end(VkCommandBuffer cmd, uint64_t value) {
         if (!rb::wanted(t->guest_size, flushable(*t))) { rbd_gone++; continue; }
         const uint64_t total = flush_parts(*t, parts);
         if (!total || total > rb::slot_bytes) { rbd_parts++; continue; }
-        int slot = ring.acquire(completed_value, ring_table);
-        if (slot < 0 && ring_evict_on() && ring_table.evict_oldest(completed_value) >= 0) {
-            slot = ring.acquire(completed_value, ring_table);
+        int slot = ring.acquire(done, ring_table);
+        if (slot < 0 && ring_evict_on() && ring_table.evict_oldest(done) >= 0) {
+            slot = ring.acquire(done, ring_table);
             rbd_evicted++;
         }
         if (slot < 0) rbd_noslot++;

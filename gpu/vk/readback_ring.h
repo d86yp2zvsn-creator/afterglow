@@ -16,11 +16,16 @@ inline constexpr uint32_t slots = 128;
 /// Textures the newest copy is remembered for (a texture that drops out falls back to the synchronous read-back)
 inline constexpr uint32_t entries = 256;
 
-/// RX_VK_READ_TEXELS_ASYNC: on when set and non-zero (off by default, and no leading-zero tricks: "0", " 0" are off)
+/// RX_VK_READ_TEXELS_{ASYNC,RING_EVICT,FLUSH,OWN}: on by default when unset; "" / whitespace / "0" turn it off,
+/// non-zero integers ("1", " 1", "-1", "01", ...) turn it on (matches !v || atoi(v) != 0).
 inline bool on(const char* v) {
-    if (!v) return false;
+    if (!v) return true;
     for (; *v == ' ' || *v == '\t'; v++) {}
-    return *v >= '1' && *v <= '9';
+    if (*v == '+' || *v == '-') v++;
+    bool nonzero = false;
+    for (; *v >= '0' && *v <= '9'; v++)
+        if (*v != '0') nonzero = true;
+    return nonzero;
 }
 
 /// RX_VK_PARALLEL: 2 or more records a submission on several threads. Its segments are all recorded and submitted before

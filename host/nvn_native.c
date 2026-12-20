@@ -992,23 +992,23 @@ NV(nvnTextureReadTexels) { texels(c, 0, 0); }
 NV(nvnTextureReadTexelsStrided) { texels(c, 0, 1); }
 NV(nvnTextureWriteTexels) { texels(c, 1, 0); }
 NV(nvnTextureWriteTexelsStrided) { texels(c, 1, 1); }
-/* (RX_VK_READ_TEXELS_FLUSH=1) the CPU is about to read texels the GPU wrote: their memory gets them first, as on the
-   console, where they are there all along (lichii a831d50e; vk_texture.cpp, texture_flush_to_guest) */
+/* (RX_VK_READ_TEXELS_FLUSH, on by default; =0 turns it off) the CPU is about to read texels the GPU wrote: their memory
+   gets them first, as on the console, where they are there all along (lichii a831d50e; vk_texture.cpp, texture_flush_to_guest) */
 static int read_texels_flush(void) {
     static int on = -1;
-    if (on < 0) on = getenv("RX_VK_READ_TEXELS_FLUSH") != NULL && atoi(getenv("RX_VK_READ_TEXELS_FLUSH")) != 0;
+    if (on < 0) on = getenv("RX_VK_READ_TEXELS_FLUSH") == NULL || atoi(getenv("RX_VK_READ_TEXELS_FLUSH")) != 0;
     return on;
 }
 NV(nvnTextureFlushTexels) {}
 NV(nvnTextureInvalidateTexels) {
     if (!read_texels_flush()) return;
     const nvn_tex *t = CTX(P(0));
-    if (!t || !t->gpu) return;
+    if (!t || !t->gpu || t->L.size > 0x1000) return;
     static int told;   /* (4 lines: whether the game calls it, and where) */
     if (told++ < 4)
         hos_log("nvn: InvalidateTexels %#llx +%#llx: the GPU's texels written into that memory first",
                 (unsigned long long)t->gpu, (unsigned long long)t->L.size);
-    rx_nvn_invalidate(t->gpu, t->L.size);
+    rx_nvn_invalidate_texels(t->gpu, t->L.size);
 }
 
 /* ---- samplers ---- */

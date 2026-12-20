@@ -181,7 +181,7 @@ bool texture_gpu_written_in(uint64_t gpu, uint64_t size);
 /// Textures the GPU wrote in [gpu, gpu + size) read back and written into their memory, block linear, as the GPU
 /// would have left them there: before those virtual pages are unmapped or remapped (the work recorded before is
 /// submitted; the replay's lock held). How many were.
-int texture_flush_to_guest(uint64_t gpu, uint64_t size);
+int texture_flush_to_guest(uint64_t gpu, uint64_t size, bool own_small = false);
 /// (afterglow; WriteTexels, before its CPU write; the replay's lock held, the work that used the texture done) the image of
 /// `t` the GPU wrote (a clear, a draw, a copy), when `flush`: read back and written into its memory, block linear, as the
 /// console has it there all along, so the upload after the write keeps it (1; -1 when that failed). Without `flush`, or

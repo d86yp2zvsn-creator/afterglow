@@ -1315,7 +1315,7 @@ impl AdvKnob {
     }
 }
 
-pub static ADV_KNOBS: [AdvKnob; 70] = [
+pub static ADV_KNOBS: [AdvKnob; 66] = [
     AdvKnob { key: "RX_VK_PRECOMPILE", name: "Precompile shaders", on_value: "1", experimental: false, help: "Builds the noted shader programs and pipelines before the game starts, trading roughly a second at boot to avoid first-run stalls." },
     AdvKnob { key: "AG_CLOSE_ON_PLAY", name: "Close launcher after game launch", on_value: "1", experimental: false, help: "Closes this window once Play starts the game." },
     AdvKnob { key: "AG_LAUNCHER_CONSOLE", name: "Show launcher console", on_value: "1", experimental: false, help: "Opens a console window with the launcher's own messages at start (Windows only)." },
@@ -1347,12 +1347,8 @@ pub static ADV_KNOBS: [AdvKnob; 70] = [
     AdvKnob { key: "RX_VK_UB_NO_UPDATES_FAST", name: "Fast uniform buffer gap check", on_value: "1", experimental: true, help: "Skips uniform overlay gap scans when no uniform updates precede the draw." },
     AdvKnob { key: "RX_VK_EVENT_ORDER_AT_WAIT", name: "Defer event barriers to wait", on_value: "1", experimental: true, help: "Records GPU barriers on event waits rather than on CPU-written event signals." },
     AdvKnob { key: "RX_VK_INLINE_LATER", name: "Background descriptor inlining", on_value: "1", experimental: true, help: "Re-compiles shaders on a background worker with constant descriptor values inlined." },
-    AdvKnob { key: "RX_VK_READ_TEXELS_FLUSH", name: "Flush GPU texels before CPU reads", on_value: "1", experimental: true, help: "Reads back small (<= 4 KiB) GPU-written textures before CPU texel reads (needed by RX_VK_READ_TEXELS_ASYNC=1)." },
-    AdvKnob { key: "RX_VK_READ_TEXELS_OWN", name: "Own-page small texel readback", on_value: "1", experimental: true, help: "Keeps a small texture's GPU readback even when neighbors sharing its 4 KiB page saw CPU writes." },
-    AdvKnob { key: "RX_VK_READ_TEXELS_ASYNC", name: "Async texel readback", on_value: "1", experimental: true, help: "Copies small GPU-written textures (up to 4 KiB) into an async ring buffer instead of waiting on a fence; pair with RX_VK_READ_TEXELS_FLUSH=1." },
     AdvKnob { key: "RX_VK_READ_TEXELS_NO_CATCHUP", name: "No-catchup small texel reads", on_value: "1", experimental: true, help: "Reads small async ring/RAM textures directly without forcing async replay catch-up (with RX_VK_ASYNC=1)." },
     AdvKnob { key: "RX_VK_INVALIDATE_NO_CATCHUP", name: "No-catchup range invalidation", on_value: "1", experimental: true, help: "Skips waiting for async replay catch-up before invalidating small texel ranges (with RX_VK_ASYNC=1)." },
-    AdvKnob { key: "RX_VK_READ_TEXELS_RING_EVICT", name: "Evict full readback ring slots", on_value: "1", experimental: true, help: "Overwrites the oldest unread ring slot when the async small-texel ring fills up (with RX_VK_READ_TEXELS_ASYNC=1)." },
     AdvKnob { key: "RX_VK_WRITE_TEXELS_FLUSH", name: "Flush GPU texels before CPU writes", on_value: "1", experimental: true, help: "Flushes GPU-written texels to guest memory before a CPU WriteTexels so old cleared glyphs do not reappear." },
     AdvKnob { key: "RX_VK_WRITE_TEXELS_QUEUE", name: "Async small WriteTexels queue", on_value: "1", experimental: true, help: "Queues small (<= 512 B) WriteTexels writes onto the async replay thread without blocking (with RX_VK_ASYNC=1)." },
     AdvKnob { key: "RX_VK_RECLEAR_TAKE", name: "Keep CPU writes after texture reclear", on_value: "1", experimental: true, help: "Treats a whole-texture clear of a drawn image as cleared so subsequent CPU writes upload cleanly over the clear." },
@@ -2633,14 +2629,14 @@ mod tests {
 
     #[test]
     fn the_advanced_tab_switches_cover_preferences_and_experimental() {
-        assert_eq!(ADV_KNOBS.len(), 70);
+        assert_eq!(ADV_KNOBS.len(), 66);
         let prefs: Vec<_> = ADV_KNOBS.iter().filter(|k| !k.experimental).collect();
         let experimental: Vec<_> = ADV_KNOBS.iter().filter(|k| k.experimental).collect();
         assert_eq!(
             prefs.iter().map(|k| k.key).collect::<Vec<_>>(),
             vec!["RX_VK_PRECOMPILE", "AG_CLOSE_ON_PLAY", "AG_LAUNCHER_CONSOLE", "AG_GAME_CONSOLE", "AG_START_DIRECT"]
         );
-        assert_eq!(experimental.len(), 65);
+        assert_eq!(experimental.len(), 61);
         if cfg!(windows) {
             assert!(adv_knob("AG_LAUNCHER_CONSOLE").unwrap().visible());
             assert!(adv_knob("AG_GAME_CONSOLE").unwrap().visible());

@@ -17,16 +17,22 @@ static int fails;
 int main() {
     using namespace agvk::rb;
 
-    // Off is the default: unset, empty, "0" and spaces before a 0 are off; any other digit turns it on.
-    CHECK(!on(nullptr));
+    // On is the default when unset; empty/whitespace/"0" turn it off, non-zero integers turn it on (matches atoi != 0).
+    CHECK(on(nullptr));
     CHECK(!on(""));
+    CHECK(!on("  "));
     CHECK(!on("0"));
     CHECK(!on(" 0"));
     CHECK(!on("\t0"));
+    CHECK(!on("00"));
+    CHECK(!on("-0"));
+    CHECK(!on("abc"));
     CHECK(on("1"));
     CHECK(on("1 "));
     CHECK(on("2"));
     CHECK(on(" 1"));
+    CHECK(on("-1"));
+    CHECK(on("01"));
 
     // The parallel replay (2 or more threads) has no single submission end to copy at: the ring stands down for it.
     CHECK(!parallel(nullptr));

@@ -35,6 +35,7 @@ void wgr_nvn_read_texels(const nvn_tex *t, unsigned level, unsigned layer0, cons
 void wgr_nvn_write_texels(const nvn_tex *t, unsigned level, unsigned layer0, const NVNcopyRegion *r,
                           const uint8_t *src, uint64_t row, uint64_t img);
 void wgr_nvn_invalidate(uint64_t gpu, uint64_t size);
+void wgr_nvn_invalidate_texels(uint64_t gpu, uint64_t size);
 
 /* what the Vulkan back end is given */
 uint8_t *hos_guest_base(void);
@@ -524,6 +525,13 @@ void rx_nvn_invalidate(uint64_t gpu, uint64_t size) {
     const int64_t t0 = rx_slow_begin();
     vk ? vk->nvn_invalidate(gpu, size) : wgr_nvn_invalidate(gpu, size);
     rx_slow_end("a flush / invalidate of mapped memory", t0);
+    if (away) hos_vcore_back();
+}
+void rx_nvn_invalidate_texels(uint64_t gpu, uint64_t size) {
+    const int away = hos_vcore_away();
+    const int64_t t0 = rx_slow_begin();
+    vk ? vk->nvn_invalidate_texels(gpu, size) : wgr_nvn_invalidate_texels(gpu, size);
+    rx_slow_end("a flush / invalidate of texture memory", t0);
     if (away) hos_vcore_back();
 }
 int rx_guest_imported(uint64_t lo, uint64_t hi) {

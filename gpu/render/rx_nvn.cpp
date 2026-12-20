@@ -1600,5 +1600,6 @@ void rx_nvn_write_texels(const nvn_tex* t, unsigned level, unsigned layer0, cons
    TOTK invalidates ranges every frame; a GPU sync at each (as rx_sync_gpu_writes makes) halved the frame rate, and the
    emulated path never synced there either: shader writes come back to guest memory by themselves (readbacks). */
 void rx_nvn_invalidate(uint64_t gpu, uint64_t size) { (void)gpu, (void)size; }
+void rx_nvn_invalidate_texels(uint64_t gpu, uint64_t size) { (void)gpu, (void)size; }
 
 }  // extern "C"

@@ -22,3 +22,4 @@
 #define rx_nvn_read_texels wgr_nvn_read_texels
 #define rx_nvn_write_texels wgr_nvn_write_texels
 #define rx_nvn_invalidate wgr_nvn_invalidate
+#define rx_nvn_invalidate_texels wgr_nvn_invalidate_texels

@@ -68,9 +68,9 @@ class ReadbackRingDesk(unittest.TestCase):
 
 
 class ReadbackRingWiring(unittest.TestCase):
-    """RX_VK_READ_TEXELS_ASYNC in vk_texture.cpp and vk_replay.cpp: read once, off unless set; a small texture the GPU wrote
-    is noted in texture_written, copied into the ring at its recording's end, and the ReadTexels path takes that copy when
-    it is ready, so nothing is submitted and nothing is waited for there."""
+    """RX_VK_READ_TEXELS_ASYNC in vk_texture.cpp and vk_replay.cpp: read once, on by default (=0 turns it off); a small texture
+    the GPU wrote is noted in texture_written, copied into the ring at its recording's end, and the ReadTexels path takes that
+    copy when it is ready, so nothing is submitted and nothing is waited for there."""
 
     def setUp(self):
         self.tex = read(TEXTURE)
@@ -112,7 +112,8 @@ class ReadbackRingWiring(unittest.TestCase):
         self.assertNotIn("vkWaitForFences", f)
         self.assertNotIn("readback_submit_wait", f)
         self.assertIn("vkCmdCopyImageToBuffer(cmd, t->image", f)
-        self.assertIn("ring.acquire(completed_value, ring_table)", f)
+        self.assertIn("const uint64_t done = vk_timeline_completed();", f)
+        self.assertIn("ring.acquire(done, ring_table)", f)
         self.assertIn("ring.took(slot, t->id, t->write_seq, value);", f)
         self.assertIn("VK_ACCESS_2_HOST_READ_BIT", f)   # (the mapping is the CPU's once the submission is done)
 
