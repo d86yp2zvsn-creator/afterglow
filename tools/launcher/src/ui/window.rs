@@ -213,6 +213,24 @@ impl LauncherView {
                 self.backend.refresh();
                 if heading == "Build" || heading == "Lift" {
                     self.model.finish(ok, &heading, &detail);
+                } else if heading == "Conversion" {
+                    self.model.running = false;
+                    self.model.game_running = false;
+                    self.model.cancelling = false;
+                    self.model.notice_path = None;
+                    if ok {
+                        self.model.progress = None;
+                        self.model.notice = "Conversion complete".to_string();
+                        self.model.log.push(self.model.notice.clone());
+                        self.start_check();
+                    } else {
+                        if let Some(p) = self.model.progress.as_mut() {
+                            p.step = BuildStep::Failed;
+                            p.detail = detail.clone();
+                        }
+                        self.model.notice = if detail.is_empty() { heading.clone() } else { format!("{heading}: {detail}") };
+                        self.model.log.push(self.model.notice.clone());
+                    }
                 } else {
                     self.model.running = false;
                     self.model.game_running = false;
@@ -475,6 +493,7 @@ impl LauncherView {
     }
 
     fn sync_setup_flags(&mut self) {
+        self.model.convert_offered = self.backend.layout.convert;
         self.model.dump_check = self.backend.dump_check();
         self.model.work_check = self.backend.work_check();
         self.model.missing_work = self.model.dump_check.is_good() && !self.model.work_check.is_good();

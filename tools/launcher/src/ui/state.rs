@@ -624,9 +624,12 @@ impl LauncherModel {
         if self.stage == SetupStage::NeedDump && self.missing_work {
             return PrimaryAction::ChooseWork;
         }
-        if self.convert_offered && self.stage == SetupStage::Lift && self.game_folder.is_some() {
-            // Pending conversion wins over Play when an unconverted dump is ready.
-            // game is not converted yet; the port keeps it as an alternative.
+        if self.convert_offered
+            && matches!(self.stage, SetupStage::Lift | SetupStage::BuildRenderer | SetupStage::BuildGame)
+            && self.game_folder.is_some()
+        {
+            // Pending conversion wins over dev build steps when a converter bundle
+            // is present and the game is not converted yet (including after a partial run).
             return PrimaryAction::Convert;
         }
         self.stage.action()
@@ -2478,6 +2481,14 @@ mod tests {
 
         m.convert_offered = false;
         assert_eq!(m.primary_label(), "Lift my game");
+        // Resuming an interrupted conversion in a converter bundle stays on Convert my game.
+        m.convert_offered = true;
+        for stage in [SetupStage::BuildRenderer, SetupStage::BuildGame] {
+            m.stage = stage;
+            assert_eq!(m.primary_label(), "Convert my game");
+        }
+        m.convert_offered = false;
+        m.stage = SetupStage::Lift;
         m.finish(true, "Lifted", "");
         assert_eq!(m.stage, SetupStage::BuildRenderer);
         assert_eq!(m.primary_label(), "Build the renderer");

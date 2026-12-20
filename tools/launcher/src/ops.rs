@@ -154,7 +154,7 @@ fn add_logs(out: &mut Vec<Entry>, dir: &Path, prefix: &str, suffix: &str, as_: &
 /// --convert: the converter's exit code is the launcher's (0 done, 2 the dump refused, 3 disk, 4 lift/hook check, 5
 /// processor, 64 a wrong command line, 1 else); with --play, then prepare/start/wait as the launcher does.
 pub fn convert(l: &Layout, a: &Args) -> i32 {
-    convert_with_stop(l, a, None)
+    convert_with_events(l, a, None, |_| {})
 }
 
 pub fn selftest(l: &Layout, a: &Args) -> i32 {
@@ -170,10 +170,11 @@ pub fn selftest(l: &Layout, a: &Args) -> i32 {
     crate::converter::run(&opts, |line| say(l, line))
 }
 
-pub(crate) fn convert_with_stop(
+pub(crate) fn convert_with_events(
     l: &Layout,
     a: &Args,
     stop: Option<&std::sync::Arc<std::sync::Mutex<Option<crate::rebuild::BuildStopper>>>>,
+    mut on_event: impl FnMut(&Event),
 ) -> i32 {
     let _ = stop;
     say(
@@ -206,7 +207,7 @@ pub(crate) fn convert_with_stop(
     say(l, &format!("convert: your game: {} ({})", show(&dump), from));
     let march = if a.march.as_deref() == Some("v2") { crate::converter::March::V2 } else { crate::converter::March::V3 };
     let jobs = a.jobs.as_deref().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0);
-    let (ok, r) = convert_run(l, &dump, march, jobs, a);
+    let (ok, r) = convert_run(l, &dump, march, jobs, a, &mut on_event);
     print_only(&r.heading);
     if !r.detail.is_empty() {
         print_only(&r.detail);
@@ -244,27 +245,46 @@ fn flat(d: &str) -> String {
     }
 }
 
-fn feed(evs: Vec<Event>, l: &Layout, last: &mut String) {
+fn feed(evs: Vec<Event>, l: &Layout, last: &mut String, on_event: &mut impl FnMut(&Event)) {
     for ev in evs {
-        match ev {
-            Event::Log(s) => say(l, &s),
+        match &ev {
+            Event::Log(s) => {
+                say(l, s);
+                on_event(&ev);
+            }
             Event::Progress(p) => {
-                if p != *last {
-                    print_only(&p);
-                    *last = p;
+                if p != last {
+                    print_only(p);
+                    on_event(&ev);
+                    *last = p.clone();
                 }
             }
         }
     }
 }
 
-fn feed_line(w: &mut Watch, line: &str, l: &Layout, last: &mut String) {
+fn emit_progress(text: &str, last: &mut String, on_event: &mut impl FnMut(&Event)) {
+    if text != last {
+        print_only(text);
+        on_event(&Event::Progress(text.to_string()));
+        *last = text.to_string();
+    }
+}
+
+fn feed_line(w: &mut Watch, line: &str, l: &Layout, last: &mut String, on_event: &mut impl FnMut(&Event)) {
     let evs = w.line(line);
-    feed(evs, l, last);
+    feed(evs, l, last, on_event);
 }
 
 /// Runs dump validation followed by lift/compile/link in-process and formats the outcome for `convert_cli`.
-fn convert_run(l: &Layout, dump: &Path, march: crate::converter::March, jobs: Option<usize>, a: &Args) -> (bool, Outcome) {
+fn convert_run(
+    l: &Layout,
+    dump: &Path,
+    march: crate::converter::March,
+    jobs: Option<usize>,
+    a: &Args,
+    on_event: &mut impl FnMut(&Event),
+) -> (bool, Outcome) {
     let mut r = Outcome { code: 0, heading: String::new(), detail: String::new(), next: Next::None };
     let Some(bundle) = crate::converter::resolve_bundle(&l.tool) else {
         r.heading = "The converter is missing.".to_string();
@@ -282,13 +302,7 @@ fn convert_run(l: &Layout, dump: &Path, march: crate::converter::March, jobs: Op
     let out = l.game.clone();
     let game_txt = l.root.join("converter").join("game.txt");
     let mut last = String::new();
-    let progress = |text: &str, last: &mut String| {
-        if text != last {
-            print_only(text);
-            *last = text.to_string();
-        }
-    };
-    progress(&format!("Checking your game ({})...", show(dump)), &mut last);
+    emit_progress(&format!("Checking your game ({})...", show(dump)), &mut last, on_event);
 
     if a.simulate {
         let opts = crate::converter::Options {
@@ -296,7 +310,7 @@ fn convert_run(l: &Layout, dump: &Path, march: crate::converter::March, jobs: Op
             check_only: false, dry_run: true, game_txt: None, log: false, game_lib: a.game_lib, selftest: false,
         };
         let mut wd = Watch::dry();
-        let code = crate::converter::run(&opts, |line| feed_line(&mut wd, line, l, &mut last));
+        let code = crate::converter::run(&opts, |line| feed_line(&mut wd, line, l, &mut last, on_event));
         let mut r2 = convert::explain(code, &wd, &out);
         r2.code = code;
         if code == 0 {
@@ -313,7 +327,7 @@ fn convert_run(l: &Layout, dump: &Path, march: crate::converter::March, jobs: Op
         game_lib: a.game_lib, selftest: false,
     };
     let mut w1 = Watch::new();
-    let code1 = crate::converter::run(&opts1, |line| feed_line(&mut w1, line, l, &mut last));
+    let code1 = crate::converter::run(&opts1, |line| feed_line(&mut w1, line, l, &mut last, on_event));
     if code1 != 0 {
         let mut r1o = convert::explain(code1, &w1, &out);
         r1o.code = code1;
@@ -329,13 +343,13 @@ fn convert_run(l: &Layout, dump: &Path, march: crate::converter::March, jobs: Op
     }
     let game = convert::first_line(&game_txt).filter(|s| !s.is_empty()).unwrap_or_else(|| show(dump));
     // 2. lift, compile, link; a stop carries on at the next run
-    progress("Your game passed the check. Converting...", &mut last);
+    emit_progress("Your game passed the check. Converting...", &mut last, on_event);
     let opts2 = crate::converter::Options {
         bundle, game: Some(PathBuf::from(game)), out: Some(out.clone()), march, jobs,
         check_only: false, dry_run: false, game_txt: None, log: true, game_lib: a.game_lib, selftest: false,
     };
     let mut w2 = Watch::new();
-    let code2 = crate::converter::run(&opts2, |line| feed_line(&mut w2, line, l, &mut last));
+    let code2 = crate::converter::run(&opts2, |line| feed_line(&mut w2, line, l, &mut last, on_event));
     let mut r2o = convert::explain(code2, &w2, &out);
     r2o.code = code2;
     say(l, &format!("convert: {}{}", r2o.heading, flat(&r2o.detail)));

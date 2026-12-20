@@ -571,10 +571,8 @@ impl ProgressWriter {
             let _ = fs::remove_file(&path);
             fs::rename(&tmp, &path)
         }));
-        if let Err(e) = res {
+        if res.is_err() {
             let _ = fs::remove_file(&tmp);
-            eprintln!("progress: cannot write {} ({e}): no more JSON progress", show(&path));
-            self.path = None;
         }
     }
 }
@@ -898,9 +896,12 @@ fn compile_line(n: usize, total: usize, pct: f64, label: &str, ws: u64) -> Strin
 
 fn read_depfile(depfile: &Path) -> Option<Vec<String>> {
     let text = fs::read_to_string(depfile).ok()?;
-    let text = text.replace("\\\n", " ");
-    let sep = if cfg!(windows) { ": " } else { ":" };
-    let (_, after) = text.split_once(sep)?;
+    let text = text.replace("\r\n", "\n").replace("\\\n", " ");
+    let (_, after) = if cfg!(windows) {
+        text.split_once(": ").or_else(|| text.split_once(":\n"))?
+    } else {
+        text.split_once(':')?
+    };
     let after = after.replace("\\ ", "\u{0}");
     let mut deps = Vec::new();
     for dep in after.split_whitespace() {
@@ -1388,6 +1389,11 @@ fn finish_link(bundle: &Bundle, out: &Path, log: &Path, exe: &Path, prog: Option
     Ok(exe.to_path_buf())
 }
 
+fn resolve_link_lib(bundle: &Bundle, name: &str) -> String {
+    let prebuilt = bundle.dir.join("prebuilt").join("lib").join(name);
+    if is_file(&prebuilt) { show(&prebuilt) } else { name.to_string() }
+}
+
 pub(crate) fn link_monolithic(bundle: &Bundle, out: &Path, objs: &[PathBuf], mut prog: Option<&mut ProgressWriter>,
                               say: &mut Emitter) -> Result<PathBuf, Fail> {
     let exe = out.join("afterglow.exe");
@@ -1419,7 +1425,7 @@ pub(crate) fn link_monolithic(bundle: &Bundle, out: &Path, objs: &[PathBuf], mut
     } else {
         write_rsp(&rsp, &all, false).map_err(Fail::failed)?;
         let mut libs: Vec<String> = bundle.array_field("libs").into_iter()
-            .map(|l| show(&bundle.dir.join("prebuilt").join("lib").join(l))).collect();
+            .map(|l| resolve_link_lib(bundle, &l)).collect();
         for l in bundle.array_field("system_libs") { libs.push(format!("{}.lib", l)); }
         let mut libpath: Vec<String> = vec![format!("-libpath:{}", show(&bundle.dir.join("lib").join("clang")
             .join(bundle.manifest.get("clang_major").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default())
@@ -1861,5 +1867,42 @@ mod tests {
         assert_eq!(empty.tool("clang"), dir.join("bin").join("clang.exe"));
         assert_eq!(empty.tool("lld"), dir.join("bin").join("lld-link.exe"));
         assert_eq!(empty.tool("cxxfilt"), dir.join("bin").join("llvm-cxxfilt.exe"));
+    }
+
+    #[test]
+    fn read_depfile_handles_crlf_continuations_and_caches_build() {
+        let dir = tmp_dir("depfile_crlf");
+        let src = dir.join("code_000.c");
+        let hdr = dir.join("shared.h");
+        let obj = dir.join("code_000.o");
+        let dep = PathBuf::from(format!("{}.d", show(&obj)));
+        fs::write(&hdr, b"int x;\n").unwrap();
+        fs::write(&src, b"#include \"shared.h\"\n").unwrap();
+        fs::write(&obj, b"obj").unwrap();
+        let dep_text = format!("{}: {} \\\r\n  {}\r\n", show(&obj), show(&src), show(&hdr));
+        fs::write(&dep, dep_text.as_bytes()).unwrap();
+        let deps = read_depfile(&dep).expect("parsed CRLF depfile");
+        assert_eq!(deps, vec![show(&src), show(&hdr)]);
+        assert!(!needs_build(&src, &obj, false));
+
+        // Colon followed directly by CRLF (`:\r\n`) also parses cleanly.
+        let dep_nl = format!("{}:\r\n  {} \\\r\n  {}\r\n", show(&obj), show(&src), show(&hdr));
+        fs::write(&dep, dep_nl.as_bytes()).unwrap();
+        let deps_nl = read_depfile(&dep).expect("parsed colon-CRLF depfile");
+        assert_eq!(deps_nl, vec![show(&src), show(&hdr)]);
+        assert!(!needs_build(&src, &obj, false));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn resolve_link_lib_prefers_prebuilt_else_bare_name() {
+        let dir = tmp_dir("link_lib");
+        let pre = dir.join("prebuilt").join("lib");
+        fs::create_dir_all(&pre).unwrap();
+        fs::write(pre.join("ooz.lib"), b"lib").unwrap();
+        let bundle = Bundle { dir: dir.clone(), manifest: json!({}) };
+        assert_eq!(resolve_link_lib(&bundle, "ooz.lib"), show(&pre.join("ooz.lib")));
+        assert_eq!(resolve_link_lib(&bundle, "clang_rt.builtins-x86_64.lib"), "clang_rt.builtins-x86_64.lib");
+        let _ = fs::remove_dir_all(&dir);
     }
 }

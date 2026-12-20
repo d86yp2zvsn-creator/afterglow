@@ -221,9 +221,21 @@ impl LiveBackend {
         self.cancelled.store(false, Ordering::SeqCst);
     }
 
+    fn has_converter(&self) -> bool {
+        !self.layout.tool.as_os_str().is_empty() && is_file(&self.layout.tool)
+    }
+
+    fn converter_game_ready(&self) -> bool {
+        let vk = self.layout.game.join(crate::layout::vk_name());
+        self.layout.has_game() && is_file(&vk) && is_file(&self.layout.image)
+    }
+
     pub fn can_play_existing(&self) -> bool {
         if !self.dump_check().is_good() || !self.work_check().is_good() || !self.has_work_location() {
             return false;
+        }
+        if self.has_converter() {
+            return self.converter_game_ready();
         }
         let st = self
             .paths
@@ -237,6 +249,9 @@ impl LiveBackend {
     pub fn quick_badge(&self) -> CheckBadge {
         if !self.dump_check().is_good() || !self.work_check().is_good() || !self.has_work_location() {
             return CheckBadge::NeedsDump;
+        }
+        if self.has_converter() {
+            return if self.converter_game_ready() { CheckBadge::Ready } else { CheckBadge::NeedsLift };
         }
         let st = self
             .paths
@@ -272,6 +287,24 @@ impl LiveBackend {
         if let FolderCheck::Bad(why) = self.work_check() {
             lines.push(format!("native game check: bad ({why})"));
             return (CheckBadge::NeedsDump, lines);
+        }
+        // Converter bundles produce game/afterglow(.exe) + afterglow_vk + image.bin without
+        // build.py's afterglow.build.json, so check those outputs directly instead of build.py --check.
+        if self.has_converter() {
+            if !self.dump_check().is_good() {
+                lines.push("no game folder yet: choose the folder that holds exefs and romfs".to_string());
+                return (CheckBadge::NeedsDump, lines);
+            }
+            if self.converter_game_ready() {
+                lines.push("converted game is ready".to_string());
+                return (CheckBadge::Ready, lines);
+            }
+            if !self.has_work_location() {
+                lines.push("no build location yet: choose the native game folder".to_string());
+                return (CheckBadge::NeedsDump, lines);
+            }
+            lines.push("the game has not been converted yet".to_string());
+            return (CheckBadge::NeedsLift, lines);
         }
         if let Some(paths) = self.paths.as_ref() {
             if !self.has_dump(paths) {
@@ -364,7 +397,61 @@ impl LiveBackend {
         self.reset_cancel();
         let backend = self.clone();
         thread::spawn(move || {
-            let code = ops::convert_with_stop(&backend.layout, &backend.args, Some(&backend.active_stop));
+            let started = std::time::Instant::now();
+            let progress_file = backend.layout.game.join("converter_progress.json");
+            rebuild::cleanup_progress_file(&progress_file);
+            let (stop_tx, stop_rx) = mpsc::channel::<()>();
+            let poller_tx = tx.clone();
+            let poller_file = progress_file.clone();
+            let poller = thread::spawn(move || {
+                loop {
+                    let elapsed = started.elapsed();
+                    if let Some(p) = std::fs::read_to_string(&poller_file)
+                        .ok()
+                        .and_then(|s| rebuild::parse_progress(&s).ok())
+                    {
+                        let _ = poller_tx.send(Event::Progress {
+                            step: ui_step(&p.step),
+                            done: p.done,
+                            total: p.total,
+                            percent: Some(p.percent),
+                            eta_seconds: p.eta_seconds,
+                            elapsed,
+                        });
+                    } else {
+                        let _ = poller_tx.send(Event::Progress {
+                            step: BuildStep::Lift,
+                            done: 0,
+                            total: 0,
+                            percent: None,
+                            eta_seconds: None,
+                            elapsed,
+                        });
+                    }
+                    match stop_rx.recv_timeout(Duration::from_secs(1)) {
+                        Ok(()) | Err(mpsc::RecvTimeoutError::Disconnected) => break,
+                        Err(mpsc::RecvTimeoutError::Timeout) => {}
+                    }
+                }
+            });
+            let code = ops::convert_with_events(
+                &backend.layout,
+                &backend.args,
+                Some(&backend.active_stop),
+                |ev| match ev {
+                    crate::convert::Event::Log(s) => {
+                        let _ = tx.send(Event::Log(s.clone()));
+                    }
+                    crate::convert::Event::Progress(s) => {
+                        if !s.starts_with("Step 2 of 3: compiling, ") {
+                            let _ = tx.send(Event::Log(s.clone()));
+                        }
+                    }
+                },
+            );
+            drop(stop_tx);
+            let _ = poller.join();
+            rebuild::cleanup_progress_file(&progress_file);
             if backend.is_cancelled() {
                 backend.send_cancelled(&tx, "Conversion");
                 return;
@@ -2377,6 +2464,65 @@ GAME_DIR=/repo/dump
         assert_eq!(std::fs::read(&target_path).unwrap(), payload);
         // The worker reports progress lines while it downloads.
         assert!(rx.try_iter().any(|e| matches!(e, Event::Log(l) if l.contains("downloading"))));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn converter_bundle_check_is_ready_without_build_json_and_needs_lift_until_converted() {
+        let dir = temp_dir("conv-check");
+        let dump = dir.join("dump");
+        std::fs::create_dir_all(dump.join("exefs")).unwrap();
+        std::fs::create_dir_all(dump.join("romfs")).unwrap();
+        for m in ["main", "subsdk0", "sdk"] {
+            std::fs::write(dump.join("exefs").join(m), b"NSO0").unwrap();
+        }
+        std::fs::write(dump.join("romfs/regulation_nt.bin"), b"reg").unwrap();
+        let bundle = dir.join("bundle");
+        let game = bundle.join("game");
+        let conv = bundle.join("converter");
+        std::fs::create_dir_all(&game).unwrap();
+        std::fs::create_dir_all(&conv).unwrap();
+        std::fs::write(conv.join("manifest.json"), b"{}").unwrap();
+
+        let mut args = Args::default();
+        args.root = Some(bundle.to_string_lossy().into_owned());
+        args.game = Some(game.to_string_lossy().into_owned());
+        // Fresh bundle with no dump chosen yet must ask for the dump, not offer Convert.
+        let mut backend = LiveBackend::new(args.clone());
+        backend.args.dump = None;
+        backend.args.romfs = None;
+        backend.layout.romfs = PathBuf::new();
+        backend.paths = Some(BuildPaths::new(&conv, &game));
+        assert_eq!(backend.check().0, CheckBadge::NeedsDump);
+        assert_eq!(backend.quick_badge(), CheckBadge::NeedsDump);
+        assert!(!backend.can_play_existing());
+
+        args.dump = Some(dump.to_string_lossy().into_owned());
+        let mut backend = LiveBackend::new(args);
+        // Even if paths is Some (because converter/src looks like a repo), converter bundles
+        // must not require build.py's afterglow.build.json.
+        backend.paths = Some(BuildPaths::new(&conv, &game));
+        assert_eq!(backend.check().0, CheckBadge::NeedsLift);
+        assert_eq!(backend.quick_badge(), CheckBadge::NeedsLift);
+
+        // Partial conversion (lifted + vk copied, but game exe not linked yet) stays on NeedsLift.
+        std::fs::create_dir_all(game.join("sa/gen")).unwrap();
+        std::fs::create_dir_all(game.join("sa/image")).unwrap();
+        std::fs::write(game.join("sa/gen/code_000.c"), b"").unwrap();
+        std::fs::write(game.join("sa/image/image.bin"), b"img").unwrap();
+        std::fs::write(game.join(crate::layout::vk_name()), b"vk").unwrap();
+        backend.refresh();
+        backend.paths = Some(BuildPaths::new(&conv, &game));
+        assert_eq!(backend.check().0, CheckBadge::NeedsLift);
+        assert_eq!(backend.quick_badge(), CheckBadge::NeedsLift);
+
+        // Once the converted executable exists (with no afterglow.build.json), check() is Ready.
+        std::fs::write(game.join(crate::layout::con_name()), b"exe").unwrap();
+        backend.refresh();
+        backend.paths = Some(BuildPaths::new(&conv, &game));
+        assert_eq!(backend.check().0, CheckBadge::Ready);
+        assert_eq!(backend.quick_badge(), CheckBadge::Ready);
+        assert!(backend.can_play_existing());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
