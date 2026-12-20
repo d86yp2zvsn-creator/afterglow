@@ -4343,7 +4343,8 @@ void texture_frame(uint64_t completed) {
     if (!own)   // (RX_VK_VRAM_MB or RX_VK_TEX_BUDGET_MB, else 70% of the driver's allowance at the first look)
         own = getenv("RX_VK_VRAM_MB") ? (uint64_t)atoi(getenv("RX_VK_VRAM_MB")) << 20
                                      : texbudget::own_bytes(known, allowed, tb);
-    const bool preset_budget = opts.vram_mb > 0 && preset_caps_memory();   // (a smaller preset on a bigger card: the card's own)
+    const bool has_tex_env = getenv("RX_VK_VRAM_MB") || getenv("RX_VK_TEX_BUDGET_MB") || getenv("RX_VK_TEX_BUDGET_PCT");
+    const bool preset_budget = opts.vram_mb > 0 && !has_tex_env && preset_caps_memory();   // (a smaller preset on a bigger card: the card's own)
     uint64_t budget = preset_budget ? ((uint64_t)opts.vram_mb << 20) : own;
     if (preset_budget && known) {
         // Safety clamp: do not exceed 75% of driver-allowed memory on constrained VRAM (prevents VK_ERROR_DEVICE_LOST)

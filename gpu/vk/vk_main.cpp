@@ -200,6 +200,7 @@ bool pick_device() {
 
     std::vector<uint32_t> valid_gpus;
     gpu_device_names.clear();
+    std::string skipped_discrete;
     for (uint32_t i = 0; i < n; i++) {
         VkPhysicalDeviceProperties p;
         vkGetPhysicalDeviceProperties(all[i], &p);
@@ -208,6 +209,8 @@ bool pick_device() {
         if (p.apiVersion >= VK_API_VERSION_1_3) {
             valid_gpus.push_back(i);
             gpu_device_names.push_back(p.deviceName);
+        } else if (p.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU && skipped_discrete.empty()) {
+            skipped_discrete = p.deviceName;
         }
     }
     menu_set_gpu_count((int)valid_gpus.size());
@@ -257,6 +260,10 @@ bool pick_device() {
     dev.physical = all[best];
     vkGetPhysicalDeviceProperties(dev.physical, &dev.props);
     vkGetPhysicalDeviceMemoryProperties(dev.physical, &dev.memory);
+    if (!skipped_discrete.empty() && target_raw_idx < 0 && dev.props.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) {
+        logf("vk: WARNING: discrete GPU '%s' lacked Vulkan 1.3 and was skipped; using '%s' instead (update GPU drivers)",
+             skipped_discrete.c_str(), dev.props.deviceName);
+    }
     return true;
 }
 

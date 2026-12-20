@@ -1533,7 +1533,7 @@ void copy_helper_main() {
 void copy_pages(const uint32_t* pages, int64_t n, uint8_t* out, uint8_t* ok) {   // (one capture at a time: submit_order_mu)
     static const int helpers = getenv("RX_VK_CAPTURE_THREADS")
         ? std::clamp(atoi(getenv("RX_VK_CAPTURE_THREADS")), 0, 4)
-        : (getenv("RX_VK_LOW_SPEC") ? 0 : std::thread::hardware_concurrency() >= 12 ? 4 : 2);   // (four where the threads are spare)
+        : (getenv("RX_VK_LOW_SPEC") ? 0 : std::thread::hardware_concurrency() >= 16 ? 4 : 2);   // (four where threads are spare; 6C/12T stays at two)
     if (!helpers || n < 128) return copy_part({pages, 0, n, out, ok});
     const int k = helpers + 1;
     {
@@ -2660,9 +2660,10 @@ uint64_t mirror_budget() {
         uint64_t vram = 0;
         for (uint32_t h = 0; h < dev.memory.memoryHeapCount; h++)
             if (dev.memory.memoryHeaps[h].flags & VK_MEMORY_HEAP_DEVICE_LOCAL_BIT) vram = std::max(vram, (uint64_t)dev.memory.memoryHeaps[h].size);
-        // (cards of 6 GB or less only: on 8 GB ones, a 3070 or a 4060, the game's memory read over PCIe instead left the GPU at a few
-        // percent and the frame stuttering)
-        if (vram && vram <= (6ull << 30) + (512ull << 20)) return vram / 8;
+        // (cards of 4 GB or less: 1/8 of VRAM up to 256 MB; 6 GB cards: 1280 MB so total mirrors stay in VRAM instead of
+        // spilling to PCIe; 8 GB+ cards: 1/4 of VRAM up to 3 GB)
+        if (vram && vram <= (4ull << 30) + (512ull << 20)) return std::min<uint64_t>(vram / 8, 256ull << 20);
+        if (vram && vram <= (6ull << 30) + (512ull << 20)) return (uint64_t)(1280ull << 20);
         return vram ? std::min<uint64_t>(vram / 4, 3072ull << 20) : (uint64_t)(3072ull << 20);
     }();
     // (the Insert menu's quality preset sets one, 256 MB at Minimum (4GB): it was never read, and an 8 GB card kept ~2 GB of
@@ -3571,8 +3572,8 @@ void imports_give_back() {   // (pools_mu held)
         release({p.buffer, nullptr, p.memory, std::move(p.pieces)});
         evicted_pools.pop_front();
     }
-    // (afterglow) Off by default on Windows, as giving retired imports back is (RX_VK_KEEP_RETIRED, retired_imports_give_back:
-    // device losses on Intel Arc and AMD right after imports went back): RX_VK_IMPORT_HIGH=85 turns it on there
+    // (on Windows, giving retired imports back caused device losses on Intel Arc and AMD, so keep it opt-in via
+    // RX_VK_IMPORT_HIGH=85 until verified on < 12 GB Windows NVIDIA hardware)
     static const char* env_high = getenv("RX_VK_IMPORT_HIGH");
 #ifdef _WIN32
     static const int high = env_high ? atoi(env_high) : 0;

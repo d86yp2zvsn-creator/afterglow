@@ -468,6 +468,33 @@ class TestScanSubstepsAndMemcap(unittest.TestCase):
                 self.assertEqual(build.jobs_memcap(12, meminfo_path=f.name), 1)
                 self.assertEqual(build.jobs_memcap(12, meminfo_path=f.name, per_job_gb=build.LIGHT_MEM_PER_JOB_GB), 12)
 
+    def test_jobs_memcap_windows_fallback_and_meminfo_override(self):
+        import builtins
+        import build
+        import ctypes
+        def fake_stat(ptr):
+            ptr._obj.ullAvailPhys = int(5.0 * (1024 ** 3))
+            return 1
+        fake_windll = mock.MagicMock()
+        fake_windll.kernel32.GlobalMemoryStatusEx.side_effect = fake_stat
+        real_open = builtins.open
+        def no_proc_meminfo(p, *a, **kw):
+            if str(p) == "/proc/meminfo":
+                raise FileNotFoundError(p)
+            return real_open(p, *a, **kw)
+        with mock.patch.object(os, "name", "nt"), \
+             mock.patch.object(ctypes, "windll", fake_windll, create=True), \
+             mock.patch.object(builtins, "open", side_effect=no_proc_meminfo):
+            # Without AFTERGLOW_MEMINFO, Windows falls back to GlobalMemoryStatusEx (5.0 GB avail -> cap 2 heavy jobs).
+            env = {k: v for k, v in os.environ.items() if k != "AFTERGLOW_MEMINFO"}
+            env["AFTERGLOW_JOBS_MEMCAP"] = "1"
+            with mock.patch.dict(os.environ, env, clear=True):
+                self.assertEqual(build.jobs_memcap(12), 2)
+            # With AFTERGLOW_MEMINFO pointing to a missing file, do NOT fall back to host RAM: keep requested jobs.
+            with mock.patch.dict(os.environ, {"AFTERGLOW_JOBS_MEMCAP": "1", "AFTERGLOW_MEMINFO": "/nonexistent/meminfo"}):
+                self.assertEqual(build.jobs_memcap(12), 12)
+            self.assertEqual(fake_windll.kernel32.GlobalMemoryStatusEx.call_count, 1)
+
     def test_translator_stamp_invokes_on_file_per_source(self):
         import build_vk
         repo = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))

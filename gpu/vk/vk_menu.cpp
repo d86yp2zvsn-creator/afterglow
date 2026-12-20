@@ -191,8 +191,8 @@ const char* tx_preset(int v) {
 void sync_preset_budgets(int p) {
     switch (p) {
     case 1: opts.vram_mb = 2200;  opts.mirror_mb = 256;  break;
-    case 2: opts.vram_mb = 3600;  opts.mirror_mb = 512;  break;
-    case 3: opts.vram_mb = 4800;  opts.mirror_mb = 1024; break;
+    case 2: opts.vram_mb = 3600;  opts.mirror_mb = 1280; break;
+    case 3: opts.vram_mb = 4800;  opts.mirror_mb = 2048; break;
     case 4: opts.vram_mb = 7500;  opts.mirror_mb = 2048; break;
     case 5: opts.vram_mb = 11000; opts.mirror_mb = 3072; break;
     default: opts.vram_mb = 0;    opts.mirror_mb = 0;    break;
@@ -1809,7 +1809,6 @@ void menu_init() {
          opts.pad_type == 1 ? "Xbox / PC" : opts.pad_type == 2 ? "PlayStation" : opts.pad_type == 3 ? "Switch" : "Auto");
     apply_fps_limit();
 }
-
 
 void menu_set_gpu_count(int count) {
     for (Row& r : rows) {

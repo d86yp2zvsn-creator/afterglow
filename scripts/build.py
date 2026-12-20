@@ -713,8 +713,29 @@ def jobs_memcap(jobs, meminfo_path=None, per_job_gb=JOBS_MEM_PER_JOB_GB):
                     break
     except (OSError, ValueError):
         avail = None
+    win_fallback = os.name == "nt" and meminfo_path is None and not os.environ.get("AFTERGLOW_MEMINFO")
+    if avail is None and win_fallback:
+        try:
+            import ctypes
+            class _MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong), ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong), ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong), ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong), ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            ms = _MEMORYSTATUSEX()
+            ms.dwLength = ctypes.sizeof(ms)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(ms)):
+                avail = ms.ullAvailPhys / (1024 ** 3)
+        except Exception:
+            avail = None
     if avail is None:
-        print(f"[build] jobs memcap: no MemAvailable in {path}, keeping -j {jobs}")
+        if win_fallback:
+            print(f"[build] jobs memcap: GlobalMemoryStatusEx failed, keeping -j {jobs}")
+        else:
+            print(f"[build] jobs memcap: no MemAvailable in {path}, keeping -j {jobs}")
         return jobs
     cap = max(1, int((avail - (1.0 if per_job_gb >= 1.0 else 0.5)) / per_job_gb))
     effective = max(1, min(jobs, cap))

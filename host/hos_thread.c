@@ -943,12 +943,20 @@ static const NameSpec *match_name_spec(const NameSpec *s, int n, const char *nam
 /* The last physical core (its logical processors' mask), kept for the Vulkan back end's replay thread (gpu/vk
    vk_replay.cpp pins it there): the game's threads run on the others. The replay is on the frame's critical path
    (MKW waits for the last frame's GPU work before it submits the next), and on a core shared with game threads
-   it ran ~1.7x slower than alone. Only on machines with 8+ logical processors; HOS_RESERVE_CORE=0: none. */
+   it ran ~1.7x slower than alone. Only on machines with 8+ logical processors when RX_VK_ASYNC or
+   RX_VK_SUBMIT_WORKER is enabled (unless HOS_RESERVE_CORE is set explicitly; =0 disables). */
 uint64_t hos_reserved_cpus(void) {
     static uint64_t mask = ~0ull;
     if (mask != ~0ull) return mask;
     mask = 0;
-    if (getenv("HOS_RESERVE_CORE") && !atoi(getenv("HOS_RESERVE_CORE"))) return mask;
+    const char *rc = getenv("HOS_RESERVE_CORE");
+    if (rc) {
+        if (!atoi(rc)) return mask;
+    } else {
+        const char *as = getenv("RX_VK_ASYNC"), *sw = getenv("RX_VK_SUBMIT_WORKER");
+        const int has_worker = (as && atoi(as) != 0) || (sw && atoi(sw) != 0);
+        if (!has_worker) return mask;
+    }
     SYSTEM_LOGICAL_PROCESSOR_INFORMATION info[256];
     DWORD len = sizeof info;
     if (!GetLogicalProcessorInformation(info, &len)) return mask;
