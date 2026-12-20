@@ -3,7 +3,7 @@
 `make_appimage.sh` assembles a self-contained `afterglow-<ver>-linux-x86_64.AppImage` on an
 Ubuntu 24.04 (noble, glibc 2.39) host or CI runner. It is **not** run inside
 Nix: the image must link against distro glibc and carry a distro toolchain, not
-`/nix/store` paths. `AppRun` is the runtime entry point, `afterglow-launcher.desktop`
+`/nix/store` paths. `AppRun` is the runtime entry point, `afterglow.desktop`
 the desktop file. No file here is used by a normal source checkout or the Nix
 package; behaviour is opt-in by building/running an AppImage. The default output
 name takes `<ver>` from `tools/launcher/Cargo.toml`; override it with `--version`
@@ -13,11 +13,9 @@ or the path with `--out`.
 
 ```
 AppRun                                  dispatch + environment (see below)
-afterglow-launcher.desktop              AppImage root desktop file
-afterglow-launcher.svg                  icon, from branding/afterglow-sigil.svg
-usr/bin/afterglow-launcher              built by tools/launcher (release)
-usr/bin/ag_launcher                     console entrypoint, same build
-usr/bin/afterglow                       scripts/afterglow.sh with @share@/@lib@ -> $APPDIR
+afterglow.desktop                       AppImage root desktop file
+afterglow.svg                           icon, from branding/afterglow-sigil.svg
+usr/bin/afterglow                       single Rust binary (window + lift/build/run)
 usr/bin/{clang,clang++,ld.lld,llvm-cxxfilt}   wrappers around usr/lib/llvm-18/bin
 usr/bin/pkg-config                      host pkgconf binary
 usr/bin/python3 -> ../lib/python-standalone/bin/python3
@@ -57,8 +55,8 @@ search path, and the bundled binaries carry `DT_RUNPATH` instead (`patchelf
 --set-rpath` at build time: `$ORIGIN/../lib` for `usr/bin` and
 `usr/lib/llvm-18/bin` binaries, `$ORIGIN` for the `*.so*` in `usr/lib` and
 `usr/lib/llvm-18/lib`, which also resolves their `DT_NEEDED` entries because
-RUNPATH is per-object). With no argument
-it execs `usr/bin/afterglow-launcher`; `lift|build|run` exec `usr/bin/afterglow`.
+RUNPATH is per-object). `AppRun` always execs `usr/bin/afterglow`, which opens
+the window with no arguments or runs `lift|build|run`.
 
 The launcher side needs no env overrides: `layout.rs` now treats `/nix/store`,
 `/usr`, `/opt`, `/bin`, `/sbin`, `/lib*`, `/tmp/.mount_*`, `$APPDIR`/`$APPIMAGE`
@@ -93,9 +91,9 @@ packaging/appimage/make_appimage.sh --no-image  # AppDir only
 packaging/appimage/make_appimage.sh --skip-toolchain  # GUI-only AppDir (no lift/build)
 ```
 
-Inputs default to `tools/launcher/target/release/afterglow-launcher` (+
-`ag_launcher`), `work/afterglow_vk.so`, `third_party/a64-kit/lift/liba64emit.so`;
-override with `--launcher/--ag-launcher/--vk/--a64emit`. `--root DIR` and
+Inputs default to `tools/launcher/target/release/afterglow`,
+`work/afterglow_vk.so`, `third_party/a64-kit/lift/liba64emit.so`;
+override with `--launcher/--vk/--a64emit`. `--root DIR` and
 `--python-dir DIR` exist for offline/synthetic-root tests. `--src` must be a git
 checkout: the `scripts`, `lifter`, `host`, `third_party` and `branding` share
 trees are copied with `git ls-files` + `tar` (tracked files only), so a
@@ -168,7 +166,7 @@ downloads (the script's `--plan` prints the exact per-file total on the CI host)
 | baseline sysroot: `/usr/include` copy (~50 MB) + glibc/crt/libgcc/libatomic/libstdc++.a (~15 MB) + static FFmpeg/Opus/OpenSSL/SDL2 `.a` (~25 MB) + Vulkan/SPIR-V/VMA headers (~10 MB) | ~100 MB |
 | bundled runtime shared libs (FFmpeg/Opus/OpenSSL/SDL2 + non-host ldd closure) | ~60-80 MB |
 | python-build-standalone 3.12 unpacked + lz4 | ~203 MB |
-| Afterglow binaries + share tree (launcher, ag_launcher, afterglow_vk.so, liba64emit.so, 6.1 MB repo share) | ~50-100 MB (build-dependent; measured by `--plan`) |
+| Afterglow binaries + share tree (launcher, afterglow_vk.so, liba64emit.so, 6.1 MB repo share) | ~50-100 MB (build-dependent; measured by `--plan`) |
 | **AppDir total** | **~620-700 MB** |
 | **afterglow-<ver>-linux-x86_64.AppImage** (squashfs zstd) | **~220-300 MB** (est. 2.5-3x compression; exact size printed at build) |
 
@@ -177,19 +175,19 @@ downloads (the script's `--plan` prints the exact per-file total on the CI host)
 `AppRun` exports `AFTERGLOW_BUNDLE_RUNTIME="$APPDIR/usr/lib"` and no
 `LD_LIBRARY_PATH`. `make_appimage.sh` runs `patchelf --set-rpath` on the copied
 binaries and libs (`set_runpath`/the final sweep): `$ORIGIN/../lib` for
-`usr/bin/{afterglow-launcher,ag_launcher,pkg-config}` and
+`usr/bin/pkg-config` and
 `usr/lib/llvm-18/bin/{clang,clang++,ld.lld,llvm-cxxfilt}`, `$ORIGIN` for
-`usr/lib/*.so*` and `usr/lib/llvm-18/lib/*.so*`. The generated clang wrappers
-just exec the binary; `afterglow_vk.so` (usr/lib/afterglow) needs no RUNPATH for
-its host deps.
+`usr/lib/*.so*` and `usr/lib/llvm-18/lib/*.so*`. The generated wrappers just
+exec the binary; `afterglow_vk.so` (usr/lib/afterglow) needs no RUNPATH for its
+host deps.
 
-1. `scripts/build.py` links the Linux `duskbloods_game` with `-Wl,-rpath,$ORIGIN/lib`
+1. `scripts/build.py` links the Linux `afterglow` with `-Wl,-rpath,$ORIGIN/lib`
    instead of the pkg-config `-L` paths, so no `/tmp/.mount_*` or sysroot path is
    baked into the binary, and adds `-static-libgcc` (no `libgcc_s.so.1` in
    `DT_NEEDED`; `libatomic` is already resolved through
    `find_static_libatomic`). After a successful link it copies
    `$AFTERGLOW_BUNDLE_RUNTIME/*.so*`, real files and SONAME symlinks, into
-   `<WORK_DIR>/lib/` so `WORK_DIR/duskbloods_game` runs directly without `AppRun`.
+   `<WORK_DIR>/lib/` so `WORK_DIR/afterglow` runs directly without `AppRun`.
 2. `scripts/build_vk.py` leaves out the Vulkan-loader `-Wl,-rpath` when
    `AFTERGLOW_BUNDLE_RUNTIME` is set or when `VULKAN_LOADER_DIR/lib` contains no
    shared library. The loader `libvulkan.so.1` is dlopened from the host at run

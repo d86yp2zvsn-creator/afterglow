@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Packs the tester converter (agconvert) into a folder: the frozen tool, clang + lld-link, the prebuilt host, our source.
+"""Packs the tester converter into a folder: clang + lld-link, embedded CPython + lz4, the prebuilt host, our source.
 
   scripts\\converter\\make_bundle.cmd --out <bundle folder> --deps <work dir>\\deps --runtime-from <folder>
-                                     [--launcher-from <work dir>\\launcher] [--mingw] [--no-freeze]
+                                     [--launcher-from <work dir>\\launcher] [--mingw]
                                      [--lz4-src <lz4 source folder>]
 
 Reads no game file: the host objects are compiled here against the lifter's game-independent runtime headers
@@ -10,13 +10,11 @@ Reads no game file: the host objects are compiled here against the lifter's game
 names the folder holding the built afterglow_vk.dll (and SDL3.dll); --deps the MSVC work dir's deps (opus.lib).
 --sysroot-msvc copies the MSVC / Windows SDK libraries the static link needs: a local prototype only, never to be
 handed out (see notes/afterglow/TESTER_CONVERTER.md). --launcher-from names the folder build_launcher.cmd wrote
-("Duskbloods PC.exe", the window; ag_launcher.exe, its console twin; and "Collect my logs.cmd"): they go at the
-bundle's top, beside Convert.
+("afterglow.exe"): it goes at the bundle's top.
 
 --mingw: the bundle uses llvm-mingw (AFTERGLOW_MINGW, the GNU ABI on the UCRT) and the Windows libraries in
 RX_WIN_SYSROOT (headers, import/static libraries, the DLLs that go beside the game) instead of clang's MSVC target and
-the MSVC / SDK libraries: nothing of Visual Studio is needed to build or link the game. --no-freeze: stage the bundle
-without PyInstaller (agconvert.py runs from the bundle's source; a cross build on another system, or a test).
+the MSVC / SDK libraries: nothing of Visual Studio is needed to build or link the game.
 """
 import argparse
 import concurrent.futures
@@ -27,6 +25,8 @@ import os
 import shutil
 import subprocess
 import sys
+import urllib.request
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
@@ -37,8 +37,16 @@ sys.path.insert(0, str(env.REPO / "third_party" / "a64-kit" / "tools"))
 import toolchain  # noqa: E402
 GEN_GAME = ["a64_table.c", "a64_hooks.c", "a64_stubs.c", "hos_image.c", "nvn2_exports.c"]   # (made from the game)
 GEN_RUNTIME = {"a64.h", "a64_rt.c", "a64_suyu.h", "a64_suyu.c", "a64_fpx.h"}   # (made from the lifter alone)
-LAUNCHER_FILES = ("Duskbloods PC.exe", "ag_launcher.exe", "Collect my logs.cmd")   # (build_launcher.cmd's %WORK_DIR%\launcher)
+LAUNCHER_FILES = ("afterglow.exe",)   # (build_launcher.cmd's %WORK_DIR%\launcher)
 BELOW_NORMAL, NO_WINDOW = (0x4000, 0x08000000) if os.name == "nt" else (0, 0)
+# Pinned embedded Python runtime and lz4 wheel for the bundle's toolchain/python (verified by sha256).
+PINNED_PYTHON_VERSION = "3.12.10"
+PINNED_PYTHON_URL = "https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip"
+PINNED_PYTHON_SHA256 = "4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3"
+PINNED_LZ4_VERSION = "4.3.3"
+PINNED_LZ4_URL = ("https://files.pythonhosted.org/packages/c4/5d/7b70965a0692de29af2af1007fe837f46fd456bbe2aa8f838a8543a3b5cb/"
+                  "lz4-4.3.3-cp312-cp312-win_amd64.whl")
+PINNED_LZ4_SHA256 = "5d35533bf2cee56f38ced91f766cd0038b6abf46f438a80d50c52750088be93f"
 MINGW_TOOLS = (("clang", "clang"), ("clangxx", "clang++"), ("lld", "ld.lld"), ("cxxfilt", "llvm-cxxfilt"),
                ("windres", "llvm-windres"), ("rc", "llvm-rc"))
 # (as scripts/build.py's mingw link: the libraries, then the system libraries the C driver does not add itself)
@@ -46,11 +54,20 @@ MINGW_LINK_LIBS = ["-lSDL2", "-lavcodec", "-lswscale", "-lswresample", "-lavutil
 MINGW_SYS_LIBS = ["-lws2_32", "-lwinmm", "-lole32", "-lavrt", "-lbcrypt", "-lpsapi", "-ldwmapi", "-lshlwapi",
                   "-lgdi32", "-luser32", "-lkernel32", "-ladvapi32", "-lshell32",
                   "-lsynchronization"]   # (WaitOnAddress / WakeByAddressSingle, host/hos_kwait.h)
+SELFTEST_TIMEOUT = 300   # (seconds; a hung selftest must fail the bundle, not hold CI)
 
 
 def run(cmd, **kw):
     print(" ".join(cmd), flush=True)
     subprocess.run(cmd, check=True, **kw)
+
+
+def selftest_run(cmd, **kw):
+    """run a selftest process; subprocess.run kills it on timeout before TimeoutExpired is raised"""
+    try:
+        return subprocess.run(cmd, timeout=SELFTEST_TIMEOUT, **kw)
+    except subprocess.TimeoutExpired:
+        raise SystemExit("selftest timed out after %d seconds: %s" % (SELFTEST_TIMEOUT, " ".join(cmd)))
 
 
 def place(src, dst, link=True):
@@ -122,7 +139,7 @@ def write_source_notice(root):
 
 
 def place_launcher(root, src):
-    """the bundle's top: the launcher (the window, its console twin) and the .cmd that runs it for "Collect my logs" """
+    """the bundle's top: the launcher binary"""
     for f in LAUNCHER_FILES:
         if not os.path.isfile(os.path.join(src, f)):
             raise SystemExit("launcher: %s has no %s (tools\\launcher\\build_launcher.cmd makes it)" % (src, f))
@@ -265,6 +282,127 @@ def runtime_dlls(bin_dir, libs):
     return out
 
 
+def download_pinned(url, sha256, dest):
+    """Download a pinned archive into dest (scratch) and verify its sha256 before use."""
+    os.makedirs(os.path.dirname(dest), exist_ok=True)
+    h = hashlib.sha256()
+    print("download: %s" % url, flush=True)
+    try:
+        with urllib.request.urlopen(url, timeout=120) as r, open(dest, "wb") as f:
+            while True:
+                chunk = r.read(1 << 20)
+                if not chunk:
+                    break
+                h.update(chunk)
+                f.write(chunk)
+    except Exception as e:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise SystemExit("download failed: %s: %s" % (url, e))
+    got = h.hexdigest()
+    if got != sha256:
+        try:
+            os.remove(dest)
+        except OSError:
+            pass
+        raise SystemExit("download sha256 mismatch: %s: got %s, expected %s" % (url, got, sha256))
+    return dest
+
+
+def extract_zip(path, dest):
+    """Extract a pinned zip/wheel under dest, rejecting paths outside it."""
+    with zipfile.ZipFile(path) as z:
+        for info in z.infolist():
+            name = info.filename
+            norm = os.path.normpath(name)
+            if os.path.isabs(name) or norm == ".." or norm.startswith(".." + os.sep) or "\x00" in name:
+                raise SystemExit("archive member escapes destination: %s" % name)
+        z.extractall(dest)
+
+
+def stage_python(root, scratch):
+    """<bundle>/toolchain/python: pin-verified official Windows embeddable CPython, its ._pth with site-packages
+    on the path, and the lz4 wheel unpacked into Lib/site-packages."""
+    dest = os.path.join(root, "toolchain", "python")
+    if os.path.isdir(dest):
+        shutil.rmtree(dest)
+    os.makedirs(dest)
+    py_zip = download_pinned(PINNED_PYTHON_URL, PINNED_PYTHON_SHA256,
+                             os.path.join(scratch, os.path.basename(PINNED_PYTHON_URL)))
+    extract_zip(py_zip, dest)
+    required = ("python.exe", "python312.dll", "python312.zip", "python312._pth", "LICENSE.txt")
+    missing = [f for f in required if not os.path.isfile(os.path.join(dest, f))]
+    if missing:
+        raise SystemExit("embedded Python archive is missing %s" % ", ".join(missing))
+    pth_path = os.path.join(dest, "python312._pth")
+    with open(pth_path, "rb") as f:
+        raw = f.read()
+    newline = b"\r\n" if b"\r\n" in raw else b"\n"
+    lines = raw.splitlines()
+    if b"Lib\\site-packages" not in [line.strip() for line in lines]:
+        try:
+            at = next(i for i, line in enumerate(lines) if line.strip() == b".") + 1
+        except StopIteration:
+            at = len(lines)
+        lines.insert(at, b"Lib\\site-packages")
+        with open(pth_path, "wb") as f:
+            f.write(newline.join(lines) + newline)
+    site = os.path.join(dest, "Lib", "site-packages")
+    os.makedirs(site, exist_ok=True)
+    wheel = download_pinned(PINNED_LZ4_URL, PINNED_LZ4_SHA256,
+                            os.path.join(scratch, os.path.basename(PINNED_LZ4_URL)))
+    extract_zip(wheel, site)
+    for rel in ("lz4/block/__init__.py", "lz4/block/_block.cp312-win_amd64.pyd"):
+        if not os.path.isfile(os.path.join(site, *rel.split("/"))):
+            raise SystemExit("lz4 wheel is missing %s" % rel)
+    lic = "lz4-%s.dist-info" % PINNED_LZ4_VERSION
+    if not os.path.isfile(os.path.join(site, lic, "LICENSE")):
+        raise SystemExit("lz4 wheel is missing %s/LICENSE" % lic)
+    print("python: embedded CPython %s + lz4 %s at %s" % (PINNED_PYTHON_VERSION, PINNED_LZ4_VERSION, dest))
+
+
+def host_lz4(scratch, source):
+    """A shared library this host can load for the source tree's lz4.block shim: the fallback check on a non-Windows
+    host cannot load the bundle's Windows lz4.dll, and a Windows lz4 wheel cannot be imported there either."""
+    if sys.platform == "darwin":
+        out = os.path.join(scratch, "liblz4host.dylib")
+        flags = ["-dynamiclib"]
+    else:
+        out = os.path.join(scratch, "liblz4host.so")
+        flags = ["-shared", "-fPIC"]
+    if not os.path.isfile(out) or os.path.getmtime(out) < os.path.getmtime(source):
+        run([toolchain.need(toolchain.find("clang", host=True)), "-O2"] + flags + ["-o", out, source])
+    return out
+
+
+def python_import_check(root, scratch=None, lz4_src=None):
+    """Fallback selftest when the Windows launcher cannot run on this host: the bundle source modules import."""
+    exe = os.path.join(root, "toolchain", "python", "python.exe") if os.name == "nt" else sys.executable
+    src = os.path.join(root, "converter", "src")
+    code = (
+        "import sys, os, importlib\n"
+        "src = sys.argv[1]\n"
+        "sys.path[:0] = [os.path.join(src, 'scripts')]\n"
+        "sys.path[:0] = [os.path.join(src, 'scripts', 'win')]\n"
+        "import env\n"
+        "sys.path[:0] = env.LIFTER_PATHS\n"
+        "mods = ['lift', 'build', 'overload_check', 'kit', 'nso2', 'nso', 'insn', 'lift_fixes', 'nx_image', "
+        "'a64_lift', 'a64emit', 'a64_rtgen', 'rtgen', 'standalone', 'chunks']\n"
+        "if os.name == 'nt': mods.append('lz4.block')\n"
+        "for m in mods:\n"
+        "    importlib.import_module(m)\n"
+        "print('python import check: OK')\n"
+    )
+    child_env = os.environ.copy()
+    if os.name == "nt":
+        child_env["A64_LZ4_DLL"] = os.path.join(root, "converter", "bin", "lz4.dll")
+    elif scratch and lz4_src:
+        child_env["A64_LZ4_DLL"] = host_lz4(scratch, lz4_src)
+    return selftest_run([exe, "-c", code, src], capture_output=True, text=True, env=child_env)
+
+
 def place_mingw(conv, a, man):
     """--mingw: llvm-mingw's x86_64 tools, headers and libraries (AFTERGLOW_MINGW), and RX_WIN_SYSROOT's Windows
     libraries (SDL2, FFmpeg, OpenSSL, opus): headers, import/static libraries, and the DLLs that go beside the game.
@@ -280,7 +418,7 @@ def place_mingw(conv, a, man):
     man["system_libs"] = []          # (the mingw driver links its own system libraries)
     man["libs"] = []                 # (the .dll.a/.a are in the bundle's sysroot/lib, named by man["link_libs"])
     man["sysroot_libpaths"] = []
-    man["link_flags"] = ["-Wl,--stack,0x800000"]
+    man["link_flags"] = ["-Wl,--stack,0x800000", "-mwindows"]
     man["link_libs"] = list(MINGW_LINK_LIBS)
     man["link_syslibs"] = list(MINGW_SYS_LIBS)
     man["tools"] = {}
@@ -339,8 +477,12 @@ def place_mingw(conv, a, man):
         place_tree(lic_dir, os.path.join(conv, "sysroot", "licenses"), link=False)
     runtime = ["afterglow_vk.dll"]
     bin_dir = os.path.join(sysroot, "bin")
-    for f in runtime_dlls(bin_dir, MINGW_LINK_LIBS):
-        place(os.path.join(bin_dir, f), os.path.join(conv, "prebuilt", "runtime", f))
+    launcher_dlls = runtime_dlls(bin_dir, MINGW_LINK_LIBS)
+    # afterglow.exe at the bundle root imports these DLLs directly: put them beside the launcher only.
+    # (prebuilt/runtime is copied into the game output by the converter; copy_runtime falls back to the root.)
+    root = os.path.dirname(os.path.abspath(conv))
+    for f in launcher_dlls:
+        place(os.path.join(bin_dir, f), os.path.join(root, f))
         runtime.append(f)
     place(os.path.join(a.runtime_from, "afterglow_vk.dll"), os.path.join(conv, "prebuilt", "runtime", "afterglow_vk.dll"))
     sdl3 = os.path.join(a.runtime_from, "SDL3.dll")
@@ -362,13 +504,11 @@ def main():
     p.add_argument("--runtime-from", required=True,
                    help="folder with the built afterglow_vk.dll (an MSVC bundle's SDL3.dll; a --mingw bundle's optional SDL3.dll)")
     p.add_argument("--launcher-from",
-                   help="folder with the built Duskbloods PC.exe, ag_launcher.exe and Collect my logs.cmd")
+                   help="folder with the built afterglow.exe")
     p.add_argument("--sysroot-msvc", action="store_true", help="copy the MSVC / SDK libraries (local prototype only)")
     p.add_argument("--mingw", action="store_true",
                    help="use llvm-mingw (AFTERGLOW_MINGW) and RX_WIN_SYSROOT's Windows libraries instead of clang's MSVC "
                         "target and the MSVC / SDK libraries")
-    p.add_argument("--no-freeze", action="store_true",
-                   help="stage without PyInstaller: agconvert.py runs from the bundle's source (a cross build, or a test)")
     p.add_argument("--lz4-src", default=os.environ.get("AG_LZ4_SRC"),
                    help="lz4 source folder (its lib\\lz4.c builds the bundle's lz4.dll; default: AG_LZ4_SRC)")
     p.add_argument("--jobs", type=int, default=2)
@@ -390,7 +530,7 @@ def main():
     os.makedirs(scratch, exist_ok=True)
     import win_build
     man = {"game_build": "14925e87e1acd4d5", "gen_game": GEN_GAME,
-           "system_libs": win_build.SYSTEM_LIBS, "link_flags": ["/SUBSYSTEM:CONSOLE", "/STACK:0x800000"],
+           "system_libs": win_build.SYSTEM_LIBS, "link_flags": ["/SUBSYSTEM:WINDOWS", "/ENTRY:mainCRTStartup", "/STACK:0x800000"],
            "runtime": ["SDL3.dll", "afterglow_vk.dll"], "gb_per_job": 3.5, "disk_need_gb": 4}
     r = subprocess.run(["git", "-C", REPO, "rev-parse", "--short", "HEAD"], capture_output=True, text=True)
     dirty = subprocess.run(["git", "-C", REPO, "status", "--porcelain", "--untracked-files=no"], capture_output=True,
@@ -497,31 +637,17 @@ def main():
             man["sysroot_libpaths"].append(os.path.join("sysroot", name))
             print("sysroot %s: %d libraries from %s" % (name, n, d))
 
-    # 6. the tool itself, frozen (PyInstaller, one folder), or --no-freeze: agconvert.py run from the source tree
-    man["frozen"] = not a.no_freeze
-    if a.no_freeze:
-        place(os.path.join(HERE, "agconvert.py"), os.path.join(conv, "agconvert.py"), link=False)
-        print("tool: --no-freeze, not frozen: python %s --bundle %s" % (os.path.join(conv, "agconvert.py"), conv))
-    else:
-        pyi = os.path.join(scratch, "pyi")
-        with open(os.path.join(root, "pyinstaller.log"), "w") as log:
-            run([sys.executable, "-m", "PyInstaller", "--noconfirm", "--onedir", "--console", "--name", "agconvert",
-                 "--distpath", conv, "--workpath", pyi, "--specpath", pyi, os.path.join(HERE, "agconvert.py")],
-                stdout=log, stderr=subprocess.STDOUT)
+    # 6. embedded Python + lz4 wheel (the launcher runs lift/build with toolchain/python/python.exe)
+    stage_python(root, scratch)
     with open(os.path.join(conv, "manifest.json"), "w", encoding="utf-8") as f:
         json.dump(man, f, indent=1)
-    if not a.no_freeze:
-        with open(os.path.join(HERE, "Convert.cmd"), encoding="utf-8") as f:   # (CRLF: cmd.exe's labels need it)
-            text = f.read().replace("\r\n", "\n")
-        with open(os.path.join(root, "Convert Duskbloods (your own game).cmd"), "w", newline="\r\n") as f:
-            f.write(text)
-    if a.launcher_from:   # (beside Convert: the window, its console twin, and the .cmd that runs it for "Collect my logs")
+    if a.launcher_from:   # (at the bundle's top: the launcher binary)
         place_launcher(root, os.path.abspath(a.launcher_from))
-    if a.no_freeze:
-        r = subprocess.run([sys.executable, os.path.join(conv, "agconvert.py"), "--selftest", "--bundle", conv],
-                           capture_output=True, text=True)
+    launcher = os.path.join(root, "afterglow.exe")
+    if os.name == "nt" and os.path.isfile(launcher):
+        r = selftest_run([launcher, "--selftest"], capture_output=True, text=True)
     else:
-        r = subprocess.run([os.path.join(conv, "agconvert", "agconvert.exe"), "--selftest"], capture_output=True, text=True)
+        r = python_import_check(root, scratch, None if os.name == "nt" else lz4_source(a.lz4_src))
     print(r.stdout.strip() or r.stderr.strip())
     if r.returncode:
         raise SystemExit("selftest failed")

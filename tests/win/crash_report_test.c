@@ -62,7 +62,7 @@ int main(int argc, char **argv) {
     strcpy(on_heap, "ACCOUNT-MARKER-on-the-heap");
     for (int i = 0; i < 246; i++) hos_log("line %03d", i);
     const char *user = getenv("USERNAME"), *code = getenv("HOS_NPLN_CODE"), *name = getenv("DUSK_ONLINE_NAME");
-    hos_log("hos: user folder C:\\Users\\%s\\Duskbloods PC\\user", user ? user : "?");
+    hos_log("hos: user folder C:\\Users\\%s\\Afterglow\\user", user ? user : "?");
     hos_log("account: network service account id %#llx (HOS_NSA_ID)", 0x1234abcd5678ULL);
     hos_log("npln: sign-in with code %s", code ? code : "?");
     hos_log("online: player %s", name ? name : "?");

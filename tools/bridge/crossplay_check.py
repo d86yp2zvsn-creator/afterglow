@@ -97,7 +97,7 @@ PARITY_AFTER = os.path.join(HERE, "parity_after.py")   # (the after-run reader: 
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
 
 PORT_IP, EMU_IP = "127.0.0.1", "127.0.0.2"
-PORT_EXE, EMU_EXE = "duskbloods_game.exe", "eglantine-netpatch.exe"
+PORT_EXE, EMU_EXE = "afterglow.exe", "eglantine-netpatch.exe"
 PORT_PASS, EMU_PASS = "standin1", "standin2"
 PORT_NPLN = "u-%016x" % 100000000001          # the port's default NPLN code (game_env.cmd sets none)
 FRONT_DOOR = 18443                              # the launcher sends the emulator to <join>:18443
@@ -107,7 +107,7 @@ OPTIONAL = ("PARITY_REF",)   # (the after-run reader's reference: no verdicts wi
 DEFAULTS = {"CLIENT": "v4600", "PRE_PORT": "38443", "PRE_RELAY_PORT": "27060", "PRE_STUB": "127.0.0.11",
             "PORT_NOCPU": "0", "PORT_FILEVIEW": "0"}
 HOST_MARK = b"no match of the front door lists this pass"   # the relay Host module's log text (online_standin.py)
-RUNNING = ("eglantine", "lichii", "duskbloods_game")
+RUNNING = ("eglantine", "lichii", "afterglow.exe")
 MOVE = ("EDEN_NX2_DUSK_REPLICA_DELAY_MS", "EDEN_NX2_DUSK_REPLICA_REALTIME", "EDEN_NX2_DUSK_VOICE")
 ECHO = "EDEN_NX2_DUSK_ECHO_LOG"
 SRC_NEEDS = ((os.path.join("npln_server", "npln_stub.py"), None), (os.path.join("npln_server", "make_pki.py"), None),
@@ -389,7 +389,7 @@ def preflight(p, rows, machine=True, dry=False):
         rows.add(got[b"AG_PLUGIN_SWITCHES"], "port build: AG_PLUGIN_SWITCHES (reads the emulator's switches file)")
         rows.info("port build: file time", time.strftime("%Y-%m-%d %H:%M", time.localtime(os.path.getmtime(exe))))
         if on(p.get("PORT_FILEVIEW")):   # (cut 3: in the exe, and only in a soft write watch build)
-            bj = os.path.join(p["PORT_WORK"], "duskbloods_game.build.json")
+            bj = os.path.join(p["PORT_WORK"], "afterglow.build.json")
             wt = os.path.isfile(bj) and b"-DA64_WRITE_TRACK" in open(bj, "rb").read()
             rows.add(got[b"HOS_IMAGE_FILEVIEW"] and wt, "port build: HOS_IMAGE_FILEVIEW (PORT_FILEVIEW=1) in a soft "
                      "write watch build (A64_WRITE_TRACK)", "" if got[b"HOS_IMAGE_FILEVIEW"] and wt else
@@ -841,9 +841,9 @@ def _run_fixture(d, emu_refused=False, outside=False, one_way=False, welcome_b=T
        + open(logs["B"], encoding="utf-8").read())
     sw = os.path.join(d, "emu", "nx2_switches.txt")
     _w(sw, "EDEN_NX2_DUSK_REPLICA_DELAY_MS=auto\nEDEN_NX2_DUSK_REPLICA_REALTIME=3\nEDEN_NX2_DUSK_VOICE=1\n")
-    ns = ["== 00:00:20  duskbloods_game.exe=100, eglantine-netpatch.exe=200",
-          "  TCP    127.0.0.1:50001        127.0.0.1:18443        ESTABLISHED     100  duskbloods_game.exe",
-          "  UDP    127.0.0.1:3478         *:*                                    100  duskbloods_game.exe",
+    ns = ["== 00:00:20  afterglow.exe=100, eglantine-netpatch.exe=200",
+          "  TCP    127.0.0.1:50001        127.0.0.1:18443        ESTABLISHED     100  afterglow.exe",
+          "  UDP    127.0.0.1:3478         *:*                                    100  afterglow.exe",
           "  TCP    127.0.0.2:50002        127.0.0.1:18443        ESTABLISHED     200  eglantine-netpatch.exe",
           "  UDP    127.0.0.2:3478         *:*                                    200  eglantine-netpatch.exe",
           "  UDP    0.0.0.0:61000          *:*                                    200  eglantine-netpatch.exe"]
@@ -874,7 +874,7 @@ def _fake_build(d, guard=True, host_mark=True, stale=False, nocpu_dll=True, writ
     _w(os.path.join(p["PORT_WORK"], PORT_EXE), "x" * 100 + ("Plugin guard: bind" if guard else "") +
        " HOS_FRONTDOOR_PORT AG_PLUGIN_SWITCHES HOS_IMAGE_FILEVIEW")
     _w(os.path.join(p["PORT_WORK"], "afterglow_vk.dll"), "vk " + ("RX_VK_NOCPU_DEVICE" if nocpu_dll else ""))
-    _w(os.path.join(p["PORT_WORK"], "duskbloods_game.build.json"),
+    _w(os.path.join(p["PORT_WORK"], "afterglow.build.json"),
        '{"chunk_cflags": ["-O2"%s]}' % (', "-DA64_WRITE_TRACK"' if write_track else ""))
     if game == "link":
         os.makedirs(p["PORT_GAME"], exist_ok=True)

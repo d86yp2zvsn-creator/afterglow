@@ -291,6 +291,21 @@ static void flush_early(void) {
     ReleaseSRWLockExclusive(&early_lock);
 }
 
+#ifdef AFTERGLOW_GAME_LIB
+const AgVkRenderer *agvk_init(const AgVkHost *host);
+void agvk_nvn_recorded(uint64_t handle);
+/* (library build) the Vulkan back end is archived in statically; call its entry directly instead of LoadLibrary */
+static const AgVkRenderer *load_vulkan(const char *dll, HMODULE *out_mod) {
+    (void)dll;
+    if (out_mod) *out_mod = NULL;
+    const AgVkRenderer *r = agvk_init(&vk_host);
+    if (!r || r->version != AGVK_API_VERSION) {
+        hos_log("rx: the statically linked Vulkan back end did not start");
+        return NULL;
+    }
+    return r;
+}
+#else
 /* dll: afterglow_vk.dll (our Vulkan back end) or afterglow_eden.dll (Eden's renderer driven natively, gpu/eden): one export */
 static const AgVkRenderer *load_vulkan(const char *dll, HMODULE *out_mod) {
     if (out_mod) *out_mod = NULL;
@@ -313,6 +328,7 @@ static const AgVkRenderer *load_vulkan(const char *dll, HMODULE *out_mod) {
     if (out_mod) *out_mod = m;
     return r;
 }
+#endif
 
 int rx_start(void *hwnd) {
     const char *b = getenv("RX_BACKEND");
@@ -323,7 +339,12 @@ int rx_start(void *hwnd) {
         const AgVkRenderer *r = load_vulkan(dll, &m);
         if (r && r->start(hwnd)) {
             vk = r;
+#ifdef AFTERGLOW_GAME_LIB
+            (void)m;
+            void (*rec)(uint64_t) = agvk_nvn_recorded;
+#else
             void (*rec)(uint64_t) = m ? (void (*)(uint64_t))(void *)GetProcAddress(m, "agvk_nvn_recorded") : NULL;
+#endif
             __atomic_store_n(&vk_nvn_recorded, rec, __ATOMIC_RELEASE);
             const char *ue = getenv("RX_VK_UNITS");
             if (ue && atoi(ue) != 0)

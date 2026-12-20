@@ -13,6 +13,7 @@
 #ifndef HOS_H
 #define HOS_H
 #include "a64.h"
+#include "hos_game_api.h"
 #include <stdarg.h>
 #include <string.h>
 #if defined(__aarch64__) && !defined(_MSC_VER)
@@ -85,9 +86,11 @@ int hos_ipc_dispatch(uint32_t h, uint32_t cmd, uint8_t *tls);    /* hos_ipc.c: a
    Without the TBI mask (A64_NO_TBI) guest address -X is host A64_HOST_BASE - X: the lower guard takes every
    sign-extended 32-bit value and every NULL-minus-offset up to 64 GB. Reserved, never committed: no memory. */
 #define HOS_GUARD_SIZE (64ULL << 30)
+#ifndef AFTERGLOW_GAME_LIB
 extern const uint64_t hos_image_base, hos_image_end;   /* (gen/hos_image.c) */
 extern const uint64_t hos_program_id;                  /* (gen/hos_image.c: main.npdm's) */
 extern const char hos_main_build_id[];                 /* (gen/hos_image.c: main's NSO build id, hex) */
+#endif
 #define HOS_GAME_TITLE "Afterglow"
 void hos_commit(uint64_t addr, uint64_t size);         /* (host) guest pages made usable by host APIs */
 void hos_commit_mapped(uint64_t addr, uint64_t size);  /* (host) the guest maps them: committed on first touch */

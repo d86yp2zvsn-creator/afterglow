@@ -15,8 +15,6 @@ ENTRY_POINTS = (
     "scripts/lift.py",
     "scripts/build_vk.py",
     "third_party/a64-kit/lift/build_emit.py",
-    "scripts/converter/agconvert.py",
-    "scripts/afterglow.sh",
 )
 SEARCH_ROOTS = (
     ".",
@@ -143,6 +141,7 @@ class TestReleaseContents(unittest.TestCase):
         entries = [rel for rel in ENTRY_POINTS if rel.endswith(".py")]
         closure, modules = local_import_closure(entries)
         expected = {
+            "scripts/build.py",
             "scripts/env.py",
             "scripts/progress.py",
             "scripts/overload_check.py",
@@ -157,21 +156,11 @@ class TestReleaseContents(unittest.TestCase):
         }
         self.assertTrue(expected <= closure, "missing closure: %s" % sorted(expected - closure))
         # The runtime roots include env.LIFTER_PATHS and scripts/win; these imports must resolve.
-        for mod in ("env", "lz4.block", "a64emit", "nx_image", "a64_lift", "build"):
+        for mod in ("env", "lz4.block", "a64emit", "nx_image", "a64_lift", "build_lib"):
             self.assertIn(mod, modules)
         for rel in sorted(closure):
             self.assertTrue((REPO / rel).is_file(), rel)
             self.assertFalse(excluded(rel), rel)
-
-    def test_afterglow_shell_targets_ship(self):
-        text = (REPO / "scripts/afterglow.sh").read_text(encoding="utf-8")
-        refs = set(re.findall(r"\$share/(scripts/[A-Za-z0-9_./-]+\.(?:py|sh))", text))
-        self.assertIn("scripts/lift.py", refs)
-        self.assertIn("scripts/build.py", refs)
-        for rel in refs:
-            self.assertTrue((REPO / rel).is_file(), rel)
-            self.assertFalse(excluded(rel), rel)
-        self.assertNotIn("online_standin", text)
 
     def test_launcher_script_paths_ship(self):
         rust = {}
@@ -182,8 +171,12 @@ class TestReleaseContents(unittest.TestCase):
         joined = set(re.findall(r'\.join\("(scripts)"\)\.join\("([^"]+)"\)', combined))
         paths = {p for p in (quoted | {f"{a}/{b}" for a, b in joined})
                  if p.endswith((".py", ".sh"))}
-        expected = {"scripts/build.py", "scripts/lift.py", "scripts/build_vk.py", "scripts/afterglow.sh"}
+        expected = {"scripts/build.py", "scripts/lift.py", "scripts/build_vk.py"}
         self.assertTrue(expected <= paths, "launcher refs: %s" % sorted(paths))
+        # The Rust binary owns lift|build|run; backend.rs still has an optional
+        # legacy fallback probe for the removed shell script. It is allowed to
+        # name it, but it must not be required to ship.
+        paths.discard("scripts/afterglow.sh")
         for rel in sorted(paths):
             self.assertTrue((REPO / rel).is_file(), rel)
             self.assertFalse(excluded(rel), rel)

@@ -181,32 +181,12 @@ pub fn alive(pid: u32) -> Option<bool> {
     }
     #[cfg(windows)]
     {
-        alive_windows(pid)
+        crate::sys::wait_process_short(pid)
     }
     #[cfg(not(windows))]
     {
         None
     }
-}
-
-#[cfg(windows)]
-fn alive_windows(pid: u32) -> Option<bool> {
-    use std::ffi::c_void;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut c_void;
-        fn WaitForSingleObject(h: *mut c_void, ms: u32) -> u32;
-        fn CloseHandle(h: *mut c_void) -> i32;
-    }
-    const SYNCHRONIZE: u32 = 0x0010_0000;
-    const WAIT_TIMEOUT: u32 = 0x0000_0102;
-    let h = unsafe { OpenProcess(SYNCHRONIZE, 0, pid) };
-    if h.is_null() {
-        return Some(false);
-    }
-    let on = unsafe { WaitForSingleObject(h, 0) } == WAIT_TIMEOUT;
-    unsafe { CloseHandle(h) };
-    Some(on)
 }
 
 /// Is something listening on 127.0.0.1:`port`? Windows: the TCP table, never dialled. Unix: a connect (a listener answers).
@@ -216,60 +196,13 @@ pub fn listening(port: u32) -> bool {
     }
     #[cfg(windows)]
     {
-        listening_windows(port as u16)
+        crate::sys::listening_tcp(port as u16)
     }
     #[cfg(not(windows))]
     {
         let addr = SocketAddrV4::new(Ipv4Addr::new(127, 0, 0, 1), port as u16);
         TcpStream::connect_timeout(&addr.into(), Duration::from_millis(250)).is_ok()
     }
-}
-
-#[cfg(windows)]
-fn listening_windows(port: u16) -> bool {
-    use std::ffi::c_void;
-    #[link(name = "iphlpapi")]
-    extern "system" {
-        fn GetExtendedTcpTable(
-            table: *mut c_void,
-            size: *mut u32,
-            order: i32,
-            af: u32,
-            class: u32,
-            reserved: u32,
-        ) -> u32;
-    }
-    const AF_INET: u32 = 2;
-    const TCP_TABLE_OWNER_PID_LISTENER: u32 = 3;
-    let mut size: u32 = 0;
-    unsafe {
-        GetExtendedTcpTable(std::ptr::null_mut(), &mut size, 0, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0);
-    }
-    let mut buf = vec![0u8; size as usize + 16384];
-    let mut size = buf.len() as u32;
-    let rc = unsafe {
-        GetExtendedTcpTable(buf.as_mut_ptr() as *mut c_void, &mut size, 0, AF_INET, TCP_TABLE_OWNER_PID_LISTENER, 0)
-    };
-    if rc != 0 {
-        return false;
-    }
-    // MIB_TCPTABLE_OWNER_PID: DWORD dwNumEntries, then rows of 6 DWORDs (state, local addr, local port, remote addr,
-    // remote port, pid) — 24 bytes each.
-    let n = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]) as usize;
-    for i in 0..n {
-        let at = 4 + i * 24;
-        if at + 24 > buf.len() {
-            break;
-        }
-        let row = &buf[at..at + 24];
-        let addr = u32::from_le_bytes([row[4], row[5], row[6], row[7]]);
-        let port16 = u16::from_be_bytes([row[8], row[9]]);
-        let is_loop = (addr & 0xff) == 127 || addr == 0;
-        if port16 == port && is_loop {
-            return true;
-        }
-    }
-    false
 }
 
 /// `plan`: reads the stand-in's folder and checks it; Err = the problem line, and the lines to log are in the Plan.

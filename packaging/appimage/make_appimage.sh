@@ -9,9 +9,9 @@
 #
 # Layout built in $WORK/Afterglow.AppDir:
 #   AppRun                        runtime entry (see packaging/appimage/AppRun)
-#   afterglow-launcher.desktop    AppImage desktop entry (root of the AppDir)
-#   afterglow-launcher.svg        hicolor icon, from branding/afterglow-sigil.svg
-#   usr/bin/{afterglow-launcher,ag_launcher,afterglow}
+#   afterglow.desktop              AppImage desktop entry (root of the AppDir)
+#   afterglow.svg                  hicolor icon, from branding/afterglow-sigil.svg
+#   usr/bin/afterglow              the single Rust binary (window + lift/build/run)
 #   usr/bin/{clang,clang++,ld.lld,llvm-cxxfilt,pkg-config}{,3} wrappers/symlinks
 #   usr/lib/afterglow/afterglow_vk.so
 #   usr/share/afterglow/          scripts, lifter, host, third_party (+ prebuilt
@@ -54,7 +54,6 @@ WORK="$REPO/.appimage-build"
 OUT=""
 VERSION=""
 LAUNCHER=""
-AG_LAUNCHER=""
 VK_SO=""
 A64EMIT=""
 HOST_ROOT="${ROOT:-/}"
@@ -81,8 +80,7 @@ usage: make_appimage.sh [options]
   --work DIR            build area (default: $src/.appimage-build)
   --out FILE            output AppImage (default: $work/afterglow-<ver>-linux-x86_64.AppImage)
   --version VER         version in the default output name (default: tools/launcher/Cargo.toml)
-  --launcher FILE       afterglow-launcher (default: $src/tools/launcher/target/release/afterglow-launcher)
-  --ag-launcher FILE    ag_launcher beside the launcher by default
+  --launcher FILE       afterglow launcher binary (default: $src/tools/launcher/target/release/afterglow)
   --vk FILE             afterglow_vk.so (default: $src/work/afterglow_vk.so)
   --a64emit FILE        liba64emit.so (default: $src/third_party/a64-kit/lift/liba64emit.so)
   --root DIR            filesystem root the host files are read from (default: /)
@@ -105,7 +103,6 @@ while [ $# -gt 0 ]; do
         --out) OUT=$2; shift 2 ;;
         --version) VERSION=$2; shift 2 ;;
         --launcher) LAUNCHER=$2; shift 2 ;;
-        --ag-launcher) AG_LAUNCHER=$2; shift 2 ;;
         --vk) VK_SO=$2; shift 2 ;;
         --a64emit) A64EMIT=$2; shift 2 ;;
         --root) HOST_ROOT=$2; shift 2 ;;
@@ -124,8 +121,7 @@ done
 
 REPO=$(CDPATH= cd -- "$REPO" && pwd)
 git -C "$REPO" rev-parse --show-toplevel >/dev/null 2>&1 || die "--src must be a git checkout: $REPO"
-LAUNCHER=${LAUNCHER:-$REPO/tools/launcher/target/release/afterglow-launcher}
-AG_LAUNCHER=${AG_LAUNCHER:-$(dirname -- "$LAUNCHER")/ag_launcher}
+LAUNCHER=${LAUNCHER:-$REPO/tools/launcher/target/release/afterglow}
 VK_SO=${VK_SO:-$REPO/work/afterglow_vk.so}
 A64EMIT=${A64EMIT:-$REPO/third_party/a64-kit/lift/liba64emit.so}
 CACHE=${CACHE:-$WORK/cache}
@@ -332,15 +328,12 @@ if [ "$PLAN" = 0 ]; then
     mkdir -p "$APPDIR"
 fi
 take_file "AppRun" "$SCRIPT_DIR/AppRun"
-take_file "afterglow-launcher.desktop" "$SCRIPT_DIR/afterglow-launcher.desktop"
-take_file "afterglow-launcher.svg" "$REPO/branding/afterglow-sigil.svg"
-take_file "usr/bin/afterglow-launcher" "$LAUNCHER"
-take_file "usr/bin/ag_launcher" "$AG_LAUNCHER"
-set_runpath "usr/bin/afterglow-launcher" "\$ORIGIN/../lib"
-set_runpath "usr/bin/ag_launcher" "\$ORIGIN/../lib"
-# bundle non-host libraries the launcher binaries need; host-list libraries stay on the host
+take_file "afterglow.desktop" "$SCRIPT_DIR/afterglow.desktop"
+take_file "afterglow.svg" "$REPO/branding/afterglow-sigil.svg"
+take_file "usr/bin/afterglow" "$LAUNCHER"
+set_runpath "usr/bin/afterglow" "\$ORIGIN/../lib"
+# bundle non-host libraries the binary needs; host-list libraries stay on the host
 bundle_closure runtime "$LAUNCHER"
-bundle_closure runtime "$AG_LAUNCHER"
 take_file "usr/lib/afterglow/afterglow_vk.so" "$VK_SO"
 
 # share/afterglow exactly as flake.nix installPhase builds it (tracked files only)
@@ -352,8 +345,8 @@ if [ "$PLAN" = 0 ]; then
     rm -f "$APPDIR/usr/share/afterglow/third_party/a64-kit/lift/liba64emit.so.sha1"
 fi
 take_file "usr/share/afterglow/third_party/a64-kit/lift/liba64emit.so" "$A64EMIT"
-take_file "usr/share/icons/hicolor/scalable/apps/afterglow-launcher.svg" "$REPO/branding/afterglow-sigil.svg"
-take_file "usr/share/applications/afterglow-launcher.desktop" "$SCRIPT_DIR/afterglow-launcher.desktop"
+take_file "usr/share/icons/hicolor/scalable/apps/afterglow.svg" "$REPO/branding/afterglow-sigil.svg"
+take_file "usr/share/applications/afterglow.desktop" "$SCRIPT_DIR/afterglow.desktop"
 take_file "usr/share/licenses/afterglow/LICENSE" "$REPO/LICENSE"
 take_file "usr/share/licenses/afterglow/THIRD_PARTY_NOTICES.md" "$REPO/THIRD_PARTY_NOTICES.md"
 # Generated where the exact source for this build can be downloaded from.
@@ -365,19 +358,6 @@ else
     mkdir -p "$APPDIR/usr/share/licenses/afterglow"
     python3 "$REPO/scripts/ci/source_notice.py" --repo "$REPO" --out "$APPDIR/$SOURCE_DEST" || die "SOURCE generation failed"
     record "$(size_of "$APPDIR/$SOURCE_DEST")" "$SOURCE_DEST"
-fi
-
-# usr/bin/afterglow: scripts/afterglow.sh with @share@/@lib@ as the runtime APPDIR
-if [ -f "$REPO/scripts/afterglow.sh" ]; then
-    record "$(size_of "$REPO/scripts/afterglow.sh")" "usr/bin/afterglow (generated from scripts/afterglow.sh)"
-    if [ "$PLAN" = 0 ]; then
-        mkdir -p "$APPDIR/usr/bin"
-        sed -e 's|@share@|${APPDIR}/usr/share/afterglow|g' -e 's|@lib@|${APPDIR}/usr/lib/afterglow|g' \
-            "$REPO/scripts/afterglow.sh" > "$APPDIR/usr/bin/afterglow"
-        chmod 755 "$APPDIR/usr/bin/afterglow"
-    fi
-else
-    missing "usr/bin/afterglow <- $REPO/scripts/afterglow.sh"
 fi
 
 if [ "$SKIP_TOOLCHAIN" = 1 ]; then
@@ -604,7 +584,7 @@ for d in usr/lib usr/lib/llvm-18/lib; do
 done
 
 # AppRun mode bit (cp -a kept the checked-in mode; make sure)
-chmod 755 "$APPDIR/AppRun" "$APPDIR/usr/bin/afterglow-launcher" "$APPDIR/usr/bin/ag_launcher" "$APPDIR/usr/bin/afterglow"
+chmod 755 "$APPDIR/AppRun" "$APPDIR/usr/bin/afterglow"
 APPDIR_BYTES=$(du -sb "$APPDIR" | cut -f1)
 note "AppDir: $APPDIR_BYTES bytes ($((APPDIR_BYTES / 1048576)) MiB)"
 

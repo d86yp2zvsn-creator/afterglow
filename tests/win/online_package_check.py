@@ -2,7 +2,7 @@
 without the game and without our servers: FAKE tester packages made here (made-up pass, name and ticket, servers on
 127.x), never a real package. Nothing is sent off this PC; every socket is bound to a loopback address first.
 
-  tests\\win\\online_package_check.cmd unit [--launcher <ag_launcher.exe>] [--bridge <ag_bridge.exe>]
+  tests\\win\\online_package_check.cmd unit [--launcher <afterglow.exe>] [--bridge <ag_bridge.exe>]
   tests\\win\\online_package_check.cmd e2e --relay <dusk-relay.exe> --harness <ag_peer_harness.dll>
       --plugin <dusk_plugin.dll> [--src <stand-in source>] [--a-ip 127.0.0.1] [--b-ip 127.0.0.3]
 
@@ -10,7 +10,7 @@ unit: copies tools/launcher's online_package_test.exe (the Rust online:: code as
 WORK_DIR\\online_test and
 checks (1) the identity from a pass, (2) plan() on good and broken packages, the off-PC refusal (owner gate G-real;
 a TEST-NET address that is never dialled) and --real, (3) start_game() with a python "game" that checks its environment
-and sends TCP and UDP through ag_bridge to a fake front door and relay in this process, (4) ag_launcher.exe --simulate on
+and sends TCP and UDP through ag_bridge to a fake front door and relay in this process, (4) afterglow.exe --simulate on
 a fake bundle (dummy files). Every output and the bridge's log are searched for the made-up values: none may appear.
 
 e2e: a stand-in --beside --two with its own CA (scripts/online_standin.py) and a fake package that carries that CA and
@@ -197,7 +197,7 @@ def build_driver(out):
             return exe
     raise SystemExit("online_package_test.exe not found: build it with cargo build --release --target "
                      "x86_64-pc-windows-msvc --bin online_package_test in tools/launcher (or --target "
-                     "x86_64-pc-windows-gnu), or copy it beside ag_launcher.exe in %s"
+                     "x86_64-pc-windows-gnu), or copy it beside afterglow.exe in %s"
                      % os.path.join(env.WORK_DIR, "launcher"))
 
 
@@ -725,7 +725,7 @@ def unit(a):
     finally:
         fs.close()
 
-    print("ag_launcher.exe --simulate on a fake bundle:")
+    print("afterglow.exe --simulate on a fake bundle:")
     simulate_checks(a.launcher, work, P)
     fails = [w for w, ok in results if not ok]
     print("online package check (unit): " + ("all %d passed" % len(results) if not fails else "%d of %d FAILED"
@@ -774,12 +774,12 @@ def unit_start_checks(text, rep, bpid, seen, pkg, user, fs, lb):
 
 def simulate_checks(launcher, work, P):
     if not os.path.isfile(launcher):
-        check("ag_launcher.exe built (tools\\launcher\\build_launcher.cmd)", False, launcher)
+        check("afterglow.exe built (tools\\launcher\\build_launcher.cmd)", False, launcher)
         return
-    root = os.path.join(work, "bundle", "Duskbloods PC")
+    root = os.path.join(work, "bundle", "Afterglow")
     for d in (os.path.join(root, "game", "sa", "image"), os.path.join(root, "game", "online"), os.path.join(work, "romfs")):
         os.makedirs(d, exist_ok=True)
-    write(os.path.join(root, "game", "duskbloods_game.exe"), "not a program\n")   # (--simulate starts nothing)
+    write(os.path.join(root, "game", "afterglow.exe"), "not a program\n")   # (--simulate starts nothing)
     write(os.path.join(root, "game", "sa", "image", "image.bin"), "not an image\n")
     write(os.path.join(root, "game", "online", "dusk_plugin.dll"), "not a plugin\n")
     write(os.path.join(root, "game", "online", "ag_bridge.exe"), "not a program\n")
@@ -881,7 +881,7 @@ def e2e(a):
     sys.path.insert(0, os.path.join(REPO, "tests", "plugin_test"))
     import peer_harness as ph  # noqa: E402
     out = subprocess.run(["tasklist"], capture_output=True, text=True, creationflags=NOWIN).stdout.lower()
-    if "duskbloods_game.exe" in out:
+    if "afterglow.exe" in out:
         raise SystemExit("a port game is running (it may hold the plugin's 127.0.0.1:3478 / 3479): try later")
     need = [("tcp", "127.0.0.1", 28443), ("udp", "127.0.0.1", 27040)] + [("udp", ip, p) for ip in {a.a_ip, a.b_ip}
                                                                           for p in (15500, 3478, 3479)]
@@ -987,10 +987,10 @@ def e2e(a):
 
 def default_launcher():
     """(cargo's build first: MSVC release from build_launcher.cmd, or a debug/GNU build; then WORK_DIR\\launcher)"""
-    p = win_build.cargo_exe("ag_launcher.exe")
+    p = win_build.cargo_exe("afterglow.exe")
     if p:
         return p
-    return os.path.join(env.WORK_DIR, "launcher", "ag_launcher.exe")
+    return os.path.join(env.WORK_DIR, "launcher", "afterglow.exe")
 
 def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])

@@ -8,7 +8,7 @@
 # numbers are not comparable with that route's.
 #
 # No launcher: ab_run starts the console exe, which logs into <run>\game.log, where the route reads it live. Through the
-# launcher the game is duskbloods_game_gui.exe and logs into <work>\afterglow_log.txt (headless_run --no-std copies it
+# launcher the game is afterglow.exe and logs into <work>\afterglow_log.txt (headless_run --no-std copies it
 # into the run only at the end), so the route would see no line. Bot Match without the launcher: HOS_DUSK_FULLMAP=2
 # (below; host/nn_bcat.c serves the regulation with the full-map missions, as the launcher sets it) and the menu text
 # the launcher wrote into <work>\mods\Bot Match, given as HOS_MODS (host/mods.c).

@@ -325,8 +325,8 @@ mod tests {
 
     fn pc() -> Redact {
         let mut r = Redact::new();
-        r.path("/home/ann/Projects/Duskbloods PC", "<Duskbloods PC>");
-        r.path("/home/ann/Projects/Duskbloods PC/game", "<game folder>");
+        r.path("/home/ann/Projects/Afterglow", "<Afterglow>");
+        r.path("/home/ann/Projects/Afterglow/game", "<game folder>");
         r.path("/home/ann/Projects/dump", "<your game>");
         r.name("ann", "<user>");
         r.word("desk", "<pc>");
@@ -338,8 +338,8 @@ mod tests {
     fn a_folder_and_everything_under_it() {
         let r = pc();
         // (the game folder's own rule is longer, so it wins inside the PC's folder)
-        assert_eq!(r.apply("open /home/ann/Projects/Duskbloods PC/game/sa/image/image.bin"), "open <game folder>/sa/image/image.bin");
-        assert_eq!(r.apply("save: /home/ann/Projects/Duskbloods PC/user/save/1"), "save: <Duskbloods PC>/user/save/1");
+        assert_eq!(r.apply("open /home/ann/Projects/Afterglow/game/sa/image/image.bin"), "open <game folder>/sa/image/image.bin");
+        assert_eq!(r.apply("save: /home/ann/Projects/Afterglow/user/save/1"), "save: <Afterglow>/user/save/1");
         assert_eq!(r.apply("dump: /home/ann/Projects/dump/romfs"), "dump: <your game>/romfs");
     }
 
@@ -347,18 +347,18 @@ mod tests {
     fn the_longest_folder_first() {
         // (the folder inside the other one gets its own label: the shorter rule would eat it)
         let mut r = Redact::new();
-        r.path("/home/ann/Projects/Duskbloods PC/game", "<game folder>");
-        r.path("/home/ann/Projects/Duskbloods PC", "<Duskbloods PC>");
-        assert_eq!(r.apply("/home/ann/Projects/Duskbloods PC/game/x"), "<game folder>/x");
+        r.path("/home/ann/Projects/Afterglow/game", "<game folder>");
+        r.path("/home/ann/Projects/Afterglow", "<Afterglow>");
+        assert_eq!(r.apply("/home/ann/Projects/Afterglow/game/x"), "<game folder>/x");
     }
 
     #[test]
     fn a_folder_as_json_writes_it() {
         let mut r = Redact::new();
-        r.path("C:\\Users\\ann\\Duskbloods PC", "<Duskbloods PC>");
-        assert_eq!(r.apply("{\"root\":\"C:\\\\Users\\\\ann\\\\Duskbloods PC\"}"), "{\"root\":\"<Duskbloods PC>\"}");
+        r.path("C:\\Users\\ann\\Afterglow", "<Afterglow>");
+        assert_eq!(r.apply("{\"root\":\"C:\\\\Users\\\\ann\\\\Afterglow\"}"), "{\"root\":\"<Afterglow>\"}");
         // (and the plain form, with "/" as "\")
-        assert_eq!(r.apply("C:/Users/ann/Duskbloods PC/game"), "<Duskbloods PC>/game");
+        assert_eq!(r.apply("C:/Users/ann/Afterglow/game"), "<Afterglow>/game");
     }
 
     #[test]

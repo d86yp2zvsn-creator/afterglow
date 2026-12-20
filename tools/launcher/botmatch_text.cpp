@@ -1,14 +1,5 @@
-// Bot Match menu text patcher (botmatch_text.h): reads the game's Kraken DCX with ooz,
+// Bot Match menu text patcher (botmatch_text.h): reads the game's Kraken DCX through host hos_kraken_decode,
 // patches FMG 211/212 mission entries, and writes zlib level-9 DCX files for host/mods.c.
-// decoder, the two FMG tables get the missions' texts, and the BND4 is written back as a zlib (level 9) DCX.
-// ooz (Powzix, GPL-3.0-or-later) is compiled in unmodified; its own main is renamed and never used.
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Weverything"
-#include <sys/stat.h>   // (ooz's main uses stat without including it)
-#define main ooz_main
-#include "kraken.cpp"
-#undef main
-#pragma clang diagnostic pop
 #include "zlib.h"
 #include "botmatch_text.h"
 #include <algorithm>
@@ -74,28 +65,13 @@ static void put_le32(uint8_t *p, uint32_t v) { for (int i = 0; i < 4; i++) p[i] 
 static void put_le64(uint8_t *p, uint64_t v) { for (int i = 0; i < 8; i++) p[i] = (uint8_t)(v >> 8 * i); }
 
 // ---- DCX ----
+extern "C" int64_t hos_kraken_decode(const uint8_t *src, size_t src_len, uint8_t *dst, size_t dst_len);
+enum { SAFE_SPACE = 64 };
+
 static bool kraken(const Bytes &dcx, uint32_t usize, uint32_t csize, Bytes &out, std::string &why) {
     out.assign((size_t)usize + SAFE_SPACE, 0);
-    KrakenDecoder *dec = Kraken_Create();
-    const byte *src = dcx.data() + DCX_HEAD;
-    size_t src_len = csize, dst_len = usize, got = 0;
-    bool ok = dec != NULL;
-    while (ok && dst_len) {
-        byte *base = out.data();
-        int at = (int)got;
-        // (a 256 KiB block with the restart flag is independent: ooz 7.0 always looks back to the output's start, so it
-        // is decoded as if the output began at it, as the tester launcher's dcxkrak does)
-        if ((got & 0x3FFFF) == 0 && src_len >= 2 && (src[0] & 0x0F) == 0x0C && (src[0] & 0x80) && (src[1] & 0x7F) == 6)
-            base = out.data() + got, at = 0;
-        if (!Kraken_DecodeStep(dec, base, at, dst_len, src, src_len) || dec->src_used <= 0 || (size_t)dec->src_used > src_len ||
-            dec->dst_used <= 0 || (size_t)dec->dst_used > dst_len) {
-            ok = false;
-            break;
-        }
-        src += dec->src_used, src_len -= dec->src_used, dst_len -= dec->dst_used, got += dec->dst_used;
-    }
-    if (dec) Kraken_Destroy(dec);
-    if (!ok || got != usize) { why = "the Kraken data could not be decoded"; return false; }
+    const int64_t n = hos_kraken_decode(dcx.data() + DCX_HEAD, csize, out.data(), usize);
+    if (n != (int64_t)usize) { why = "the Kraken data could not be decoded"; return false; }
     out.resize(usize);
     return true;
 }

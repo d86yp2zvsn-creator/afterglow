@@ -625,17 +625,7 @@ pub fn powershell() -> PathBuf {
 
 #[cfg(windows)]
 fn system_dir() -> PathBuf {
-    use std::os::windows::ffi::OsStringExt;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetSystemDirectoryW(buf: *mut u16, len: u32) -> u32;
-    }
-    let mut buf = vec![0u16; 260];
-    let n = unsafe { GetSystemDirectoryW(buf.as_mut_ptr(), buf.len() as u32) } as usize;
-    if n > 0 && n < buf.len() {
-        return PathBuf::from(std::ffi::OsString::from_wide(&buf[..n]));
-    }
-    PathBuf::from("C:\\Windows\\System32")
+    crate::sys::windows_system_dir()
 }
 
 #[cfg(not(windows))]

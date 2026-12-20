@@ -5,7 +5,8 @@ paths) and a stale *.sha1/*.so never reach DESTDIR, while the built
 liba64emit.so and the launcher binaries are installed on top. Shared release
 exclusions from packaging/release_exclude.txt are dropped in git and tarball
 trees alike, while runtime files such as scripts/win/lz4/ stay. The generated
-/usr/bin wrappers must export the packaged runtime paths.
+/usr/bin/afterglow wrapper must export the packaged runtime paths and exec the
+single Rust binary.
 """
 import os
 import shutil
@@ -18,13 +19,12 @@ INSTALLER = os.path.join(REPO, "packaging", "fhs", "install_fhs.sh")
 
 # tracked files the installer requires, plus one file per copied directory
 TRACKED = {
-    "scripts/afterglow.sh": "#!/usr/bin/env bash\nshare=@share@\nlib=@lib@\nexec python3 \"$share/scripts/lift.py\" \"$@\"\n",
     "scripts/build.py": "# stub\n",
     "lifter/lift.py": "# stub\n",
     "host/host.py": "# stub\n",
     "third_party/README.md": "stub\n",
     "branding/afterglow-sigil.svg": "<svg/>\n",
-    "packaging/common/afterglow-launcher.desktop": "[Desktop Entry]\nName=Afterglow\n",
+    "packaging/common/afterglow.desktop": "[Desktop Entry]\nName=Afterglow\n",
     "gpu/vk/vk_api.h": "/* stub */\n",
     "gpu/render/rx_nvn.h": "/* stub */\n",
     "gpu/render/nvn_api.h": "/* stub */\n",
@@ -71,8 +71,7 @@ BYTECODE = "lifter/lift.pyc"
 BUILT = {
     "work/afterglow_vk.so": b"vk-so-bytes",
     "third_party/a64-kit/lift/liba64emit.so": b"a64emit-bytes",
-    "tools/launcher/target/release/afterglow-launcher": b"launcher-bytes",
-    "tools/launcher/target/release/ag_launcher": b"ag-launcher-bytes",
+    "tools/launcher/target/release/afterglow": b"launcher-bytes",
 }
 GITIGNORE = "scripts/.env\n*.sha1\n*.pyc\n*.so\nwork/\n"
 
@@ -169,8 +168,8 @@ class TestGitCheckout(_Case):
         self.assertTrue(os.path.isfile(os.path.join(licensedir, "THIRD_PARTY_NOTICES.md")))
         self.assertFalse(os.path.lexists(os.path.join(staged, "third_party/README.md")))
         self.assertEqual([f for d, _, fs in os.walk(staged) for f in fs if f.endswith(".md")], [])
-        self.assertTrue(os.path.isfile(os.path.join(self.stage, "usr/share/applications/afterglow-launcher.desktop")))
-        self.assertTrue(os.path.isfile(os.path.join(self.stage, "usr/share/icons/hicolor/scalable/apps/afterglow-launcher.svg")))
+        self.assertTrue(os.path.isfile(os.path.join(self.stage, "usr/share/applications/afterglow.desktop")))
+        self.assertTrue(os.path.isfile(os.path.join(self.stage, "usr/share/icons/hicolor/scalable/apps/afterglow.svg")))
         for rel in DECOYS:
             self.assertFalse(os.path.lexists(os.path.join(staged, rel)), rel)
         for rel in EXCLUDED:
@@ -185,21 +184,16 @@ class TestGitCheckout(_Case):
         self.assertEqual(_read(os.path.join(self.stage, "usr/lib/afterglow/afterglow_vk.so")),
                          BUILT["work/afterglow_vk.so"])
 
-    def test_wrapper_exports_and_placeholder_substitution(self):
+    def test_wrapper_exports_and_single_binary(self):
         _make_tree(self.repo)
         self.gitify()
         self.install()
         text = self.assert_exports(os.path.join(self.stage, "usr/bin/afterglow"))
-        self.assertIn("share=/usr/share/afterglow\n", text)
-        self.assertIn("lib=/usr/lib/afterglow\n", text)
-        self.assertNotIn("@share@", text)
-        self.assertNotIn("@lib@", text)
-        for name, target in (("afterglow-launcher", "afterglow-launcher"), ("ag_launcher", "ag_launcher")):
-            launcher = _read(os.path.join(self.stage, "usr/bin", name)).decode()
-            self.assertIn('exec /usr/lib/afterglow/%s "$@"' % target, launcher)
-            self.assertIn("set -eu\n", launcher)
-            self.assertEqual(_read(os.path.join(self.stage, "usr/lib/afterglow", target)),
-                             BUILT["tools/launcher/target/release/" + target])
+        self.assertIn('exec /usr/lib/afterglow/afterglow "$@"', text)
+        self.assertIn("set -eu\n", text)
+        self.assertFalse(os.path.lexists(os.path.join(self.stage, "usr/bin/afterglow-launcher")))
+        self.assertEqual(_read(os.path.join(self.stage, "usr/lib/afterglow/afterglow")),
+                         BUILT["tools/launcher/target/release/afterglow"])
 
     def test_libdir_usr_lib64_moves_binaries_and_exports(self):
         _make_tree(self.repo)
@@ -207,9 +201,11 @@ class TestGitCheckout(_Case):
         self.install("--libdir", "/usr/lib64")
         self.assertTrue(os.path.isfile(os.path.join(self.stage, "usr/lib64/afterglow/afterglow_vk.so")))
         self.assertFalse(os.path.exists(os.path.join(self.stage, "usr/lib/afterglow")))
-        launcher = self.assert_exports(os.path.join(self.stage, "usr/bin/afterglow-launcher"),
-                                       libdir="/usr/lib64")
-        self.assertIn('exec /usr/lib64/afterglow/afterglow-launcher "$@"', launcher)
+        wrapper = self.assert_exports(os.path.join(self.stage, "usr/bin/afterglow"),
+                                      libdir="/usr/lib64")
+        self.assertIn('exec /usr/lib64/afterglow/afterglow "$@"', wrapper)
+        self.assertEqual(_read(os.path.join(self.stage, "usr/lib64/afterglow/afterglow")),
+                         BUILT["tools/launcher/target/release/afterglow"])
 
 
 class TestReleaseTarball(_Case):

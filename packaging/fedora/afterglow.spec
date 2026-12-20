@@ -116,7 +116,7 @@ python3 -c 'import sys; sys.path[:0] = ["third_party/a64-kit/lift"]; import buil
 cargo build --release --locked --offline --manifest-path tools/launcher/Cargo.toml
 
 %check
-desktop-file-validate packaging/common/afterglow-launcher.desktop
+desktop-file-validate packaging/common/afterglow.desktop
 python3 -m unittest tests.test_pac
 atomic="$(gcc -print-file-name=libatomic.a)"
 case "$atomic" in
@@ -141,12 +141,10 @@ packaging/fhs/install_fhs.sh \
 %files
 %license %{_licensedir}/%{name}/LICENSE
 %{_bindir}/afterglow
-%{_bindir}/afterglow-launcher
-%{_bindir}/ag_launcher
 %{_libdir}/afterglow/
 %{_datadir}/afterglow/
-%{_datadir}/applications/afterglow-launcher.desktop
-%{_datadir}/icons/hicolor/scalable/apps/afterglow-launcher.svg
+%{_datadir}/applications/afterglow.desktop
+%{_datadir}/icons/hicolor/scalable/apps/afterglow.svg
 
 %changelog
 * Thu Dec 17 2026 Afterglow packagers <github.cope930@passmail.com> - 0.3.6-1

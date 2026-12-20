@@ -167,12 +167,12 @@ class TestCheckStateRelink(unittest.TestCase):
         self._tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self._tmp.cleanup)
         self.dir = self._tmp.name
-        self.exe = os.path.join(self.dir, "duskbloods_game")
+        self.exe = os.path.join(self.dir, "afterglow")
         with open(self.exe, "w") as f:
             f.write("exe")
         self.stamp = {"gen": "abc", "knobs": "", "obj": "obj_O2", "chunk_cflags": "", "helper_cflags": "",
                       "lift_knobs": None}
-        with open(os.path.join(self.dir, "duskbloods_game.build.json"), "w") as f:
+        with open(os.path.join(self.dir, "afterglow.build.json"), "w") as f:
             json.dump(self.stamp, f)
 
     def test_matching_state_needs_no_relink(self):

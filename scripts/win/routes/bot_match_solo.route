@@ -4,8 +4,8 @@
 # Presses: "<s>:<button>,..." relative to when the game reads the line (host/nn_hid.c, HOS_INPUT_LIVE).
 #
 # The run also needs (machine-specific, give them as --runner-arg / on the headless_run.py line):
-#   --launcher=<work>\launcher\ag_launcher.exe   (Bot Match on: HOS_DUSK_FULLMAP=2, the Tutorials entries; the game
-#                                                 then runs as duskbloods_game_gui.exe)
+#   --launcher=<work>\launcher\afterglow.exe   (Bot Match on: HOS_DUSK_FULLMAP=2, the Tutorials entries; the game
+#                                                 then runs as afterglow.exe)
 #   --standin=<H3's stand-in servers dir>        (sign-in after the title press)
 #   --user-from=<a test user whose Terms of Service are accepted>   (never press the Terms screen)
 #

@@ -14,11 +14,13 @@
 #include "hos.h"
 #include <windows.h>
 
+#ifndef AFTERGLOW_GAME_LIB
 void f_83b0ed20(Ctx *A64_NOESC);
 void f_81c6ee80(Ctx *A64_NOESC);
 void f_81c6f800(Ctx *A64_NOESC);
 void f_81c6f2c0(Ctx *A64_NOESC);
 void f_81c6fea0(Ctx *A64_NOESC);
+#endif
 
 enum { CHARS = 256, EVERY = 600, HANDS = 4 };
 enum { OLD_LIST, OLD_FEW, OLD_QUEUE, OLD_HANDS, OLD_N };

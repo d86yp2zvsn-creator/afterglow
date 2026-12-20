@@ -25,7 +25,9 @@ extern const A64Fn a64_fn_ptr[];
    binary search over every function: each slot is one 64-bit word (address << 32 | the function's offset from a64_lookup), written and read
    whole, so threads racing on a slot see an old entry or a new one, never a mix. */
 static uint64_t lookup_cache[1 << 18];
-#define A64_NO_FN 0x7FFFFFFF   /* a cached slot's offset when the address has no lifted function */
+/* A slot's low 32 bits are a signed int32 offset from a64_lookup (bit 0 clear) or a64_lookup_host (bit 0 set).
+   Only 16-byte-aligned functions are cached, so bit 0 is free; A64_NO_FN ends in 0xF and cannot collide. */
+#define A64_NO_FN 0x7FFFFFFF   /* a cached slot's value when the address has no function */
 
 /* Addresses the OS layer made at run time that are plain host functions (host calls without user data: every NVN proc)
    are answered like lifted functions, so a64_lookup's cache and each call site's slots hold them and a call goes
@@ -33,28 +35,43 @@ static uint64_t lookup_cache[1 << 18];
    site_call -> a64_lookup -> a64_call_miss -> its handler. */
 A64_WEAK A64Fn a64_lookup_host(uint64_t addr) { (void)addr; return NULL; }
 
+static int a64_fn_slot(A64Fn f, uint32_t *out) {
+    intptr_t delta = (intptr_t)f - (intptr_t)&a64_lookup;
+    if (delta == (int32_t)delta && !((uintptr_t)delta & 15) && (uint32_t)(int32_t)delta != A64_NO_FN) {
+        *out = (uint32_t)(int32_t)delta;
+        return 1;
+    }
+    delta = (intptr_t)f - (intptr_t)&a64_lookup_host;
+    if (delta == (int32_t)delta && !((uintptr_t)delta & 15)) {
+        *out = (uint32_t)(int32_t)delta | 1u;
+        return *out != A64_NO_FN;
+    }
+    return 0;
+}
+
 A64Fn a64_lookup(uint64_t addr) {
     if (addr >> 32 || !addr) return NULL;
     uint32_t a = (uint32_t)addr, lo = 0, hi = a64_fn_count;
     uint64_t *slot = &lookup_cache[(a >> 2 ^ a >> 20) & 0x3FFFF];
     const uint64_t e = __atomic_load_n(slot, __ATOMIC_RELAXED);
-    const intptr_t anchor = (intptr_t)&a64_lookup;
-    if ((uint32_t)(e >> 32) == a) return (int32_t)(uint32_t)e == A64_NO_FN ? NULL : (A64Fn)(anchor + (int32_t)(uint32_t)e);
+    if ((uint32_t)(e >> 32) == a) {
+        const uint32_t c = (uint32_t)e;
+        return c == A64_NO_FN ? NULL : A64_FN_FROM_SLOT(c);
+    }
     while (lo < hi) {
         uint32_t mid = (lo + hi) >> 1;
         if (a64_fn_addr[mid] < a) lo = mid + 1;
         else hi = mid;
     }
     if (lo < a64_fn_count && a64_fn_addr[lo] == a) {
-        const intptr_t delta = (intptr_t)a64_fn_ptr[lo] - anchor;
-        if (delta == (int32_t)delta) __atomic_store_n(slot, (uint64_t)a << 32 | (uint32_t)(int32_t)delta, __ATOMIC_RELAXED);
+        uint32_t c;
+        if (a64_fn_slot(a64_fn_ptr[lo], &c)) __atomic_store_n(slot, (uint64_t)a << 32 | c, __ATOMIC_RELAXED);
         return a64_fn_ptr[lo];
     }
     A64Fn h = a64_lookup_host(addr);
     if (h) {
-        const intptr_t delta = (intptr_t)h - anchor;
-        if (delta == (int32_t)delta && (int32_t)delta != A64_NO_FN)
-            __atomic_store_n(slot, (uint64_t)a << 32 | (uint32_t)(int32_t)delta, __ATOMIC_RELAXED);
+        uint32_t c;
+        if (a64_fn_slot(h, &c)) __atomic_store_n(slot, (uint64_t)a << 32 | c, __ATOMIC_RELAXED);
         return h;
     }
     /* (remembered too: calls into the OS layer's other host calls searched the whole table each time) */
@@ -239,7 +256,7 @@ static void site_call(Ctx *c, uint64_t target, uint64_t *site, int call, const c
     }
     const uint64_t e = __atomic_load_n(&site[1], __ATOMIC_RELAXED);
     if (e >> 32 == target && e) {   /* (the site's second target) */
-        ((A64Fn)((intptr_t)&a64_lookup + (int32_t)(uint32_t)e))(c);
+        (A64_FN_FROM_SLOT(e))(c);
         return;
     }
     A64Fn f = a64_lookup(target);
@@ -250,9 +267,9 @@ static void site_call(Ctx *c, uint64_t target, uint64_t *site, int call, const c
         a64_on_trap(c, target, 0, why);
         return;
     }
-    const intptr_t delta = (intptr_t)f - (intptr_t)&a64_lookup;
-    if (delta == (int32_t)delta) {   /* (the first free slot of the two; a full site keeps its first two targets) */
-        const uint64_t entry = target << 32 | (uint32_t)(int32_t)delta;
+    uint32_t slotv;
+    if (a64_fn_slot(f, &slotv)) {   /* (the first free slot of the two; a full site keeps its first two targets) */
+        const uint64_t entry = target << 32 | slotv;
         if (!__atomic_load_n(&site[0], __ATOMIC_RELAXED)) __atomic_store_n(&site[0], entry, __ATOMIC_RELAXED);
         else if (!e) __atomic_store_n(&site[1], entry, __ATOMIC_RELAXED);
     }

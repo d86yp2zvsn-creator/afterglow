@@ -1,10 +1,9 @@
-//! (afterglow) "Convert my game": `agconvert`'s two steps as `Convert.cmd` runs them, hidden, with its lines turned into
+//! (afterglow) "Convert my game": the converter's two steps as the launcher runs them, hidden, with its lines turned into
 //! plain words for the UI and logs.
 //!
 //! Exit codes agreed with H7 (`TESTER_CONVERTER.md`): 0 done, 1 a step failed, 2 the dump refused, 3 disk space, 4 the
 //! lift's check against the manifest, 5 the processor, 64 a command line it does not take. The progress line is the
-//! converter's `COMPILE_LINE` (`scripts/converter/agconvert.py:32`) and is scanned byte-exactly as `sscanf("[%d/%d] %d%%",
-//! ...)` does there, because the Python side has a test that the two agree.
+//! converter's `COMPILE_LINE` and is scanned byte-exactly as `sscanf("[%d/%d] %d%%", ...)` does.
 //!
 //! `run_tool` starts the converter with no window and below-normal priority and reads its output line by line. On Windows
 //! the child goes into a job object with `KILL_ON_JOB_CLOSE`, so it and its compilers die with the launcher; on Unix the
@@ -63,7 +62,7 @@ pub struct Progress {
     pub pct: i32,
 }
 
-/// `sscanf(line, "[%d/%d] %d%%", &n, &m, &p) == 3 && m > 0`: the converter's `COMPILE_LINE` (`agconvert.py:32`).
+/// `sscanf(line, "[%d/%d] %d%%", &n, &m, &p) == 3 && m > 0`: the converter's `COMPILE_LINE`.
 /// Returns None exactly when the C++ would not take the line as a progress line.
 pub fn parse_progress(line: &str) -> Option<Progress> {
     let s = line.as_bytes();
@@ -428,94 +427,15 @@ pub(crate) fn run_tool_stopping<F: FnMut(&str)>(
 }
 
 /// The Windows arm: a job object with `KILL_ON_JOB_CLOSE`, so the converter and its compilers end with the launcher
-/// Minimal Win32 Job Object FFI bindings declared directly to avoid pulling an extra `windows` crate dependency.
 /// dependency; the handle is closed by `JobGuard::drop`, which kills the tree.
 #[cfg(windows)]
 pub(crate) fn job_object_for(child: &std::process::Child) -> Option<JobGuard> {
-    use std::os::windows::io::AsRawHandle;
-    let job = unsafe { CreateJobObjectW(std::ptr::null(), std::ptr::null()) };
-    if job.is_null() {
-        return None;
-    }
-    // JOBOBJECT_EXTENDED_LIMIT_INFORMATION with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE (0x2000)
-    let mut info = JobLimit::default();
-    info.basic.limit_flags = 0x2000;
-    let ok = unsafe {
-        SetInformationJobObject(
-            job,
-            9, // JobObjectExtendedLimitInformation
-            &info as *const _ as *const std::ffi::c_void,
-            std::mem::size_of::<JobLimit>() as u32,
-        )
-    } != 0;
-    if !ok {
-        unsafe { CloseHandle(job) };
-        return None;
-    }
-    let ok = unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as *mut _) } != 0;
-    if !ok {
-        unsafe { CloseHandle(job) };
-        return None;
-    }
-    Some(JobGuard(job))
-}
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Default)]
-struct JobBasic {
-    per_process_user_time: i64,
-    per_job_user_time: i64,
-    limit_flags: u32,
-    minimum_working_set_size: usize,
-    maximum_working_set_size: usize,
-    active_process_limit: u32,
-    affinity_mask: usize,
-    priority_class: u32,
-    scheduling_class: u32,
-}
-
-#[cfg(windows)]
-#[repr(C)]
-#[derive(Default)]
-struct JobLimit {
-    basic: JobBasic,
-    io_info: [u64; 6],
-    process_memory_limit: usize,
-    job_memory_limit: usize,
-    peak_process_memory_used: usize,
-    peak_job_memory_used: usize,
+    crate::sys::kill_on_close_job(child)
 }
 
 /// The job object's handle: dropping it closes the job, and `KILL_ON_JOB_CLOSE` ends everything in it.
 #[cfg(windows)]
-pub(crate) struct JobGuard(*mut std::ffi::c_void);
-
-#[cfg(windows)]
-unsafe impl Send for JobGuard {}
-
-#[cfg(windows)]
-impl Drop for JobGuard {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { CloseHandle(self.0) };
-        }
-    }
-}
-
-#[cfg(windows)]
-#[link(name = "kernel32")]
-extern "system" {
-    fn CreateJobObjectW(attrs: *const std::ffi::c_void, name: *const u16) -> *mut std::ffi::c_void;
-    fn SetInformationJobObject(
-        job: *mut std::ffi::c_void,
-        class: u32,
-        info: *const std::ffi::c_void,
-        len: u32,
-    ) -> i32;
-    fn AssignProcessToJobObject(job: *mut std::ffi::c_void, process: *mut std::ffi::c_void) -> i32;
-    fn CloseHandle(h: *mut std::ffi::c_void) -> i32;
-}
+pub(crate) type JobGuard = crate::sys::JobObject;
 
 /// The Unix arm: no job object exists, so the converter is only waited for; a launcher that goes away leaves it running,
 /// as the C++ comments say the converter carries on at its next start anyway.

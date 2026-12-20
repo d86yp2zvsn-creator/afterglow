@@ -254,5 +254,7 @@ def deps(work, make=True):
 
 def link_cmd(rsp_path, exe_path, libs):
     # (build.py writes the response file with backslash paths: Windows quoting, not GNU's, reads them)
+    # (ooz's C++ new[]/delete[] come from the static C++ runtime, like the launcher's build.rs: build.py compiles it /MT)
     return ([tool("clang")] + target() + ["--rsp-quoting=windows", "-fuse-ld=lld", "@" + rsp_path, "-o", exe_path] + libs +
-            ["-l" + l for l in SYSTEM_LIBS] + ["-Wl,/SUBSYSTEM:CONSOLE", "-Wl,/STACK:0x800000"])
+            ["-llibcpmt"] + ["-l" + l for l in SYSTEM_LIBS] +
+            ["-Wl,/SUBSYSTEM:WINDOWS", "-Wl,/ENTRY:mainCRTStartup", "-Wl,/STACK:0x800000"])

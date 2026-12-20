@@ -26,16 +26,6 @@ if [ -z "${APPDIR:-}" ]; then   # run from an extracted AppDir, not an AppImage
     export APPDIR
 fi
 
-usage() {
-    cat <<'EOF'
-usage: afterglow-<ver>-linux-x86_64.AppImage [lift|build|run [args]]
-  no argument      open the Afterglow launcher
-  lift|build|run   lift your own dump, build the native game, or run it
-                   (WORK_DIR; GAME_DIR with exefs/ and romfs/ for lift/run)
-  --help           this text
-EOF
-}
-
 # LD_LIBRARY_PATH is left alone so host drivers and children keep the host search
 # path; bundled binaries carry DT_RUNPATH ($ORIGIN, $ORIGIN/../lib) instead.
 export PATH="$APPDIR/usr/bin${PATH:+:$PATH}"
@@ -58,22 +48,9 @@ export VMA_DIR="$APPDIR/usr/lib/llvm-18/sysroot/usr/vma"
 export VULKAN_LOADER_DIR="$APPDIR/usr/lib/llvm-18/sysroot/usr/vulkan-loader"
 export PYTHONDONTWRITEBYTECODE=1
 
-case "${1:-}" in
-    -h|--help)
-        usage
-        exit 0
-        ;;
-    lift|build|run)
-        if [ ! -x "$APPDIR/usr/bin/afterglow" ]; then
-            echo "afterglow: this bundle has no CLI wrapper (usr/bin/afterglow)" >&2
-            exit 1
-        fi
-        exec "$APPDIR/usr/bin/afterglow" "$@"
-        ;;
-esac
 
-if [ ! -x "$APPDIR/usr/bin/afterglow-launcher" ]; then
-    echo "afterglow: usr/bin/afterglow-launcher is missing from the AppImage" >&2
+if [ ! -x "$APPDIR/usr/bin/afterglow" ]; then
+    echo "afterglow: usr/bin/afterglow is missing from the AppImage" >&2
     exit 1
 fi
-exec "$APPDIR/usr/bin/afterglow-launcher" "$@"
+exec "$APPDIR/usr/bin/afterglow" "$@"

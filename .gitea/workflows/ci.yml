@@ -17,6 +17,7 @@ env:
 jobs:
   checks:
     runs-on: github-hosted
+    timeout-minutes: 40
     steps:
       - uses: actions/checkout@v4
         with:
@@ -64,6 +65,13 @@ jobs:
           fi
           git ls-files -z '*.py' | xargs -0 -r python3 -m py_compile
 
+      - name: Install pinned Vulkan-Headers 1.4.345 (noble ships 1.3.275)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/vkh.tar.gz" https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.345.tar.gz
+          echo "99e19205df172c33229f18b5574c9258bc73ea229ec7d6b04daa357b2430f6c8  $RUNNER_TEMP/vkh.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/vkh.tar.gz" -C "$RUNNER_TEMP"
+          sudo cp -r "$RUNNER_TEMP/Vulkan-Headers-1.4.345/include/." /usr/include/
+
       - name: Rust launcher tests and Windows cross-check
         working-directory: tools/launcher
         env:
@@ -71,7 +79,12 @@ jobs:
           CC_x86_64_pc_windows_gnu: x86_64-w64-mingw32-gcc
           CXX_x86_64_pc_windows_gnu: x86_64-w64-mingw32-g++
           AR_x86_64_pc_windows_gnu: x86_64-w64-mingw32-ar
+          VULKAN_HEADERS_DIR: /usr
+          SPIRV_HEADERS_DIR: /usr
+          VMA_DIR: ${{ github.workspace }}/gpu/vk/compat/vma_direct
+          VULKAN_LOADER_DIR: ${{ github.workspace }}/work/vk-loader-empty
         run: |
+          mkdir -p "$GITHUB_WORKSPACE/work/vk-loader-empty/lib"
           cargo test --lib
           cargo test --test ops
           cargo check --target x86_64-pc-windows-gnu --tests
@@ -84,16 +97,10 @@ jobs:
             tests.test_gitea_release tests.test_release_gate tests.test_pac tests.test_build_progress \
             tests.test_make_bundle tests.test_reglocals_diff tests.test_local_server \
             tests.test_live_knobs tests.test_online_door tests.test_seeds \
-            tests.test_install_fhs tests.test_appimage_runtime tests.test_release_contents tests.test_source_notice
+            tests.test_install_fhs tests.test_appimage_runtime tests.test_release_contents tests.test_source_notice \
+            tests.test_pe_manifest_check tests.test_build_lib
           python3 tests/plugin_test/plugin_log_check.py --selftest
           python3 tools/bridge/host_run_check.py --selftest
-
-      - name: Install pinned Vulkan-Headers 1.4.345 (noble ships 1.3.275)
-        run: |
-          curl -fsSL -o "$RUNNER_TEMP/vkh.tar.gz" https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.345.tar.gz
-          echo "99e19205df172c33229f18b5574c9258bc73ea229ec7d6b04daa357b2430f6c8  $RUNNER_TEMP/vkh.tar.gz" | sha256sum -c -
-          tar -xzf "$RUNNER_TEMP/vkh.tar.gz" -C "$RUNNER_TEMP"
-          sudo cp -r "$RUNNER_TEMP/Vulkan-Headers-1.4.345/include/." /usr/include/
 
       - name: Linux Vulkan backend build smoke
         env:
@@ -129,6 +136,7 @@ jobs:
 
   nix:
     runs-on: github-hosted
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4
       - uses: cachix/install-nix-action@v31
@@ -141,6 +149,7 @@ jobs:
 
   windows:
     runs-on: github-hosted-windows
+    timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4
 
@@ -159,29 +168,11 @@ jobs:
         run: |
           rustup toolchain install 1.100.0 --profile minimal
           rustup default 1.100.0
-          rustup target add x86_64-pc-windows-msvc
-
-      - name: Build and test the launcher
-        shell: pwsh
-        run: |
-          $env:RUSTFLAGS = "-C target-feature=+crt-static"
-          Push-Location tools/launcher
-          cargo test --lib
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo test --test ops
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          cargo build --release --target x86_64-pc-windows-msvc
-          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          Pop-Location
-          New-Item -ItemType Directory -Force -Path work/launcher | Out-Null
-          Copy-Item "tools/launcher/target/x86_64-pc-windows-msvc/release/afterglow-launcher.exe" "work/launcher/Duskbloods PC.exe"
-          Copy-Item "tools/launcher/target/x86_64-pc-windows-msvc/release/ag_launcher.exe" "work/launcher/ag_launcher.exe"
-          Copy-Item "tools/launcher/collect_logs.cmd" "work/launcher/Collect my logs.cmd"
+          rustup target add x86_64-pc-windows-gnullvm
 
       # WIN_SYSROOT_URL/SHA256 have no pinned default (see
       # windows_mingw_setup.ps1); WIN_MINGW_TESTS overrides $defaultTests below.
       - name: Set up the pinned llvm-mingw cross toolchain
-        if: ${{ vars.WIN_MINGW_ENABLED == 'true' }}
         shell: pwsh
         env:
           WIN_LLVM_MINGW_URL: ${{ vars.WIN_LLVM_MINGW_URL }}
@@ -198,6 +189,28 @@ jobs:
           WIN_LZ4_SRC_SHA256: ${{ vars.WIN_LZ4_SRC_SHA256 }}
           WIN_MINGW_TESTS: ${{ vars.WIN_MINGW_TESTS }}
         run: ./scripts/ci/windows_mingw_setup.ps1
+
+      - name: Build and test the launcher
+        shell: pwsh
+        run: |
+          Push-Location tools/launcher
+          cargo test --lib --target x86_64-pc-windows-gnullvm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo test --test ops --target x86_64-pc-windows-gnullvm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          cargo build --release --target x86_64-pc-windows-gnullvm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path work/launcher | Out-Null
+          Copy-Item "tools/launcher/target/x86_64-pc-windows-gnullvm/release/afterglow.exe" "work/launcher/afterglow.exe"
+
+      - name: Check afterglow.exe manifest
+        shell: pwsh
+        run: |
+          $exe = "tools\launcher\target\x86_64-pc-windows-gnullvm\release\afterglow.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "afterglow.exe not built: $exe" }
+          python scripts/ci/pe_manifest_check.py $exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Generate runtime headers and build the Windows bridge
         if: ${{ vars.WIN_MINGW_ENABLED == 'true' }}
@@ -218,7 +231,7 @@ jobs:
         run: |
           python scripts/build_vk.py --repo . --work work --jobs 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          python scripts/converter/make_bundle.py --out win-bundle --runtime-from work --launcher-from work/launcher --mingw --no-freeze --jobs 2
+          python scripts/converter/make_bundle.py --out win-bundle --runtime-from work --launcher-from work/launcher --mingw --jobs 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Run the tests/win mingw subset
@@ -228,7 +241,7 @@ jobs:
           WIN_MINGW_TESTS: ${{ vars.WIN_MINGW_TESTS }}
           PYTHONUTF8: '1'
         run: |
-          $defaultTests = 'python tests/win/hot_o3_test.py;python tests/win/mem_report.py --no-race;python tests/win/rx_slow.py --work "%WORK_DIR%";python tests/win/vi_pace.py --gen "%WORK_DIR%\sa\gen";python tests/win/guest_page_windows_check.py --work "%WORK_DIR%";python tests/win/nocpu_pools_check.py --work "%WORK_DIR%";python tests/win/vk_jobs_boot.py;python tests/win/vk_mem_tags.py;python tests/win/gpu_passes.py --work "%WORK_DIR%" --no-gpu;python tests/win/pipeline_cache_check.py --work "%WORK_DIR%" --no-gpu;python tests/win/visual_switches.py --work "%WORK_DIR%";python tests/win/crash_report.py --work "%WORK_DIR%";python tests/win/atomic_roundtrip.py --work "%WORK_DIR%";python tests/win/handoff_barred.py --work "%WORK_DIR%";python tests/win/long_waits.py --work "%WORK_DIR%";python tests/win/mutex_fast.py --work "%WORK_DIR%";python tests/win/rwlock_fast.py --work "%WORK_DIR%";python tests/win/rwlock_word.py --work "%WORK_DIR%";python tests/win/sema_timed.py --work "%WORK_DIR%";python tests/win/wait_buckets.py --work "%WORK_DIR%";python tests/win/waitany_targeted.py --work "%WORK_DIR%";python tests/win/launcher_paths.py --launcher "%WORK_DIR%\launcher\ag_launcher.exe";python tests/win/launcher_convert.py --no-window --work "%WORK_DIR%";python tests/win/online_package_check.py unit --skip-values-left --launcher "%WORK_DIR%\launcher\ag_launcher.exe" --bridge "%WORK_DIR%\bridge\ag_bridge.exe"'
+          $defaultTests = 'python tests/win/hot_o3_test.py;python tests/win/mem_report.py --no-race;python tests/win/rx_slow.py --work "%WORK_DIR%";python tests/win/vi_pace.py --gen "%WORK_DIR%\sa\gen";python tests/win/guest_page_windows_check.py --work "%WORK_DIR%";python tests/win/nocpu_pools_check.py --work "%WORK_DIR%";python tests/win/vk_jobs_boot.py;python tests/win/vk_mem_tags.py;python tests/win/gpu_passes.py --work "%WORK_DIR%" --no-gpu;python tests/win/pipeline_cache_check.py --work "%WORK_DIR%" --no-gpu;python tests/win/visual_switches.py --work "%WORK_DIR%";python tests/win/crash_report.py --work "%WORK_DIR%";python tests/win/atomic_roundtrip.py --work "%WORK_DIR%";python tests/win/handoff_barred.py --work "%WORK_DIR%";python tests/win/long_waits.py --work "%WORK_DIR%";python tests/win/mutex_fast.py --work "%WORK_DIR%";python tests/win/rwlock_fast.py --work "%WORK_DIR%";python tests/win/rwlock_word.py --work "%WORK_DIR%";python tests/win/sema_timed.py --work "%WORK_DIR%";python tests/win/wait_buckets.py --work "%WORK_DIR%";python tests/win/waitany_targeted.py --work "%WORK_DIR%";python tests/win/launcher_paths.py --launcher "%WORK_DIR%\launcher\afterglow.exe";python tests/win/launcher_convert.py --no-window --work "%WORK_DIR%";python tests/win/online_package_check.py unit --skip-values-left --launcher "%WORK_DIR%\launcher\afterglow.exe" --bridge "%WORK_DIR%\bridge\ag_bridge.exe"'
           $tests = if ([string]::IsNullOrWhiteSpace($env:WIN_MINGW_TESTS)) { $defaultTests } else { $env:WIN_MINGW_TESTS }
           # Run them all so one failure does not hide the rest.
           $failed = @()
@@ -245,38 +258,19 @@ jobs:
             exit 1
           }
 
-      - name: Report unresolved imports of the window launcher
-        if: always()
-        continue-on-error: true
+      - name: Check afterglow.exe starts with pipes and no popups
         shell: pwsh
         run: |
-          $exe = Join-Path $env:GITHUB_WORKSPACE "work\launcher\Duskbloods PC.exe"
-          if (-not (Test-Path -LiteralPath $exe)) { $exe = Join-Path $env:GITHUB_WORKSPACE "tools\launcher\target\x86_64-pc-windows-msvc\release\afterglow-launcher.exe" }
-          if (-not (Test-Path -LiteralPath $exe)) { Write-Host "window exe not found"; exit 0 }
-          $readobj = if ($env:AFTERGLOW_MINGW -and (Test-Path -LiteralPath (Join-Path $env:AFTERGLOW_MINGW "bin\llvm-readobj.exe"))) { Join-Path $env:AFTERGLOW_MINGW "bin\llvm-readobj.exe" } else { (Get-Command llvm-readobj -ErrorAction SilentlyContinue).Source }
-          if (-not $readobj) { Write-Host "llvm-readobj not found"; exit 0 }
-          $out = & $readobj --coff-imports $exe; if ($LASTEXITCODE -ne 0) { Write-Host "llvm-readobj failed"; exit 0 }
-          $py = @'
-          import ctypes, re, sys
-          imports = {d: re.findall(r"Symbol:\s*(\S+)", b)
-                     for d, b in re.findall(r"Name:\s*(\S+)(.*?)(?=Name:|\Z)", sys.stdin.read(), re.S)}
-          print("window exe: %s; %d DLL(s), %d name(s)" % (sys.argv[1], len(imports), sum(map(len, imports.values()))))
-          k = ctypes.WinDLL("kernel32", use_last_error=True)
-          k.LoadLibraryW.argtypes = [ctypes.c_wchar_p]; k.LoadLibraryW.restype = ctypes.c_void_p
-          k.GetProcAddress.argtypes = [ctypes.c_void_p, ctypes.c_char_p]; k.GetProcAddress.restype = ctypes.c_void_p
-          bad = 0
-          for dll, names in imports.items():
-              h = k.LoadLibraryW(dll)
-              if not h: bad += 1; print("UNRESOLVED DLL %s (error %d)" % (dll, ctypes.get_last_error())); continue
-              miss = [n for n in names if not k.GetProcAddress(h, n.encode())]
-              bad += len(miss); print("UNRESOLVED in %s: %s" % (dll, ", ".join(miss)) if miss else "ok %s (%d)" % (dll, len(names)))
-          print("UNRESOLVED TOTAL: %d" % bad)
-          '@
-          $out | python -c $py $exe
+          $exe = "tools\launcher\target\x86_64-pc-windows-gnullvm\release\afterglow.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "afterglow.exe not built: $exe" }
+          python scripts/ci/win_start_check.py $exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
   macos:
     # GitHub's macOS arm64 pool often has no runner, so the job queues forever. Set the repo variable MACOS_CI=1 to run it.
     if: vars.MACOS_CI == '1'
     runs-on: github-hosted-macos
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 

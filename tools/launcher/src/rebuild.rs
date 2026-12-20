@@ -89,8 +89,9 @@ impl BuildPaths {
     }
 
     pub fn exe(&self) -> PathBuf { self.work_dir.join(crate::layout::con_name()) }
+    pub fn game_lib(&self) -> PathBuf { self.work_dir.join(crate::layout::game_lib_name()) }
     pub fn vk_lib(&self) -> PathBuf { self.work_dir.join(crate::layout::vk_name()) }
-    pub fn build_json(&self) -> PathBuf { self.work_dir.join("duskbloods_game.build.json") }
+    pub fn build_json(&self) -> PathBuf { self.work_dir.join("afterglow.build.json") }
     pub fn gen_dir(&self) -> PathBuf { self.work_dir.join("sa/gen") }
     pub fn image(&self) -> PathBuf { self.work_dir.join("sa/image/image.bin") }
 
@@ -124,7 +125,7 @@ impl BuildPaths {
     pub fn inspect(&self) -> BuildStatus {
         let needs_lift = !self.gen_dir().is_dir() || !self.has_code_chunks() || !self.image().is_file();
         let needs_vk = !self.vk_lib().is_file();
-        let needs_build = !self.exe().is_file() || !self.build_json().is_file();
+        let needs_build = (!self.exe().is_file() && !self.game_lib().is_file()) || !self.build_json().is_file();
         BuildStatus::blocked(needs_lift, needs_vk, needs_build)
     }
 
@@ -418,7 +419,13 @@ const MAX_ACTIVE_PIDS: usize = 16;
 const PROG_CAP: usize = 512;
 static ACTIVE_STATE: [AtomicU8; MAX_ACTIVE_PIDS] = [const { AtomicU8::new(0) }; MAX_ACTIVE_PIDS];
 static ACTIVE_PIDS: [AtomicI32; MAX_ACTIVE_PIDS] = [const { AtomicI32::new(0) }; MAX_ACTIVE_PIDS];
-static mut ACTIVE_PROG: [[u8; PROG_CAP]; MAX_ACTIVE_PIDS] = [[0; PROG_CAP]; MAX_ACTIVE_PIDS];
+static ACTIVE_PROG: [[AtomicU8; PROG_CAP]; MAX_ACTIVE_PIDS] = [const { [const { AtomicU8::new(0) }; PROG_CAP] }; MAX_ACTIVE_PIDS];
+
+fn clear_prog(i: usize) {
+    for b in &ACTIVE_PROG[i] {
+        b.store(0, Ordering::Relaxed);
+    }
+}
 
 pub(crate) struct ActivePidGuard {
     slot: Option<usize>,
@@ -437,21 +444,21 @@ impl ActivePidGuard {
         for i in 0..MAX_ACTIVE_PIDS {
             if ACTIVE_STATE[i].compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire).is_ok() {
                 ACTIVE_PIDS[i].store(p, Ordering::Release);
-                unsafe {
-                    ACTIVE_PROG[i][0] = 0;
-                    if let Some(pf) = progress_file {
-                        #[cfg(unix)]
-                        {
-                            use std::os::unix::ffi::OsStrExt;
-                            let bytes = pf.as_os_str().as_bytes();
-                            if !bytes.is_empty() && bytes.len() < PROG_CAP && !bytes.contains(&0) {
-                                std::ptr::copy_nonoverlapping(bytes.as_ptr(), ACTIVE_PROG[i].as_mut_ptr(), bytes.len());
-                                ACTIVE_PROG[i][bytes.len()] = 0;
+                clear_prog(i);
+                if let Some(pf) = progress_file {
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::ffi::OsStrExt;
+                        let bytes = pf.as_os_str().as_bytes();
+                        if !bytes.is_empty() && bytes.len() < PROG_CAP && !bytes.contains(&0) {
+                            for (j, &b) in bytes.iter().enumerate() {
+                                ACTIVE_PROG[i][j].store(b, Ordering::Relaxed);
                             }
+                            ACTIVE_PROG[i][bytes.len()].store(0, Ordering::Relaxed);
                         }
-                        #[cfg(not(unix))]
-                        let _ = pf;
                     }
+                    #[cfg(not(unix))]
+                    let _ = pf;
                 }
                 ACTIVE_STATE[i].store(2, Ordering::Release);
                 return Self { slot: Some(i) };
@@ -468,7 +475,7 @@ impl ActivePidGuard {
                 if pid > 0 {
                     terminate_group(pid as u32);
                 }
-                unsafe { ACTIVE_PROG[i][0] = 0; }
+                clear_prog(i);
                 ACTIVE_STATE[i].store(0, Ordering::Release);
             }
         }
@@ -479,7 +486,7 @@ impl Drop for ActivePidGuard {
     fn drop(&mut self) {
         if let Some(i) = self.slot.take() {
             ACTIVE_PIDS[i].store(0, Ordering::Release);
-            unsafe { ACTIVE_PROG[i][0] = 0; }
+            clear_prog(i);
             ACTIVE_STATE[i].store(0, Ordering::Release);
         }
     }
@@ -516,13 +523,15 @@ pub fn stop_all_active() {
                 terminate_group(pid as u32);
             }
             #[cfg(unix)]
-            unsafe {
-                if ACTIVE_PROG[i][0] != 0 {
-                    use std::os::unix::ffi::OsStrExt;
-                    let bytes = std::ffi::CStr::from_ptr(ACTIVE_PROG[i].as_ptr() as *const std::ffi::c_char).to_bytes();
-                    cleanup_progress_file(Path::new(std::ffi::OsStr::from_bytes(bytes)));
-                    ACTIVE_PROG[i][0] = 0;
-                }
+            if ACTIVE_PROG[i][0].load(Ordering::Relaxed) != 0 {
+                use std::os::unix::ffi::OsStrExt;
+                let bytes: Vec<u8> = ACTIVE_PROG[i]
+                    .iter()
+                    .map(|b| b.load(Ordering::Relaxed))
+                    .take_while(|&b| b != 0)
+                    .collect();
+                cleanup_progress_file(Path::new(std::ffi::OsStr::from_bytes(&bytes)));
+                clear_prog(i);
             }
             ACTIVE_STATE[i].store(0, Ordering::Release);
         }
@@ -532,38 +541,36 @@ pub fn stop_all_active() {
 #[cfg(unix)]
 #[no_mangle]
 pub extern "C" fn ag_stop_active_groups() {
-    extern "C" {
-        fn kill(pid: i32, sig: i32) -> i32;
-        fn unlink(path: *const std::ffi::c_char) -> i32;
-    }
     for i in 0..MAX_ACTIVE_PIDS {
         if ACTIVE_STATE[i].load(Ordering::Acquire) == 2 {
             let pid = ACTIVE_PIDS[i].swap(0, Ordering::AcqRel);
             if pid > 0 {
-                unsafe { kill(-pid, 9); }
+                crate::sys::send_signal(-pid, 9);
             }
-            unsafe {
-                if ACTIVE_PROG[i][0] != 0 {
-                    unlink(ACTIVE_PROG[i].as_ptr() as *const std::ffi::c_char);
-                    if pid > 0 {
-                        let mut buf = [0u8; PROG_CAP + 24];
-                        let mut n = 0;
-                        while n < PROG_CAP && ACTIVE_PROG[i][n] != 0 {
-                            buf[n] = ACTIVE_PROG[i][n];
-                            n += 1;
-                        }
-                        for &b in b".tmp" { buf[n] = b; n += 1; }
-                        let mut rev = [0u8; 16];
-                        let mut r = 0;
-                        let mut v = pid as u32;
-                        while v > 0 || r == 0 {
-                            rev[r] = b'0' + (v % 10) as u8;
-                            v /= 10;
-                            r += 1;
-                        }
-                        while r > 0 { r -= 1; buf[n] = rev[r]; n += 1; }
-                        buf[n] = 0;
-                        unlink(buf.as_ptr() as *const std::ffi::c_char);
+            if ACTIVE_PROG[i][0].load(Ordering::Relaxed) != 0 {
+                let mut buf = [0u8; PROG_CAP + 24];
+                let mut n = 0;
+                while n < PROG_CAP && ACTIVE_PROG[i][n].load(Ordering::Relaxed) != 0 {
+                    buf[n] = ACTIVE_PROG[i][n].load(Ordering::Relaxed);
+                    n += 1;
+                }
+                if let Ok(c) = std::ffi::CStr::from_bytes_with_nul(&buf[..n + 1]) {
+                    crate::sys::unlink(c);
+                }
+                if pid > 0 {
+                    for &b in b".tmp" { buf[n] = b; n += 1; }
+                    let mut rev = [0u8; 16];
+                    let mut r = 0;
+                    let mut v = pid as u32;
+                    while v > 0 || r == 0 {
+                        rev[r] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                        r += 1;
+                    }
+                    while r > 0 { r -= 1; buf[n] = rev[r]; n += 1; }
+                    buf[n] = 0;
+                    if let Ok(c) = std::ffi::CStr::from_bytes_with_nul(&buf[..n + 1]) {
+                        crate::sys::unlink(c);
                     }
                 }
             }
@@ -583,6 +590,7 @@ pub fn install_crash_guards() {
         #[cfg(unix)]
         {
             extern "C" { fn ag_install_sig_guards(stop_fn: extern "C" fn()); }
+            // SAFETY: ag_stop_active_groups is a plain extern "C" fn the host only calls from its signal hook.
             unsafe { ag_install_sig_guards(ag_stop_active_groups); }
         }
     });
@@ -756,27 +764,13 @@ impl Drop for BuildRun {
 #[cfg(windows)]
 pub(crate) fn terminate_process(pid: u32) {
     if pid == 0 { return; }
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn OpenProcess(access: u32, inherit: i32, pid: u32) -> *mut std::ffi::c_void;
-        fn TerminateProcess(process: *mut std::ffi::c_void, exit_code: u32) -> i32;
-        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
-    }
-    const PROCESS_TERMINATE: u32 = 0x0001;
-    unsafe {
-        let h = OpenProcess(PROCESS_TERMINATE, 0, pid);
-        if !h.is_null() {
-            TerminateProcess(h, 1);
-            CloseHandle(h);
-        }
-    }
+    crate::sys::terminate_process(pid);
 }
 
 #[cfg(unix)]
 pub(crate) fn signal_group(pid: u32, sig: i32) {
     if pid == 0 { return; }
-    extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
-    unsafe { kill(-(pid as i32), sig); }
+    crate::sys::send_signal(-(pid as i32), sig);
 }
 
 /// Terminate a child build and any spawned compilers in its process group.
@@ -1125,7 +1119,7 @@ mod tests {
         let s = p.inspect();
         assert!(!s.needs_lift && !s.needs_vk && s.needs_build && !s.ready);
         std::fs::write(w.join(crate::layout::con_name()), "x").unwrap();
-        std::fs::write(w.join("duskbloods_game.build.json"), "{}").unwrap();
+        std::fs::write(w.join("afterglow.build.json"), "{}").unwrap();
         assert!(p.inspect().ready);
         let _ = std::fs::remove_dir_all(&w);
     }

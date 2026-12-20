@@ -39,7 +39,7 @@ def profdata_exe():
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     p.add_argument("out", help="the .profdata to write")
-    p.add_argument("--build-json", required=True, help="duskbloods_game.build.json of the instrumented exe")
+    p.add_argument("--build-json", required=True, help="afterglow.build.json of the instrumented exe")
     p.add_argument("inputs", nargs="+", help="training run folders (their *.profraw) or .profraw files")
     p.add_argument("--dry-run", "-n", action="store_true", help="print the merge command, write nothing")
     a = p.parse_args()

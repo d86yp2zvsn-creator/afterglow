@@ -19,7 +19,7 @@ use flate2::{Compress, Compression, FlushCompress, Status};
 /// 3.75 GB cap (keeps archive below 32-bit ZIP64 limits).
 pub const ZIP_MAX: u64 = 0xF000_0000;
 /// Archive filename written under the logs directory.
-pub const ZIP_NAME: &str = "Duskbloods PC logs.zip";
+pub const ZIP_NAME: &str = "afterglow-logs.zip";
 /// `AG_COLLECT_FILE_MB` default: 1 GiB per collected file.
 pub const DEFAULT_MAX_FILE_MB: u64 = 1024;
 

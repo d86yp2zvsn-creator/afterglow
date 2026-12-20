@@ -20,6 +20,6 @@ target release owns `libatomic.a` and `%check` verifies `gcc
 -print-file-name=libatomic.a`; do not require the retired `libatomic-static`.
 
 `desktop-file-utils` supplies `desktop-file-validate` for `%check`. The shared
-installer writes `/usr/bin/{afterglow,afterglow-launcher,ag_launcher}` wrappers
-and puts the real binaries in `%{_libdir}/afterglow` (`/usr/lib64/afterglow` on
-Fedora), with the wrappers exporting `AFTERGLOW_PACKAGED_VK` accordingly.
+installer writes an `/usr/bin/afterglow` wrapper and puts the binary and
+renderer in `%{_libdir}/afterglow` (`/usr/lib64/afterglow` on Fedora), with the
+wrapper exporting `AFTERGLOW_PACKAGED_VK` accordingly.

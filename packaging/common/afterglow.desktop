@@ -2,8 +2,8 @@
 Type=Application
 Name=Afterglow
 Comment=Afterglow launcher
-Exec=afterglow-launcher
-Icon=afterglow-launcher
-StartupWMClass=afterglow-launcher
+Exec=afterglow
+Icon=afterglow
+StartupWMClass=afterglow
 Terminal=false
 Categories=Game;

@@ -8,9 +8,11 @@
 #include "hos_paths.h"
 #include <signal.h>
 
+#ifndef AFTERGLOW_GAME_LIB
 extern const uint32_t a64_fn_count;
 extern const uint32_t a64_fn_addr[];
 extern const A64Fn a64_fn_ptr[];
+#endif
 extern char **_environ;
 
 int hos_crash_on;   /* (hos_log: one branch when off) */

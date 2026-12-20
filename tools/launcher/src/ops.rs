@@ -13,7 +13,7 @@ pub fn logs_zip_path(l: &Layout) -> PathBuf {
     dir.join(collect::ZIP_NAME)
 }
 
-/// --collect-logs (the window's "Collect my logs"): the logs into `<game>/logs/Duskbloods PC logs.zip`.
+/// --collect-logs (the window's "Collect my logs"): the logs into `<game>/logs/afterglow-logs.zip`.
 pub fn collect_logs(l: &Layout) -> i32 {
     let logs_dir = if l.logs_dir.as_os_str().is_empty() { &l.root } else { &l.logs_dir };
     let _ = std::fs::create_dir_all(logs_dir);
@@ -54,7 +54,7 @@ pub fn collect_logs(l: &Layout) -> i32 {
         }
     }
     let mut about = format!(
-        "Logs of Duskbloods PC, collected by its launcher {}. Nothing was uploaded: whoever has this zip got it from you.\r\n\
+        "Logs of Afterglow, collected by its launcher {}. Nothing was uploaded: whoever has this zip got it from you.\r\n\
          In every file this PC's details are replaced: {}, <tester package> (its folder). No file made from the game is in it.\r\n\r\n\
          Files (their size on this PC):\r\n",
         crate::VERSION,
@@ -151,10 +151,23 @@ fn add_logs(out: &mut Vec<Entry>, dir: &Path, prefix: &str, suffix: &str, as_: &
     }
 }
 
-/// --convert: the converter's exit code is the launcher's (0 done, 2 the dump refused, 3 disk, 4 check, 5 processor, 64 a
-/// wrong command line, 1 else); with --play, then prepare/start/wait as the launcher does.
+/// --convert: the converter's exit code is the launcher's (0 done, 2 the dump refused, 3 disk, 4 lift/hook check, 5
+/// processor, 64 a wrong command line, 1 else); with --play, then prepare/start/wait as the launcher does.
 pub fn convert(l: &Layout, a: &Args) -> i32 {
     convert_with_stop(l, a, None)
+}
+
+pub fn selftest(l: &Layout, a: &Args) -> i32 {
+    let Some(bundle) = crate::converter::resolve_bundle(&l.tool) else {
+        say(l, &format!("The converter is missing. {} was not found: unpack the whole zip again.", show(&l.tool)));
+        return 1;
+    };
+    let opts = crate::converter::Options {
+        bundle, game: None, out: Some(l.game.clone()), march: crate::converter::March::V3,
+        jobs: a.jobs.as_deref().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0),
+        check_only: false, dry_run: false, game_txt: None, log: false, game_lib: a.game_lib, selftest: true,
+    };
+    crate::converter::run(&opts, |line| say(l, line))
 }
 
 pub(crate) fn convert_with_stop(
@@ -162,10 +175,11 @@ pub(crate) fn convert_with_stop(
     a: &Args,
     stop: Option<&std::sync::Arc<std::sync::Mutex<Option<crate::rebuild::BuildStopper>>>>,
 ) -> i32 {
+    let _ = stop;
     say(
         l,
         &format!(
-            "Duskbloods PC launcher {} (convert{})",
+            "Afterglow launcher {} (convert{})",
             crate::VERSION,
             if a.simulate { "; simulate: the converter's --dry-run, nothing is written or converted" } else { "" }
         ),
@@ -190,7 +204,9 @@ pub(crate) fn convert_with_stop(
     }
     crate::cli::set_dump(&dump); // (hidden in the log file)
     say(l, &format!("convert: your game: {} ({})", show(&dump), from));
-    let (ok, r) = convert_run(l, &dump, a.march.as_deref() == Some("v2"), a.simulate, stop);
+    let march = if a.march.as_deref() == Some("v2") { crate::converter::March::V2 } else { crate::converter::March::V3 };
+    let jobs = a.jobs.as_deref().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0);
+    let (ok, r) = convert_run(l, &dump, march, jobs, a);
     print_only(&r.heading);
     if !r.detail.is_empty() {
         print_only(&r.detail);
@@ -247,15 +263,15 @@ fn feed_line(w: &mut Watch, line: &str, l: &Layout, last: &mut String) {
     feed(evs, l, last);
 }
 
-/// Runs dump validation followed by lift/compile/link and formats the outcome for `convert_cli`.
-fn convert_run(l: &Layout, dump: &Path, older: bool, simulate: bool, stop: Option<&std::sync::Arc<std::sync::Mutex<Option<crate::rebuild::BuildStopper>>>>) -> (bool, Outcome) {
+/// Runs dump validation followed by lift/compile/link in-process and formats the outcome for `convert_cli`.
+fn convert_run(l: &Layout, dump: &Path, march: crate::converter::March, jobs: Option<usize>, a: &Args) -> (bool, Outcome) {
     let mut r = Outcome { code: 0, heading: String::new(), detail: String::new(), next: Next::None };
-    if !is_file(&l.tool) {
+    let Some(bundle) = crate::converter::resolve_bundle(&l.tool) else {
         r.heading = "The converter is missing.".to_string();
         r.detail = format!("{} was not found: unpack the whole zip again.", show(&l.tool));
         say(l, &format!("{} {}", r.heading, r.detail));
         return (false, r);
-    }
+    };
     if dump.as_os_str().is_empty() {
         r.heading = "Your game was not found.".to_string();
         r.detail = "Choose the folder that holds your unpacked game (exefs and romfs).".to_string();
@@ -264,12 +280,8 @@ fn convert_run(l: &Layout, dump: &Path, older: bool, simulate: bool, stop: Optio
         return (false, r);
     }
     let out = l.game.clone();
-    let user = l.user.clone();
     let game_txt = l.root.join("converter").join("game.txt");
-    let march_disp = if older { " --march v2" } else { "" };
-    let march_args: Vec<String> = if older { vec!["--march".to_string(), "v2".to_string()] } else { Vec::new() };
     let mut last = String::new();
-
     let progress = |text: &str, last: &mut String| {
         if text != last {
             print_only(text);
@@ -278,123 +290,56 @@ fn convert_run(l: &Layout, dump: &Path, older: bool, simulate: bool, stop: Optio
     };
     progress(&format!("Checking your game ({})...", show(dump)), &mut last);
 
-    if simulate {
-        // (one --dry-run: the dump and processor checks, then the steps; the converter writes nothing)
-        let mut args: Vec<String> = vec![
-            "--game".into(),
-            show(dump),
-            "--dry-run".into(),
-            "--out".into(),
-            show(&out),
-            "--user".into(),
-            show(&user),
-            "--play-cmd".into(),
-        ];
-        args.extend(march_args.iter().cloned());
-        say(
-            l,
-            &format!(
-                "convert: {} --game {} --dry-run --out {} --user {} --play-cmd{}",
-                show(&l.tool),
-                convert::quote(&show(dump)),
-                convert::quote(&show(&out)),
-                convert::quote(&show(&user)),
-                march_disp
-            ),
-        );
+    if a.simulate {
+        let opts = crate::converter::Options {
+            bundle, game: Some(dump.to_path_buf()), out: Some(out.clone()), march, jobs,
+            check_only: false, dry_run: true, game_txt: None, log: false, game_lib: a.game_lib, selftest: false,
+        };
         let mut wd = Watch::dry();
-        let rd = convert::run_tool_stopping(&l.tool, &args, stop, |line| feed_line(&mut wd, line, l, &mut last));
-        if rd.error != 0 {
-            r.heading = format!("The converter could not be started (Windows error {}).", rd.error);
-            r.detail = show(&l.tool);
-            say(l, &r.heading);
-            return (false, r);
-        }
-        let mut r2 = convert::explain(rd.code, &wd, &out);
-        r2.code = rd.code;
-        if rd.code == 0 {
+        let code = crate::converter::run(&opts, |line| feed_line(&mut wd, line, l, &mut last));
+        let mut r2 = convert::explain(code, &wd, &out);
+        r2.code = code;
+        if code == 0 {
             r2.heading = "Your game passes the check (simulate: nothing was converted or written).".to_string();
         }
         say(l, &format!("convert: {}{}", r2.heading, flat(&r2.detail)));
-        return (rd.code == 0, r2);
+        return (code == 0, r2);
     }
 
     // 1. the dump check: writes the dump's romfs folder into game.txt when it passes
-    say(
-        l,
-        &format!(
-            "convert: {} --game {} --check-only{} --out {} --game-txt {} --log",
-            show(&l.tool),
-            convert::quote(&show(dump)),
-            march_disp,
-            convert::quote(&show(&out)),
-            convert::quote(&show(&game_txt))
-        ),
-    );
-    let mut args: Vec<String> = vec![
-        "--game".into(),
-        show(dump),
-        "--check-only".into(),
-    ];
-    args.extend(march_args.iter().cloned());
-    args.extend([
-        "--out".into(),
-        show(&out),
-        "--game-txt".into(),
-        show(&game_txt),
-        "--log".into(),
-    ]);
+    let opts1 = crate::converter::Options {
+        bundle: bundle.clone(), game: Some(dump.to_path_buf()), out: Some(out.clone()), march, jobs,
+        check_only: true, dry_run: false, game_txt: Some(game_txt.clone()), log: true,
+        game_lib: a.game_lib, selftest: false,
+    };
     let mut w1 = Watch::new();
-    let r1 = convert::run_tool_stopping(&l.tool, &args, stop, |line| feed_line(&mut w1, line, l, &mut last));
-    if r1.error != 0 {
-        r.heading = format!("The converter could not be started (Windows error {}).", r1.error);
-        r.detail = show(&l.tool);
-        say(l, &r.heading);
-        return (false, r);
-    }
-    if r1.code != 0 {
-        let mut r1o = convert::explain(r1.code, &w1, &out);
-        r1o.code = r1.code;
+    let code1 = crate::converter::run(&opts1, |line| feed_line(&mut w1, line, l, &mut last));
+    if code1 != 0 {
+        let mut r1o = convert::explain(code1, &w1, &out);
+        r1o.code = code1;
         say(l, &format!("convert: {}{}", r1o.heading, flat(&r1o.detail)));
         return (false, r1o);
     }
-    let game = convert::first_line(&game_txt).filter(|s| !s.is_empty()).unwrap_or_else(|| show(dump));
-    // 2. lift, compile, link, the play .cmd (Convert.cmd's line); a stop carries on at the next run
-    say(
-        l,
-        &format!(
-            "convert: {} --game {} --out {} --user {} --play-cmd --play-log --log{}",
-            show(&l.tool),
-            convert::quote(&game),
-            convert::quote(&show(&out)),
-            convert::quote(&show(&user)),
-            march_disp
-        ),
-    );
-    progress("Your game passed the check. Converting...", &mut last);
-    let mut args2: Vec<String> = vec![
-        "--game".into(),
-        game,
-        "--out".into(),
-        show(&out),
-        "--user".into(),
-        show(&user),
-        "--play-cmd".into(),
-        "--play-log".into(),
-        "--log".into(),
-    ];
-    args2.extend(march_args.iter().cloned());
-    let mut w2 = Watch::new();
-    let r2 = convert::run_tool_stopping(&l.tool, &args2, stop, |line| feed_line(&mut w2, line, l, &mut last));
-    if r2.error != 0 {
-        r.heading = format!("The converter could not be started (Windows error {}).", r2.error);
-        say(l, &r.heading);
-        return (false, r);
+    if a.check_only {
+        let mut r1o = convert::explain(0, &w1, &out);
+        r1o.code = 0;
+        r1o.heading = "Your game passes the check.".to_string();
+        say(l, &format!("convert: {}{}", r1o.heading, flat(&r1o.detail)));
+        return (true, r1o);
     }
-    let mut r2o = convert::explain(r2.code, &w2, &out);
-    r2o.code = r2.code;
+    let game = convert::first_line(&game_txt).filter(|s| !s.is_empty()).unwrap_or_else(|| show(dump));
+    // 2. lift, compile, link; a stop carries on at the next run
+    progress("Your game passed the check. Converting...", &mut last);
+    let opts2 = crate::converter::Options {
+        bundle, game: Some(PathBuf::from(game)), out: Some(out.clone()), march, jobs,
+        check_only: false, dry_run: false, game_txt: None, log: true, game_lib: a.game_lib, selftest: false,
+    };
+    let mut w2 = Watch::new();
+    let code2 = crate::converter::run(&opts2, |line| feed_line(&mut w2, line, l, &mut last));
+    let mut r2o = convert::explain(code2, &w2, &out);
+    r2o.code = code2;
     say(l, &format!("convert: {}{}", r2o.heading, flat(&r2o.detail)));
-    (r2.code == 0, r2o)
+    (code2 == 0, r2o)
 }
 
 /// no option, --test-click: the window (the gpui one is src/main.rs; the CLI binary has none).

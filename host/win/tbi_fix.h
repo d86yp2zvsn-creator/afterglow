@@ -4,8 +4,10 @@
    window (as a guest address, or already added to A64_HOST_BASE) loses the top byte, and the instruction runs again.
    Returns 1 when a register changed. Not covered: accesses with no register operand, and a tag that a later
    instruction would have read from that register (the register loses it). */
+#ifndef AFTERGLOW_GAME_LIB
 extern const uint32_t a64_fn_count;
 extern const A64Fn a64_fn_ptr[];
+#endif
 
 static int tbi_in_lifted_text(uint64_t rip) {
     static volatile LONG ready;

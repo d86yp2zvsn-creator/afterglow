@@ -22,7 +22,7 @@ in <kit>/standin and one scripts/win/headless_run.py per
 game (the dusk-win runner: --user-from, --second; private desktop, guards), each with its game_env_A / _B.cmd
 (A: 127.0.0.1, default forcing, NPLN code 100000000001; B: HOS_LOOPBACK_IP + EDEN_NX2_BIND_IP 127.0.0.2,
 AG_PLUGIN_NET=1, code 100000000002, HOS_NSA_ID) and EDEN_NX2_PLUGIN. B starts --stagger seconds after A. While they
-run, netstat of every duskbloods_game.exe is sampled into <kit>/netstat.txt. A runner ends at --budget or at a STOP
+run, netstat of every afterglow.exe is sampled into <kit>/netstat.txt. A runner ends at --budget or at a STOP
 file in its run folder (H8's tools/bridge/two_route.py run --after-done S writes it in both S s after both routes are
 done; give --budget the route's time plus S); run waits for both, then: check, stand-in stopped. The peer tunnel rows
 need the games to go on ~90 s after the go: dusk_plugin logs its tunnel counts every 60 s, and a game ended by STOP
@@ -87,7 +87,7 @@ REPO = os.path.dirname(os.path.dirname(HERE))
 STANDIN = os.path.join(REPO, "scripts", "online_standin.py")
 RUNNER = os.path.join(REPO, "scripts", "win", "headless_run.py")
 NOWIN = getattr(subprocess, "CREATE_NO_WINDOW", 0)
-GAME_EXE = "duskbloods_game.exe"
+GAME_EXE = "afterglow.exe"
 # the files the game writes beside its exe (gpu/vk: game_module_path / beside_exe; host/hos_paths.h): copied per game, so
 # each starts as warm as the build folder and two games never write one file. afterglow_vk_pipelines.bin = the Vulkan
 # pipeline cache (vk_pcache.cpp): without it the second game builds every pipeline again in its first phase I frames
@@ -885,7 +885,7 @@ def main():
     ap.add_argument("command", choices=("prepare", "run", "press", "check", "selftest"))
     ap.add_argument("line", nargs="?", help="press: one line of presses, e.g. \"0:B,2:B,6:PLUS\"")
     ap.add_argument("--kit", required=True)
-    ap.add_argument("--work", help="prepare: the build folder (duskbloods_game.exe, sa/image/image.bin)")
+    ap.add_argument("--work", help="prepare: the build folder (afterglow.exe, sa/image/image.bin)")
     ap.add_argument("--user-from", help="prepare: the test user folder both games start from (copied)")
     ap.add_argument("--plugin", help="run: dusk_plugin DLL (EDEN_NX2_PLUGIN)")
     ap.add_argument("--relay", help="run / selftest: dusk-relay.exe (copied into the stand-in)")

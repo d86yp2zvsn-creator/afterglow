@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The keep-list of AG_LIFT_MARK_KEEP from a counting build's dumps (build.py AFTERGLOW_MARKS=count, host/hos_marks.c).
 
-  python scripts/marks_keep.py --map <work>\\duskbloods_game.map <run>\\marks_writers.txt [more dumps] -o keep.txt
+  python scripts/marks_keep.py --map <work>\\afterglow.map <run>\\marks_writers.txt [more dumps] -o keep.txt
   python scripts/marks_keep.py --add keep.txt --audit <run>\\marks_audit.txt -o keep2.txt
 
 A marks_writers.txt line is a store site: the rva of its return address, when it was first seen (ms), two counts, a

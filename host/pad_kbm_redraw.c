@@ -3,7 +3,9 @@
 #include "pad_kbm.h"
 #include <string.h>
 
-void f_826b0930(Ctx *A64_NOESC c);   /* cohtml MarkForRedrawFromRT(View): posts the full view rect into View+496 */
+#ifndef AFTERGLOW_GAME_LIB
+void f_826b0930(Ctx *A64_NOESC c);
+#endif   /* cohtml MarkForRedrawFromRT(View): posts the full view rect into View+496 */
 uint32_t pad_kbm_rt_applied(void);   /* pad_kbm_rt.c: swaps done so far */
 
 typedef struct { uint64_t key; uint32_t seen; } Slot;

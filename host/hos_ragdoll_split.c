@@ -13,9 +13,11 @@
 #include "hos_worker_util.h"
 #include <windows.h>
 
+#ifndef AFTERGLOW_GAME_LIB
 void f_817e0b20(Ctx *A64_NOESC);
 void f_815f88a0(Ctx *A64_NOESC);
 void f_837af4a8(Ctx *A64_NOESC);
+#endif
 
 enum { JOBS = 64, BODIES = 256, IDS = 512, HELPERS = 3, BODY = 0xb0, MOTION = 0x80,
        EVERY = 600, SPIN_NS = 400000, VTABLE = 0x110 };

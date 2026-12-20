@@ -45,8 +45,16 @@ struct VkPhysicalDeviceProperties {
 
 impl Default for VkPhysicalDeviceProperties {
     fn default() -> Self {
-        // SAFETY: all-zero bit pattern is valid for plain integer/byte arrays.
-        unsafe { std::mem::zeroed() }
+        Self {
+            api_version: 0,
+            driver_version: 0,
+            vendor_id: 0,
+            device_id: 0,
+            device_type: 0,
+            device_name: [0; 256],
+            pipeline_cache_uuid: [0; 16],
+            _limits_and_sparse: [0; 72],
+        }
     }
 }
 
@@ -59,77 +67,26 @@ type PfnDestroyInstance = unsafe extern "system" fn(VkInstance, *const c_void);
 type PfnEnumeratePhysicalDevices = unsafe extern "system" fn(VkInstance, *mut u32, *mut VkPhysicalDevice) -> i32;
 type PfnGetPhysicalDeviceProperties = unsafe extern "system" fn(VkPhysicalDevice, *mut VkPhysicalDeviceProperties);
 
-struct VulkanLib(*mut c_void);
+struct VulkanLib(crate::sys::LoadedLib);
 
-#[cfg(unix)]
-mod loader {
-    use super::*;
-    const RTLD_NOW: i32 = 2;
-    extern "C" {
-        fn dlopen(filename: *const c_char, flags: i32) -> *mut c_void;
-        fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-        fn dlclose(handle: *mut c_void) -> i32;
-    }
-
-    pub fn open() -> Option<VulkanLib> {
+impl VulkanLib {
+    fn open() -> Option<Self> {
         #[cfg(target_os = "macos")]
-        const NAMES: &[&[u8]] = &[
-            b"libvulkan.1.dylib\0",
-            b"libvulkan.dylib\0",
-            b"libMoltenVK.dylib\0",
-            b"/opt/homebrew/lib/libvulkan.1.dylib\0",
-            b"/usr/local/lib/libvulkan.1.dylib\0",
+        const NAMES: &[&std::ffi::CStr] = &[
+            c"libvulkan.1.dylib",
+            c"libvulkan.dylib",
+            c"libMoltenVK.dylib",
+            c"/opt/homebrew/lib/libvulkan.1.dylib",
+            c"/usr/local/lib/libvulkan.1.dylib",
         ];
-        #[cfg(not(target_os = "macos"))]
-        const NAMES: &[&[u8]] = &[b"libvulkan.so.1\0", b"libvulkan.so\0"];
-        for n in NAMES {
-            let h = unsafe { dlopen(n.as_ptr().cast(), RTLD_NOW) };
-            if !h.is_null() {
-                return Some(VulkanLib(h));
-            }
-        }
-        None
+        #[cfg(windows)]
+        const NAMES: &[&std::ffi::CStr] = &[c"vulkan-1.dll"];
+        #[cfg(not(any(target_os = "macos", windows)))]
+        const NAMES: &[&std::ffi::CStr] = &[c"libvulkan.so.1", c"libvulkan.so"];
+        NAMES.iter().find_map(|n| crate::sys::LoadedLib::open(n).map(Self))
     }
 
-    pub unsafe fn sym(lib: &VulkanLib, name: &[u8]) -> *mut c_void {
-        unsafe { dlsym(lib.0, name.as_ptr().cast()) }
-    }
-
-    pub unsafe fn close(lib: *mut c_void) {
-        unsafe { dlclose(lib); }
-    }
-}
-
-#[cfg(windows)]
-mod loader {
-    use super::*;
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn LoadLibraryA(name: *const c_char) -> *mut c_void;
-        fn GetProcAddress(module: *mut c_void, name: *const c_char) -> *mut c_void;
-        fn FreeLibrary(module: *mut c_void) -> i32;
-    }
-
-    pub fn open() -> Option<VulkanLib> {
-        let h = unsafe { LoadLibraryA(b"vulkan-1.dll\0".as_ptr().cast()) };
-        if h.is_null() { None } else { Some(VulkanLib(h)) }
-    }
-
-    pub unsafe fn sym(lib: &VulkanLib, name: &[u8]) -> *mut c_void {
-        unsafe { GetProcAddress(lib.0, name.as_ptr().cast()) }
-    }
-
-    pub unsafe fn close(lib: *mut c_void) {
-        unsafe { FreeLibrary(lib); }
-    }
-}
-
-impl Drop for VulkanLib {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            unsafe { loader::close(self.0) };
-        }
-    }
+    fn sym(&self, name: &std::ffi::CStr) -> *mut c_void { self.0.sym(name) }
 }
 
 fn cstr_name(raw: &[u8; 256]) -> String {
@@ -140,13 +97,16 @@ fn cstr_name(raw: &[u8; 256]) -> String {
 /// Return Vulkan 1.3 device names in the exact order `vk_main.cpp` indexes them.
 /// Returns `None` if Vulkan could not be loaded or an instance failed to start.
 pub fn enumerate_vulkan_1_3() -> Option<Vec<String>> {
-    let lib = loader::open()?;
-    let gipa_ptr = unsafe { loader::sym(&lib, b"vkGetInstanceProcAddr\0") };
+    let lib = VulkanLib::open()?;
+    let gipa_ptr = lib.sym(c"vkGetInstanceProcAddr");
     if gipa_ptr.is_null() {
         return None;
     }
+    // SAFETY: the symbol was found and is Vulkan's vkGetInstanceProcAddr.
     let gipa: PfnGetInstanceProcAddr = unsafe { std::mem::transmute(gipa_ptr) };
-    let create_ptr = unsafe { gipa(ptr::null_mut(), b"vkCreateInstance\0".as_ptr().cast())? };
+    // SAFETY: null instance is allowed for vkGetInstanceProcAddr; the name is NUL-terminated.
+    let create_ptr = unsafe { gipa(ptr::null_mut(), c"vkCreateInstance".as_ptr()) }?;
+    // SAFETY: a non-null vkGetInstanceProcAddr result for vkCreateInstance has this signature.
     let create_instance: PfnCreateInstance = unsafe { std::mem::transmute(create_ptr) };
 
     let app_name = b"afterglow\0";
@@ -170,25 +130,31 @@ pub fn enumerate_vulkan_1_3() -> Option<Vec<String>> {
         pp_enabled_extension_names: ptr::null(),
     };
     let mut inst: VkInstance = ptr::null_mut();
+    // SAFETY: `ci` and `app` are valid Vulkan structs for the call.
     if unsafe { create_instance(&ci, ptr::null(), &mut inst) } != VK_SUCCESS || inst.is_null() {
         return None;
     }
 
+    // SAFETY: a non-null result for each named Vulkan function has that function's signature.
     let destroy: Option<PfnDestroyInstance> =
-        unsafe { gipa(inst, b"vkDestroyInstance\0".as_ptr().cast()).map(|p| std::mem::transmute(p)) };
+        unsafe { gipa(inst, c"vkDestroyInstance".as_ptr()).map(|p| std::mem::transmute(p)) };
+    // SAFETY: as above; vkEnumeratePhysicalDevices has this signature.
     let enum_devs: Option<PfnEnumeratePhysicalDevices> =
-        unsafe { gipa(inst, b"vkEnumeratePhysicalDevices\0".as_ptr().cast()).map(|p| std::mem::transmute(p)) };
+        unsafe { gipa(inst, c"vkEnumeratePhysicalDevices".as_ptr()).map(|p| std::mem::transmute(p)) };
+    // SAFETY: as above; vkGetPhysicalDeviceProperties has this signature.
     let get_props: Option<PfnGetPhysicalDeviceProperties> =
-        unsafe { gipa(inst, b"vkGetPhysicalDeviceProperties\0".as_ptr().cast()).map(|p| std::mem::transmute(p)) };
+        unsafe { gipa(inst, c"vkGetPhysicalDeviceProperties".as_ptr()).map(|p| std::mem::transmute(p)) };
 
     let names = (|| {
         let enum_devs = enum_devs?;
         let get_props = get_props?;
         let mut count = 0u32;
+        // SAFETY: a null device array queries the count for this live instance.
         if unsafe { enum_devs(inst, &mut count, ptr::null_mut()) } < 0 {
             return None;
         }
         let mut devs = vec![ptr::null_mut(); count as usize];
+        // SAFETY: `devs` holds `count` writable slots for the same instance.
         if count > 0 && unsafe { enum_devs(inst, &mut count, devs.as_mut_ptr()) } < 0 {
             return None;
         }
@@ -196,6 +162,7 @@ pub fn enumerate_vulkan_1_3() -> Option<Vec<String>> {
         let mut out = Vec::new();
         for d in devs {
             let mut props = VkPhysicalDeviceProperties::default();
+            // SAFETY: `d` is a physical device returned by vkEnumeratePhysicalDevices.
             unsafe { get_props(d, &mut props) };
             if props.api_version >= VK_API_VERSION_1_3 {
                 let name = cstr_name(&props.device_name);
@@ -206,6 +173,7 @@ pub fn enumerate_vulkan_1_3() -> Option<Vec<String>> {
     })();
 
     if let Some(d) = destroy {
+        // SAFETY: `inst` was created by create_instance and destroy is its vkDestroyInstance.
         unsafe { d(inst, ptr::null()) };
     }
     names

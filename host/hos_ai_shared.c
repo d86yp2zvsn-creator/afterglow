@@ -17,7 +17,9 @@
 #define AI_YIELD() sched_yield()
 #endif
 
+#ifndef AFTERGLOW_GAME_LIB
 void f_81c604c4(Ctx *A64_NOESC);
+#endif
 void imp__ZN2nn2os15InitializeMutexEPNS0_9MutexTypeEbi(Ctx *c);
 void imp__ZN2nn2os9LockMutexEPNS0_9MutexTypeE(Ctx *c);
 void imp__ZN2nn2os12TryLockMutexEPNS0_9MutexTypeE(Ctx *c);

@@ -183,7 +183,7 @@ impl Relay {
     }
 
     /// After the child has started: its lines go to the file (hidden) and to the launcher's own output, from now on.
-    pub fn started(&mut self, mut child: Child) {
+    pub fn started(&mut self, child: Child) {
         // (the game has its own copies of the pipe: the parent's write end goes, so the reader sees the end of the log)
         #[cfg(unix)]
         {

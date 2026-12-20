@@ -11,6 +11,7 @@ import sys
 import time
 import env
 import progress
+import build_lib
 
 # (windows: clang for the MSVC target and lld-link, under vcvars; scripts/build_vk_win.cmd sets the environment)
 WINDOWS = os.name == "nt"
@@ -73,6 +74,9 @@ def parse_args():
     p.add_argument("--progress-json", metavar="PATH", default=os.environ.get(progress.ENV) or None,
                    help="also write the compile's progress, ETA included, to PATH as JSON, rewritten per file "
                         "(also " + progress.ENV + ")")
+    p.add_argument("--static", action="store_true",
+                   help="archive the objects as <work>/lib/libafterglow_vk.a (afterglow_vk.lib on MSVC) instead of "
+                        "linking the shared renderer")
     return p.parse_args()
 
 MAC = sys.platform == "darwin"   # (Apple silicon: Homebrew's Vulkan headers and loader, MoltenVK)
@@ -239,8 +243,11 @@ def main():
     obj_dir = os.path.join(args.work, "vk_build", "obj_win" if win_mingw else "obj")
     os.makedirs(obj_dir, exist_ok=True)
     progress.cleanup_tmp(obj_dir)
-    out_so = os.path.join(args.work, "afterglow_vk.dll" if (win_msvc or win_mingw) else
-                          "afterglow_vk.dylib" if MAC else "afterglow_vk.so")
+    if args.static:
+        out_so = os.path.join(args.work, "lib", "afterglow_vk.lib" if win_msvc else "libafterglow_vk.a")
+    else:
+        out_so = os.path.join(args.work, "afterglow_vk.dll" if (win_msvc or win_mingw) else
+                              "afterglow_vk.dylib" if MAC else "afterglow_vk.so")
 
     vk_headers, spirv_headers, vma, vk_loader = (get_win_paths() if (win_msvc or win_mingw)
                                                  else get_mac_paths(args.repo) if MAC else get_nix_paths())
@@ -305,7 +312,7 @@ def main():
     c_srcs = [
         os.path.join(args.repo, "host", "posix", "win32_posix.c"),
         os.path.join(args.repo, "host", "posix", "gdi_posix.c"),
-    ] if not (win_msvc or win_mingw) else []   # (windows: kernel32, user32 and gdi32 themselves)
+    ] if not (win_msvc or win_mingw) and not args.static else []   # (windows/system, and static: the host archive supplies them)
 
     scan = None
     if PROGRESS:
@@ -389,6 +396,14 @@ def main():
                     sys.exit(1)
                 print(f"{prog.add(weights[s])} Compiled {bname:25s} in {elap:.1f}s")
         print(f"Compilation finished in {prog.elapsed():.1f}s")
+
+    if args.static:
+        print(f"Archiving {out_so} from {len(all_objs)} objects...")
+        build_lib.make_archive(out_so, all_objs, win_msvc=win_msvc, mac=MAC)
+        mb = os.path.getsize(out_so) / (1024 * 1024)
+        print(f"Successfully archived {out_so} ({mb:.1f} MB)")
+        getattr(prog, "finish")()   # (static archive: the compile phase is done; the link one is below)
+        return
 
     print(f"Linking {out_so} from {len(all_objs)} objects...")
     rsp = os.path.join(args.work, "vk_build", "vk_objs.rsp")

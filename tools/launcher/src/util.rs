@@ -102,6 +102,83 @@ pub fn show(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
+pub fn executable_file(p: &Path) -> bool {
+    if !is_file(p) { return false; }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::metadata(p).map(|m| m.permissions().mode() & 0o111 != 0).unwrap_or(false)
+    }
+    #[cfg(not(unix))]
+    { true }
+}
+
+fn find_in_path(name: &str) -> Option<PathBuf> {
+    if name.contains('/') || name.contains('\\') {
+        let p = PathBuf::from(name);
+        return if executable_file(&p) { Some(p) } else { None };
+    }
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let cand = dir.join(name);
+        if executable_file(&cand) { return Some(cand); }
+    }
+    None
+}
+
+fn python_path_candidates(windows: bool) -> &'static [&'static str] {
+    if windows { &["python3.exe", "python.exe"] } else { &["python3"] }
+}
+
+/// Resolve the Python used by Lift and Build: the root's bundled toolchain/python first,
+/// then AG_PYTHON, then python3 on PATH (with a python.exe fallback on Windows).
+/// `prefix` is the caller's message label, such as "afterglow:" or "Lift:".
+pub fn resolve_python(root: &Path, prefix: &str) -> Result<PathBuf, String> {
+    let exe = if cfg!(windows) { "python.exe" } else { "python" };
+    let expected = root.join("toolchain").join("python").join(exe);
+    if is_file(&expected) { return Ok(expected); }
+    if let Ok(ag) = std::env::var("AG_PYTHON") {
+        let ag = ag.trim();
+        if !ag.is_empty() {
+            let p = PathBuf::from(ag);
+            if is_file(&p) { return Ok(p); }
+            if let Some(found) = find_in_path(ag) { return Ok(found); }
+            return Err(format!(
+                "{prefix} Python was not found: AG_PYTHON is {} but is not executable; expected {}",
+                show(&p), show(&expected)
+            ));
+        }
+    }
+    if let Some(found) = python_path_candidates(cfg!(windows)).iter().find_map(|name| find_in_path(name)) {
+        return Ok(found);
+    }
+    Err(format!(
+        "{prefix} Python was not found: expected {} (or set AG_PYTHON or put python3 on PATH).",
+        show(&expected)
+    ))
+}
+
+#[cfg(test)]
+mod python_resolve_tests {
+    use super::*;
+
+    #[test]
+    fn windows_path_falls_back_from_python3_to_python_exe() {
+        assert_eq!(python_path_candidates(true), &["python3.exe", "python.exe"]);
+        assert_eq!(python_path_candidates(false), &["python3"]);
+    }
+
+    #[test]
+    fn bundled_python_wins_before_ag_python() {
+        let d = TestDir::new("python_resolve");
+        let exe = if cfg!(windows) { "python.exe" } else { "python" };
+        let expected = d.join("toolchain").join("python").join(exe);
+        fs::create_dir_all(expected.parent().unwrap()).unwrap();
+        fs::write(&expected, b"placeholder").unwrap();
+        assert_eq!(resolve_python(&d, "afterglow:"), Ok(expected));
+    }
+}
+
 /// A folder of the test's own under the build's target dir: tests write there, never /tmp (a machine's /tmp may be small
 /// or shared), and it goes when it is dropped.
 pub struct TestDir(PathBuf);

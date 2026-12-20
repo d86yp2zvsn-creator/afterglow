@@ -16,10 +16,12 @@
 #include "hos_worker_util.h"
 #include <windows.h>
 
+#ifndef AFTERGLOW_GAME_LIB
 void f_81623300(Ctx *A64_NOESC);
 void f_818261c0(Ctx *A64_NOESC);
 void f_817729a0(Ctx *A64_NOESC);
 void f_83b95730(Ctx *A64_NOESC);
+#endif
 
 enum { NONE = 999999999, SOUND = 49, SOUND_FROM = 78, SOUND_TO = 94, EVERY = 600, LIMIT_MS = 4000 };
 static int sound;                                   /* 0, 1, 2; set only when every cell was as expected */

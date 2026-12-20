@@ -1,6 +1,6 @@
 """Windows: name the stack samples of host/win/prof.c (HOS_SAMPLE_FILE, HOS_SAMPLE_ALL) with the linker's map.
 
-    python scripts/win/prof_report.py --map <work>/duskbloods_game.map SAMPLES... [--top 30] [--order out.txt]
+    python scripts/win/prof_report.py --map <work>/afterglow.map SAMPLES... [--top 30] [--order out.txt]
 
 A sample is a line of frames leaf first, <module>+<RVA>; HOS_SAMPLE_ALL lines start "<ms> <thread>|". The game's frames
 are named from the lld-link map (build with AFTERGLOW_LINK_MAP=1; the map must come from the same link as the exe),
@@ -131,7 +131,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("samples", nargs="+")
     ap.add_argument("--map", required=True, help="the game's lld-link map")
-    ap.add_argument("--exe", default="duskbloods_game.exe")
+    ap.add_argument("--exe", default="afterglow.exe")
     ap.add_argument("--vk-map", help="afterglow_vk.map (default: beside --map)")
     ap.add_argument("--top", type=int, default=25)
     ap.add_argument("--threads", help="only these threads (comma list of name parts)")

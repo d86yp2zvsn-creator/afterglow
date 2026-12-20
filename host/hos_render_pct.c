@@ -320,7 +320,9 @@ static int uw_centre_log_on(void) {
 }
 
 /* (U2-20) HOS_UW_CENTRE for the HUD sprite projection at f_81242e20: arg3 is the view's +1040 mirror block. */
+#ifndef AFTERGLOW_GAME_LIB
 void f_81242e20(Ctx *A64_NOESC c);
+#endif
 static __thread int sprite_proj_busy;
 
 ENTRY_HOOK(0x81242e20) {

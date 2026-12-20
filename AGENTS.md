@@ -20,7 +20,7 @@ You need clang, lld, pkg-config and Python 3 with the `lz4` package (the lifter 
 
 ```sh
 python3 scripts/build_vk.py   # afterglow_vk.so
-python3 scripts/build.py      # duskbloods_game
+python3 scripts/build.py      # afterglow
 ```
 
 - "Successfully linked" is the only success signal. A failed link prints `*** LINK FAILED ***` and ld.lld deletes the output, so no binary is left behind; a run from an older copy tests stale code. Check the banner every time.
@@ -35,7 +35,7 @@ The renderer caches translated programs in the work dir (`afterglow_programs.bin
 ## Running
 
 ```sh
-$WORK_DIR/duskbloods_game $WORK_DIR/sa/image/image.bin --romfs $GAME_DIR/romfs --user $WORK_DIR/user
+$WORK_DIR/afterglow $WORK_DIR/sa/image/image.bin --romfs $GAME_DIR/romfs --user $WORK_DIR/user
 ```
 
 - The game never exits on its own. Run it in the background with a time budget (about 5 minutes), never in the foreground, and never stream its stdout into your context. Kill it when the budget runs out.

@@ -171,7 +171,7 @@ impl LiveBackend {
         self.args.game.as_deref().is_some_and(|s| !s.trim().is_empty())
             || self.args.root.is_some()
             || self.layout.convert
-            || is_file(&self.layout.exe)
+            || self.layout.has_game()
             || is_file(&self.layout.image)
     }
 
@@ -524,18 +524,25 @@ impl LiveBackend {
     /// Ask the game whether the server of these settings answers and takes them. Blocks: not for the window's thread.
     pub fn check_server(&self, texts: &[String; 4]) -> Result<String, String> {
         let l = &self.layout;
-        if !l.exe.is_file() {
+        if !l.has_game() {
             return Err("The game is not built yet, and it does the check.".to_string());
         }
-        let mut cmd = std::process::Command::new(&l.exe);
-        cmd.arg("--check-online")
+        let (program, prefix): (PathBuf, Vec<String>) = if l.use_game_lib() {
+            let exe = std::env::current_exe().unwrap_or_else(|_| l.exe.clone());
+            (exe, vec!["--play".to_string()])
+        } else {
+            (l.exe.clone(), Vec::new())
+        };
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&prefix)
+            .arg("--check-online")
             .args(texts)
             .current_dir(&l.game)
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::null());
         // A start's own NAME=value arguments can change what the game accepts.
-        if let Ok(spec) = crate::cli::build_launch_spec(&l.exe, &[], &crate::envfile::setting(l, "AG_LAUNCH_ARGS")) {
+        if let Ok(spec) = crate::cli::build_launch_spec(&program, &[], &crate::envfile::setting(l, "AG_LAUNCH_ARGS")) {
             cmd.envs(spec.envs);
         }
         #[cfg(windows)]
@@ -892,7 +899,7 @@ fn ui_step(step: &rebuild::BuildStep) -> BuildStep {
     }
 }
 
-/// Resolve `<dir>/base` when present (agconvert.py:54-67).
+/// Resolve `<dir>/base` when present.
 fn dump_base(dir: &Path) -> PathBuf {
     let base = dir.join("base");
     if is_dir(&base.join("exefs")) || is_dir(&base.join("romfs")) {
@@ -1920,8 +1927,7 @@ GAME_DIR=/repo/dump
     #[test]
     fn work_dir_check_enforces_user_read_and_write_permissions() {
         use std::os::unix::fs::PermissionsExt;
-        extern "C" { fn geteuid() -> u32; }
-        if unsafe { geteuid() } == 0 { return; }
+        if crate::sys::is_root() { return; }
         let dir = temp_dir("work-perms");
         let target = dir.join("work");
         std::fs::create_dir_all(&target).unwrap();
@@ -2090,7 +2096,7 @@ GAME_DIR=/repo/dump
         std::fs::write(work.join("sa/image/image.bin"), b"x").unwrap();
         std::fs::write(work.join(crate::layout::vk_name()), b"x").unwrap();
         std::fs::write(work.join(crate::layout::con_name()), b"x").unwrap();
-        std::fs::write(work.join("duskbloods_game.build.json"), "{}").unwrap();
+        std::fs::write(work.join("afterglow.build.json"), "{}").unwrap();
 
         let mut backend = LiveBackend::default();
         backend.set_dump_folder(dump);
@@ -2146,7 +2152,7 @@ GAME_DIR=/repo/dump
         }
         std::fs::write(&image, b"img").unwrap();
         let pid_file = dir.join("child.pid");
-        let mock_exe = work.join("duskbloods_game");
+        let mock_exe = work.join("afterglow");
         std::fs::write(
             &mock_exe,
             format!("#!/bin/sh\necho $$ > {}\necho game_boot_line\ntrap 'exit 0' TERM\nwhile :; do sleep 1; done\n", pid_file.display()),
@@ -2206,9 +2212,9 @@ GAME_DIR=/repo/dump
             thread::sleep(Duration::from_millis(50));
         }
         let pid: i32 = std::fs::read_to_string(&pid_file).unwrap().trim().parse().unwrap();
-        extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
-        assert_eq!(unsafe { kill(pid, 0) }, 0, "detached child should stay alive after launcher closes");
-        unsafe { kill(-pid, 9); kill(pid, 9); }
+        assert_eq!(crate::sys::send_signal(pid, 0), 0, "detached child should stay alive after launcher closes");
+        crate::sys::send_signal(-pid, 9);
+        crate::sys::send_signal(pid, 9);
         let gl2 = std::fs::read_to_string(logs_dir.join("afterglow_log.txt")).unwrap();
         assert!(gl2.contains("game_boot_line"), "{gl2}");
 
@@ -2250,9 +2256,9 @@ GAME_DIR=/repo/dump
             struct KillPidOnDrop(PathBuf);
             impl Drop for KillPidOnDrop {
                 fn drop(&mut self) {
-                    extern "C" { fn kill(pid: i32, sig: i32) -> i32; }
                     if let Ok(p) = std::fs::read_to_string(&self.0).unwrap_or_default().trim().parse::<i32>() {
-                        unsafe { kill(-p, 9); kill(p, 9); }
+                        crate::sys::send_signal(-p, 9);
+                        crate::sys::send_signal(p, 9);
                     }
                 }
             }
@@ -2274,7 +2280,7 @@ GAME_DIR=/repo/dump
             }
             let got = std::fs::read_to_string(&trace).unwrap();
             assert!(got.starts_with("ok|"), "{got}");
-            assert!(got.contains("duskbloods_game"), "{got}");
+            assert!(got.contains("afterglow"), "{got}");
         }
         let _ = std::fs::remove_dir_all(&dir);
     }

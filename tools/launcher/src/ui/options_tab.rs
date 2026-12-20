@@ -1319,7 +1319,7 @@ impl OptionsView {
                 self.env_file.display()
             ),
         ));
-        for knob in ADV_KNOBS.iter().filter(|k| !k.experimental) {
+        for knob in ADV_KNOBS.iter().filter(|k| !k.experimental && k.visible()) {
             rows.push(self.knob_row(cx, knob));
             rows.push(Separator::horizontal().into_any_element());
         }
@@ -1372,7 +1372,7 @@ impl OptionsView {
             "Experimental",
             "Off by default and not finished: each one changes how the emulator runs, and some can break a run. Try one at a time; the launcher's log shows what a start read.".to_string(),
         ));
-        for knob in ADV_KNOBS.iter().filter(|k| k.experimental) {
+        for knob in ADV_KNOBS.iter().filter(|k| k.experimental && k.visible()) {
             rows.push(self.knob_row(cx, knob));
             rows.push(Separator::horizontal().into_any_element());
         }

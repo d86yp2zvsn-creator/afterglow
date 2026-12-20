@@ -1,5 +1,7 @@
-// Native C/C++ FFI pieces linked into the Rust launcher: ooz's Kraken decoder, botmatch_text.cpp (with zlib), and host SDL pad reading.
+// Native C/C++ FFI pieces linked into the Rust launcher: the host runtime and Vulkan renderer archives,
+// botmatch_text.cpp (with zlib), and the pad rules/helpers.
 use std::path::{Path, PathBuf};
+use std::process::Command;
 
 // zlib.h: libz-sys prints its include dir (DEP_Z_INCLUDE); when it does not, the source beside its own build script
 fn zlib_include() -> Option<PathBuf> {
@@ -31,10 +33,10 @@ fn zlib_include() -> Option<PathBuf> {
     None
 }
 
-// Windows: the launcher's icon and its manifest (launcher.rc: the sigil, per-monitor-v2 DPI, common controls 6) become the
-// exe's .rsrc. windres comes with the mingw toolchain; when it is not there the build goes on and says so.
+// Windows: launcher.rc adds the icon and manifest (RT_MANIFEST ID 1, Common-Controls 6, PerMonitorV2).
+// windres or llvm-rc turns it into the exe's .rsrc; when neither exists the build warns and continues.
 fn run_windres(w: &Path, rc: &Path, here: &Path, repo: &Path, out: &Path) -> bool {
-    std::process::Command::new(w)
+    Command::new(w)
         .arg("-I")
         .arg(here)
         .arg("-I")
@@ -52,10 +54,8 @@ fn run_windres(w: &Path, rc: &Path, here: &Path, repo: &Path, out: &Path) -> boo
 // llvm-rc is the other resource compiler (MSVC targets do not ship windres). It
 // takes the same includes and writes a COFF object link.exe/lld-link accept.
 fn run_llvm_rc(w: &Path, rc: &Path, here: &Path, repo: &Path, out: &Path) -> bool {
-    std::process::Command::new(w)
+    Command::new(w)
         .arg("/nologo")
-        // launcher.rc has no preprocessor directives; this also keeps llvm-rc
-        // from invoking a wrapped clang with host-only flags in nix.
         .arg("/no-preprocess")
         .arg(format!("/I{}", here.display()))
         .arg(format!("/I{}", repo.join("branding").display()))
@@ -85,24 +85,20 @@ fn resource_object(rc: &Path, out: &Path, here: &Path, repo: &Path) -> Option<Pa
         windres.push(PathBuf::from(w));
     }
     if let Some(cc) = compiler() {
-        // (the compiler's own windres: x86_64-w64-mingw32-gcc -> x86_64-w64-mingw32-windres)
         if let Some(prefix) = cc.file_name().and_then(|n| n.to_str()).and_then(|n| n.strip_suffix("gcc")) {
             windres.push(cc.with_file_name(format!("{}windres", prefix)));
         }
     }
-    windres.push(PathBuf::from("windres")); // (one on PATH)
+    windres.push(PathBuf::from("windres"));
     let mut llvm_rc: Vec<PathBuf> = Vec::new();
     if let Ok(w) = std::env::var("LLVM_RC") {
         llvm_rc.push(PathBuf::from(w));
     }
-    llvm_rc.push(PathBuf::from("llvm-rc")); // (the MSVC path, and a fallback where windres is absent)
+    llvm_rc.push(PathBuf::from("llvm-rc"));
     let wind = windres.iter().find(|w| run_windres(w, rc, here, repo, out));
     let llvm = if wind.is_none() { llvm_rc.iter().find(|w| run_llvm_rc(w, rc, here, repo, out)) } else { None };
     match (wind, llvm) {
-        (Some(w), _) | (_, Some(w)) => {
-            println!("cargo:warning=resources from {}: {}", rc.display(), w.display());
-            Some(out.to_path_buf())
-        }
+        (Some(_), _) | (_, Some(_)) => Some(out.to_path_buf()),
         (None, None) => {
             println!(
                 "cargo:warning=no resource compiler (windres: {windres:?}; llvm-rc: {llvm_rc:?}): {} gets no resources",
@@ -122,22 +118,27 @@ fn windows_resources(here: &Path, repo: &Path) {
     }
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
 
-    // The full resource script carries the icon and a non-default manifest. gpui.lib
-    // already carries the default manifest in every bin, so only the two CLI
-    // executables get this object; afterglow-launcher gets the icon alone.
+    // gpui_platform enables gpui's windows-manifest feature, whose build script adds a native
+    // resource library (gpui.lib / libgpui.a) carrying a second RT_MANIFEST ID 1. Shadow that
+    // name with an empty archive on the link search path so only our manifest links.
+    let shadow = out_dir.join("no_gpui_manifest");
+    let _ = std::fs::remove_dir_all(&shadow);
+    std::fs::create_dir_all(&shadow).unwrap();
+    let empty_c = shadow.join("gpui_manifest_shadow.c");
+    std::fs::write(&empty_c, "int afterglow_gpui_manifest_shadow(void) { return 0; }\n").unwrap();
+    cc::Build::new()
+        .cargo_metadata(false)
+        .out_dir(&shadow)
+        .file(&empty_c)
+        .compile("gpui");
+    println!("cargo:rustc-link-search=native={}", shadow.display());
+
+    // One resource object per bin, manifest RT_MANIFEST ID 1 plus icon; each bin links it once.
     let launcher_res = out_dir.join("launcher_res.o");
     if let Some(obj) = resource_object(&rc, &launcher_res, here, repo) {
-        println!("cargo:rustc-link-arg-bin=ag_launcher={}", obj.display());
-        println!("cargo:rustc-link-arg-bin=online_package_test={}", obj.display());
-    }
-
-    // afterglow-launcher gets the icon alone: a second manifest would make
-    // ld report `.rsrc merge failure: multiple non-default manifests`.
-    let icon_rc = out_dir.join("icon_only.rc");
-    std::fs::write(&icon_rc, "1 ICON \"afterglow.ico\"\n").unwrap();
-    let icon_res = out_dir.join("icon_only.o");
-    if let Some(obj) = resource_object(&icon_rc, &icon_res, here, repo) {
-        println!("cargo:rustc-link-arg-bin=afterglow-launcher={}", obj.display());
+        for bin in ["afterglow", "online_package_test"] {
+            println!("cargo:rustc-link-arg-bin={bin}={}", obj.display());
+        }
     }
 }
 
@@ -161,7 +162,7 @@ fn git_commit(repo: &Path) -> String {
             println!("cargo:rerun-if-changed={}", git.join(r).display());
         }
     }
-    let run = |args: &[&str]| std::process::Command::new("git").arg("-C").arg(repo).args(args).output().ok();
+    let run = |args: &[&str]| Command::new("git").arg("-C").arg(repo).args(args).output().ok();
     let sha = match run(&["rev-parse", "HEAD"]) {
         Some(o) if o.status.success() => String::from_utf8_lossy(&o.stdout).trim().to_string(),
         _ => return "unknown".to_string(),
@@ -189,36 +190,142 @@ fn git_commit_time(repo: &Path) -> Option<u64> {
     if !repo.join(".git").exists() {
         return None;
     }
-    let out = std::process::Command::new("git").arg("-C").arg(repo).args(["log", "-1", "--format=%ct"]).output().ok()?;
+    let out = Command::new("git").arg("-C").arg(repo).args(["log", "-1", "--format=%ct"]).output().ok()?;
     if !out.status.success() {
         return None;
     }
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
+fn require_tool(name: &str) {
+    match Command::new(name).arg("--version").output() {
+        Ok(o) if o.status.success() => {}
+        Ok(o) => panic!(
+            "afterglow launcher build: {name} did not run ({}): {}",
+            o.status,
+            String::from_utf8_lossy(&o.stderr).trim()
+        ),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            panic!("afterglow launcher build: {name} not found on PATH (needed to build the host library and renderer)")
+        }
+        Err(e) => panic!("afterglow launcher build: could not run {name}: {e}"),
+    }
+}
+
+fn python_command() -> String {
+    for name in ["python3", "python"] {
+        if let Ok(o) = Command::new(name).arg("--version").output() {
+            if o.status.success() {
+                return name.to_string();
+            }
+        }
+    }
+    panic!("afterglow launcher build: python3 or python not found on PATH (needed to build the host library and renderer)");
+}
+
+fn run_script(py: &str, repo: &Path, script: &str, args: &[&str], label: &str) {
+    let out = Command::new(py)
+        .arg(script)
+        .args(args)
+        .current_dir(repo)
+        .env("PYTHONUTF8", "1")
+        .output()
+        .unwrap_or_else(|e| panic!("afterglow launcher build: could not run {py} {script}: {e}"));
+    if !out.status.success() {
+        let mut detail = String::from_utf8_lossy(&out.stdout).into_owned();
+        detail.push_str(&String::from_utf8_lossy(&out.stderr));
+        let n = detail.len();
+        if n > 6000 {
+            let mut start = n - 6000;
+            while start < n && !detail.is_char_boundary(start) {
+                start += 1;
+            }
+            detail = detail[start..].to_string();
+        }
+        panic!("afterglow launcher build: {label} failed ({})\n{}", out.status, detail.trim_end());
+    }
+}
+
+// pkg-config --libs for the host archive's system dependencies on Linux/macOS.
+fn emit_pkg_config_libs(repo: &Path, mac: bool) {
+    let mut pkgs = vec!["sdl2", "libavcodec", "libswscale", "libswresample", "libavutil", "opus", "openssl"];
+    if mac {
+        pkgs.remove(0);
+        for keg in ["openssl@4", "openssl@3", "openssl"] {
+            let pc = PathBuf::from(std::env::var("HOMEBREW_PREFIX").unwrap_or_else(|_| "/opt/homebrew".into()))
+                .join("opt")
+                .join(keg)
+                .join("lib")
+                .join("pkgconfig");
+            if pc.is_dir() {
+                let old = std::env::var("PKG_CONFIG_PATH").unwrap_or_default();
+                let val = if old.is_empty() { pc.display().to_string() } else { format!("{}:{old}", pc.display()) };
+                std::env::set_var("PKG_CONFIG_PATH", val);
+                break;
+            }
+        }
+    }
+    let out = Command::new("pkg-config")
+        .arg("--libs")
+        .args(&pkgs)
+        .current_dir(repo)
+        .output()
+        .unwrap_or_else(|e| panic!("afterglow launcher build: pkg-config not found on PATH: {e}"));
+    if !out.status.success() {
+        panic!(
+            "afterglow launcher build: pkg-config --libs {} failed: {}",
+            pkgs.join(" "),
+            String::from_utf8_lossy(&out.stderr).trim()
+        );
+    }
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut searches = Vec::new();
+    for tok in text.split_whitespace() {
+        if let Some(dir) = tok.strip_prefix("-L") {
+            println!("cargo:rustc-link-search=native={dir}");
+            searches.push(dir.to_string());
+        } else if let Some(lib) = tok.strip_prefix("-l") {
+            println!("cargo:rustc-link-lib=dylib={lib}");
+        }
+    }
+    for dir in searches {
+        println!("cargo:rustc-link-arg=-Wl,-rpath,{dir}");
+        println!("cargo:rustc-link-arg-tests=-Wl,-rpath,{dir}");
+    }
+    for lib in ["pthread", "dl", "m"] {
+        if !mac || lib != "dl" {
+            println!("cargo:rustc-link-lib=dylib={lib}");
+        }
+    }
+    if mac {
+        for fw in ["CoreFoundation", "IOKit"] {
+            println!("cargo:rustc-link-lib=framework={fw}");
+        }
+    }
+}
+
+// A debug (-O0) C build under distro fortify flags warns that _FORTIFY_SOURCE needs optimization;
+// compiling these small helpers at -O1 keeps the hardening active and the build quiet.
+fn c_debug_opt(b: &mut cc::Build) {
+    if std::env::var("OPT_LEVEL").as_deref() == Ok("0") {
+        b.opt_level(1);
+    }
+}
+
 fn main() {
     let here = PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").unwrap()); // <repo>/tools/launcher
     let repo = here.parent().unwrap().parent().unwrap().to_path_buf();
+    let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
+    let target = std::env::var("TARGET").unwrap_or_default();
+    let windows = target.contains("windows");
+    let mac = target.contains("apple-darwin");
+
     println!("cargo:rustc-env=AG_GIT_SHA={}", git_commit(&repo));
     if let Some(t) = git_commit_time(&repo) {
         println!("cargo:rustc-env=AG_GIT_COMMIT_TIME={}", t);
     }
-    let ooz = repo.join("third_party").join("ooz");
-    for f in [here.join("botmatch_text.cpp"), ooz.join("kraken.cpp"), ooz.join("stdafx.h")] {
-        println!("cargo:rerun-if-changed={}", f.display());
-    }
 
-    // ooz: suppress upstream warnings in vendored sources.
-    cc::Build::new()
-        .cpp(true)
-        .warnings(false)
-        .flag("-w")
-        .include(&ooz)
-        .file(ooz.join("bitknit.cpp"))
-        .file(ooz.join("lzna.cpp"))
-        .compile("ooz");
-
-    // Bot Match text mod (botmatch_text.cpp includes kraken.cpp)
+    // Bot Match text mod (botmatch_text.cpp calls host hos_kraken_decode)
     let zinc = zlib_include().unwrap_or_else(|| panic!("zlib.h was not found: libz-sys should have brought it"));
     let mut b = cc::Build::new();
     b.cpp(true)
@@ -226,16 +333,13 @@ fn main() {
         .warnings(true)
         .flag("-Wall")
         .flag_if_supported("-Wextra")
-        .include(&ooz)
         .include(&zinc)
         .file(here.join("botmatch_text.cpp"));
+    c_debug_opt(&mut b);
     b.compile("ag_botmatch");
+    println!("cargo:rerun-if-changed={}", here.join("botmatch_text.cpp").display());
 
-    // The C++ above needs zlib (uncompress, compress2, compressBound). libz-sys links it in one of two ways: when it
-    // builds zlib from source (the static feature; no system zlib found, or a Windows target) it sets DEP_Z_ROOT and
-    // ships libz.a under <root>/lib; when nixpkgs' crate override points it at the system zlib via pkg-config, DEP_Z_ROOT
-    // is unset and only the shared libz is on the link line. Follow whichever libz-sys chose: static from its build dir,
-    // else the system -lz.
+    // Follow whichever libz-sys chose: static from its build dir, else the system -lz.
     match std::env::var("DEP_Z_ROOT") {
         Ok(root) => {
             let lib = PathBuf::from(root).join("lib");
@@ -247,40 +351,136 @@ fn main() {
         Err(_) => println!("cargo:rustc-link-lib=z"),
     }
 
-    // "Test my controller": the game's own controller reading (host/hos_sdl.c, host/pad_sdl.c) and hid_map.h's rules, with
-    // hid_ffi.c answering what they take from the game's host. On Linux they are built against host/posix (windows.h,
-    // xinput.h, win32_posix.c); the Windows target uses the real headers and links no SDL (both load it at run time).
-    let windows = std::env::var("TARGET").map(|t| t.contains("windows")).unwrap_or(false);
-    let shim = here.join("pad_shim.h");
+    // "Test my controller": hid_map.h's rules and SDL loading helpers; host/pad_sdl.c and host/hos_sdl.c
+    // come from the host archive. POSIX signal guards stay launcher-side.
     let mut pads = cc::Build::new();
     pads.warnings(true)
         .flag("-Wall")
         .flag_if_supported("-Wextra")
-        .flag_if_supported("-Wno-cpp") // (nix gcc defines _FORTIFY_SOURCE, and the shim is force-included before any -O)
-        .define("HOS_H", None) // Omit game-runtime parts of hos.h
         .include(&here)
-        .include(repo.join("host"))
-        .file(here.join("hid_ffi.c"))
-        .file(repo.join("host").join("hos_sdl.c"))
-        .file(repo.join("host").join("pad_sdl.c"));
+        .include(repo.join("host"));
     if !windows {
-        // POSIX Win32-API shims and signal guards for host SDL sources.
         pads.include(repo.join("host").join("posix")).file(here.join("posix_shims.c"));
+        println!("cargo:rerun-if-changed={}", here.join("posix_shims.c").display());
     }
+    pads.file(here.join("hid_ffi.c"));
+    println!("cargo:rerun-if-changed={}", here.join("hid_ffi.c").display());
     if pads.get_compiler().is_like_msvc() {
-        pads.flag("/std:c17").flag(format!("/FI{}", shim.display()));
-    } else {
-        pads.flag("-include").flag(shim.to_str().unwrap());
+        pads.flag("/std:c17");
     }
-    for f in [here.join("hid_ffi.c"), here.join("pad_shim.h"), here.join("posix_shims.c")] {
-        println!("cargo:rerun-if-changed={}", f.display());
-    }
-    for f in [repo.join("host/hid_map.h"), repo.join("host/hos_sdl.c"), repo.join("host/pad_sdl.c")] {
-        println!("cargo:rerun-if-changed={}", f.display());
-    }
+    c_debug_opt(&mut pads);
     pads.compile("ag_pad");
 
     if windows {
         windows_resources(&here, &repo);
+    }
+
+    // Refresh checks for the host/renderer inputs outside tools/launcher.
+    for p in ["host", "gpu/vk", "gpu/compat", "third_party/ooz", "scripts", "lifter", "third_party/a64-kit"] {
+        println!("cargo:rerun-if-changed={}", repo.join(p).display());
+    }
+
+    let py = python_command();
+    require_tool("clang");
+    require_tool("clang++");
+
+    // Host archive + Vulkan renderer archive, built into OUT_DIR by the game's own scripts.
+    let work = out_dir.join("host");
+    std::fs::create_dir_all(&work).unwrap();
+    let work_s = work.to_string_lossy().into_owned();
+    run_script(
+        &py,
+        &repo,
+        "scripts/build.py",
+        &["--lib", "--runtime-only", "--work", &work_s],
+        "host library build",
+    );
+    run_script(
+        &py,
+        &repo,
+        "scripts/build_vk.py",
+        &["--static", "--work", &work_s],
+        "Vulkan renderer archive build",
+    );
+    let lib_dir = work.join("lib");
+    let host_name = if target.contains("msvc") { "afterglow_host.lib" } else { "libafterglow_host.a" };
+    let vk_name = if target.contains("msvc") { "afterglow_vk.lib" } else { "libafterglow_vk.a" };
+    let host_path = lib_dir.join(host_name);
+    let vk_path = lib_dir.join(vk_name);
+    for (path, label) in [(&host_path, "host library"), (&vk_path, "Vulkan renderer archive")] {
+        if !path.is_file() {
+            panic!("afterglow launcher build: {label} was not produced at {}", path.display());
+        }
+    }
+    println!("cargo:rustc-link-search=native={}", lib_dir.display());
+    println!("cargo:rustc-link-lib=static:+whole-archive=afterglow_host");
+    println!("cargo:rustc-link-lib=static=afterglow_vk");
+
+    if target.contains("msvc") {
+        // Windows MSVC: link the static dependency libraries build.py's win_build knows about.
+        let query = "import sys; sys.path.insert(0, 'scripts'); import win_build; \nprint('@@LIBS'); print('\\n'.join(win_build.deps(sys.argv[1], make=False)[1])); print('@@SYS'); print('\\n'.join(win_build.SYSTEM_LIBS))";
+        let out = Command::new(&py)
+            .args(["-c", query, &work_s])
+            .current_dir(&repo)
+            .env("PYTHONUTF8", "1")
+            .output()
+            .unwrap_or_else(|e| panic!("afterglow launcher build: could not query win_build.deps: {e}"));
+        if !out.status.success() {
+            panic!(
+                "afterglow launcher build: win_build.deps failed: {}",
+                String::from_utf8_lossy(&out.stderr).trim()
+            );
+        }
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut section = "";
+        for line in text.lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if line == "@@LIBS" || line == "@@SYS" {
+                section = line;
+            } else if section == "@@LIBS" {
+                if line.ends_with(".lib") && Path::new(line).is_file() {
+                    println!("cargo:rustc-link-arg={line}");
+                } else if line.ends_with(".res") && Path::new(line).is_file() {
+                    println!("cargo:rustc-link-arg-bin=afterglow={line}");
+                }
+            } else if section == "@@SYS" && line != "ntdll" {
+                println!("cargo:rustc-link-lib=dylib={line}");
+            }
+        }
+        println!("cargo:rustc-link-arg-bin=afterglow=/DEF:{}", lib_dir.join("afterglow_host.def").display());
+        // ooz's C++ new[]/delete[] come from the static C++ runtime (build.py compiles it /MT).
+        println!("cargo:rustc-link-arg=libcpmt.lib");
+    } else if windows {
+        // MinGW: static sysroot libraries, Windows import libraries and the host export list.
+        let sysroot = std::env::var("RX_WIN_SYSROOT").unwrap_or_default();
+        if !sysroot.is_empty() {
+            println!("cargo:rustc-link-search=native={}", Path::new(&sysroot).join("lib").display());
+        }
+        for l in ["SDL2", "avcodec", "swscale", "swresample", "avutil", "opus", "ssl", "crypto"] {
+            println!("cargo:rustc-link-lib=dylib={l}");
+        }
+        println!("cargo:rustc-link-lib=static=pthread");
+        for l in ["ws2_32", "winmm", "ole32", "avrt", "bcrypt", "psapi", "dwmapi", "shlwapi", "gdi32", "user32", "kernel32", "advapi32", "shell32", "synchronization"] {
+            println!("cargo:rustc-link-lib=dylib={l}");
+        }
+        if target.ends_with("-gnu") {
+            println!("cargo:rustc-link-arg=-static-libstdc++");
+            println!("cargo:rustc-link-arg=-static-libgcc");
+        }
+        println!("cargo:rustc-link-arg-bin=afterglow={}", lib_dir.join("afterglow_host.def").display());
+    } else {
+        emit_pkg_config_libs(&repo, mac);
+        if mac {
+            println!("cargo:rustc-link-arg=-Wl,-U,_hos_spawn_tour_frame");
+            println!(
+                "cargo:rustc-link-arg-bin=afterglow=-Wl,-exported_symbols_list,{}",
+                lib_dir.join("afterglow_host.exports.macos").display()
+            );
+        } else {
+            // Game modules find host symbols in the executable (afterglow_game.so's weak stubs).
+            println!(
+                "cargo:rustc-link-arg-bin=afterglow=-Wl,--export-dynamic-symbol-list={}",
+                lib_dir.join("afterglow_host.exports").display()
+            );
+        }
     }
 }

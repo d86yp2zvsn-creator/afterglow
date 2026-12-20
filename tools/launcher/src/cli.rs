@@ -26,8 +26,13 @@ pub struct Args {
     pub dump: Option<String>,
     pub converter: Option<String>,
     pub march: Option<String>,
+    pub jobs: Option<String>,
+    pub game_lib: bool,
+    pub check_only: bool,
+    pub selftest: bool,
     pub play: bool,
     pub simulate: bool,
+    pub console: bool,
     pub help: bool,
     pub convert: bool,
     pub test_click: bool,
@@ -66,7 +71,8 @@ pub fn parse(args: &[String]) -> Args {
         let s = args[i].clone();
         match s.as_str() {
             "--play" => a.play = true,
-            "--simulate" => a.simulate = true,
+            "--simulate" | "--dry-run" => a.simulate = true,
+            "--console" => a.console = true,
             "--convert" => a.convert = true,
             "--test-click" => a.test_click = true,
             "--collect-logs" => a.collect = true,
@@ -90,6 +96,10 @@ pub fn parse(args: &[String]) -> Args {
             "--dump" => a.dump = value(args, &mut i, &mut a.bad, &s),
             "--converter" => a.converter = value(args, &mut i, &mut a.bad, &s),
             "--march" => a.march = value(args, &mut i, &mut a.bad, &s),
+            "--jobs" => a.jobs = value(args, &mut i, &mut a.bad, &s),
+            "--game-lib" => a.game_lib = true,
+            "--check-only" => a.check_only = true,
+            "--selftest" => a.selftest = true,
             "--online-package" => a.online_package = value(args, &mut i, &mut a.bad, &s),
             "--online-plugin" => a.online_plugin = value(args, &mut i, &mut a.bad, &s),
             "--online-bridge" => a.online_bridge = value(args, &mut i, &mut a.bad, &s),
@@ -117,6 +127,11 @@ pub fn parse(args: &[String]) -> Args {
             a.bad = "--march takes v2 or v3".to_string();
         }
     }
+    if let Some(j) = a.jobs.as_deref() {
+        if j.trim().parse::<i64>().map(|v| v < 0).unwrap_or(true) {
+            a.bad = "--jobs takes a number of jobs".to_string();
+        }
+    }
     if let Some(s) = a.online_switches.as_deref() {
         if !s.is_empty() && s != "on" && s != "off" {
             a.bad = "--online-switches takes on or off".to_string();
@@ -139,7 +154,12 @@ pub fn parse(args: &[String]) -> Args {
 /// Help lines printed after the version banner.
 pub const USAGE_LINES: &[&str] = &[
     "  (no option)            the window: Bot Match box and Play (\"Convert my game\" while there is no converted game)",
+    crate::subcmd::USAGE,
+    "  lift [args]            run <share>/scripts/lift.py through Python (WORK_DIR, GAME_DIR)",
+    "  build [args]           run <share>/scripts/build.py and install afterglow_vk.so (WORK_DIR)",
+    "  run [args]             run the built game via --play (WORK_DIR, GAME_DIR, plus extra args)",
     "  --play                 start at once, no window",
+    "  --console              keep a console window for the launcher's own messages (Windows; the Advanced switch keeps it on)",
     "  --simulate             print what a start would do; nothing is written or started",
     "  --botmatch on|off      set the Bot Match switch and quit",
     "  --build-mod <folder>   write the Bot Match text into <folder> (a check)",
@@ -147,8 +167,11 @@ pub const USAGE_LINES: &[&str] = &[
     "  --convert --simulate   check your game and print the conversion's steps (the converter's --dry-run); nothing is written",
     "  --dump <folder>        your unpacked game (exefs and romfs) for the conversion, instead of the one found",
     "  --march v2             convert for older processors",
-    "  --converter <exe>      the converter, instead of converter/agconvert/agconvert",
-    "  --collect-logs         put the logs into \"Duskbloods PC logs.zip\" in <game>/logs, this PC's details hidden in them;",
+    "  --jobs <n>             compile <n> files at a time (default: from free memory)",
+    "  --game-lib             build game/afterglow_game.{dll,so,dylib} instead of the monolithic afterglow.exe",
+    "  --check-only           check the game dump and write converter/game.txt, then stop",
+    "  --converter <path>     the converter manifest.json, instead of converter/manifest.json",
+    "  --collect-logs         put the logs into \"afterglow-logs.zip\" in <game>/logs, this PC's details hidden in them;",
     "                         nothing is uploaded (the window's \"Collect my logs\")",
     "  --check-update         ask the release feed once and print whether a newer build exists; nothing is downloaded or",
     "                         changed (exit 0 up to date, 1 update available, 2 unavailable or failed). AG_UPDATE_CHANNEL",
@@ -177,7 +200,7 @@ pub const USAGE_LINES: &[&str] = &[
 ];
 
 pub fn usage() -> String {
-    format!("Duskbloods PC launcher {}\n{}", crate::version_string(), USAGE_LINES.join("\n"))
+    format!("Afterglow launcher {}\n{}", crate::version_string(), USAGE_LINES.join("\n"))
 }
 
 // ---- log and output ----
@@ -516,19 +539,54 @@ fn format_cmd_token(s: &str) -> String {
     }
 }
 
-/// The game's command line: the wrapper (if any), the exe, the image, then the folders quoted.
-pub fn command_line(l: &Layout) -> String {
-    let launch_raw = crate::envfile::setting(l, "AG_LAUNCH_ARGS");
-    let game_args = vec![
+/// The game's arguments: its image, the folders, and `--console` from the Advanced switch.
+fn game_args(l: &Layout) -> Vec<String> {
+    let mut args = vec![
         show(&l.image),
         "--romfs".to_string(),
         show(&l.romfs),
         "--user".to_string(),
         show(&l.user),
     ];
-    let spec = match build_launch_spec(&l.exe, &game_args, &launch_raw) {
+    if crate::console::game_console_on(l) {
+        args.push("--console".to_string());
+    }
+    args
+}
+
+/// The program and arguments that start the game: the loader only when AG_GAME_LIB=1,
+/// otherwise the monolithic executable (never chosen by which file happens to exist).
+pub fn launch_target(l: &Layout) -> (PathBuf, Vec<String>) {
+    let args = game_args(l);
+    if l.use_game_lib() {
+        let exe = std::env::current_exe().unwrap_or_else(|_| l.exe.clone());
+        let mut with_play = vec!["--play".to_string()];
+        with_play.extend(args);
+        (exe, with_play)
+    } else {
+        (l.exe.clone(), args)
+    }
+}
+
+/// Whether `AG_START_DIRECT` is on in launcher_env.txt (or the environment).
+pub fn direct_start_enabled(l: &Layout) -> bool {
+    crate::ui::state::adv_knob("AG_START_DIRECT")
+        .is_some_and(|k| k.is_active(&crate::envfile::setting(l, k.key)))
+}
+
+/// A double-click needs the window when the game is not ready or an update is available.
+pub fn direct_pending(badge: crate::ui::state::CheckBadge, update: &Result<crate::updater::CheckOutcome, String>) -> bool {
+    badge != crate::ui::state::CheckBadge::Ready
+        || matches!(update, Ok(crate::updater::CheckOutcome::Available(_)))
+}
+
+/// The game's command line: the wrapper (if any), the exe, the image, then the folders quoted.
+pub fn command_line(l: &Layout) -> String {
+    let launch_raw = crate::envfile::setting(l, "AG_LAUNCH_ARGS");
+    let (target, args) = launch_target(l);
+    let spec = match build_launch_spec(&target, &args, &launch_raw) {
         Ok(s) => s,
-        Err(_) => LaunchSpec { program: l.exe.clone(), args: game_args, envs: Vec::new() },
+        Err(_) => LaunchSpec { program: target, args, envs: Vec::new() },
     };
     let mut parts: Vec<String> = spec.envs.iter().map(|(k, v)| format!("{k}={}", format_cmd_token(v))).collect();
     parts.push(format_cmd_token(&show(&spec.program)));
@@ -547,7 +605,7 @@ pub fn prepare_with_way(l: &Layout, simulate: bool, status: &mut String, window_
     say(
         l,
         &format!(
-            "Duskbloods PC launcher {}{}",
+            "Afterglow launcher {}{}",
             crate::VERSION,
             if simulate { " (simulate: nothing is written or started)" } else { "" }
         ),
@@ -742,7 +800,7 @@ pub fn start_for_play(l: &Layout, status: &mut String, detach_log: bool) -> bool
     let mut detached_log: Option<(PathBuf, std::fs::File)> = None;
     if gamelog::enabled() {
         let header = format!(
-            "afterglow game log through Duskbloods PC launcher {}. Hidden: {}.",
+            "afterglow game log through Afterglow launcher {}. Hidden: {}.",
             crate::VERSION,
             HIDDEN_LABELS
         );
@@ -763,15 +821,9 @@ pub fn start_for_play(l: &Layout, status: &mut String, detach_log: bool) -> bool
             }
         }
     }
-    let game_args: Vec<String> = vec![
-        show(&l.image),
-        "--romfs".to_string(),
-        show(&l.romfs),
-        "--user".to_string(),
-        show(&l.user),
-    ];
+    let (target, args) = launch_target(l);
     let launch_raw = crate::envfile::setting(l, "AG_LAUNCH_ARGS");
-    let spec = match build_launch_spec(&l.exe, &game_args, &launch_raw) {
+    let spec = match build_launch_spec(&target, &args, &launch_raw) {
         Ok(s) => s,
         Err(problem) => {
             if let Some(mut r) = relay.take() {
@@ -806,8 +858,8 @@ pub fn start_for_play(l: &Layout, status: &mut String, detach_log: bool) -> bool
         };
         let res = crate::online::start_game(
             &p,
-            &l.exe,
-            &game_args,
+            &target,
+            &args,
             &l.game,
             &play_env,
             stdio.as_ref().map(|(i, o)| (i, o)),
@@ -992,6 +1044,25 @@ pub fn stop_game(l: &Layout) -> bool {
     true
 }
 
+/// Whether the arguments are a console job: `run_args` answers them and returns
+/// without opening the window. The window (src/main.rs) asks this before it starts
+/// gpui, so every branch of `run_args` that returns before `ops::window` must be
+/// named here (the test `console_job_covers_every_windowless_flag` holds the list).
+/// `--test-click` and its aliases keep the window for every flag, as automated tests.
+pub fn console_job(a: &Args) -> bool {
+    let given = |v: &Option<String>| v.as_deref().map(|s| !s.is_empty()).unwrap_or(false);
+    !a.bad.is_empty()
+        || a.help
+        || a.check_update
+        || a.test_controller
+        || (a.collect && !a.test_click)
+        || (given(&a.botmatch) && !a.test_click)
+        || (given(&a.build_mod) && !a.test_click)
+        || (a.selftest && !a.test_click)
+        || (a.convert && !a.test_click)
+        || ((a.play || a.simulate) && !a.test_click)
+}
+
 /// Entry point for standalone CLI invocations; opens the GUI window if no batch subcommand ran.
 pub fn run() -> i32 {
     run_args(std::env::args().skip(1).collect())
@@ -1025,7 +1096,7 @@ pub fn run_args(args: Vec<String>) -> i32 {
         return if a.bad.is_empty() { 0 } else { 2 };
     }
     if a.test_controller {
-        say(&l, &format!("Duskbloods PC launcher {} (controller check)", crate::VERSION));
+        say(&l, &format!("Afterglow launcher {} (controller check)", crate::VERSION));
         // (the window's "Test my controller" without the window: the reading and the first presses go to the log)
         let lay = l.clone();
         let mut check = crate::padcheck::Check::new(&l.game, Box::new(move |s: &str| say(&lay, s)));
@@ -1063,6 +1134,9 @@ pub fn run_args(args: Vec<String>) -> i32 {
             return if ok { 0 } else { 1 };
         }
     }
+    if a.selftest && !a.test_click {
+        return crate::ops::selftest(&l, &a);
+    }
     if a.convert && !a.test_click {
         return crate::ops::convert(&l, &a);
     }
@@ -1078,6 +1152,9 @@ pub fn run_args(args: Vec<String>) -> i32 {
         wait_game(&l);
         return if ok { 0 } else { 1 };
     }
+    // (a console job that fell through every branch above would open a window and never
+    // return on a headless runner: fail here instead of hanging the job that runs it)
+    assert!(!console_job(&a), "console job {:?} reached the window", args);
     crate::ops::window(&l)
 }
 
@@ -1100,6 +1177,8 @@ mod tests {
         assert_eq!(parse(&args(&["-h"])).help, true);
         assert_eq!(parse(&args(&["/?"])).help, true);
         assert_eq!(parse(&args(&["--online-real"])).online_real, true);
+        assert_eq!(parse(&args(&["--console"])).console, true);
+        assert!(!parse(&args(&[])).console);
     }
 
     #[test]
@@ -1114,10 +1193,52 @@ mod tests {
         assert_eq!(parse(&args(&["--root"])).bad, "missing value after --root");
     }
 
+    /// Every branch of `run_args` that returns before `ops::window` (the flags the
+    /// launcher answers on the console), and the ones that must still open it.
+    #[test]
+    fn console_job_covers_every_windowless_flag() {
+        // Each of these is answered by run_args and returns there: main.rs must not start
+        // gpui for it, or the job hangs on a machine with no one to close the window.
+        for v in [
+            &["--selftest"][..],
+            &["--help"],
+            &["-h"],
+            &["--nope"], // a.bad: the usage and exit 2
+            &["--check-update"],
+            &["--test-controller"],
+            &["--collect-logs"],
+            &["--botmatch", "on"],
+            &["--botmatch", "off"],
+            &["--build-mod", "/b"],
+            &["--convert"],
+            &["--convert", "--simulate"],
+            &["--play"],
+            &["--simulate"],
+            &["--dry-run"],
+            &["--botmatch", "on", "--play"], // (the switch, then the start)
+        ] {
+            assert!(console_job(&parse(&args(v))), "{:?} must be a console job", v);
+        }
+        // The window, and the window's own test modes: these must not be taken for a job.
+        for v in [
+            &[][..],
+            &["--test-click"],
+            &["--test-collect"],
+            &["--test-pads"],
+            &["--test-online", "standin"],
+            &["--test-online", "package"],
+            &["--collect-logs", "--test-click"], // (the window's button, not the job)
+            &["--convert", "--test-click"],
+            &["--selftest", "--test-click"],
+        ] {
+            assert!(!console_job(&parse(&args(v))), "{:?} must open the window", v);
+        }
+    }
+
     #[test]
     fn usage_names_every_option() {
         let u = usage();
-        let head = format!("Duskbloods PC launcher {}\n  (no option)", crate::version_string());
+        let head = format!("Afterglow launcher {}\n  (no option)", crate::version_string());
         assert!(u.starts_with(&head), "{:?}", &u[..head.len().min(60)]);
         for line in [
             "  --play                 start at once, no window",
@@ -1137,14 +1258,24 @@ mod tests {
     #[test]
     fn command_line_quotes_the_folders() {
         let mut l = Layout::default();
-        l.exe = PathBuf::from("/b/game/duskbloods_game");
+        l.exe = PathBuf::from("/b/game/afterglow");
         l.image = PathBuf::from("/b/game/sa/image/image.bin");
         l.romfs = PathBuf::from("/b/romfs");
         l.user = PathBuf::from("/b/user");
         assert_eq!(
             command_line(&l),
-            "\"/b/game/duskbloods_game\" \"/b/game/sa/image/image.bin\" --romfs \"/b/romfs\" --user \"/b/user\""
+            "\"/b/game/afterglow\" \"/b/game/sa/image/image.bin\" --romfs \"/b/romfs\" --user \"/b/user\""
         );
+    }
+
+    #[test]
+    fn the_game_console_switch_adds_the_flag() {
+        let l = layout("game_console");
+        std::fs::create_dir_all(&l.config_dir).unwrap();
+        assert!(!command_line(&l).contains("--console"));
+        std::fs::write(&l.env_file, "AG_GAME_CONSOLE=1\n").unwrap();
+        assert!(command_line(&l).ends_with("--console"), "{}", command_line(&l));
+        std::fs::remove_dir_all(&l.root).unwrap();
     }
 
     fn layout(tag: &str) -> Layout {
@@ -1194,25 +1325,62 @@ mod tests {
         let l = layout("say");
         say(&l, &format!("open {}", show(&l.root)));
         let text = std::fs::read_to_string(&l.log_file).unwrap();
-        assert!(text.ends_with("open <Duskbloods PC>\r\n"), "{:?}", text);
+        assert!(text.ends_with("open <Afterglow>\r\n"), "{:?}", text);
         assert!(text.len() > 20 && text.as_bytes()[4] == b'-', "{:?}", text); // (2026-...)
         std::fs::remove_dir_all(&l.root).unwrap();
     }
 
     #[test]
+    fn launch_target_uses_the_loader_only_when_ag_game_lib_is_one() {
+        let mut l = layout("loader_target");
+        l.image = l.game.join("sa").join("image").join("image.bin");
+        std::fs::create_dir_all(&l.game).unwrap();
+        std::fs::create_dir_all(&l.config_dir).unwrap();
+        std::fs::write(&l.env_file, b"AG_GAME_LIB=1\r\n").unwrap();
+        // With the knob on, the loader is chosen even when the library is missing.
+        let (program, args) = launch_target(&l);
+        assert_eq!(program, std::env::current_exe().unwrap());
+        assert_eq!(args[0], "--play");
+        assert_eq!(args[1], show(&l.image));
+        assert!(command_line(&l).contains(" --play "));
+        std::fs::write(l.game.join(crate::layout::game_lib_name()), b"lib").unwrap();
+        // With the knob off, a (possibly stale) library must not shadow the monolithic exe.
+        std::fs::write(&l.env_file, b"AG_GAME_LIB=0\r\n").unwrap();
+        let (program, args) = launch_target(&l);
+        assert_eq!(program, l.exe.clone());
+        assert_eq!(args[0], show(&l.image));
+        assert!(!command_line(&l).contains(" --play "));
+        std::fs::remove_dir_all(&l.root).unwrap();
+    }
+
+    #[test]
+    fn direct_start_setting_and_pending_gate() {
+        let l = layout("start_direct");
+        std::fs::create_dir_all(&l.config_dir).unwrap();
+        assert!(!direct_start_enabled(&l));
+        std::fs::write(&l.env_file, "AG_START_DIRECT=1\n").unwrap();
+        assert!(direct_start_enabled(&l));
+        let up_to_date = Ok(crate::updater::CheckOutcome::UpToDate { current: "0".into(), detail: "ok".into() });
+        assert!(!direct_pending(crate::ui::state::CheckBadge::Ready, &up_to_date));
+        assert!(direct_pending(crate::ui::state::CheckBadge::NeedsGame, &up_to_date));
+        assert!(!direct_pending(crate::ui::state::CheckBadge::Ready, &Err("offline".into())));
+        std::fs::remove_dir_all(&l.root).unwrap();
+    }
+
+    #[test]
     fn launch_args_parse_wrap_env_and_placeholder() {
-        let exe = Path::new("/b/duskbloods_game");
+        let exe = Path::new("/b/afterglow");
         let base = vec!["img.bin".to_string(), "--romfs".to_string(), "r".to_string()];
 
         let s1 = build_launch_spec(exe, &base, "gamemoderun").unwrap();
         assert_eq!(s1.program, PathBuf::from("gamemoderun"));
-        assert_eq!(s1.args, vec!["/b/duskbloods_game", "img.bin", "--romfs", "r"]);
+        assert_eq!(s1.args, vec!["/b/afterglow", "img.bin", "--romfs", "r"]);
         assert!(s1.envs.is_empty());
 
         let s2 = build_launch_spec(exe, &base, r#"DXVK_HUD=fps MANGOHUD_CONFIG="a b" gamemoderun %command% --windowed"#).unwrap();
         assert_eq!(s2.envs, vec![("DXVK_HUD".into(), "fps".into()), ("MANGOHUD_CONFIG".into(), "a b".into())]);
         assert_eq!(s2.program, PathBuf::from("gamemoderun"));
-        assert_eq!(s2.args, vec!["/b/duskbloods_game", "img.bin", "--romfs", "r", "--windowed"]);
+        assert_eq!(s2.args, vec!["/b/afterglow", "img.bin", "--romfs", "r", "--windowed"]);
 
         let s3 = build_launch_spec(exe, &base, "FOO=1").unwrap();
         assert_eq!(s3.program, exe);
@@ -1229,7 +1397,7 @@ mod tests {
         std::fs::write(&l.env_file, "AG_LAUNCH_ARGS=wrapper --wait\n").unwrap();
         assert_eq!(
             command_line(&l),
-            "\"wrapper\" --wait \"/b/duskbloods_game\" \"/b/img.bin\" --romfs \"/b/romfs\" --user \""
+            "\"wrapper\" --wait \"/b/afterglow\" \"/b/img.bin\" --romfs \"/b/romfs\" --user \""
                 .to_string() + &show(&l.user) + "\""
         );
         std::fs::remove_dir_all(&l.root).unwrap();

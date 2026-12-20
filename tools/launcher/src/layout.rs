@@ -3,22 +3,25 @@
 use std::path::{Path, PathBuf};
 
 use crate::redact::Redact;
-use crate::util::{full, is_dir, is_file, parent, read_text, trim, under, written};
+use crate::util::{full, is_dir, is_file, parent, read_text, trim, under};
 
-/// The game's program names: the Windows build's .exe names, else the port's own.
+/// The game's program name: the Windows build's .exe, else the port's own.
 pub fn con_name() -> &'static str {
     if cfg!(windows) {
-        "duskbloods_game.exe"
+        "afterglow.exe"
     } else {
-        "duskbloods_game"
+        "afterglow"
     }
 }
 
-pub fn gui_name() -> &'static str {
+/// The converted game's shared library in <game>/.
+pub fn game_lib_name() -> &'static str {
     if cfg!(windows) {
-        "duskbloods_game_gui.exe"
+        "afterglow_game.dll"
+    } else if cfg!(target_os = "macos") {
+        "afterglow_game.dylib"
     } else {
-        "duskbloods_game_gui"
+        "afterglow_game.so"
     }
 }
 
@@ -30,14 +33,6 @@ pub fn vk_name() -> &'static str {
         "afterglow_vk.dylib"
     } else {
         "afterglow_vk.so"
-    }
-}
-
-fn converter_name() -> &'static str {
-    if cfg!(windows) {
-        "agconvert.exe"
-    } else {
-        "agconvert"
     }
 }
 
@@ -95,7 +90,7 @@ pub struct Layout {
     pub warning: String,
     /// the last game's afterglow_crash.txt (HOS_CRASH_REPORT); None: none
     pub crash: Option<PathBuf>,
-    /// the converter, agconvert
+    /// the converter manifest.json
     pub tool: PathBuf,
     /// no converted game, and the converter is there: the window offers "Convert my game"
     pub convert: bool,
@@ -103,6 +98,24 @@ pub struct Layout {
     pub env_file: PathBuf,
     /// <game>/logs/launcher_log.txt: the launcher's own log (cli::say)
     pub log_file: PathBuf,
+}
+
+impl Layout {
+    /// The converted game library (<game>/afterglow_game.*).
+    pub fn game_lib(&self) -> PathBuf {
+        self.game.join(game_lib_name())
+    }
+
+    /// Whether a converted game exists: its library or the old per-game executable.
+    pub fn has_game(&self) -> bool {
+        is_file(&self.game_lib()) || is_file(&self.exe)
+    }
+
+    /// AG_GAME_LIB=1 is the only switch that selects the game-library loader. A stale library
+    /// beside a newer monolithic executable must never shadow it.
+    pub fn use_game_lib(&self) -> bool {
+        crate::envfile::setting(self, "AG_GAME_LIB").trim() == "1"
+    }
 }
 
 /// The folder game.txt names: the NT folder, its base, or a romfs.
@@ -154,12 +167,8 @@ pub fn under_store(p: &Path) -> bool {
 fn writable_dir(p: &Path) -> bool {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
-    extern "C" {
-        fn access(path: *const std::os::raw::c_char, mode: std::os::raw::c_int) -> std::os::raw::c_int;
-    }
-    const W_OK: std::os::raw::c_int = 2;
     match CString::new(p.as_os_str().as_bytes()) {
-        Ok(c) => unsafe { access(c.as_ptr(), W_OK) == 0 },
+        Ok(c) => crate::sys::writable(&c),
         Err(_) => false,
     }
 }
@@ -222,9 +231,8 @@ fn is_bundle_game_dir(game: &Path) -> bool {
     let p = parent(game);
     is_dir(&p.join("converter"))
         || is_dir(&p.join("user"))
-        || is_file(&p.join("Duskbloods PC.exe"))
-        || is_file(&p.join("Collect my logs.cmd"))
-        || is_file(&p.join("Convert Duskbloods (your own game).cmd"))
+        || is_file(&p.join("afterglow-launcher.exe"))
+        || is_file(&p.join(con_name()))
 }
 
 fn root_for_game(game: &Path) -> PathBuf {
@@ -247,9 +255,6 @@ pub fn find_layout(a: &crate::cli::Args) -> Layout {
     } else if let Some(r) = a.root.as_deref() {
         l.root = full(r);
         l.game = l.root.join("game");
-    } else if is_file(&here.join(con_name())) || is_file(&here.join(gui_name())) {
-        l.game = here.clone();
-        l.root = root_for_game(&here);
     } else if let Some(root) = standalone_root(&here, std::env::current_dir().ok().as_deref(), work_dir().as_deref()) {
         // A packaged launcher sits in a read-only store path: work somewhere the
         // player can write, never /nix/store/.../bin/game.
@@ -259,9 +264,7 @@ pub fn find_layout(a: &crate::cli::Args) -> Layout {
         l.root = here.clone();
         l.game = here.join("game");
     }
-    let gui = l.game.join(gui_name());
-    let con = l.game.join(con_name());
-    l.exe = if written(&gui) >= written(&con) && is_file(&gui) { gui } else { con }; // (both there: the newer)
+    l.exe = l.game.join(con_name());
     l.image = l.game.join("sa").join("image").join("image.bin");
     l.user = a.user.as_deref().map(full).unwrap_or_else(|| l.root.join("user"));
     l.mods = l.game.join("mods").join("Bot Match");
@@ -317,14 +320,14 @@ pub fn find_layout(a: &crate::cli::Args) -> Layout {
         .converter
         .as_deref()
         .map(full)
-        .unwrap_or_else(|| l.root.join("converter").join("agconvert").join(converter_name()));
-    let can_convert = is_file(&l.tool);
-    if !is_file(&l.exe) {
+        .unwrap_or_else(|| l.root.join("converter").join("manifest.json"));
+    let can_convert = crate::converter::bundle_available(&l.tool);
+    if !l.has_game() {
         l.problem = if can_convert {
             "Your game is not converted yet.".to_string()
         } else {
             format!(
-                "No converted game in {}: run \"Convert Duskbloods (your own game).cmd\" first.",
+                "No converted game in {}: press \"Convert my game\" first.",
                 crate::util::show(&l.game)
             )
         };
@@ -338,7 +341,7 @@ pub fn find_layout(a: &crate::cli::Args) -> Layout {
     } else {
         l.warning = path_warning(&l);
     }
-    l.convert = can_convert && (!is_file(&l.exe) || !is_file(&l.image)); // (an unfinished conversion carries on)
+    l.convert = can_convert && (!l.has_game() || !is_file(&l.image)); // (an unfinished conversion carries on)
     let crash_new = l.logs_dir.join("afterglow_crash.txt");
     let crash_old = l.game.join("afterglow_crash.txt");
     l.crash = if is_file(&crash_new) {
@@ -391,7 +394,7 @@ pub fn path_warning(l: &Layout) -> String {
     } else if mods > LIMIT {
         format!(
             "Some file paths in {}/mods are too long for the game (the longest counts {}, it opens up to {}; letters beyond A-Z \
-             count 2 or 3): move the Duskbloods PC folder to a shorter path.",
+             count 2 or 3): move the Afterglow folder to a shorter path.",
             crate::util::show(&l.game),
             mods,
             LIMIT
@@ -399,7 +402,7 @@ pub fn path_warning(l: &Layout) -> String {
     } else if saves > LIMIT {
         format!(
             "The save folder's path ({}) leaves no room for the save files (the game opens paths up to {}; letters beyond A-Z \
-             count 2 or 3): move the Duskbloods PC folder to a shorter path.",
+             count 2 or 3): move the Afterglow folder to a shorter path.",
             crate::util::show(&l.user),
             LIMIT
         )
@@ -420,7 +423,7 @@ pub fn crash_notice(l: &Layout) -> String {
 pub fn redact_for(l: &Layout, dump: Option<&Path>, standin: Option<&Path>) -> Redact {
     let mut r = Redact::new();
     r.this_pc(crate::cli::HIDDEN);
-    r.path(&crate::util::show(&l.root), "<Duskbloods PC>");
+    r.path(&crate::util::show(&l.root), "<Afterglow>");
     if !under(&l.game, &l.root) {
         r.path(&crate::util::show(&l.game), "<game folder>");
     }
@@ -455,7 +458,7 @@ pub fn dump_of(romfs: &Path) -> PathBuf {
 }
 
 /// The labels a log header names.
-pub const HIDDEN_LABELS: &str = "<Duskbloods PC> (its folder), <your game> (your game's folder), %USERPROFILE%, <user>, <pc>, <ip> (addresses but 127.x), <hidden> (passes and online settings)";
+pub const HIDDEN_LABELS: &str = "<Afterglow> (its folder), <your game> (your game's folder), %USERPROFILE%, <user>, <pc>, <ip> (addresses but 127.x), <hidden> (passes and online settings)";
 
 #[cfg(test)]
 mod tests {
@@ -471,18 +474,18 @@ mod tests {
 
     #[test]
     fn a_romfs_is_its_own_dump() {
-        assert_eq!(dump_of(Path::new("/games/Duskbloods PC/base/romfs")), PathBuf::from("/games/Duskbloods PC"));
-        assert_eq!(dump_of(Path::new("/games/Duskbloods PC/romfs")), PathBuf::from("/games/Duskbloods PC"));
+        assert_eq!(dump_of(Path::new("/games/Afterglow/base/romfs")), PathBuf::from("/games/Afterglow"));
+        assert_eq!(dump_of(Path::new("/games/Afterglow/romfs")), PathBuf::from("/games/Afterglow"));
         assert_eq!(dump_of(Path::new("/games/romfs2")), PathBuf::from("/games/romfs2"));
     }
 
     #[test]
     fn a_windows_romfs_is_its_own_dump() {
         assert_eq!(
-            dump_of(Path::new(r"C:\games\Duskbloods PC\base\romfs")),
-            PathBuf::from(r"C:\games\Duskbloods PC")
+            dump_of(Path::new(r"C:\games\Afterglow\base\romfs")),
+            PathBuf::from(r"C:\games\Afterglow")
         );
-        assert_eq!(dump_of(Path::new(r"C:\games\Duskbloods PC\romfs")), PathBuf::from(r"C:\games\Duskbloods PC"));
+        assert_eq!(dump_of(Path::new(r"C:\games\Afterglow\romfs")), PathBuf::from(r"C:\games\Afterglow"));
         assert_eq!(dump_of(Path::new(r"C:\games\romfs2")), PathBuf::from(r"C:\games\romfs2"));
     }
 
@@ -586,10 +589,7 @@ mod tests {
     #[test]
     fn read_only_existing_folder_counts_as_packaged() {
         use std::os::unix::fs::PermissionsExt;
-        extern "C" {
-            fn geteuid() -> u32;
-        }
-        if unsafe { geteuid() } == 0 {
+        if crate::sys::is_root() {
             return;
         }
         let d = crate::util::TestDir::new("layout_readonly");

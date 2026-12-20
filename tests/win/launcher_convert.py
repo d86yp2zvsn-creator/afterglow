@@ -1,15 +1,12 @@
-"""The launcher's "Convert my game" (tools/launcher/src/convert.rs) without the game and without a window on
-the screen: every launcher run, and what it starts, runs on a hidden desktop of its own; the window's --test-click is
-never shown either, presses its button once and logs what the window says.
-
-Part 1, a stand-in converter (tests/win/fake_agconvert.c: scripted lines and exit codes) and a stand-in game
-(tests/win/stub_game.c, GUI, no window): each exit code in plain words, the progress lines, the two steps' command
-lines, the start after a conversion, --convert --simulate (one --dry-run), the window's flow.
-Part 2, with --bundle, H7's real converter on fake dumps (NSO headers and dummy files, no game bytes): the refusals
-(wrong build, missing files, empty folder, not a Switch executable), the dry run, the window with a refused dump, and
-the launcher's own step lines accepted by it (exit 2 on a refused dump, not 64).
-Also: the game's log through the launcher (gamelog.rs) and "Collect my logs" (collect.rs) from the
-command line, the window and the bundle's .cmd: one zip beside the game, the logs in it with this PC's details hidden.
+"""The launcher around a converted game and its in-process converter (tools/launcher/src/converter.rs), without the
+game and without a window on the screen: every launcher run, and what it starts, runs on a hidden desktop of its own;
+the window's --test-click is never shown either, presses its button once and logs what the window says.
+Part 1, a stand-in game (tests/win/stub_game.c, GUI, no window): the start, the game's log through the launcher
+(gamelog.rs), the window's play/no-converter states, and a wrong command line.
+Part 2, with --bundle, the launcher's in-process converter on fake dumps (NSO headers and dummy files, no game bytes): the
+refusals (wrong build, missing files, empty folder, not a Switch executable), the dry run and the window with a refused dump.
+Also: "Collect my logs" (collect.rs) from the
+command line and the window: one zip beside the game, the logs in it with this PC's details hidden.
 And "Test my controller" (padcheck.rs): "no controller found" with no controller touched (XInput not
 read; SDL off, or started with every way to a controller off), a scripted pad and keys read through the game's own
 controls code (host/hid_map.h), the controls of afterglow_options.ini, and the window's button.
@@ -97,7 +94,7 @@ u32.CreateDesktopW.restype = wintypes.HANDLE
 u32.CreateDesktopW.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, ctypes.c_void_p, wintypes.DWORD, wintypes.DWORD, ctypes.c_void_p]
 u32.CloseDesktop.argtypes = [wintypes.HANDLE]
 
-DESK = "ag_launcher_convert_test"
+DESK = "afterglow_launcher_convert_test"
 _desk = None
 
 
@@ -156,14 +153,13 @@ def base_env(extra=None):
 def build_stand_ins(bin_dir):
     os.makedirs(bin_dir, exist_ok=True)
     t = win_build.target() + ["-O1", "-fuse-ld=lld"]
-    for src, exe, extra in (("fake_agconvert.c", "agconvert.exe", win_build.unicode_entry()),
-                            ("stub_game.c", "stub_game.exe",
-                             win_build.gui_subsystem() + win_build.unicode_entry())):
-        r = subprocess.run([win_build.tool("clang")] + t + [os.path.join(HERE, src)] + extra +
-                           ["-o", os.path.join(bin_dir, exe)],
-                           capture_output=True, text=True, errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
-        if r.returncode:
-            raise SystemExit("build of %s failed:\n%s" % (src, (r.stderr + r.stdout)[-3000:]))
+    src, exe = "stub_game.c", "stub_game.exe"
+    extra = win_build.gui_subsystem() + win_build.unicode_entry()
+    r = subprocess.run([win_build.tool("clang")] + t + [os.path.join(HERE, src)] + extra +
+                       ["-o", os.path.join(bin_dir, exe)],
+                       capture_output=True, text=True, errors="replace", creationflags=subprocess.CREATE_NO_WINDOW)
+    if r.returncode:
+        raise SystemExit("build of %s failed:\n%s" % (src, (r.stderr + r.stdout)[-3000:]))
 
 
 def put(path, data=b""):
@@ -172,15 +168,12 @@ def put(path, data=b""):
         f.write(data)
 
 
-def make_bundle(base, tool, converted=False):
-    """<base>\\Duskbloods PC: converter\\agconvert\\agconvert.exe = tool (None: no converter); converted: the stub game"""
-    root = os.path.join(base, "Duskbloods PC")
+def make_bundle(base):
+    """<base>\\Afterglow: the bundle folders, with no converted game yet"""
+    root = os.path.join(base, "Afterglow")
     shutil.rmtree(root, ignore_errors=True)
     os.makedirs(os.path.join(root, "converter"))
     os.makedirs(os.path.join(root, "user"))
-    if tool:
-        os.makedirs(os.path.join(root, "converter", "agconvert"))
-        shutil.copyfile(tool, os.path.join(root, "converter", "agconvert", "agconvert.exe"))
     return root
 
 
@@ -193,64 +186,11 @@ def stand_in_dump(base):
     return d
 
 
-class Fake:
-    """the stand-in converter's folder: one script per step, calls.txt, stub_game.exe"""
-
-    def __init__(self, base, bin_dir):
-        self.dir = os.path.join(base, "fake")
-        self.bin = bin_dir
-
-    def set(self, check="", convert="", dry=""):
-        shutil.rmtree(self.dir, ignore_errors=True)
-        os.makedirs(self.dir)
-        shutil.copyfile(os.path.join(self.bin, "stub_game.exe"), os.path.join(self.dir, "stub_game.exe"))
-        for step, text in (("check", check), ("convert", convert), ("dry", dry)):
-            with open(os.path.join(self.dir, step + ".txt"), "w", encoding="utf-8") as f:
-                f.write(text.strip("\n") + "\n" if text else "")
-
-    def calls(self):
-        p = os.path.join(self.dir, "calls.txt")
-        return open(p, encoding="utf-8").read().splitlines() if os.path.exists(p) else []
-
-
-CHECK_OK = """Game: code in X\\exefs, data in X\\romfs (main build 0011223344556677, checked)
-@gametxt
-Processor: x86-64-v3; building for x86-64-v3."""
-CONVERT_OK = """Lift: turning the game's code into C (the first step reads all three game modules) ...
-Extras: a, b match the organiser's lift.
-Compile: 3 files to compile, 0 already done, 2 at a time.
-[  1/  3]  33%  code_000.c  (compiler memory 1.0 GB)
-[  2/  3]  66%  code_001.c  (compiler memory 1.0 GB)
-[  3/  3] 100%  code_002.c  (compiler memory 1.0 GB)
-Link: 5 objects ...
-@game
-Successfully linked X\\duskbloods_game.exe (1.0 MB)
-Start the game with: X\\Play Duskbloods PC.cmd
-Done. Lift memory peak 1.0 GB, compiler memory peak 1.0 GB, output folder 1.0 GB."""
-DRY_OK = """Game: code in X\\exefs, data in X\\romfs (main build 0011223344556677, checked)
-Processor: x86-64-v3; building for x86-64-v3.
-Dry run: nothing is written.
-Lift: into X\\sa\\gen (no finished lift there).
-Compile: the lift's chunk files and the game helpers, 2 at a time, for x86-64-v3; objects newer than their source are kept.
-Link: X\\duskbloods_game.exe
-Play: X\\Play Duskbloods PC.cmd
-Disk: 4.0 GB needed, 100.0 GB free on C:\\."""
-
-
-def argv_of(line):
-    """a logged command line as Windows splits it (CommandLineToArgvW)"""
-    n = ctypes.c_int(0)
-    f = ctypes.windll.shell32.CommandLineToArgvW
-    f.restype = ctypes.POINTER(ctypes.c_wchar_p)
-    p = f(line, ctypes.byref(n))
-    return [p[i] for i in range(n.value)]
-
-
 def has(text, *parts):
     return [p for p in parts if p not in text]
 
 
-# ---- part 1: the stand-in converter ---------------------------------------------------------------------------------
+# ---- part 1: the launcher around a converted game ------------------------------------------------------------------
 
 def default_exe(work, name):
     """(cargo's build first: MSVC release from build_launcher.cmd, or a debug/GNU build; then WORK_DIR\\launcher)"""
@@ -259,65 +199,45 @@ def default_exe(work, name):
         return p
     return os.path.join(work, "launcher", name)
 
-CLI = os.path.join("launcher", "ag_launcher.exe")     # (set in main: the launcher's exe)
-GUI = os.path.join("launcher", "Duskbloods PC.exe")   # (set in main: the window's exe)
+CLI = os.path.join("launcher", "afterglow.exe")     # (set in main: the launcher's exe)
+GUI = os.path.join("launcher", "afterglow.exe")   # (set in main: the window's exe)
 
 def part1(launcher_dir, base, bin_dir):
     cli = CLI
     win = GUI
-    fake = Fake(base, bin_dir)
     dump = stand_in_dump(base)
     out = os.path.join(base, "out.txt")
-    tool = os.path.join(bin_dir, "agconvert.exe")
-    e = base_env({"FAKE_AGCONVERT_DIR": fake.dir, "HOS_NPLN_SECRET": SECRET})   # (a pass the game's log must hide)
+    e = base_env({"HOS_NPLN_SECRET": SECRET})   # (a pass the game's log must hide)
 
     def log_of(root):
         p = os.path.join(root, "game", "logs", "launcher_log.txt")
         return open(p, encoding="utf-8", errors="replace").read() if os.path.exists(p) else ""
 
-    # a whole conversion, then --play: the stub game starts with the dump's romfs
-    root = make_bundle(base, tool)
-    fake.set(check=CHECK_OK, convert=CONVERT_OK)
-    code, o = run([cli, "--convert", "--play", "--root", root, "--dump", dump], e, out)
-    calls = fake.calls()
-    check(code == 0, "convert: exit 0 after a whole conversion", o)
-    miss = has(o, "Step 1 of 3: turning the game's code into C.", "Step 2 of 3: compiling, 2 of 3 files (66 %).",
-               "Step 3 of 3: linking the game.", "Your game is converted.", "convert: your game: %s (--dump)" % dump)
-    check(not miss, "convert: the progress in plain words, the end", "missing %s\n%s" % (miss, o))
-    check(o.count("Step 2 of 3: compiling, ") == 3, "convert: one progress line per compiled file", o)
-    a1 = argv_of(calls[0]) if calls else []
-    a2 = argv_of(calls[1]) if len(calls) > 1 else []
-    game = os.path.join(root, "game")
-    check(len(calls) == 2 and a1[1:] == ["--game", dump, "--check-only", "--out", game, "--game-txt",
-                                         os.path.join(root, "converter", "game.txt"), "--log"],
-          "convert: step 1 = the dump check, writing game.txt", "\n".join(calls))
-    check(a2[1:] == ["--game", os.path.join(dump, "romfs"), "--out", game, "--user", os.path.join(root, "user"), "--play-cmd",
-                     "--play-log", "--log"], "convert: step 2 = Convert.cmd's line, with the romfs game.txt names",
-          "\n".join(calls))
-    ran = os.path.join(game, "stub_game_ran.txt")
-    r = open(ran, encoding="utf-8").read() if os.path.exists(ran) else ""
-    want = subprocess.list2cmdline([os.path.join(game, "duskbloods_game.exe"), os.path.join(game, "sa", "image", "image.bin"),
-                                    "--romfs", os.path.join(dump, "romfs"), "--user", os.path.join(root, "user")])
-    check(("command: " + want) in r, "convert --play: then the game starts as Play does (image, romfs, user)", r + "\n" + o)
-    lg = log_of(root)
-    miss = has(lg, "converter: Game: ", "converter: Lift: ", "converter: Extras: ", "converter: compiled 3 files",
-               "converter: Link: 5 objects", "converter: Done.", "Bot Match: on", "started, process ")
-    check(not miss, "convert: the log has the converter's own lines, Bot Match and the start", "missing %s\n%s" % (miss, lg))
-    check("[  2/  3]" not in lg, "convert: no line per compiled file in the log", lg)
-
-    # the game's log (gamelog.rs): game\afterglow_log.txt through the launcher, private parts hidden
     def text_of(p):
         return open(p, encoding="utf-8", errors="replace", newline="").read() if os.path.exists(p) else ""
 
+    # a converted game starts through --play: the stub game gets the image, romfs and user folder
+    root = converted(base, bin_dir, base)
+    ran = os.path.join(root, "game", "stub_game_ran.txt")
+    code, o = run([cli, "--play", "--root", root], e, out)
+    check(code == 0, "play: exit 0 after the converted game ended", o)
+    r = open(ran, encoding="utf-8").read() if os.path.exists(ran) else ""
+    want = subprocess.list2cmdline([os.path.join(root, "game", "afterglow.exe"),
+                                    os.path.join(root, "game", "sa", "image", "image.bin"),
+                                    "--romfs", os.path.join(dump, "romfs"), "--user", os.path.join(root, "user")])
+    check(("command: " + want) in r, "play: starts as Play does (image, romfs, user)", r + "\n" + o)
+
+    # the game's log (gamelog.rs): game\afterglow_log.txt through the launcher, private parts hidden
+    game = os.path.join(root, "game")
     glog = os.path.join(game, "logs", "afterglow_log.txt")
     gl = text_of(glog)
     profile = os.environ.get("USERPROFILE", "")
-    cmd_hidden = ('"<Duskbloods PC>\\game\\duskbloods_game.exe" "<Duskbloods PC>\\game\\sa\\image\\image.bin" --romfs '
-                  '"<your game>\\romfs" --user "<Duskbloods PC>\\user"')
-    miss = has(gl, "[hos MainThread] command: " + cmd_hidden, "[hos MainThread] folder: <Duskbloods PC>\\game\n",
+    cmd_hidden = ('"<Afterglow>\\game\\afterglow.exe" "<Afterglow>\\game\\sa\\image\\image.bin" --romfs '
+                  '"<your game>\\romfs" --user "<Afterglow>\\user"')
+    miss = has(gl, "[hos MainThread] command: " + cmd_hidden, "[hos MainThread] folder: <Afterglow>\\game\n",
                "connect to <ip>:443, then 127.0.0.1:443; Windows 10.0.26300.1\r\n", "[hos] secret <hidden>\n",
                "-> %USERPROFILE%\\Documents\\stub\n" if profile else "afterglow stub\n")
-    check(gl.startswith("afterglow game log through Duskbloods PC launcher ") and ". Hidden: " in gl.split("\n", 1)[0]
+    check(gl.startswith("afterglow game log through Afterglow launcher ") and ". Hidden: " in gl.split("\n", 1)[0]
           and not miss,
           "game log: the game's lines in game\\afterglow_log.txt, folders / address / pass replaced", "missing %s\n%s" % (miss, gl))
     check(gl.endswith("the last line without its end\r\n[launcher] the game ended, exit code 0x00000000\r\n"),
@@ -331,92 +251,19 @@ def part1(launcher_dir, base, bin_dir):
     code, o = run([cli, "--play", "--root", root], dict(e, STUB_GAME_EXIT="C0000005"), out)
     gl2 = text_of(glog)
     check(code == 0 and "exit code 0xc0000005 (a crash: please send this file and afterglow_crash.txt beside it)" in gl2 and
-          text_of(os.path.join(game, "logs", "afterglow_log.1.txt")) == gl, "game log: a crash's exit code; the run before kept as .1",
-          gl2[-400:] + "\n" + o)
-    os.remove(glog)
-    os.remove(ran)
+          text_of(os.path.join(game, "logs", "afterglow_log.1.txt")) == gl,
+          "game log: a crash's exit code; the run before kept as .1", gl2[-400:] + "\n" + o)
+    if os.path.exists(glog):
+        os.remove(glog)
+    if os.path.exists(ran):
+        os.remove(ran)
     code, o = run([cli, "--play", "--root", root], dict(e, AG_GAME_LOG="0"), out)
     check(code == 0 and os.path.exists(ran) and not os.path.exists(glog), "AG_GAME_LOG=0: the game starts as before, no log file",
           o)
 
-    # each exit code in plain words (the step it comes from, the converter's own reason, what to do)
-    cases = [
-        ("a refused dump (wrong build)", dict(check="REFUSED: This is not the supported game version: main has build id "
-                                                    "aaaa, this tool needs bbbb\n@exit 2"), 2,
-         ["This game folder cannot be converted.", "This is not the supported game version", "Choose my game folder"], 1),
-        ("a refused dump (missing files)", dict(check="REFUSED: X lacks subsdk0: the ExeFS dump is incomplete\n@exit 2"), 2,
-         ["This game folder cannot be converted.", "the ExeFS dump is incomplete"], 1),
-        ("the processor", dict(check="Game: ok\n@gametxt\nREFUSED: This processor lacks AVX2, which the default build uses."
-                                     "\n@exit 5"), 5,
-         ["This PC's processor needs the build for older processors.", "lacks AVX2", "Convert for an older processor"], 1),
-        ("disk space", dict(check=CHECK_OK, convert="REFUSED: X has 1.0 GB free; the conversion needs 3.0 GB more.\n@exit 3"),
-         3, ["Not enough free disk space for the conversion.", "has 1.0 GB free", "Free some space"], 2),
-        ("the lift's extras", dict(check=CHECK_OK, convert="Lift: turning ...\nExtras: x differ from the organiser's lift\n@exit 4"),
-         4, ["The conversion did not come out as expected", "converter_log.txt and converter_state.json"], 2),
-        ("a failed compile", dict(check=CHECK_OK, convert="Compile: 2 files to compile, 0 already done, 2 at a time.\n"
-                                                         "[  1/  2]  50%  code_000.c  (compiler memory 1.0 GB)\n"
-                                                         "Compile: code_001.c failed. Start again to retry\n@exit 1"),
-         1, ["The conversion stopped (code 1).", "code_001.c failed", "carries on where it stopped"], 2),
-        ("a wrong command line", dict(check="usage: agconvert [-h]\nagconvert: error: unrecognized arguments: --x\n@exit 64"),
-         64, ["The converter does not understand the launcher (code 64).", "unrecognized arguments",
-              "must come from the same bundle"], 1),
-    ]
-    for name, script, want_code, words, steps in cases:
-        root = make_bundle(base, tool)
-        fake.set(**script)
-        code, o = run([cli, "--convert", "--root", root, "--dump", dump], e, out)
-        miss = has(o, *words)
-        check(code == want_code and not miss and len(fake.calls()) == steps,
-              "convert: %s -> exit %d, in plain words, after step %d" % (name, want_code, steps),
-              "exit %s, %d calls, missing %s\n%s" % (code, len(fake.calls()), miss, o))
-        check(not os.path.exists(os.path.join(root, "game", "duskbloods_game.exe")), "convert: %s -> no game" % name)
-
-    # --march v2 on both steps
-    root = make_bundle(base, tool)
-    fake.set(check=CHECK_OK, convert=CONVERT_OK)
-    code, o = run([cli, "--convert", "--march", "v2", "--root", root, "--dump", dump], e, out)
-    c = fake.calls()
-    check(code == 0 and len(c) == 2 and all(argv_of(x)[-2:] == ["--march", "v2"] or "--march v2" in x for x in c),
-          "convert --march v2: both steps for older processors", "\n".join(c) + "\n" + o)
-
-    # --convert --simulate: one --dry-run, nothing written (no log, no game.txt, no game folder)
-    root = make_bundle(base, tool)
-    fake.set(check="@exit 70", convert="@exit 71", dry=DRY_OK)
-    code, o = run([cli, "--convert", "--simulate", "--root", root, "--dump", dump], e, out)
-    c = fake.calls()
-    a = argv_of(c[0]) if c else []
-    check(code == 0 and len(c) == 1 and a[1:] == ["--game", dump, "--dry-run", "--out", os.path.join(root, "game"), "--user",
-                                                   os.path.join(root, "user"), "--play-cmd"],
-          "convert --simulate: one --dry-run (no --check-only, --log or --game-txt)", "\n".join(c) + "\n" + o)
-    miss = has(o, "converter: Dry run: nothing is written.", "converter: Lift: into ", "converter: Compile: ", "converter: Link: ",
-               "converter: Play: ", "converter: Disk: 4.0 GB needed", "Your game passes the check (simulate")
-    check(not miss, "convert --simulate: the converter's steps printed", "missing %s\n%s" % (miss, o))
-    check(not os.path.exists(os.path.join(root, "game", "logs", "launcher_log.txt")) and
-          not os.path.exists(os.path.join(root, "converter", "game.txt")) and not os.path.exists(os.path.join(root, "game")),
-          "convert --simulate: nothing written")
-    fake.set(dry="Dry run: nothing is written.\nREFUSED: X has 1.0 GB free; the conversion needs 3.0 GB more.\n@exit 3")
-    code, o = run([cli, "--convert", "--simulate", "--root", root, "--dump", dump], e, out)
-    check(code == 3 and "Not enough free disk space" in o, "convert --simulate: a dry run's disk refusal (exit 3)", o)
-
-    # where the game comes from: converter\game.txt, the Network Test folder beside, none
-    root = make_bundle(base, tool)
-    put(os.path.join(root, "converter", "game.txt"), (dump + "\r\n").encode("utf-8"))
-    fake.set(dry=DRY_OK)
-    code, o = run([cli, "--convert", "--simulate", "--root", root], e, out)
-    check(code == 0 and "convert: your game: %s (converter\\game.txt)" % dump in o, "convert: the game from converter\\game.txt", o)
-    nest = os.path.join(base, "beside")
-    root = make_bundle(nest, tool)
-    nt = os.path.join(nest, "THE DUSKBLOODS NETWORK TEST VER")
-    put(os.path.join(nt, "base", "exefs", "main"), b"fake")
-    code, o = run([cli, "--convert", "--simulate", "--root", root], e, out)
-    check(code == 0 and "convert: your game: %s (the folder beside the launcher's)" % nt in o,
-          "convert: the game from the Network Test folder beside", o)
-    shutil.rmtree(nest, ignore_errors=True)
-    root = make_bundle(base, tool)
-    fake.set()
-    code, o = run([cli, "--convert", "--root", root], e, out)
-    check(code == 1 and "your game was not found: give --dump" in o and not fake.calls(), "convert: no game found -> exit 1", o)
-    code, o = run([cli, "--convert", "--root", root, "--dump", dump, "--converter", os.path.join(base, "none.exe")], e, out)
+    # the launcher's own command-line refusals
+    root = make_bundle(base)
+    code, o = run([cli, "--convert", "--root", root, "--dump", dump], e, out)
     check(code == 1 and "The converter is missing." in o, "convert: no converter -> exit 1, said so", o)
     code, o = run([cli, "--march", "v4"], e, out)
     check(code == 2 and "--march takes v2 or v3" in o, "a wrong --march is refused", o)
@@ -424,68 +271,28 @@ def part1(launcher_dir, base, bin_dir):
     # the window (never shown; --test-click presses its button once)
     if NO_WINDOW:
         for what in (
-            "window: Convert my game -> progress -> the game starts",
-            "window: a refused dump in plain words, the button offers another folder",
-            "window: the processor -> the older build's button",
-            "window: no game found -> asks for the folder (no picker in a test)",
-            "window --simulate: the dry run only",
             "window: a converted game -> Play starts it, no conversion",
-            "window: no converter and no game -> the old advice, Play disabled",
+            "window: no converter and no game -> Convert my game advice, Play disabled",
         ):
             skip(what)
     else:
-        def window(root, args, script):
-            fake.set(**script)
-            p = os.path.join(root, "game", "logs", "launcher_log.txt")
-            if os.path.exists(p):
-                os.remove(p)
-            code, o = run([win, "--test-click", "--root", root] + args, e, out, timeout=120)
-            return code, log_of(root), o
+        root = converted(base, bin_dir, base)
+        p = os.path.join(root, "game", "logs", "launcher_log.txt")
+        if os.path.exists(p):
+            os.remove(p)
+        code, o = run([win, "--test-click", "--root", root], e, out, timeout=120)
+        lg = log_of(root)
+        check(code == 0 and "window button: Play" in lg and os.path.exists(os.path.join(root, "game", "stub_game_ran.txt")),
+              "window: a converted game -> Play starts it, no conversion", lg)
 
-        root = make_bundle(base, tool)
-        code, lg, o = window(root, ["--dump", dump], dict(check=CHECK_OK, convert=CONVERT_OK))
-        ran = os.path.join(root, "game", "stub_game_ran.txt")
-        miss = has(lg, "(window test: --test-click)", "window: Your game is not converted yet.", "window button: Convert my game",
-                   "window: Converting your game.", "Step 2 of 3: compiling, 3 of 3 files (100 %).", "Your game is converted. Starting "
-                   "the game...", "Bot Match: on", "started, process ")
-        check(code == 0 and not miss and os.path.exists(ran), "window: Convert my game -> progress -> the game starts",
-              "exit %s, missing %s\n%s" % (code, miss, lg))
-
-        root = make_bundle(base, tool)
-        code, lg, o = window(root, ["--dump", dump], dict(check="REFUSED: This is not the supported game version: main has build "
-                                                                "id aaaa\n@exit 2"))
-        miss = has(lg, "window: This game folder cannot be converted. |  | This is not the supported game version",
-                   "window button: Choose my game folder...")
-        check(code == 0 and not miss, "window: a refused dump in plain words, the button offers another folder",
-              "exit %s, missing %s\n%s" % (code, miss, lg))
-
-        root = make_bundle(base, tool)
-        code, lg, o = window(root, ["--dump", dump], dict(check="Game: ok\n@gametxt\nREFUSED: This processor lacks AVX2\n@exit 5"))
-        check(code == 0 and "window button: Convert for an older processor" in lg, "window: the processor -> the older build's button",
-              lg)
-
-        root = make_bundle(base, tool)
-        code, lg, o = window(root, [], dict())
-        miss = has(lg, "You will be asked for your game", "window: Your game was not found.", "window button: Choose my game folder...")
-        check(code == 0 and not miss and not fake.calls(), "window: no game found -> asks for the folder (no picker in a test)",
-              "exit %s, missing %s\n%s" % (code, miss, lg))
-
-        root = make_bundle(base, tool)
-        code, lg, o = window(root, ["--dump", dump, "--simulate"], dict(dry=DRY_OK))
-        check(code == 0 and "window: Your game passes the check (simulate" in lg and len(fake.calls()) == 1 and
-              not os.path.exists(os.path.join(root, "game")), "window --simulate: the dry run only", lg)
-
-        root = make_bundle(base, tool)   # (a converted game: Play, as before)
-        fake.set(check=CHECK_OK, convert=CONVERT_OK)
-        run([cli, "--convert", "--root", root, "--dump", dump], e, out)
-        code, lg, o = window(root, [], dict())
-        check(code == 0 and "window button: Play" in lg and os.path.exists(os.path.join(root, "game", "stub_game_ran.txt")) and
-              not fake.calls(), "window: a converted game -> Play starts it, no conversion", lg)
-
-        root = make_bundle(base, None)   # (no converter in the bundle: the old text, Play disabled)
-        code, lg, o = window(root, [], dict())
-        check(code == 0 and "Convert Duskbloods (your own game).cmd" in lg and "window button: Play (disabled)" in lg,
-              "window: no converter and no game -> the old advice, Play disabled", lg)
+        root = make_bundle(base)   # (no converter in the bundle: Convert my game advice, Play disabled)
+        p = os.path.join(root, "game", "logs", "launcher_log.txt")
+        if os.path.exists(p):
+            os.remove(p)
+        code, o = run([win, "--test-click", "--root", root], e, out, timeout=120)
+        lg = log_of(root)
+        check(code == 0 and "Convert my game" in lg and "window button: Play (disabled)" in lg and ".cmd" not in lg,
+              "window: no converter and no game -> points to Convert my game, Play disabled", lg)
 
 # ---- "Collect my logs" (collect.rs): one zip beside the game, this PC's details hidden -----------------------------
 
@@ -495,7 +302,7 @@ def part_collect(launcher_dir, base):
     e = base_env()
     pkg = os.path.join(base, "tester package")   # (the bundle inside a tester package: the package's pass is hidden too)
     shutil.rmtree(pkg, ignore_errors=True)
-    root = make_bundle(pkg, None)
+    root = make_bundle(pkg)
     game, user = os.path.join(root, "game"), os.path.join(root, "user")
     dump = stand_in_dump(base)
     put(os.path.join(root, "converter", "game.txt"), (dump + "\r\n").encode())
@@ -505,12 +312,12 @@ def part_collect(launcher_dir, base):
     put(os.path.join(pkg, "user", "beta", "pass.txt"), (pas + "\r\n").encode())
     put(os.path.join(pkg, "user", "beta", "console.txt"), (ticket + "\n").encode())
     big = "".join("line %06d of a long log\r\n" % i for i in range(120000))   # (3 MB: with AG_COLLECT_FILE_MB=1 its end)
-    state = json.dumps({"done": {"exe": os.path.join(game, "duskbloods_game.exe")}})
+    state = json.dumps({"done": {"exe": os.path.join(game, "afterglow.exe")}})
     logs = {"game/logs/afterglow_log.txt": "afterglow\r\n[hos MainThread] folder: %s\r\n[hos] romfs %s\\romfs\r\nconnect 198.51.100.23:443 "
                                       "and 127.0.0.1:443\r\npass %s ticket %s\r\nthe last line" % (game, dump, pas, ticket),
             "game/logs/afterglow_log.1.txt": "the run before, %s\\Documents\r\n" % profile,
             "game/logs/afterglow_log.3.txt": big,
-            "game/logs/afterglow_crash.txt": "crash at %s\\game\\duskbloods_game.exe\r\n" % root,
+            "game/logs/afterglow_crash.txt": "crash at %s\\game\\afterglow.exe\r\n" % root,
             "game/converter_log.txt": "Game: %s\r\n" % dump,
             "game/converter_state.json": state,
             "game/converter_link.log": "lld: 5 objects\n",
@@ -519,7 +326,7 @@ def part_collect(launcher_dir, base):
         put(os.path.join(root, *name.split("/")), text.encode("utf-8"))
     for other in ("game/code_000.c", "game/afterglow_log_notes.md", "user/save.dat"):   # (never in the zip)
         put(os.path.join(root, *other.split("/")), b"not a log")
-    zpath = os.path.join(game, "logs", "Duskbloods PC logs.zip")
+    zpath = os.path.join(game, "logs", "afterglow-logs.zip")
     names = ["about these logs.txt", "logs/afterglow_log.txt", "logs/afterglow_log.1.txt", "logs/afterglow_log.3.txt",
              "logs/afterglow_crash.txt", "game/converter_log.txt", "game/converter_state.json", "game/converter_link.log",
              "logs/launcher_log.txt"]
@@ -540,7 +347,7 @@ def part_collect(launcher_dir, base):
     check(got and not leaked, "collect: nothing private in the zip (folders, profile, user name, address, pass, ticket)",
           "%s\n%s" % (leaked, text[:3000]))
     g = got.get("logs/afterglow_log.txt", "")
-    miss = has(g, "folder: <Duskbloods PC>\\game\r\n", "[hos] romfs <your game>\\romfs\r\n", "connect <ip>:443 and 127.0.0.1:443",
+    miss = has(g, "folder: <Afterglow>\\game\r\n", "[hos] romfs <your game>\\romfs\r\n", "connect <ip>:443 and 127.0.0.1:443",
                "pass <hidden> ticket <hidden>\r\n")
     check(not miss and g.endswith("the last line\r\n"), "collect: the game's log hidden as the launcher's game log is",
           "missing %s\n%s" % (miss, g))
@@ -550,12 +357,12 @@ def part_collect(launcher_dir, base):
     check(len(b) > 3 and b[0] == "[launcher] this file has 3 MB: only its last 1 MB are here" and
           re.fullmatch(r"line \d{6} of a long log", b[1]) and b[-2] == "line 119999 of a long log" and b[-1] == "",
           "collect: a file over AG_COLLECT_FILE_MB keeps its end from a whole line, with a note", "\r\n".join(b[:3] + b[-3:]))
-    check('"<Duskbloods PC>\\\\game\\\\duskbloods_game.exe"' in got.get("game/converter_state.json", ""),
+    check('"<Afterglow>\\\\game\\\\afterglow.exe"' in got.get("game/converter_state.json", ""),
           "collect: a folder in JSON (\\\\) hidden too", got.get("game/converter_state.json", ""))
     about = got.get("about these logs.txt", "")
-    check(re.match(r"Logs of Duskbloods PC, collected by its launcher [0-9.]+\. Nothing was uploaded", about) and
+    check(re.match(r"Logs of Afterglow, collected by its launcher [0-9.]+\. Nothing was uploaded", about) and
           "  logs/afterglow_log.3.txt  %d bytes" % len(big) in about, "collect: about these logs.txt names the files", about)
-    check("collecting the logs into <Duskbloods PC>\\game\\logs\\Duskbloods PC logs.zip" in got.get("logs/launcher_log.txt", "") and
+    check("collecting the logs into <Afterglow>\\game\\logs\\afterglow-logs.zip" in got.get("logs/launcher_log.txt", "") and
           not os.path.exists(zpath + ".part"), "collect: the launcher's log in it, no .part left", got.get("logs/launcher_log.txt", ""))
 
     lg = os.path.join(root, "game", "logs", "launcher_log.txt")
@@ -567,25 +374,9 @@ def part_collect(launcher_dir, base):
         before = len(open(lg, encoding="utf-8", errors="replace").read())
         code, o = run([GUI, "--test-collect", "--root", root], e, out)
         log = open(lg, encoding="utf-8", errors="replace").read()[before:]
-        check(code == 0 and zip_of()[0] is None and re.search(r"window: .*Your logs are in <Duskbloods PC>\\game\\logs\\Duskbloods PC logs\.zip "
+        check(code == 0 and zip_of()[0] is None and re.search(r"window: .*Your logs are in <Afterglow>\\game\\logs\\afterglow-logs.zip "
                                                              r"\(8 files\)", log), "collect: the window's Collect my logs button",
               log + "\n" + o)
-
-    # (as make_bundle.py puts them at the bundle's top: the window keeps that name)
-    if NO_WINDOW:
-        skip("collect: the bundle's Collect my logs.cmd (the launcher beside it)")
-    else:
-        for src, name in ((GUI, "Duskbloods PC.exe"), (os.path.join(launcher_dir, "Collect my logs.cmd"), "Collect my logs.cmd")):
-            shutil.copyfile(src, os.path.join(root, name))
-        if os.path.exists(zpath):
-            os.remove(zpath)
-        before = len(open(lg, encoding="utf-8", errors="replace").read())
-        cmd_exe = os.path.join(os.environ.get("SystemRoot", "C:\\Windows"), "System32", "cmd.exe")
-        code, o = run([cmd_exe, "/d", "/c", os.path.join(root, "Collect my logs.cmd"), "--no-pause"], e, out)
-        log = open(lg, encoding="utf-8", errors="replace").read()[before:]
-        bad, got = zip_of()
-        check(code == 0 and bad is None and list(got) == names and "logs collected: logs/afterglow_log.txt, " in log,
-              "collect: the bundle's Collect my logs.cmd (the launcher beside it)", "%s\n%s\n%s" % (list(got), log, o))
 
     if os.path.exists(zpath):
         os.remove(zpath)
@@ -607,7 +398,7 @@ SDL_NONE = {"SDL_JOYSTICK_HIDAPI": "0", "SDL_JOYSTICK_RAWINPUT": "0", "SDL_JOYST
 def part_pads(launcher_dir, base, work):
     cli = CLI
     out = os.path.join(base, "out.txt")
-    root = make_bundle(os.path.join(base, "pads"), None)
+    root = make_bundle(os.path.join(base, "pads"))
     game, lg = os.path.join(root, "game"), os.path.join(root, "game", "logs", "launcher_log.txt")
     os.makedirs(game)
     none = base_env({"HOS_NO_SDL": "1", "AG_PADTEST_XINPUT": "off"})
@@ -668,10 +459,10 @@ def part_pads(launcher_dir, base, work):
 # ---- Bot Match's switch (user\beta\botmatch.txt) and a start's way online (--standin; launcher 0.3.5) ------------------
 
 def converted(parent, bin_dir, base):
-    """<parent>\\Duskbloods PC with the stub game as the converted game and converter\\game.txt naming the fake dump"""
-    root = make_bundle(parent, None)
+    """<parent>\\Afterglow with the stub game as the converted game and converter\\game.txt naming the fake dump"""
+    root = make_bundle(parent)
     os.makedirs(os.path.join(root, "game"))
-    shutil.copyfile(os.path.join(bin_dir, "stub_game.exe"), os.path.join(root, "game", "duskbloods_game.exe"))
+    shutil.copyfile(os.path.join(bin_dir, "stub_game.exe"), os.path.join(root, "game", "afterglow.exe"))
     put(os.path.join(root, "game", "sa", "image", "image.bin"), b"not an image")
     put(os.path.join(root, "converter", "game.txt"), (stand_in_dump(base) + "\r\n").encode())
     return root
@@ -945,9 +736,9 @@ def part_online(launcher_dir, base, bin_dir, romfs):
 
 # ---- part 2: H7's real converter on fake dumps ----------------------------------------------------------------------
 
-def game_build(bundle):
-    src = os.path.join(bundle, "converter", "src", "scripts", "converter", "agconvert.py")
-    m = re.search(r'^GAME_BUILD = "([0-9a-f]+)"', open(src, encoding="utf-8").read(), re.M)
+def game_build():
+    src = os.path.join(REPO, "tools", "launcher", "src", "converter.rs")
+    m = re.search(r'pub const GAME_BUILD: &str = "([0-9a-f]+)"', open(src, encoding="utf-8").read())
     if not m:
         raise SystemExit("no GAME_BUILD in %s" % src)
     return m.group(1)
@@ -980,20 +771,14 @@ def fake_dump(d, build, names=("main", "main.npdm", "subsdk0", "sdk", "rtld", "s
 def part2(launcher_dir, base, bundle):
     cli = CLI
     win = GUI
-    tool = os.path.join(bundle, "converter", "agconvert", "agconvert.exe")
-    if not os.path.isfile(tool):
-        nf = os.path.join(bundle, "converter", "agconvert.py")
-        why = ("a --no-freeze bundle has converter/agconvert.py, not the frozen converter/agconvert/agconvert.exe"
-               if os.path.isfile(nf) else "no converter/agconvert/agconvert.exe in the bundle")
-        check(False, "real converter: --bundle needs a frozen converter bundle (agconvert.exe)", why)
+    manifest = os.path.join(bundle, "converter", "manifest.json")
+    if not os.path.isfile(manifest):
+        check(False, "real converter: --bundle needs a bundle (converter\\manifest.json)", manifest)
         return
+    tool = manifest   # (--converter takes the bundle's manifest.json directly)
     out = os.path.join(base, "out.txt")
     e = base_env()
-    code, o = run([tool, "--help"], e, out, timeout=300)
-    if code != 0 or "--dry-run" not in o:
-        check(False, "real converter: --help lists --dry-run (a bundle of dusk-win-h7 1d2bc53 or later)", o)
-        return
-    build = game_build(bundle)
+    build = game_build()
     dumps = os.path.join(base, "dumps")
     shutil.rmtree(dumps, ignore_errors=True)
     good = fake_dump(os.path.join(dumps, "good"), build)
@@ -1002,7 +787,7 @@ def part2(launcher_dir, base, bundle):
     os.makedirs(os.path.join(dumps, "empty"))
     junk = fake_dump(os.path.join(dumps, "not nso"), build, main=b"not a program" * 20)
 
-    root = make_bundle(base, None)
+    root = make_bundle(base)
     game = os.path.join(root, "game")
 
     def sim(dump):
@@ -1013,7 +798,7 @@ def part2(launcher_dir, base, bundle):
         check("Not enough free disk space" in o, "real converter, dry run: this drive is short of space, said in plain words", o)
     else:
         miss = has(o, "converter: Game: ", "converter: Processor: ", "converter: Dry run: nothing is written.",
-                   "converter: Lift: into ", "converter: Link: ", "converter: Play: ", "converter: Disk: ",
+                   "converter: Lift: into ", "converter: Link: ", "converter: Disk: ",
                    "Your game passes the check (simulate")
         check(code == 0 and not miss, "real converter, dry run of a passing fake dump: the steps printed",
               "exit %s, missing %s\n%s" % (code, miss, o))
@@ -1027,31 +812,6 @@ def part2(launcher_dir, base, bundle):
         miss = has(o, "This game folder cannot be converted.", *words)
         check(code == 2 and not miss, "real converter: %s -> exit 2, its reason shown" % name,
               "exit %s, missing %s\n%s" % (code, miss, o))
-
-    # the launcher's own step lines (taken from a stand-in run) are accepted: a refused dump ends with 2, not 64
-    lines = []
-    fake_dir = os.path.join(base, "fake2")
-    shutil.rmtree(fake_dir, ignore_errors=True)
-    os.makedirs(fake_dir)
-    shutil.copyfile(os.path.join(base, "bin", "stub_game.exe"), os.path.join(fake_dir, "stub_game.exe"))
-    for step, text in (("check", CHECK_OK), ("convert", "@exit 1")):
-        with open(os.path.join(fake_dir, step + ".txt"), "w", encoding="utf-8") as f:
-            f.write(text + "\n")
-    r2 = make_bundle(os.path.join(base, "lines"), os.path.join(base, "bin", "agconvert.exe"))
-    for march in ([], ["--march", "v2"]):
-        if os.path.exists(os.path.join(fake_dir, "calls.txt")):
-            os.remove(os.path.join(fake_dir, "calls.txt"))
-        run([cli, "--convert", "--root", r2, "--dump", wrong] + march, base_env({"FAKE_AGCONVERT_DIR": fake_dir}), out)
-        lines += open(os.path.join(fake_dir, "calls.txt"), encoding="utf-8").read().splitlines()
-    for line in lines:
-        a = argv_of(line)
-        a = [tool] + [os.path.join(base, "lines_out") if x == os.path.join(r2, "game") else
-                      wrong if x == os.path.join(wrong, "romfs") else x for x in a[1:]]
-        a = [os.path.join(base, "lines_game.txt") if i and a[i - 1] == "--game-txt" else x for i, x in enumerate(a)]
-        code, o = run(a, e, out, timeout=300)
-        check(code == 2 and "REFUSED: " in o, "real converter takes the launcher's line: %s" % " ".join(a[1:]),
-              "exit %s\n%s" % (code, o))
-    shutil.rmtree(os.path.join(base, "lines"), ignore_errors=True)
 
     # the window with the real converter: a refused dump (the real check step), then the dry run of a passing one
     p = os.path.join(root, "game", "logs", "launcher_log.txt")
@@ -1075,15 +835,12 @@ def main():
     ap.add_argument("--bundle", help="a converter bundle (dusk-win-h7 1d2bc53 or later) for part 2")
     ap.add_argument("--keep", action="store_true", help="keep the test folder")
     ap.add_argument("--romfs", help="your game's romfs: the Bot Match start with real menu text (read only)")
-    ap.add_argument("--no-window", action="store_true", help="skip the window tests (which run afterglow-launcher.exe) and print each")
+    ap.add_argument("--no-window", action="store_true", help="skip the window tests (which run afterglow.exe) and print each")
     a = ap.parse_args()
     global CLI, GUI, NO_WINDOW
     NO_WINDOW = a.no_window
     launcher_dir = os.path.join(a.work, "launcher")
-    CLI = default_exe(a.work, "ag_launcher.exe")
-    GUI = default_exe(a.work, "afterglow-launcher.exe")
-    if not os.path.isfile(GUI):
-        GUI = default_exe(a.work, "Duskbloods PC.exe")
+    CLI = GUI = default_exe(a.work, "afterglow.exe")
     for exe in (CLI,) if a.no_window else (CLI, GUI):
         if not os.path.isfile(exe):
             raise SystemExit("no %s: build it (tools\\launcher\\build_launcher.cmd: cargo build --release --target "

@@ -66,7 +66,7 @@ This project is licensed under the GNU General Public License, version 3 or (at 
 - Source: https://github.com/powzix/ooz, the "Kraken decompressor for Windows" by Powzix (0503806)
 - License: GNU General Public License v3.0 (GPL-3.0); compatible with this project's GPL-3.0-or-later
 - Components vendored: `third_party/ooz/kraken.cpp`, `bitknit.cpp` and `lzna.cpp`, unmodified. `third_party/ooz/stdafx.h` is this project's own stand-in for the MSVC precompiled header they expect (Windows types, SSE2 include, the MSVC intrinsics and the timing calls its command-line half mentions).
-- Use: decoding the game's KRAK-compressed `param/drawparam` gparams at startup when `HOS_GPARAM_FX` asks for an effect toggle, then re-wrapping the patched payload as a stored-block Kraken stream (`host/gparam_fx.c`). It also decodes the Controller Settings pad sprite's blocks on the first open when `HOS_PAD_ART=1` (`host/pad_art.c`), and the game's DCX KRAK files in place of its lifted Oodle decoder (`HOS_NATIVE_DECOMP`, `host/hos_decomp.c`). The decoder's own `main()` is compiled but unused (renamed at build time); `host/gparam_fx_ooz.cpp` and `host/pad_bc7.cpp` are the C++ in the host. The launcher's Cargo build links the same decoder through `tools/launcher/build.rs` (the `cc` crate compiles `third_party/ooz/kraken.cpp`, `bitknit.cpp` and `lzna.cpp`, unmodified, into `afterglow-launcher`).
+- Use: decoding the game's KRAK-compressed `param/drawparam` gparams at startup when `HOS_GPARAM_FX` asks for an effect toggle, then re-wrapping the patched payload as a stored-block Kraken stream (`host/gparam_fx.c`). It also decodes the Controller Settings pad sprite's blocks on the first open when `HOS_PAD_ART=1` (`host/pad_art.c`), and the game's DCX KRAK files in place of its lifted Oodle decoder (`HOS_NATIVE_DECOMP`, `host/hos_decomp.c`). The decoder's own `main()` is compiled but unused (renamed at build time); `host/gparam_fx_ooz.cpp` and `host/pad_bc7.cpp` are the C++ in the host. The launcher's Cargo build links the same decoder through `tools/launcher/build.rs` (the `cc` crate compiles `third_party/ooz/kraken.cpp`, `bitknit.cpp` and `lzna.cpp`, unmodified, into `afterglow`).
 - Notice: Linking ooz subjects the resulting binary to GPL-3.0 terms, which this project already is.
 
 ## sse2neon
@@ -80,7 +80,7 @@ This project is licensed under the GNU General Public License, version 3 or (at 
 - Source: https://github.com/madler/zlib; the Rust launcher links `libz-sys` 1.1.33 (`MIT OR Apache-2.0`, verified from its crate manifest) with the `static` feature (Cargo.lock checksum `fee3f59f4321dab0c78d828942e7aa09d0bd8ad6e78a501977e6bf3d02938045`), which builds zlib from its bundled C sources.
 - License: zlib License
 - Components used: zlib's `adler32.c`, `compress.c`, `crc32.c`, `deflate.c`, `inffast.c`, `inflate.c`, `inftrees.c`, `trees.c`, `uncompr.c`, `zutil.c`, compiled unmodified and linked statically into the launcher (`tools/launcher/build.rs` via `libz-sys`).
-- Use: inflating the game's DFLT DCX files and writing the Bot Match text mod as a zlib level 9 DCX (`tools/launcher/botmatch_text.cpp:94,105`); deflating the files in "Duskbloods PC logs.zip" (`tools/launcher/src/collect.rs`).
+- Use: inflating the game's DFLT DCX files and writing the Bot Match text mod as a zlib level 9 DCX (`tools/launcher/botmatch_text.cpp:94,105`); deflating the files in "afterglow-logs.zip" (`tools/launcher/src/collect.rs`).
 - Rust build: `tools/launcher/build.rs` compiles `botmatch_text.cpp` against that static zlib and names the archive (`cargo:rustc-link-lib=static=z`); `flate2` (1.1.11 in `tools/launcher/Cargo.lock`) stays on the pure-Rust `miniz_oxide` backend because its `zlib` feature is not enabled, so exactly one zlib is linked. `libz-sys`'s `vcpkg` 0.2.15 build dependency (`MIT/Apache-2.0`, verified from its crate manifest) only runs when a system zlib is requested, which this build does not do. All 715 Cargo registry crates were verified from local crate manifests: 0 missing licenses, 0 GPL-3.0 conflicts.
 - Notice: the zlib licence is permissive and compatible with this project's GPL-3.0-or-later.
 
@@ -109,21 +109,21 @@ This project is licensed under the GNU General Public License, version 3 or (at 
 - Source: https://github.com/zed-industries/gpui (crates.io `gpui` 0.3.0, `crates/gpui`)
 - Pinned Commit: `531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`; Cargo.lock checksum `92c8921628e3982138048a3f759d156040a440ca299c99977a8472e4c311035c`
 - License: Apache License 2.0 (Apache-2.0); copyright 2022-2025 Zed Industries, Inc.
-- Components used: the GPUI UI framework as a Cargo dependency of `tools/launcher` (`afterglow-launcher`), not vendored or modified.
+- Components used: the GPUI UI framework as a Cargo dependency of `tools/launcher` (`afterglow`), not vendored or modified.
 - Notice: Apache-2.0 is compatible with GPL-3.0; the combined launcher binary is distributed under GPL-3.0-or-later.
 
 ## gpui-component (GPUI Kit components)
 - Source: https://github.com/longbridge/gpui-kit (crates.io `gpui-component` 1.0.0, `crates/component`)
 - Pinned Commit: `9c586e3a6ee147841a75aed97a33dcc8f47a870f`; Cargo.lock checksum `9f7120d6584a1008974c4cd47085dc7e3a418db22dc499fa2fac062961300339`
 - License: Apache License 2.0 (Apache-2.0); copyright 2024-2026 Longbridge <https://longbridge.com>
-- Components used: the GPUI Kit widget library as a Cargo dependency of `tools/launcher` (`afterglow-launcher`), not vendored or modified.
+- Components used: the GPUI Kit widget library as a Cargo dependency of `tools/launcher` (`afterglow`), not vendored or modified.
 - Notice: Apache-2.0 is compatible with GPL-3.0; the combined launcher binary is distributed under GPL-3.0-or-later.
 
 ## gpui_platform (GPUI platform selector)
 - Source: https://github.com/zed-industries/gpui (crates.io `gpui_platform` 0.3.0, `crates/gpui_platform`)
 - Pinned Commit: `531fd5df2f7fb9c6f8406f885c5254dfa5755ba9`; Cargo.lock checksum `7efcdfacb024cdf0e542353fb81900d74208ccf616cae844d9e7442a106d42d1`
 - License: Apache License 2.0 (Apache-2.0); copyright 2022-2025 Zed Industries, Inc.
-- Components used: selecting the GPUI platform backend as a Cargo dependency of `tools/launcher` (`afterglow-launcher`), not vendored or modified.
+- Components used: selecting the GPUI platform backend as a Cargo dependency of `tools/launcher` (`afterglow`), not vendored or modified.
 - Notice: Apache-2.0 is compatible with GPL-3.0; the combined launcher binary is distributed under GPL-3.0-or-later.
 
 ## Update client crates (launcher self-update)
@@ -185,10 +185,19 @@ These crates are resolved in `tools/launcher/Cargo.lock` and consumed unmodified
 - License: BSD 3-Clause (`share/licenses/opus/COPYING` upstream)
 - Component: `libopus-0.dll` and headers/import libs in `converter/sysroot`; unmodified.
 
+## CPython (Windows converter bundle)
+- Source: https://www.python.org/ftp/python/3.12.10/python-3.12.10-embed-amd64.zip (CPython 3.12.10, Windows embeddable package, x86-64)
+- SHA-256: `4acbed6dd1c744b0376e3b1cf57ce906f9dc9e95e68824584c8099a63025a3c3`
+- License: Python Software Foundation License Version 2 (PSF-2.0, GPL-compatible)
+- Component: unmodified embeddable runtime staged into `toolchain/python/`; the launcher runs the lifter with its `toolchain/python/python.exe`.
+
 ## lz4
 - Source: https://github.com/lz4/lz4/releases/tag/v1.11.1
 - License: BSD 2-Clause
 - Component: `lz4.dll` built from `lz4/lib/lz4.c` during bundle creation (`converter/bin/lz4.dll`), used by the lifter's lz4.block.
+- Wheel: lz4 4.3.3 (`lz4-4.3.3-cp312-cp312-win_amd64.whl`) from https://files.pythonhosted.org/packages/c4/5d/7b70965a0692de29af2af1007fe837f46fd456bbe2aa8f838a8543a3b5cb/lz4-4.3.3-cp312-cp312-win_amd64.whl
+- Wheel SHA-256: `5d35533bf2cee56f38ced91f766cd0038b6abf46f438a80d50c52750088be93f`
+- Wheel component: unpacked into `toolchain/python/Lib/site-packages/` (lz4 and lz4.block) for the embedded Python runtime.
 
 ## OpenSSL (Windows converter bundle)
 - The Windows llvm-mingw bundle stages OpenSSL 4.1.0 (https://github.com/openssl/openssl/releases/tag/openssl-4.1.0, MSYS2 UCRT64 mingw-w64-ucrt-x86_64-openssl-4.1.0-1, Apache License 2.0): `libcrypto-4-x64.dll`, `libssl-4-x64.dll`, headers/import libs, `etc/ssl`, `share/licenses/openssl/LICENSE`.

@@ -1,4 +1,4 @@
-"""Windows: an unattended run of duskbloods_game on a private desktop that is never shown (boot checks).
+"""Windows: an unattended run of afterglow on a private desktop that is never shown (boot checks).
 
     python scripts/win/headless_run.py [--budget 300] [--windowed] [--shot-every 300] [--env NAME=VALUE ...]
     python scripts/win/headless_run.py --check      (only the start conditions)
@@ -38,7 +38,7 @@ import audio_summary  # noqa: E402  (scripts/win: the run's sound from nn_audio.
 STANDIN = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "online_standin.py")
 
 EMULATORS = ("lichii*.exe", "eglantine*.exe", "eden*.exe", "yuzu*.exe")
-GAME_EXE = "duskbloods_game.exe"
+GAME_EXE = "afterglow.exe"
 
 k32 = ctypes.WinDLL("kernel32", use_last_error=True)
 u32 = ctypes.WinDLL("user32", use_last_error=True)
@@ -297,8 +297,7 @@ def preconditions(args, own_pid=None):
     emus = emulators_running(own_pid)
     if emus:
         why.append("an emulator runs: " + ", ".join(emus))
-    games = [n for p, n in processes() if n.lower().startswith("duskbloods_game") and n.lower().endswith(".exe")
-             and p != own_pid]
+    games = [n for p, n in processes() if n.lower() == "afterglow.exe" and p != own_pid]
     if len(games) > (1 if args.second else 0):
         why.append("the game already runs %d time(s) (--second allows one other)" % len(games))
     free = shutil.disk_usage(args.work).free / 2**30
@@ -561,7 +560,7 @@ class Run:
                 if pid == self.pi.dwProcessId:
                     continue
                 n = names.get(pid) or dict((q, m) for q, m in processes()).get(pid, "")
-                if n.lower().startswith("duskbloods_game") and n.lower().endswith(".exe"):
+                if n.lower() == "afterglow.exe":
                     game = (pid, n)
             if game is None:
                 if launcher_code is not None and not self.job_pids():
@@ -732,7 +731,7 @@ class Run:
 
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n")[0])
-    p.add_argument("--work", default=env.WORK_DIR, help="the build (duskbloods_game.exe, sa/image/image.bin)")
+    p.add_argument("--work", default=env.WORK_DIR, help="the build (afterglow.exe, sa/image/image.bin)")
     p.add_argument("--romfs", default=os.path.join(env.GAME_DIR, "romfs"))
     p.add_argument("--budget", type=int, default=300, help="seconds before the game is ended")
     p.add_argument("--windowed", action="store_true", help="a window on the private desktop (no HOS_HEADLESS)")
@@ -741,8 +740,8 @@ def main():
                    help="RX_VK_SHOT_W x RX_VK_SHOT_H")
     p.add_argument("--script", help="HOS_INPUT_SCRIPT presses, e.g. \"40:A,45:A\" (live ones: append to live_input.txt)")
     p.add_argument("--audio-check", action="store_true", help="sound output at volume 0 (HOS_AUDIO_MUTE), dumped to audio.wav")
-    p.add_argument("--launcher", help="start this launcher (ag_launcher.exe --play --game <work> ...), then follow the game")
-    p.add_argument("--exe", default=GAME_EXE, help="the game's exe in --work (e.g. duskbloods_game_gui.exe)")
+    p.add_argument("--launcher", help="start this launcher (afterglow.exe --play --game <work> ...), then follow the game")
+    p.add_argument("--exe", default=GAME_EXE, help="the game's exe in --work (e.g. afterglow.exe)")
     p.add_argument("--no-std", action="store_true", help="no std handles: the game logs to afterglow_log.txt beside it")
     p.add_argument("--question", help="what this run is to answer (owner rule: no question, no run)")
     p.add_argument("--user-from", help="a test user folder copied fresh into the run (the source stays as it is)")

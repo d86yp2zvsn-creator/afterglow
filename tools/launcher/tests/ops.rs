@@ -2,7 +2,7 @@
 //!
 //! `collect` is checked by parsing the zip it wrote (the writer is hand-rolled, so the reader here is too: a central
 //! directory read back, a local header at the offsets it names, a raw-inflate of the data). `convert` is checked against
-//! the converter's own `COMPILE_LINE` (`scripts/converter/agconvert.py:32`), the exit codes and the line->progress mapping.
+//! the converter's own `COMPILE_LINE`, the exit codes and the line->progress mapping.
 //! `standin` is checked on a real folder's `standin.json` and `game_env.cmd`. `online` is checked against HMAC-SHA256 vectors
 //! computed outside Rust (Python's `hmac`), so a wrong label, order or truncation cannot pass.
 
@@ -234,7 +234,7 @@ fn the_line_splitter_completes_lines_and_flushes_the_last_one_with_crlf() {
 
 #[test]
 fn the_converters_progress_line_parses_exactly_as_the_launcher_parses_it() {
-    // scripts/converter/agconvert.py:32 COMPILE_LINE, with its own test's values
+    // the converter's COMPILE_LINE, with its own test's values
     let line = format!("[{:3}/{:3}] {:3}%  {}  (compiler memory {:.1} GB)", 7, 85, 14, "code_000.c", 2.25);
     assert_eq!(line, "[  7/ 85]  14%  code_000.c  (compiler memory 2.2 GB)");
     assert_eq!(convert::parse_progress(&line), Some(convert::Progress { n: 7, m: 85, pct: 14 }));
@@ -384,7 +384,7 @@ fn find_dump_prefers_converter_game_txt_then_the_folder_beside_it() {
 
 #[test]
 fn run_tool_reads_the_lines_of_a_real_child_and_its_exit_code() {
-    // (sh stands in for agconvert: the line splitting, the CR trimming and the exit code are the same)
+    // (sh stands in for the converter: the line splitting, the CR trimming and the exit code are the same)
     let d = tmp("convert_run_tool");
     #[cfg(unix)]
     let tool = d.join("fake.sh");

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build duskbloods_game native executable from lifted C and host runtime."""
+"""Build afterglow native executable from lifted C and host runtime."""
 import argparse
 import concurrent.futures
 import hashlib
@@ -12,6 +12,7 @@ import time
 import env
 import progress
 import re
+import build_lib
 
 WIN = os.name == "nt"   # (Windows: scripts/win_build.py has the target, the libraries and the link)
 MAC = sys.platform == "darwin"   # (Apple silicon, Homebrew, the system linker)
@@ -33,7 +34,7 @@ def mac_jobs():
 def parse_args():
     env_opt = os.environ.get("BUILD_CHUNK_OPT", "O2").upper()
     default_chunk_opt = env_opt if env_opt in ("O1", "O2") else "O2"
-    p = argparse.ArgumentParser(description="Compile and link duskbloods_game")
+    p = argparse.ArgumentParser(description="Compile and link afterglow")
     p.add_argument("--work", default=env.WORK_DIR)
     p.add_argument("--host", default=str(env.REPO / "host"))
     p.add_argument("--jobs", "-j", type=int, default=mac_jobs() if MAC else 12)
@@ -42,16 +43,17 @@ def parse_args():
                    help="Optimization level for lifted chunks: O2 (default, adds -march=x86-64-v3) or O1")
     p.add_argument("--dry-run", "-n", action="store_true", help="Print compilation commands without running them")
     p.add_argument("--runtime-only", action="store_true",
-                   help="(make_bundle.py) the gen holds the lifter's runtime files and no game chunks: with --dry-run "
+                   help="(make_bundle.py, --lib) the gen holds the lifter's runtime files and no game chunks: with --dry-run "
                         "print the commands without looking for the ENTRY_HOOK, texpool or A62 fix5 sites a real gen has")
+    p.add_argument("--lib", action="store_true",
+                   help="build the library split: <work>/lib/libafterglow_host.a (afterglow_host.lib on MSVC) from the host, "
+                        "plus its export files; with a game gen also <work>/afterglow_game.so/.dylib/.dll")
     p.add_argument("--progress-json", metavar="PATH", default=os.environ.get(progress.ENV) or None,
                    help="also write the compile's progress, ETA included, to PATH as JSON, rewritten per file "
                         "(also " + progress.ENV + ")")
     p.add_argument("--check", action="store_true",
                    help="print {compile, relink, gen_changed, version_changed} as JSON and stop: what a build would do "
                         "now, without compiling, linking or writing anything under --work")
-    p.add_argument("--gui", action="store_true",
-                   help="Windows: also link duskbloods_game_gui.exe, without a console window (its log: afterglow_log.txt beside it)")
     return p.parse_args()
 
 def compile_file(cmd, src, obj):
@@ -545,7 +547,7 @@ def bundled_runtime_dir():
 
 
 def linux_static_libgcc():
-    """-static-libgcc for a bundled runtime so duskbloods_game needs no libgcc_s.so.1."""
+    """-static-libgcc for a bundled runtime so afterglow needs no libgcc_s.so.1."""
     return ["-static-libgcc"] if bundled_runtime_dir() else []
 
 
@@ -740,6 +742,24 @@ def check_state(exe_path, stamp, all_objs, n_compile, version_changed=False):
             "gen_changed": gen_changed, "version_changed": version_changed}
 
 
+def write_runtime_gen(gen_dir):
+    """A gen with only the lifter's runtime files (no game chunks): enough for the generic host library.
+    Same generators make_bundle.runtime_gen uses; code_000.c is not needed because no chunks are built."""
+    import env
+    for p in reversed(env.LIFTER_PATHS):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    import a64_rtgen, rtgen, a64_lift
+    os.makedirs(gen_dir, exist_ok=True)
+    rtgen.write(gen_dir)
+    a64_rtgen.write(gen_dir)
+    with open(os.path.join(gen_dir, "a64_fpx.h"), "w", newline="\n") as f:
+        f.write(a64_lift.fpx_header(set()))
+        if a64_lift.local_flags():
+            f.write(a64_lift.FCMPK_HEADER)
+    print("Library: runtime gen " + gen_dir)
+
+
 PROGRESS = None   # (the progress file of a real build, for the failure mark at exit)
 
 
@@ -747,8 +767,8 @@ def main():
     global PROGRESS
     args = parse_args()
     scan = None
-    if args.runtime_only and not args.dry_run:
-        sys.exit("--runtime-only: only with --dry-run (a real build needs the game chunks its sites are spliced into)")
+    if args.runtime_only and not (args.dry_run or args.check or args.lib):
+        sys.exit("--runtime-only: only with --dry-run or --lib (a monolithic build needs the game chunks its sites are spliced into)")
     if not (args.dry_run or args.check):
         PROGRESS = args.progress_json
         progress.reset(PROGRESS)
@@ -771,8 +791,13 @@ def main():
     if speed.describe():
         print("Build: speed knobs: " + speed.describe())
     gen_dir = os.path.join(args.work, "sa", "gen")
+    if args.lib and args.runtime_only and not (args.dry_run or args.check) and not os.path.exists(os.path.join(gen_dir, "a64.h")):
+        write_runtime_gen(gen_dir)
     speed.check_pgo(gen_dir)   # (AFTERGLOW_PGO_USE: a profile from another lift is refused)
     build_dir = os.path.join(args.work, "sa", "build")
+    host_gen_dir = os.path.join(build_dir, "host_gen") if args.lib else ""
+    if host_gen_dir and not (args.dry_run or args.check) and os.path.exists(os.path.join(gen_dir, "a64.h")):
+        build_lib.write_host_gen(gen_dir, host_gen_dir)
     # soft CPU write watch (A64_WRITE_TRACK), default on; AFTERGLOW_WRITE_TRACK=0 builds without it in obj_<opt>
     wt_flags = ["-DA64_WRITE_TRACK"] if os.environ.get("AFTERGLOW_WRITE_TRACK", "1") != "0" else []
     # AG_LIFT_BLR_IC=1: the lifted BLR/BR site checks its second target inline (rt/a64.h A64_ICALL_IC2)
@@ -819,6 +844,8 @@ def main():
         print(f"Build: AFTERGLOW_MARKS={marks} ({mk_flags[0]}{', chunks -fno-inline' if marks == 'count' else ''}): not a timing build")
     opt_tag = args.chunk_opt + ("_wt" if os.environ.get("AFTERGLOW_WRITE_TRACK", "1") != "0" else "") + ("_tbi" + tbi if tbi_flags else "") + ("_mk" + marks if mk_flags else "") + ("_ic" if ic_flags else "") + ("" if fma3_on or MAC else "_nofma") + speed.chunk_tag()
     obj_subdir = f"obj_win_{opt_tag}" if win_mingw else f"obj_{opt_tag}"
+    if args.lib:
+        obj_subdir += "_lib"
     obj_dir = os.path.join(build_dir, obj_subdir)
     if not (args.dry_run or args.check):
         # Link legacy obj to obj_O1 when available to preserve seeded caches
@@ -829,7 +856,7 @@ def main():
                 pass
         os.makedirs(obj_dir, exist_ok=True)
         progress.cleanup_tmp(obj_dir)
-    exe_path = os.path.join(args.work, "duskbloods_game" + (".exe" if win_any else ""))
+    exe_path = os.path.join(args.work, "afterglow" + (".exe" if win_any else ""))
     global ROOTS
     ROOTS = tuple(sorted((args.work, os.path.dirname(os.path.abspath(args.host))), key=len, reverse=True))
     if OBJ_CACHE:
@@ -977,7 +1004,7 @@ def main():
         "-fno-unroll-loops",
         "-I" + gen_dir,
         "-DA64_CHUNK",
-    ] + wt_flags + ic_flags + (["-fno-inline"] if marks == "count" else [])
+    ] + (["-fvisibility=hidden"] if args.lib else []) + (["-fPIC"] if args.lib and not win_any else []) + wt_flags + ic_flags + (["-fno-inline"] if marks == "count" else [])
     if fma3_on:
         print("Build: A64_FPX_FMA3 enabled (-mfma -ffp-contract=off)")
         chunk_tail += ["-mfma", "-ffp-contract=off"]
@@ -1009,7 +1036,7 @@ def main():
         o = os.path.join(helper_obj_dir, base + ".o")
         gen_flags = cc + speed.helper_flags(["-O1", "-g0"]) + [
             "-I" + gen_dir,
-        ] + wt_flags + ic_flags
+        ] + (["-fvisibility=hidden"] if args.lib else []) + (["-fPIC"] if args.lib and not win_any else []) + wt_flags + ic_flags
         cmd = gen_flags + [
             "-MD", "-MF", o + ".d",
             "-c", s, "-o", o
@@ -1030,13 +1057,14 @@ def main():
         o = os.path.join(host_obj_dir, base + ".o")
         host_flags = cc + [
             "-O2", "-g0",
+        ] + (["-I" + host_gen_dir] if host_gen_dir else []) + [
             "-I" + gen_dir,
             "-I" + args.host,
             "-I" + version_dir,
         ] + extra_host_inc + ([] if win_any else ["-I" + os.path.join(args.host, "posix")]) + [
             "-I" + os.path.join(os.path.dirname(args.host), "third_party", "stb"),
             "-D_WIN32_WINNT=0x0A00" if win_mingw else "-D_GNU_SOURCE",
-        ] + (["-D_DARWIN_C_SOURCE", "-ffp-contract=off"] if MAC else []) + wt_flags + ic_flags + speed.host_flags() + pkg_cflags
+        ] + (["-D_DARWIN_C_SOURCE", "-ffp-contract=off"] if MAC else []) + (["-DAFTERGLOW_GAME_LIB"] if args.lib else []) + (["-fPIC"] if args.lib and not win_any else []) + wt_flags + ic_flags + speed.host_flags() + pkg_cflags
         if ooz_srcs and not win_msvc:   # (win_msvc: win_build.deps adds it, only when it has built ooz.lib)
             host_flags.append("-DHOS_HAVE_OOZ")
         cmd = host_flags + [
@@ -1052,7 +1080,7 @@ def main():
         base = "cpp_" + os.path.splitext(os.path.basename(s_cpp))[0]
         o = os.path.join(host_obj_dir, base + ".o")
         cpp_cflags = ["-O2", "-g0", "-std=c++17", "-fno-exceptions", "-fno-rtti",
-                      "-I" + ooz_dir, "-I" + args.host, "-I" + gen_dir]
+                      "-I" + ooz_dir, "-I" + args.host] + (["-I" + host_gen_dir] if host_gen_dir else []) + ["-I" + gen_dir] + (["-DAFTERGLOW_GAME_LIB"] if args.lib else []) + (["-fPIC"] if args.lib and not win_any else [])
         if s_cpp in ooz_srcs:
             cpp_cflags.append("-Dmain=ooz_vendored_main_unused")
         cpp_all = cpp_cflags + wt_flags
@@ -1061,6 +1089,124 @@ def main():
             "-c", s_cpp, "-o", o
         ]
         all_jobs.append((cmd, s_cpp, o, job_key(s_cpp, cxx + cpp_all, [ooz_dir, args.host, gen_dir])))
+
+    if args.lib:
+        # Library split: host archive first (its exports filter the game's weak stubs), then the game library.
+        host_source_set = set(host_srcs + host_cpp + ooz_srcs)
+        host_jobs = [j for j in all_jobs if j[1] in host_source_set]
+        game_jobs = [j for j in all_jobs if j[1] not in host_source_set] if not args.runtime_only else []
+
+        def _compile_lib_jobs(jobs):
+            pending = []
+            for job in jobs:
+                cmd, src, o, key = job[:4]
+                hkey = job[4] if len(job) > 4 else None
+                fresh = (needs_build(src, o, args.force, key) if hkey is None
+                         else needs_build_hooked(src, o, hkey, args.force, key))
+                if fresh:
+                    pending.append((cmd, src, o, key, hkey))
+            if args.dry_run:
+                for job in jobs:
+                    print(" ".join(job[0]))
+                return
+            print(f"Total compilation targets: {len(jobs)} ({len(pending)} to rebuild, {len(jobs) - len(pending)} up-to-date)")
+            if not pending:
+                return
+            with concurrent.futures.ThreadPoolExecutor(max_workers=args.jobs) as ex:
+                futs = {ex.submit(compile_job, cmd, s, o, key, args.force): (s, o, hkey)
+                        for cmd, s, o, key, hkey in pending}
+                for fut in concurrent.futures.as_completed(futs):
+                    how, src, err, elap = fut.result()
+                    src, o, hkey = futs[fut]
+                    if how == "failed":
+                        print(f"\n[FAIL] {os.path.basename(src)} failed ({elap:.1f}s):\n{err}", file=sys.stderr)
+                        sys.exit(1)
+                    if hkey is not None:
+                        write_hook_key(o, hkey)
+                    print(f"Compiled {os.path.basename(src):24s} in {elap:.1f}s")
+
+        if args.dry_run:
+            print(f"Dry run ({args.chunk_opt}): {len(host_jobs) + len(game_jobs)} targets, obj_dir={obj_dir}")
+            _compile_lib_jobs(host_jobs)
+            if not args.runtime_only:
+                _compile_lib_jobs(game_jobs)
+            return
+
+        _compile_lib_jobs(host_jobs)
+        lib_dir, archive_path, exports_path, def_path, mac_exports_path = build_lib.paths(args.work, win_msvc)
+        os.makedirs(lib_dir, exist_ok=True)
+        host_objs = sorted((j[2] for j in host_jobs), key=lambda p: os.path.basename(p))
+        build_lib.make_archive(archive_path, host_objs, win_msvc=win_msvc, mac=MAC)
+        exports = build_lib.write_host_exports(host_objs, lib_dir, win_msvc=win_msvc)
+        print(f"Host library: {archive_path} ({len(host_objs)} objects, {len(exports)} exports)")
+        print(f"Host exports: {exports_path} {def_path} {mac_exports_path}")
+        if args.runtime_only:
+            return
+
+        # Full library build: drop host-exported weak defaults (runtime hooks, imp_* stubs), add the entry table.
+        rt_jobs = [j for j in game_jobs if os.path.basename(j[1]) == "a64_rt.c"]
+        game_jobs = [j for j in game_jobs if os.path.basename(j[1]) != "a64_rt.c"]
+        if rt_jobs:
+            old = rt_jobs[0]
+            old_cmd, old_src, old_o, old_key = old[:4]
+            filtered_src = os.path.join(build_dir, "gen_lib_rt.c")
+            removed, kept = build_lib.filter_game_rt(old_src, filtered_src, set(exports))
+            print(f"Game runtime: {removed} weak hooks removed (host exports), {kept} kept")
+            new_cmd = [filtered_src if x == old_src else x for x in old_cmd]
+            flags_i = old_cmd.index("-MD")
+            new_key = job_key(filtered_src, old_cmd[1:flags_i], [gen_dir])
+            game_jobs.append((new_cmd, filtered_src, old_o, new_key))
+        stub_jobs = [j for j in game_jobs if os.path.basename(j[1]) == "a64_stubs.c"]
+        game_jobs = [j for j in game_jobs if os.path.basename(j[1]) != "a64_stubs.c"]
+        if stub_jobs:
+            old = stub_jobs[0]
+            old_cmd, old_src, old_o, old_key = old[:4]
+            filtered_src = os.path.join(build_dir, "gen_lib_stubs.c")
+            removed, kept = build_lib.filter_game_stubs(old_src, filtered_src, set(exports))
+            print(f"Game stubs: {removed} removed (host exports), {kept} kept")
+            new_cmd = [filtered_src if x == old_src else x for x in old_cmd]
+            flags_i = old_cmd.index("-MD")
+            new_key = job_key(filtered_src, old_cmd[1:flags_i], [gen_dir])
+            game_jobs.append((new_cmd, filtered_src, old_o, new_key))
+        entry_src = os.path.join(build_dir, "afterglow_game_entry.c")
+        build_lib.write_game_entry(entry_src)
+        entry_obj = os.path.join(obj_dir, "afterglow_game_entry.o")
+        entry_cflags = cc + ["-O1", "-g0", "-fvisibility=hidden"] + ([] if win_any else ["-fPIC"]) + \
+            ["-I" + gen_dir, "-I" + args.host] + ([] if win_any else ["-I" + os.path.join(args.host, "posix")]) + wt_flags + ic_flags
+        entry_cmd = entry_cflags + ["-MD", "-MF", entry_obj + ".d", "-c", entry_src, "-o", entry_obj]
+        game_jobs.append((entry_cmd, entry_src, entry_obj, job_key(entry_src, entry_cflags, [gen_dir, args.host])))
+        _compile_lib_jobs(game_jobs)
+
+        game_out = os.path.join(args.work, "afterglow_game" +
+                                (".dll" if win_any else ".dylib" if MAC else ".so"))
+        game_def = os.path.join(build_dir, "afterglow_game.def")
+        build_lib.write_game_def(game_def)
+        game_objs = [j[2] for j in game_jobs]
+        rsp_path = os.path.join(build_dir, "objs_lib_game.rsp")
+        with open(rsp_path, "w") as f:
+            f.write(rsp_text(game_objs, bool(toolchain.mingw())))
+        print(f"Linking {game_out} from {len(game_objs)} object files (--lib)...")
+        if win_msvc:
+            lib_link_cmd = ["lld-link", "/nologo", "/dll", "/machine:x64", "/opt:ref", "/opt:icf", "/incremental:no",
+                        "/def:" + game_def, "/out:" + game_out, "@" + rsp_path]
+        elif win_mingw:
+            lib_link_cmd = [cc[0], "-shared", "-fuse-ld=lld", "-static", "@" + rsp_path, "-o", game_out]
+        elif MAC:
+            lib_link_cmd = ["clang", "-dynamiclib", "-Wl,-undefined,dynamic_lookup", "-Wl,-dead_strip",
+                        "@" + rsp_path, "-o", game_out]
+        else:
+            lib_link_cmd = ["clang", "-shared", "-fuse-ld=lld", "-Wl,-soname,afterglow_game.so",
+                        "-Wl,--allow-shlib-undefined", "@" + rsp_path, "-lm", "-o", game_out]
+        t_link = time.time()
+        res = subprocess.run(lib_link_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if res.returncode:
+            detail = (res.stderr or "") + (res.stdout or "")
+            print(f"*** GAME LIBRARY LINK FAILED ***\n{detail}", file=sys.stderr)
+            sys.exit(1)
+        n_defined = build_lib.check_game_symbols(game_out, set(exports))
+        print(f"Game symbols: {n_defined} defined, none exported by the host")
+        print(f"Successfully linked {game_out} ({os.path.getsize(game_out) / (1024 * 1024):.1f} MB) in {time.time() - t_link:.2f}s")
+        return
 
     # Filter needed compilations
     to_compile = []
@@ -1146,7 +1292,7 @@ def main():
     elif win_mingw:
         res_path = write_win_icon(args.work, build_dir, toolchain)
         link_cmd = cxx + [   # (clang++: the C++ host objects take operator new[] from libc++)
-            "-fuse-ld=lld",
+            "-fuse-ld=lld", "-mwindows",
             "-static-libstdc++", "-static-libgcc",   # (libc++ and libunwind inside the exe: no toolchain DLLs beside it)
             "@" + rsp_path,
             *([res_path] if res_path else []),
@@ -1218,19 +1364,9 @@ def main():
     if not win_any and not MAC and bundled_runtime_dir():
         n = copy_bundled_runtime(os.environ["AFTERGLOW_BUNDLE_RUNTIME"], args.work)
         print(f"Bundled {n} runtime library entries into {os.path.join(args.work, 'lib')}")
-    if win_msvc and args.gui:   # (same objects; with no console, hos_main.c sends stderr to afterglow_log.txt)
-        gui_path = exe_path[:-len(".exe")] + "_gui.exe"
-        gui_cmd = ["-Wl,/SUBSYSTEM:WINDOWS" if a == "-Wl,/SUBSYSTEM:CONSOLE" else a
-                   for a in win_build.link_cmd(rsp_path, gui_path, pkg_libs)] + ["-Wl,/ENTRY:mainCRTStartup"]
-        gui_cmd += speed.link_flags(gui_path, os.path.join(build_dir, "lto_cache_" + opt_tag))   # (PGO runtime, LTO)
-        res = subprocess.run(gui_cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-        if res.returncode != 0:
-            print(f"GUI exe NOT linked: {((res.stderr or '') + (res.stdout or '')).strip()}", file=sys.stderr)
-            sys.exit(1)
-        print(f"Successfully linked {gui_path} (no console window)")
     if not win_mingw:
         write_icon(os.path.dirname(exe_path), args.work, win_msvc)
-    prog.finish()   # (after the optional --gui link: finished only once the whole build step succeeded)
+    prog.finish()   # (finished only once the whole build step succeeded)
 
 
 def write_win_icon(out_dir, build_dir, toolchain):

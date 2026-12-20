@@ -1,15 +1,12 @@
-"""Unit tests for scripts/progress.py and the three callers' wiring of it (--progress-json, converter_progress.json).
+"""Unit tests for scripts/progress.py and the build scripts' wiring of it (--progress-json).
 
 The weights are source bytes, so a 25 MB chunk moves the bar and a 40 KB host file does not. The rate is a
 smoothed throughput, and a seeded AFTERGLOW_OBJCACHE hit must count as done without ever being a rate sample.
 """
 import contextlib
-import ctypes
-import importlib.util
 import io
 import json
 import os
-import shutil
 import sys
 import tempfile
 import unittest
@@ -148,6 +145,14 @@ class TestCompile(unittest.TestCase):
                     worst = max(worst, c.eta / true_left)
         self.assertLessEqual(worst, 2.0)
 
+    def test_lift_step_and_batch_count(self):
+        clock = Clock()
+        c = progress.Compile(100, 100, step="lift", clock=clock)
+        clock.t = 2.0
+        c.add(25, count=25)
+        st = c.state()
+        self.assertEqual((st["step"], st["done"], st["total"], st["percent"], st["eta_seconds"]), ("lift", 25, 100, 25, 6.0))
+
 
 class TestJsonState(unittest.TestCase):
     KEYS = {"step", "done", "total", "percent", "eta_seconds", "elapsed", "seeded", "jobs", "target", "finished", "failed"}
@@ -156,7 +161,7 @@ class TestJsonState(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "progress.json")
             clock = Clock()
-            c = progress.Compile(2, 20, target="/w/duskbloods_game", jobs=4, path=path, clock=clock)
+            c = progress.Compile(2, 20, target="/w/afterglow", jobs=4, path=path, clock=clock)
             with open(path) as f:
                 st = json.load(f)
             self.assertEqual(set(st), self.KEYS)
@@ -168,7 +173,7 @@ class TestJsonState(unittest.TestCase):
             with open(path) as f:
                 st = json.load(f)
             self.assertEqual((st["done"], st["percent"], st["eta_seconds"], st["elapsed"]), (1, 50, 2.0, 2.0))
-            self.assertEqual((st["jobs"], st["target"]), (4, "/w/duskbloods_game"))
+            self.assertEqual((st["jobs"], st["target"]), (4, "/w/afterglow"))
             c.add(10)
             c.finish()
             with open(path) as f:
@@ -217,7 +222,7 @@ class TestCheckState(unittest.TestCase):
 
     def check(self, d, built, objs=(), n_compile=0, make_exe=True, version_changed=False):
         import build
-        exe = os.path.join(d, "duskbloods_game")
+        exe = os.path.join(d, "afterglow")
         if make_exe:
             with open(exe, "wb"):
                 pass
@@ -337,14 +342,6 @@ class TestScriptWiring(unittest.TestCase):
                 self.assertIsNone(self.args(module, [name]).progress_json)
 
 
-def load_agconvert(path):
-    """scripts/converter/agconvert.py as a module: its own folder is not on sys.path, and it imports no game at load."""
-    spec = importlib.util.spec_from_file_location("agconvert_under_test", path)
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    return mod
-
-
 class TestMingwFlags(unittest.TestCase):
     def test_partial_link_unresolved_flag_by_toolchain(self):
         import win_build
@@ -352,6 +349,12 @@ class TestMingwFlags(unittest.TestCase):
             self.assertEqual(win_build.unresolved_flags(), ["-Wl,--Xlink=/FORCE:UNRESOLVED"])
         with mock.patch.dict(os.environ, {"RX_TARGET": "windows", "AFTERGLOW_MINGW": ""}, clear=False):
             self.assertEqual(win_build.unresolved_flags(), ["-Wl,/FORCE:UNRESOLVED"])
+
+    def test_msvc_link_requests_static_cpp_runtime(self):
+        import win_build
+        with mock.patch.dict(os.environ, {"RX_TARGET": "windows", "AFTERGLOW_MINGW": ""}, clear=False):
+            cmd = win_build.link_cmd("objs.rsp", "afterglow.exe", ["ooz.lib"])
+        self.assertIn("-llibcpmt", cmd)
 
 
 class TestBuildVkPaths(unittest.TestCase):
@@ -421,118 +424,6 @@ class TestRspPaths(unittest.TestCase):
         for mod in (build, build_vk):
             self.assertEqual(mod.rsp_text(paths, True), want_mingw)
             self.assertEqual(mod.rsp_text(paths, False), want_msvc)
-
-
-class TestConverterProgress(unittest.TestCase):
-    """agconvert.py's converter_progress.json: progress.Compile's JSON, so the launcher sees the same steps as build.py."""
-
-    def setUp(self):
-        here = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-        self.src_path = os.path.join(here, "scripts", "converter", "agconvert.py")
-        tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(tmp.cleanup)
-        self.bundle = os.path.join(tmp.name, "bundle")          # (b/src/scripts/progress.py: the bundle's own source)
-        os.makedirs(os.path.join(self.bundle, "src", "scripts"))
-        self.progress_copy = os.path.join(self.bundle, "src", "scripts", "progress.py")
-        shutil.copy2(os.path.join(here, "scripts", "progress.py"), self.progress_copy)
-        self.out = os.path.join(tmp.name, "out")
-        os.makedirs(self.out)
-        self.path = os.path.join(self.out, "converter_progress.json")
-        saved = sys.modules.pop("progress", None)                # (so the helper's import is the one under test)
-        if saved is not None:
-            self.addCleanup(sys.modules.__setitem__, "progress", saved)
-        self.mod = load_agconvert(self.src_path)
-
-    def state(self):
-        with open(self.path) as f:
-            return json.load(f)
-
-    def test_json_goes_compile_link_finished_and_is_written_by_rename(self):
-        prog = self.mod.converter_progress(self.bundle, self.out, 4)
-        self.assertEqual(sys.modules["progress"].__file__, self.progress_copy)   # (the bundle's source, not the repo's)
-        st = self.state()
-        self.assertEqual((st["step"], st["done"], st["total"], st["finished"]), ("compile", 0, 0, False))
-        self.assertEqual((st["jobs"], st["target"]), (4, os.path.join(self.out, "duskbloods_game.exe")))
-        prog.plan(2, 20)                                       # (the size compile_all's scan found, after the object)
-        prog.add(10)
-        st = self.state()
-        self.assertEqual((st["step"], st["done"], st["total"], st["percent"]), ("compile", 1, 2, 50))
-        prog.linking()
-        st = self.state()
-        self.assertEqual((st["step"], st["finished"], st["percent"], st["eta_seconds"]), ("link", False, 50, None))
-        prog.finish()
-        self.assertEqual((self.state()["step"], self.state()["finished"]), ("link", True))
-        self.assertEqual(os.listdir(self.out), ["converter_progress.json"])      # (no .tmp: rewritten by rename)
-
-    def test_nothing_to_compile_still_reaches_the_link(self):
-        """A second run has every object: the JSON must say link and finished, not stay at the compile step."""
-        prog = self.mod.converter_progress(self.bundle, self.out)
-        prog.plan(0, 1)
-        self.assertEqual(self.state()["percent"], 0)
-        prog.linking()
-        prog.finish()
-        st = self.state()
-        self.assertEqual((st["step"], st["done"], st["total"], st["percent"], st["finished"]), ("link", 0, 0, 100, True))
-
-    def test_the_wiring_moves_the_json_around_the_real_steps(self):
-        src = self.source()
-        self.assertEqual(src.count('"converter_progress.json"'), 1)   # (one owner: the helper's path)
-        self.assertNotIn('"converter_progress.json"), "w")', src)     # (no per-file open(): progress.Compile writes it)
-        self.assertEqual(src.count("prog.add("), 1)
-        plan = next(l for l in src.splitlines() if l.strip().startswith("prog.plan("))
-        scan = next(l for l in src.splitlines() if l.strip().startswith("total_bytes = sum("))
-        self.assertEqual(len(plan) - len(plan.lstrip()), len(scan) - len(scan.lstrip()))   # (not inside a guard)
-        loop = next(l for l in src.splitlines() if "_as_done(" in l and l.lstrip().startswith("for "))
-        self.assertLess(src.index(plan), src.index(loop.strip()))   # (planned before the first file finishes)
-        self.assertLess(src.index("prog.linking()"), src.index("rc = subprocess.run(cmd"))
-        self.assertEqual(src.count("prog.finish()"), 1)
-        self.assertGreater(src.index("prog.finish()"), src.index("Successfully linked"))
-        self.assertIn("compile_all(b, man, out, jobs, st, a.march, prog)", src)
-        self.assertIn("link(b, man, out, objs, prog)", src)
-
-    def test_progress_is_imported_after_the_bundle_is_on_the_path(self):
-        src = self.source()
-        top = [l for l in src.splitlines() if l.startswith("import ") or l.startswith("from ")]
-        self.assertNotIn("progress", " ".join(top))                   # (a frozen agconvert.exe has no copy to import)
-        self.assertEqual(src.count("import progress"), 1)
-        self.assertLess(src.index('sys.path[:0] = [os.path.join(b, "src", "scripts")]'), src.index("import progress"))
-
-    def source(self):
-        with open(self.src_path) as f:
-            return f.read()
-
-
-class TestConverterStdout(unittest.TestCase):
-    """tools/launcher/src/convert.rs requires the compile line's sscanf("[%d/%d] %d%%") == 3 shape: it must not move."""
-
-    LAUNCHER = "[%d/%d] %d%%"
-
-    def sscanf(self, line):
-        libc = ctypes.cdll.msvcrt if os.name == "nt" else ctypes.CDLL(None)
-        n, m, p = ctypes.c_int(0), ctypes.c_int(0), ctypes.c_int(0)
-        count = libc.sscanf(line.encode(), self.LAUNCHER.encode(), ctypes.byref(n), ctypes.byref(m), ctypes.byref(p))
-        return count, (n.value, m.value, p.value)
-
-    def test_the_compile_line_is_the_one_the_launcher_parses(self):
-        m = load_agconvert(os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
-                                        "scripts", "converter", "agconvert.py"))
-        line = m.COMPILE_LINE % (7, 85, 14, "code_000.c", 2.25)
-        self.assertEqual(line, "[  7/ 85]  14%  code_000.c  (compiler memory 2.2 GB)")
-        self.assertEqual(self.sscanf(line), (3, (7, 85, 14)))
-
-    def test_a_progress_head_first_line_would_not_parse(self):
-        """progress.Compile.add()'s own head is not the launcher's line: the say() format must stay the literal."""
-        head = progress.Compile(85, 100, clock=Clock()).add(14)
-        self.assertEqual(self.sscanf(head), (2, (1, 85, 0)))   # (no "] %d%%": the launcher's 3 conversions fail)
-
-    def test_lift_step_and_batch_count(self):
-        clock = Clock()
-        c = progress.Compile(100, 100, step="lift", clock=clock)
-        clock.t = 2.0
-        c.add(25, count=25)
-        st = c.state()
-        self.assertEqual((st["step"], st["done"], st["total"], st["percent"], st["eta_seconds"]), ("lift", 25, 100, 25, 6.0))
-
 
 
 class TestScanSubstepsAndMemcap(unittest.TestCase):

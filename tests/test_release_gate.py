@@ -31,7 +31,7 @@ class GateDecisionTest(unittest.TestCase):
             "tests/test_x.py", "tests/win/fixture.c", "tests/data.bin",
             ".gitea/workflows/ci.yml",
             "packaging/arch/PKGBUILD", "packaging/fedora/afterglow.spec", "packaging/deb/control",
-            "packaging/fhs/install_fhs.sh", "packaging/common/afterglow-launcher.desktop",
+            "packaging/fhs/install_fhs.sh", "packaging/common/afterglow.desktop",
         ]
         for p in changed:
             with self.subTest(path=p):
@@ -140,7 +140,7 @@ class GateCliGitTest(unittest.TestCase):
         self.repo = os.path.join(self.tmp, "repo")
         os.makedirs(os.path.join(self.repo, "tools", "launcher"))
         os.makedirs(os.path.join(self.repo, "scripts"))
-        self.write("tools/launcher/Cargo.toml", '[package]\nname = "afterglow-launcher"\nversion = "0.3.6"\n')
+        self.write("tools/launcher/Cargo.toml", '[package]\nname = "afterglow"\nversion = "0.3.6"\n')
         self.write("scripts/build.py", "v1\n")
         self.write("docs/guide.md", "v1\n")
         self.write("README.md", "v1\n")

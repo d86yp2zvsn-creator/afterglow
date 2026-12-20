@@ -88,7 +88,7 @@ def common(case, report):
     want = ["build: test-build-7", "thread: TestThread", "guest: lr 0x80001111 sp 0x7ff0 fp 0x7000",
             "guest backtrace: lr 0x80001111 0x80002222", "host stack, innermost first:", "HOS_WINDOW_MODE=1",
             "HOS_CRASH_REPORT=1"] + ["%s=(hidden)" % k for k in SECRETS] + [
-            "last 200 log lines (of 252):", "line 051", "line 245", "\\Users\\<user>\\Duskbloods PC\\user",
+            "last 200 log lines (of 252):", "line 051", "line 245", "\\Users\\<user>\\Afterglow\\user",
             "account id 0x(hidden)", "sign-in with code (hidden)", "player (hidden)",
             "online: share (hidden), server (hidden), app data (hidden)"]
     missing = [w for w in want if w not in report]
@@ -99,12 +99,12 @@ def common(case, report):
 def launcher_tests(launcher):
     base = os.path.join(os.path.dirname(os.path.abspath(launcher)), "crash_report_test_bundle")
     shutil.rmtree(base, ignore_errors=True)
-    root = os.path.join(base, "Duskbloods PC")
+    root = os.path.join(base, "Afterglow")
     game = os.path.join(root, "game")
     os.makedirs(os.path.join(game, "sa", "image"))
     os.makedirs(os.path.join(root, "converter"))
     os.makedirs(os.path.join(base, "dump", "romfs", "msg"))
-    open(os.path.join(game, "duskbloods_game.exe"), "w").write("not a program\n")
+    open(os.path.join(game, "afterglow.exe"), "w").write("not a program\n")
     open(os.path.join(game, "sa", "image", "image.bin"), "w").write("not an image\n")
     open(os.path.join(root, "converter", "game.txt"), "w").write(os.path.join(base, "dump") + "\n")
     e = {k: v for k, v in os.environ.items() if not k.upper().startswith(KNOB_PREFIXES)}
@@ -131,10 +131,10 @@ def launcher_tests(launcher):
 
 def default_launcher(work):
     """(cargo's build first: MSVC release from build_launcher.cmd, or a debug/GNU build; then WORK_DIR\\launcher)"""
-    p = win_build.cargo_exe("ag_launcher.exe")
+    p = win_build.cargo_exe("afterglow.exe")
     if p:
         return p
-    return os.path.join(work, "launcher", "ag_launcher.exe")
+    return os.path.join(work, "launcher", "afterglow.exe")
 
 def main():
     ap = argparse.ArgumentParser()

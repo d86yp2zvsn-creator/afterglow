@@ -43,10 +43,9 @@ scripts/check_content.sh
 # CI and release tooling
 scripts/ci/*
 #
-# converter build/packaging helpers (agconvert.py itself stays; see make_bundle.py)
+# converter build/packaging helpers (see make_bundle.py)
 scripts/converter/make_bundle.py
 scripts/converter/make_bundle.cmd
-scripts/converter/Convert.cmd
 scripts/converter/sysinc/*
 #
 # vendored kit tests and survey tool

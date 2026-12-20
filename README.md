@@ -47,7 +47,7 @@ python3 scripts/lift.py
 # 2. Build the Vulkan renderer (afterglow_vk.so)
 python3 scripts/build_vk.py
 
-# 3. Build the game executable (duskbloods_game)
+# 3. Build the game executable (afterglow)
 python3 scripts/build.py
 ```
 
@@ -61,7 +61,7 @@ Both build scripts print a progress line per compiled file, `[ 12/ 85  14% ETA 4
 25 MB chunks move it, a 40 KB host file barely does) and with an ETA from a smoothed compile rate. `--progress-json
 PATH` (or `AFTERGLOW_PROGRESS_JSON=PATH`) rewrites the same state to `PATH` after every file, by rename, for a
 launcher's progress bar: `{"step": "compile", "done": 12, "total": 85, "percent": 14, "eta_seconds": 242.0,
-"elapsed": 189.4, "seeded": 0, "jobs": 12, "target": "/work/duskbloods_game", "finished": false, "failed": false}`.
+"elapsed": 189.4, "seeded": 0, "jobs": 12, "target": "/work/afterglow", "finished": false, "failed": false}`.
 `build.py` starts its JSON at `"step": "scan"` until the scan ends (argument-parse errors stop before writing JSON),
 and a run that exits nonzero (a compile error,
 `*** LINK FAILED ***`, or an early stop) leaves its last state with `"failed": true, "finished": false, "exit_code":
@@ -86,7 +86,7 @@ nix run . -- run
 
 ### On macOS (Apple silicon)
 
-The same three steps build `afterglow_vk.dylib` and `duskbloods_game` natively with the system clang and linker; Vulkan runs on MoltenVK. Tested on an Apple M4 with macOS 26 (macOS 14.4 or newer is needed).
+The same three steps build `afterglow_vk.dylib` and `afterglow` natively with the system clang and linker; Vulkan runs on MoltenVK. Tested on an Apple M4 with macOS 26 (macOS 14.4 or newer is needed).
 
 ```sh
 brew install molten-vk vulkan-loader vulkan-headers spirv-headers sdl3 ffmpeg opus openssl pkgconf
@@ -97,7 +97,7 @@ python3 -m pip install lz4
 
 ### On Windows
 
-The same three steps build a Windows pair, `afterglow_vk.dll` and `duskbloods_game.exe`, when `RX_TARGET=windows` is set. The build is a cross build and runs on the Linux host; only the game itself needs Windows.
+The same three steps build a Windows pair, `afterglow_vk.dll` and `afterglow.exe`, when `RX_TARGET=windows` is set. The build is a cross build and runs on the Linux host; only the game itself needs Windows.
 
 - LLVM-MinGW with UCRT and posix threads, e.g. `llvm-mingw-20261117-ucrt` (the release this port was built and run with), unpacked anywhere. The target is `x86_64-w64-mingw32`
 - A Windows sysroot: `include/` with the SDL2, FFmpeg, Opus and OpenSSL headers and `bin/` with their DLLs and import libraries
@@ -111,7 +111,7 @@ export RX_WIN_SYSROOT=/path/to/win-sysroot     # include/ and bin/ with the DLLs
 
 python3 scripts/lift.py          # step 1, unchanged
 python3 scripts/build_vk.py      # -> $WORK_DIR/afterglow_vk.dll
-python3 scripts/build.py         # -> $WORK_DIR/duskbloods_game.exe, icon from branding/afterglow.ico
+python3 scripts/build.py         # -> $WORK_DIR/afterglow.exe, icon from branding/afterglow.ico
 ```
 
 `RX_MINGW_CC` and `RX_MINGW_CXX` override the compiler paths. Without `branding/afterglow.ico` the build logs `Windows icon skipped: ...` and still links the exe.
@@ -121,17 +121,17 @@ Ship `afterglow_vk.dll` next to the exe with the eight DLLs the game links: `SDL
 Running is the same as on Linux: with no arguments the exe looks for `image.bin`, `romfs\` and `user\` beside itself, and the overlay (`Insert` or `F1`) writes `config\afterglow_options.ini` inside the game folder. A run started from the exe's icon logs to `logs\afterglow_log.txt`.
 
 ```bat
-duskbloods_game.exe D:\dump\sa\image\image.bin --romfs D:\dump\romfs --user D:\saves
-duskbloods_game.exe --prepare-shaders
+afterglow.exe D:\dump\sa\image\image.bin --romfs D:\dump\romfs --user D:\saves
+afterglow.exe --prepare-shaders
 ```
 
 ## Launcher
 
-`tools/launcher/` is the port's launcher, a Rust program with a GPUI window (`afterglow-launcher`) and a console twin (`ag_launcher`) that prints the same lines. It runs the build steps above from one window: "Convert my game" runs the converter when there is no converted game, "Play" starts it, and Build and Rebuild ask `scripts/build.py --check` what is stale, then runs only what is needed -- `scripts/lift.py`, `scripts/build_vk.py` and `scripts/build.py` -- with their `--progress-json` driving the progress bar. The command line does the same without a window: `ag_launcher --play`, `--convert`, `--simulate` (what a start would do; nothing is written or started), `--collect-logs`, `--build-mod <folder>`, `--botmatch on|off`.
+`tools/launcher/` is the port's launcher, a Rust program that opens a GPUI window, or runs its command line when given CLI flags. It runs the build steps above from one window: "Convert my game" runs the converter when there is no converted game, "Play" starts it, and Build and Rebuild ask `scripts/build.py --check` what is stale, then runs only what is needed -- `scripts/lift.py`, `scripts/build_vk.py` and `scripts/build.py` -- with their `--progress-json` driving the progress bar. The command line does the same without a window: `afterglow --play`, `--convert`, `--simulate` (what a start would do; nothing is written or started), `--collect-logs`, `--build-mod <folder>`, `--botmatch on|off`.
 
 The Settings window edits `config/afterglow_options.ini` the way the overlay does: the known keys in place, every other line (comments, blanks, keys of a later version) as it was, `options_version=6` written on save, and nothing written while the game runs. A start reads the folder layout, the last run's `logs/afterglow_crash.txt` (as a notice), `config/launcher_env.txt`, the Bot Match switch (`user/beta/botmatch.txt`) and the online way, and writes the game's log into `logs/afterglow_log.txt` through the launcher with this PC's details hidden.
 
-Online play is optional: the window's **Online package** row takes the folder of a tester package and keeps the choice in `config/launcher_env.txt` (`--online-package <tester package>` does the same from the command line; `--online-real` allows servers off this PC, owner gate G-real). The values a package supplies are never shown or written. `--test-controller` reads the controllers and keys as the game does, and `--collect-logs` puts the logs into `logs/Duskbloods PC logs.zip` inside the game folder with this PC's details hidden; nothing is uploaded.
+Online play is optional: the window's **Online package** row takes the folder of a tester package and keeps the choice in `config/launcher_env.txt` (`--online-package <tester package>` does the same from the command line; `--online-real` allows servers off this PC, owner gate G-real). The values a package supplies are never shown or written. `--test-controller` reads the controllers and keys as the game does, and `--collect-logs` puts the logs into `logs/afterglow-logs.zip` inside the game folder with this PC's details hidden; nothing is uploaded.
 
 ### Verify a download
 
@@ -156,16 +156,16 @@ grep -A1 "afterglow-$VER-linux-x86_64.AppImage" afterglow-manifest.json
 
 ### With Nix
 
-`nix build .#afterglow-launcher` packages the launcher, and `packages.default` ships it beside the game, so a plain `nix build` installs `bin/afterglow-launcher` next to `bin/afterglow`. The window links Wayland, X11, Vulkan, fontconfig and freetype at run time, and the packaged wrapper puts them on `LD_LIBRARY_PATH`. It needs Rust 1.100.0 (`gpui` 0.3.0 uses `trim_prefix_suffix` and `drop_guard`, stable since then), which the flake pins with rust-overlay; `nix develop` has the same toolchain and the mingw linker for the Windows target.
+`nix build .#afterglow` (also `packages.default`) builds the renderer and packages the single Rust binary as `bin/afterglow`, with the runtime sources under `share/afterglow` and the renderer at `lib/afterglow/afterglow_vk.so`. The binary links Wayland, X11, Vulkan, fontconfig and freetype at run time, and the packaged wrapper puts them on `LD_LIBRARY_PATH`. It needs Rust 1.100.0 (`gpui` 0.3.0 uses `trim_prefix_suffix` and `drop_guard`, stable since then), which the flake pins with rust-overlay; `nix develop` has the same toolchain and the mingw linker for the Windows target.
 
 ### On Windows
 
-`tools/launcher/` is the Windows launcher too: `tools/launcher/build_launcher.cmd` builds it with `cargo` into `%WORK_DIR%\launcher`, staging the window as `Duskbloods PC.exe` with its console twin `ag_launcher.exe` and `Collect my logs.cmd`. It also cross-builds on Linux for `x86_64-pc-windows-gnu`, like the game's own Windows build.
+`tools/launcher/` is the Windows launcher too: `tools/launcher/build_launcher.cmd` builds it with `cargo` into `%WORK_DIR%\launcher`, staging `afterglow.exe` (one binary for the window and the command line). It also cross-builds on Linux for `x86_64-pc-windows-gnu`, like the game's own Windows build.
 
 ## Running
 
 ```sh
-$WORK_DIR/duskbloods_game $WORK_DIR/sa/image/image.bin \
+$WORK_DIR/afterglow $WORK_DIR/sa/image/image.bin \
   --romfs $GAME_DIR/romfs --user $WORK_DIR/user
 ```
 
@@ -188,7 +188,7 @@ online_pass=/path/to/pass.txt
 **Check server**, in both places, connects once with the settings shown. It says whether the server can be reached, whether its certificate matches `online_ca`, whether it answers as a Duskbloods front door, and whether it refused the ticket. It does not sign in, so a wrong pass only shows in the game. From a command line, with `""` for a setting that is not set:
 
 ```sh
-$WORK_DIR/duskbloods_game --check-online 127.0.0.1:18443 /path/to/ca.der /path/to/console.txt /path/to/pass.txt
+$WORK_DIR/afterglow --check-online 127.0.0.1:18443 /path/to/ca.der /path/to/console.txt /path/to/pass.txt
 ```
 
 It prints `@@done <message>` and exits 0, or `@@error <message>` and exits 3.

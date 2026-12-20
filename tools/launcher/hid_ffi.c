@@ -1,35 +1,10 @@
-/* (afterglow) host/hid_map.h and host/hos_sdl.c + host/pad_sdl.c built into the launcher for "Test my controller"
-   (src/padcheck.rs): the game's own controls reading, without the game. build.rs gives those two -DHOS_H and
-   -include tools/launcher/pad_shim.h; this file is the launcher's side of them: the few symbols they take from the game's
-   host (pad_shim.h: hos_log, hos_now_ns) and pad_sdl.c's (rx_option, hos_host_thread_register_self,
-   hos_display_owns_sdl), all answered by src/padcheck.rs, plus hid_map.h's inline rules as plain C for Rust. */
-#include <stdarg.h>
+/* (afterglow) launcher side of host/hid_map.h and host/pad_sdl.c for "Test my controller":
+   hid_map.h's inline rules as plain C for Rust, plus loading SDL from the game folder. The host library owns
+   pad_sdl.c/hos_sdl.c and the log/option/time functions they take. */
 #include <stdint.h>
 #include <stdio.h>
 
 #include "../../host/hid_map.h"
-
-/* src/padcheck.rs */
-void ag_pad_log(const char *line);
-int64_t ag_pad_now_ns(void);
-int ag_pad_option(int id, int otherwise);
-int ag_pad_key_down(int vk);
-
-/* (pad_shim.h) the check's log: "pad check: " and the line, as the game's hos_log has it */
-void hos_log(const char *fmt, ...) {
-    char line[1024];
-    va_list ap;
-    va_start(ap, fmt);
-    vsnprintf(line, sizeof line, fmt, ap);
-    va_end(ap);
-    ag_pad_log(line);
-}
-int64_t hos_now_ns(void) { return ag_pad_now_ns(); }
-
-/* (host/pad_sdl.c) the Insert menu's rows and the thread name */
-int rx_option(int id, int otherwise) { return ag_pad_option(id, otherwise); }
-void hos_host_thread_register_self(const char *what) { (void)what; }
-int hos_display_owns_sdl(void) { return 0; } /* (no game window: pad_sdl.c polls on a thread of its own) */
 
 /* SDL from the game's folder (the game loads it from beside itself, else from the system: hos_sdl.c load_one) */
 void ag_pad_start_sdl(const char *game_dir) {

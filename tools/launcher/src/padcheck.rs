@@ -68,13 +68,67 @@ extern "C" {
     fn ag_hid_pad_buttons(raw: u64, pad: *const i32) -> u64;
     fn ag_hid_key_at_position(vk: c_int) -> c_int;
     fn ag_hid_kmap_down(vk: c_int, down: extern "C" fn(c_int) -> c_int) -> c_int;
+    #[cfg(test)]
     fn ag_hid_sw_n() -> c_int;
+    #[cfg(test)]
     fn ag_hid_pad_n() -> c_int;
+    #[cfg(test)]
     fn ag_hid_key_n() -> c_int;
+    #[cfg(test)]
     fn ag_hid_bind_name(i: c_int) -> *const c_char;
     fn ag_pad_start_sdl(game_dir: *const c_char);
     fn hos_sdl_pads(buttons: *mut u64, stick: *mut i32) -> c_int; // (host/pad_sdl.c)
+    fn hos_sdl_init(subsystems: u32) -> c_int; // (host/hos_sdl.c)
 }
+
+// SAFETY: C expects the caller's `KEY_N`-length arrays; all callers pass those exact arrays.
+fn hid_binds_default(pad: &mut [i32; KEY_N], key: &mut [[i32; 2]; KEY_N]) {
+    unsafe { ag_hid_binds_default(pad.as_mut_ptr(), key.as_mut_ptr()) };
+}
+// SAFETY: `path` is NUL-terminated and the arrays are `KEY_N` long.
+fn hid_binds_read(path: &CStr, pad: &mut [i32; KEY_N], key: &mut [[i32; 2]; KEY_N]) -> c_int {
+    unsafe { ag_hid_binds_read(path.as_ptr(), pad.as_mut_ptr(), key.as_mut_ptr()) }
+}
+// SAFETY: `g` is a Gamepad, `raw` and `v` point at one u64 and four i32s.
+fn hid_xinput_read(g: &Gamepad, inv_x: c_int, inv_y: c_int, raw: &mut u64, v: &mut [i32; 4]) {
+    unsafe { ag_hid_xinput_read(g, inv_x, inv_y, raw, v.as_mut_ptr()) };
+}
+// SAFETY: C reads `KEY_N` entries from `pad`.
+fn hid_pad_buttons(raw: u64, pad: &[i32; KEY_N]) -> u64 {
+    unsafe { ag_hid_pad_buttons(raw, pad.as_ptr()) }
+}
+// SAFETY: no pointers; the C helper only transforms the key code.
+fn hid_key_at_position(vk: c_int) -> c_int {
+    unsafe { ag_hid_key_at_position(vk) }
+}
+// SAFETY: `down` is an extern "C" callback with the exact signature C calls.
+fn hid_kmap_down(vk: c_int, down: extern "C" fn(c_int) -> c_int) -> c_int {
+    unsafe { ag_hid_kmap_down(vk, down) }
+}
+// SAFETY: the C count queries take no arguments.
+#[cfg(test)]
+fn hid_sw_n() -> c_int { unsafe { ag_hid_sw_n() } }
+// SAFETY: the C count queries take no arguments.
+#[cfg(test)]
+fn hid_pad_n() -> c_int { unsafe { ag_hid_pad_n() } }
+// SAFETY: the C count queries take no arguments.
+#[cfg(test)]
+fn hid_key_n() -> c_int { unsafe { ag_hid_key_n() } }
+// SAFETY: valid indices name NUL-terminated static strings in hid_map.h.
+#[cfg(test)]
+fn hid_bind_name(i: usize) -> Option<&'static CStr> {
+    if i >= KEY_N { return None; }
+    let p = unsafe { ag_hid_bind_name(i as c_int) };
+    if p.is_null() { None } else { unsafe { Some(CStr::from_ptr(p)) } }
+}
+// SAFETY: `game_dir` is a NUL-terminated path string for the duration of the call.
+fn pad_start_sdl(game_dir: &CStr) { unsafe { ag_pad_start_sdl(game_dir.as_ptr()) }; }
+// SAFETY: the C helper writes one u64 and four i32s to the two out pointers.
+fn sdl_pads(buttons: &mut u64, stick: &mut [i32; 4]) -> c_int {
+    unsafe { hos_sdl_pads(buttons, stick.as_mut_ptr()) }
+}
+// SAFETY: no pointers; the value is the SDL subsystem mask.
+fn sdl_init(subsystems: u32) -> c_int { unsafe { hos_sdl_init(subsystems) } }
 
 // ---- what host/pad_sdl.c and host/hos_sdl.c take from the game's host (pad_shim.h) ----
 static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new()); // (their log lines, from SDL's thread: the poll passes them on)
@@ -100,6 +154,7 @@ pub extern "C" fn ag_pad_log(line: *const c_char) {
     if line.is_null() {
         return;
     }
+    // SAFETY: the C logger passes a valid NUL-terminated line for the call.
     let s = unsafe { CStr::from_ptr(line) }.to_string_lossy().into_owned();
     if let Ok(mut names) = SDL_NAMES.lock() {
         let quoted = s.find('"');
@@ -146,7 +201,7 @@ pub extern "C" fn ag_pad_option(id: c_int, otherwise: c_int) -> c_int {
 
 #[no_mangle]
 pub extern "C" fn ag_pad_key_down(vk: c_int) -> c_int {
-    let vk = unsafe { ag_hid_key_at_position(vk) };
+    let vk = hid_key_at_position(vk);
     if let Ok(keys) = SCRIPT_KEYS.lock() {
         if let Some(set) = keys.as_ref() {
             return set.contains(&vk) as c_int;
@@ -163,6 +218,7 @@ fn real_key_down(vk: i32) -> c_int {
     extern "system" {
         fn GetAsyncKeyState(vk: c_int) -> i16;
     }
+    // SAFETY: GetAsyncKeyState reads the current thread's keyboard state.
     ((unsafe { GetAsyncKeyState(vk) } as u16) & 0x8000 != 0) as c_int
 }
 
@@ -245,7 +301,7 @@ impl Reading {
 enum Xinput {
     Off, // (AG_PADTEST_XINPUT=off)
     Script(Gamepad), // (AG_PADTEST_XINPUT=<buttons hex>,...: a scripted pad 0)
-    Loaded(XInputGetState), // (xinput1_4.dll, else xinput9_1_0.dll)
+    Loaded { f: XInputGetState, _lib: crate::sys::LoadedLib }, // (xinput1_4.dll, else xinput9_1_0.dll)
 }
 
 #[cfg(windows)]
@@ -258,26 +314,23 @@ fn env_text(name: &str) -> String {
 }
 
 #[cfg(windows)]
-fn load_xinput() -> Option<XInputGetState> {
-    extern "system" {
-        fn LoadLibraryA(name: *const u8) -> *mut std::ffi::c_void;
-        fn GetProcAddress(module: *mut std::ffi::c_void, name: *const u8) -> *mut std::ffi::c_void;
-    }
-    for lib in [b"xinput1_4.dll\0".as_slice(), b"xinput9_1_0.dll\0".as_slice()] {
-        let h = unsafe { LoadLibraryA(lib.as_ptr()) };
-        if h.is_null() {
+fn load_xinput() -> Option<(crate::sys::LoadedLib, XInputGetState)> {
+    for name in [c"xinput1_4.dll", c"xinput9_1_0.dll"] {
+        let Some(lib) = crate::sys::LoadedLib::open(name) else {
             continue;
-        }
-        let p = unsafe { GetProcAddress(h, b"XInputGetState\0".as_ptr()) };
+        };
+        let p = lib.sym(c"XInputGetState");
         if !p.is_null() {
-            return Some(unsafe { std::mem::transmute::<*mut std::ffi::c_void, XInputGetState>(p) });
+            // SAFETY: XInputGetState has this exact C signature and `lib` keeps it loaded.
+            let f: XInputGetState = unsafe { std::mem::transmute(p) };
+            return Some((lib, f));
         }
     }
     None
 }
 
 #[cfg(not(windows))]
-fn load_xinput() -> Option<XInputGetState> {
+fn load_xinput() -> Option<(crate::sys::LoadedLib, XInputGetState)> {
     None
 }
 
@@ -331,10 +384,10 @@ pub struct Options {
 
 fn read_options(game: &Path) -> Options {
     let mut o = Options { pad: [0; KEY_N], key: [[0; 2]; KEY_N], from_file: 0 };
-    unsafe { ag_hid_binds_default(o.pad.as_mut_ptr(), o.key.as_mut_ptr()) };
+    hid_binds_default(&mut o.pad, &mut o.key);
     let path = ini::read_path(game);
     if let Ok(c) = CString::new(path.to_string_lossy().as_bytes()) {
-        o.from_file = unsafe { ag_hid_binds_read(c.as_ptr(), o.pad.as_mut_ptr(), o.key.as_mut_ptr()) };
+        o.from_file = hid_binds_read(&c, &mut o.pad, &mut o.key);
     }
     if let Ok(f) = ini::Ini::load(&path) {
         // (the menu's rows the reading uses: gpu/vk/vk_menu.cpp ini_key)
@@ -372,7 +425,7 @@ impl Check {
             Xinput::Script(script_pad(&xin))
         } else {
             match load_xinput() {
-                Some(f) => Xinput::Loaded(f),
+                Some((lib, f)) => Xinput::Loaded { f, _lib: lib },
                 None => Xinput::Off,
             }
         };
@@ -462,11 +515,12 @@ impl Check {
                     p == 0
                 }
                 Xinput::Off => false,
-                Xinput::Loaded(f) => {
+                Xinput::Loaded { f, .. } => {
                     if now < self.retry[p] {
                         false
                     } else {
                         let mut xs = XState::default();
+                        // SAFETY: `f` is XInputGetState from the loaded DLL and `xs` is XState.
                         let ok = unsafe { f(p as u32, &mut xs) } == 0; // (ERROR_SUCCESS)
                         if !ok {
                             self.retry[p] = now + 1_000_000_000; // (an empty slot once a second, as the game)
@@ -482,30 +536,34 @@ impl Check {
             r.connected |= 1 << p;
             let mut raw = 0u64;
             let mut st = [0i32; 4];
-            unsafe {
-                ag_hid_xinput_read(
-                    &gp,
-                    INV_X.load(Ordering::Relaxed),
-                    INV_Y.load(Ordering::Relaxed),
-                    &mut raw,
-                    st.as_mut_ptr(),
-                )
-            };
+            hid_xinput_read(
+                &gp,
+                INV_X.load(Ordering::Relaxed),
+                INV_Y.load(Ordering::Relaxed),
+                &mut raw,
+                &mut st,
+            );
             r.pad_st[p] = st;
-            r.pad_sw[p] = unsafe { ag_hid_pad_buttons(raw, self.opts.pad.as_ptr()) };
+            r.pad_sw[p] = hid_pad_buttons(raw, &self.opts.pad);
             raw_all |= raw;
             r.stick_max(&st);
         }
         if self.sdl == Sdl::Running {
             let mut raw = 0u64;
             let mut st = [0i32; 4];
-            r.sdl_n = unsafe { hos_sdl_pads(&mut raw, st.as_mut_ptr()) };
-            r.sdl_sw = unsafe { ag_hid_pad_buttons(raw, self.opts.pad.as_ptr()) };
+            r.sdl_n = sdl_pads(&mut raw, &mut st);
+            if INV_X.load(Ordering::Relaxed) != 0 {
+                st[2] = -st[2]; // (host pad_sdl reads rx_option from the renderer: apply the check's options here)
+            }
+            if INV_Y.load(Ordering::Relaxed) != 0 {
+                st[3] = -st[3];
+            }
+            r.sdl_sw = hid_pad_buttons(raw, &self.opts.pad);
             r.sdl_st = st;
             raw_all |= raw;
             r.stick_max(&st);
         }
-        r.all_sw = unsafe { ag_hid_pad_buttons(raw_all, self.opts.pad.as_ptr()) };
+        r.all_sw = hid_pad_buttons(raw_all, &self.opts.pad);
         for i in 0..KEY_N {
             // (host/nn_hid.c bound_down without the mouse: a key, not Enter with Alt)
             for k in 0..2 {
@@ -513,7 +571,7 @@ impl Check {
                     break;
                 }
                 let vk = self.opts.key[i][k];
-                if vk > 0 && !is_mouse(vk) && unsafe { ag_hid_kmap_down(vk, ag_pad_key_down) } != 0 {
+                if vk > 0 && !is_mouse(vk) && hid_kmap_down(vk, ag_pad_key_down) != 0 {
                     r.key_vk[i] = vk;
                 }
             }
@@ -742,21 +800,16 @@ fn start_sdl(game: &Path) -> (Sdl, String) {
     }
     let already_said = SDL_SAID.load(Ordering::Relaxed); // (a second open in this process: SDL says it once)
     if let Ok(dir) = CString::new(game.to_string_lossy().as_bytes()) {
-        unsafe { ag_pad_start_sdl(dir.as_ptr()) };
+        pad_start_sdl(&dir);
     }
     let mut b = 0u64;
     let mut st = [0i32; 4];
-    unsafe { hos_sdl_pads(&mut b, st.as_mut_ptr()) }; // (starts SDL's thread; its first scan opens the controllers there are)
-    for _ in 0..150 {
-        if SDL_SAID.load(Ordering::Relaxed) {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(20));
-    }
-    if !already_said {
+    sdl_pads(&mut b, &mut st); // (starts SDL's thread; its first scan opens the controllers there are)
+    let ready = sdl_init(0x2000) != 0; // (HOS_SDL_GAMEPAD)
+    if ready && !already_said {
         std::thread::sleep(Duration::from_millis(150)); // (the first scan and poll)
     }
-    if SDL_READY.load(Ordering::Relaxed) {
+    if ready {
         (Sdl::Running, String::new())
     } else {
         (Sdl::Missing, "not available (no SDL3.dll or SDL2.dll found, or it did not start)".to_string())
@@ -798,11 +851,11 @@ mod tests {
 
     #[test]
     fn the_names_and_counts_are_hid_map_s() {
-        assert_eq!(unsafe { ag_hid_sw_n() } as usize, SW_N);
-        assert_eq!(unsafe { ag_hid_pad_n() } as usize, PAD_N);
-        assert_eq!(unsafe { ag_hid_key_n() } as usize, KEY_N);
+        assert_eq!(hid_sw_n() as usize, SW_N);
+        assert_eq!(hid_pad_n() as usize, PAD_N);
+        assert_eq!(hid_key_n() as usize, KEY_N);
         for (i, name) in BIND_NAME.iter().enumerate() {
-            let c = unsafe { CStr::from_ptr(ag_hid_bind_name(i as c_int)) };
+            let c = hid_bind_name(i).unwrap();
             assert_eq!(c.to_str().unwrap(), *name, "hid_bind_names[{}]", i);
         }
     }
@@ -875,7 +928,7 @@ mod tests {
         let mut c = Check::new(dir.path(), quiet());
         assert_eq!(c.opts.from_file, 1); // (only pad_b= is a control line)
         assert_eq!(c.opts.pad[1], -1);
-        assert_eq!(unsafe { ag_pad_option(17, 0) }, 1);
+        assert_eq!(ag_pad_option(17, 0), 1);
         let r = c.read_all();
         assert_eq!(r.pad_sw[0], 0, "the bottom button is unbound: {}", sw_list(r.pad_sw[0]));
         std::env::remove_var("AG_PADTEST_XINPUT");

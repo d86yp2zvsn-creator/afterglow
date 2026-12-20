@@ -9,11 +9,11 @@ The Windows converter bundle and the AppImage generate a `SOURCE` notice with
 
 
 - `fhs/install_fhs.sh` stages a built tree into `DESTDIR` (`PREFIX=/usr`,
-  `LIBDIR=/usr/lib` or `/usr/lib64`): wrappers in `/usr/bin` with the runtime
-  environment, launchers and renderer in `LIBDIR/afterglow`, shared sources,
+  `LIBDIR=/usr/lib` or `/usr/lib64`): an `/usr/bin/afterglow` wrapper with the
+  runtime environment, binary and renderer in `LIBDIR/afterglow`, shared sources,
   headers, VMA fallback, `liba64emit.so`, empty loader placeholder, desktop
   entry, icon and license.
-- `common/afterglow-launcher.desktop` is the single desktop entry used by all
+- `common/afterglow.desktop` is the single desktop entry used by all
   packages; the icon is `branding/afterglow-sigil.svg`.
 - `arch/PKGBUILD` vendors the locked launcher crates in `prepare()`, builds
   offline with `options=('!lto')`, checks `tests.test_pac` and static

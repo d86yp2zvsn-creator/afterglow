@@ -1,8 +1,8 @@
 """The launcher's path check without the game: a fake bundle (dummy files only) whose romfs or save folder is deeper
-than the game's 259-byte paths must give exactly one warning, a short one none. Runs ag_launcher.exe --simulate
+than the game's 259-byte paths must give exactly one warning, a short one none. Runs afterglow.exe --simulate
 (nothing is written or started) and removes the fake bundle afterwards.
 
-  python tests\\win\\launcher_paths.py [--launcher <ag_launcher.exe>]   (default: the cargo build's, else WORK_DIR\\launcher from build_launcher.cmd)
+  python tests\\win\\launcher_paths.py [--launcher <afterglow.exe>]   (default: the cargo build's, else WORK_DIR\\launcher from build_launcher.cmd)
 """
 import argparse
 import os
@@ -20,20 +20,20 @@ TOO_LONG = "too long for the game (the longest counts"
 
 def default_launcher():
     """(cargo's build first: MSVC release from build_launcher.cmd, or a debug/GNU build; then WORK_DIR\\launcher)"""
-    p = win_build.cargo_exe("ag_launcher.exe")
+    p = win_build.cargo_exe("afterglow.exe")
     if p:
         return p
-    return os.path.join(env.WORK_DIR, "launcher", "ag_launcher.exe")
+    return os.path.join(env.WORK_DIR, "launcher", "afterglow.exe")
 
 def long_name(p):
     return "\\\\?\\" + p   # (paths deeper than MAX_PATH)
 
 
 def make_bundle(base):
-    root = os.path.join(base, "Duskbloods PC")
+    root = os.path.join(base, "Afterglow")
     for d in (os.path.join(root, "game", "sa", "image"), os.path.join(root, "converter")):
         os.makedirs(d, exist_ok=True)
-    with open(os.path.join(root, "game", "duskbloods_game.exe"), "w") as f:
+    with open(os.path.join(root, "game", "afterglow.exe"), "w") as f:
         f.write("not a program\n")
     with open(os.path.join(root, "game", "sa", "image", "image.bin"), "w") as f:
         f.write("not an image\n")

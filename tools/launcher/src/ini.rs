@@ -32,8 +32,8 @@ pub const KEYS: &[(&str, i32, i32)] = &[
     ("layout_preset", 0, 3), ("controller_type", 0, 3), ("kbm_prompts", 0, 1),
 ];
 
-/// The game's process names (Linux /proc/<pid>/comm holds at most 15 characters: "duskbloods_game" fits exactly).
-pub const GAME_NAMES: &[&str] = &["duskbloods_game", "duskbloods_game_gui"];
+/// The game's process names (Linux /proc/<pid>/comm holds at most 15 characters: "afterglow" fits).
+pub const GAME_NAMES: &[&str] = &["afterglow"];
 
 /// Whether a <proc_root>/<pid>/comm names one of names (cut at 15 characters, so a longer name matches by its
 /// start). std only; a missing proc_root finds nothing.
@@ -54,7 +54,7 @@ pub fn game_running_in(proc_root: &Path, names: &[&str]) -> bool {
     false
 }
 
-/// Whether a process name names one of names: Windows' szExeFile is "duskbloods_game.exe", case kept as written.
+/// Whether a process name names one of names: Windows' szExeFile is "afterglow.exe", case kept as written.
 pub fn exe_named(exe: &str, names: &[&str]) -> bool {
     let exe = exe.trim_end();
     let stem = exe
@@ -128,28 +128,40 @@ mod windows {
     }
 
     pub fn game_running(names: &[&str]) -> bool {
-        unsafe {
-            let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
-            if snap.is_null() || snap as isize == -1 {
-                return false;
-            }
-            let mut e: ProcessEntry32W = std::mem::zeroed();
-            e.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-            let mut found = false;
-            let mut ok = Process32FirstW(snap, &mut e) != 0;
-            while ok {
-                let n = e.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(e.sz_exe_file.len());
-                let name = String::from_utf16_lossy(&e.sz_exe_file[..n]);
-                if super::exe_named(&name, names) {
-                    found = true;
-                    break;
-                }
-                e.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-                ok = Process32NextW(snap, &mut e) != 0;
-            }
-            CloseHandle(snap);
-            found
+        // SAFETY: no pointers; the snapshot is queried and closed on the same path.
+        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+        if snap.is_null() || snap as isize == -1 {
+            return false;
         }
+        let mut e = ProcessEntry32W {
+            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
+            cnt_usage: 0,
+            th32_process_id: 0,
+            th32_default_heap_id: 0,
+            th32_module_id: 0,
+            cnt_threads: 0,
+            th32_parent_process_id: 0,
+            pc_pri_class_base: 0,
+            dw_flags: 0,
+            sz_exe_file: [0; 260],
+        };
+        let mut found = false;
+        // SAFETY: `snap` is a live snapshot and `e` is a writable PROCESSENTRY32W.
+        let mut ok = unsafe { Process32FirstW(snap, &mut e) } != 0;
+        while ok {
+            let n = e.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(e.sz_exe_file.len());
+            let name = String::from_utf16_lossy(&e.sz_exe_file[..n]);
+            if super::exe_named(&name, names) {
+                found = true;
+                break;
+            }
+            e.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            // SAFETY: `snap` and `e` are the same live snapshot and entry.
+            ok = unsafe { Process32NextW(snap, &mut e) } != 0;
+        }
+        // SAFETY: `snap` was returned by CreateToolhelp32Snapshot and is closed once.
+        unsafe { CloseHandle(snap) };
+        found
     }
 }
 
@@ -398,12 +410,11 @@ mod tests {
     #[test]
     fn an_exe_name_names_the_game() {
         // (windows' szExeFile keeps the case the file was written with, and its .exe)
-        assert!(exe_named("duskbloods_game.exe", GAME_NAMES));
-        assert!(exe_named("Duskbloods_Game.EXE", GAME_NAMES));
-        assert!(exe_named("duskbloods_game", GAME_NAMES));
-        assert!(exe_named("duskbloods_game_gui.exe", GAME_NAMES));
-        assert!(!exe_named("duskbloods_game_gui_x.exe", GAME_NAMES));
-        assert!(!exe_named("duskbloods.exe", GAME_NAMES));
+        assert!(exe_named("afterglow.exe", GAME_NAMES));
+        assert!(exe_named("Afterglow.EXE", GAME_NAMES));
+        assert!(exe_named("afterglow", GAME_NAMES));
+        assert!(!exe_named("afterglow2.exe", GAME_NAMES));
+        assert!(!exe_named("duskbloods_game.exe", GAME_NAMES));
         assert!(!exe_named("", GAME_NAMES));
     }
 
@@ -415,18 +426,23 @@ mod tests {
         fs::write(dir.join("45/comm"), "bash\n").unwrap();
         assert!(!game_running_in(&dir, GAME_NAMES));
         fs::create_dir_all(dir.join("123")).unwrap();
-        fs::write(dir.join("123/comm"), "duskbloods_game\n").unwrap();
+        fs::write(dir.join("123/comm"), "afterglow\n").unwrap();
         assert!(game_running_in(&dir, GAME_NAMES));
+        fs::write(dir.join("123/comm"), "afterglow2\n").unwrap();
+        assert!(!game_running_in(&dir, GAME_NAMES));
         assert!(!game_running_in(&dir.join("missing"), GAME_NAMES));
         fs::remove_dir_all(&dir).unwrap();
-        // a truncated comm still names the process
+        // a comm cut at 15 characters still names a longer process
+        let long = ["afterglow_game_longname"];
         let keep2 = crate::util::TestDir::new("proc_truncated"); // (under the target dir, not /tmp)
         let dir = keep2.path().to_path_buf();
         fs::create_dir_all(dir.join("7")).unwrap();
-        fs::write(dir.join("7/comm"), "duskbloods_gam\n").unwrap();
-        assert!(!game_running_in(&dir, GAME_NAMES));
-        fs::write(dir.join("7/comm"), "duskbloods_game").unwrap();
-        assert!(game_running_in(&dir, GAME_NAMES));
+        fs::write(dir.join("7/comm"), "afterglow_game_\n").unwrap();
+        assert!(game_running_in(&dir, &long));
+        fs::write(dir.join("7/comm"), "afterglow_game\n").unwrap();
+        assert!(!game_running_in(&dir, &long));
+        fs::write(dir.join("7/comm"), "afterglow_game_longname").unwrap();
+        assert!(game_running_in(&dir, &long));
         fs::remove_dir_all(&dir).unwrap();
     }
 }

@@ -80,6 +80,17 @@ impl LauncherView {
         args: crate::cli::Args,
         stub_folder: Option<PathBuf>,
     ) -> Self {
+        Self::with_args_and_update(window, cx, args, stub_folder, None)
+    }
+
+    /// Like `with_args`, with an update check already answered by the direct-start gate.
+    pub fn with_args_and_update(
+        window: &mut Window,
+        cx: &mut Context<Self>,
+        args: crate::cli::Args,
+        stub_folder: Option<PathBuf>,
+        prechecked_update: Option<Result<crate::updater::CheckOutcome, String>>,
+    ) -> Self {
         let backend = LiveBackend::new(args);
         let (events_tx, events_rx) = channel();
         let mut model = LauncherModel::new();
@@ -103,8 +114,15 @@ impl LauncherView {
             seen_log_lines: 0,
             log_panel: LogPanel::new(),
         };
+        let had_update = prechecked_update.is_some();
+        if let Some(res) = prechecked_update {
+            if let Some(line) = view.model.apply_update_check(res) {
+                view.model.log.push(line.clone());
+                view.model.notice = line;
+            }
+        }
         view.start_check();
-        if crate::updater::auto_check_enabled(&view.backend.layout) {
+        if !had_update && crate::updater::auto_check_enabled(&view.backend.layout) {
             view.start_update_check();
         }
         // A plain GUI start skips cli::run_args, so clean up after an applied update here.
@@ -476,7 +494,7 @@ impl LauncherView {
             && !path.join("exefs").exists()
             && !path.join("base").join("exefs").exists()
             && !path.join("romfs").exists()
-            && (path.join("sa").is_dir() || path.join("duskbloods_game").is_file());
+            && (path.join("sa").is_dir() || path.join("afterglow").is_file());
         if use_as_work {
             self.backend.set_game_folder(path.clone());
         } else {

@@ -1,3 +1,4 @@
+#![cfg_attr(windows, windows_subsystem = "windows")]
 //! The Afterglow launcher: the Play & Setup window on gpui (L10).
 //!
 //! Command-line runs (help, the controller check, logs, the Bot Match mod, convert,
@@ -13,21 +14,21 @@ use afterglow_launcher::ui::state::UiTestMode;
 use afterglow_launcher::ui::window::{LauncherView, COLLAPSED_H, WINDOW_W};
 
 fn main() {
-    afterglow_launcher::rebuild::install_crash_guards();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = afterglow_launcher::subcmd::dispatch(&args) {
+        std::process::exit(code);
+    }
+    if afterglow_launcher::loader::is_play_loader(&args) {
+        let program = std::env::current_exe().unwrap_or_default();
+        std::process::exit(afterglow_launcher::loader::run_loader(&program, &args[1..]));
+    }
+    afterglow_launcher::rebuild::install_crash_guards();
     let a = afterglow_launcher::cli::parse(&args);
-    // Console mode: the errors/help, the controller check, the jobs with no window of
-    // their own and the headless start. --test-click keeps the window for every flag.
-    if !a.bad.is_empty()
-        || a.help
-        || a.check_update
-        || a.test_controller
-        || (a.collect && !a.test_click)
-        || (a.botmatch.is_some() && !a.test_click)
-        || (a.build_mod.is_some() && !a.test_click)
-        || (a.convert && !a.test_click)
-        || ((a.play || a.simulate) && !a.test_click)
-    {
+    afterglow_launcher::console::setup(&a);
+    // Console mode: the errors/help, the controller check, the self test, the jobs with
+    // no window of their own and the headless start (cli::console_job says which; a job
+    // that reaches the window instead never returns on a headless runner).
+    if afterglow_launcher::cli::console_job(&a) {
         std::process::exit(afterglow_launcher::cli::run_args(args));
     }
     // `--test-online package` reaches the window's mode through cli::parse; the
@@ -37,6 +38,21 @@ fn main() {
         Some("package") => Some(UiTestMode::OnlinePackage),
         _ => args.iter().find_map(|arg| UiTestMode::parse(arg)),
     };
+    let mut direct_update: Option<Result<afterglow_launcher::updater::CheckOutcome, String>> = None;
+    if args.is_empty() {
+        let l = afterglow_launcher::layout::find_layout(&a);
+        if afterglow_launcher::cli::direct_start_enabled(&l) {
+            let backend = afterglow_launcher::ui::backend::LiveBackend::new(a.clone());
+            afterglow_launcher::updater::startup_cleanup();
+            let (badge, _) = backend.check();
+            let cfg = afterglow_launcher::updater::config(&backend.layout);
+            let upd = afterglow_launcher::updater::check(&cfg.feed, cfg.channel);
+            if !afterglow_launcher::cli::direct_pending(badge, &upd) {
+                std::process::exit(afterglow_launcher::cli::run_args(vec!["--play".to_string()]));
+            }
+            direct_update = Some(upd);
+        }
+    }
     let stub_folder = std::env::var_os("AFTERGLOW_TEST_FOLDER").map(std::path::PathBuf::from);
     let window_args = a.clone();
     gpui::Application::with_platform(gpui_platform::current_platform(false)).run(move |cx: &mut App| {
@@ -51,7 +67,13 @@ fn main() {
         );
         let task = cx.open_window(options, move |window, cx| {
             let view = cx.new(|cx| {
-                let mut view = LauncherView::with_args(window, cx, window_args.clone(), stub_folder.clone());
+                let mut view = LauncherView::with_args_and_update(
+                    window,
+                    cx,
+                    window_args.clone(),
+                    stub_folder.clone(),
+                    direct_update.take(),
+                );
                 view.test_mode = test_mode;
                 view
             });

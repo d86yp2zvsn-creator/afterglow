@@ -35,11 +35,11 @@
       mingwLinker = pkgs.writeShellScript "x86_64-w64-mingw32-cc" ''
         exec ${mingw.stdenv.cc}/bin/x86_64-w64-mingw32-gcc "$@" -L${mingw.windows.pthreads}/lib
       '';
-      afterglow = pkgs.stdenv.mkDerivation {
+      afterglowAssets = pkgs.stdenv.mkDerivation {
         pname = "afterglow";
         version = "0-unstable-${self.shortRev or "dirty"}";
         src = self;
-        nativeBuildInputs = toolchain ++ [ pkgs.makeWrapper ];
+        nativeBuildInputs = toolchain;
         env = buildEnv;
         dontConfigure = true;
         dontPatchELF = true;   # keeps the vulkan-loader runpath: the renderer dlopens libvulkan, so shrink-rpath drops it
@@ -64,17 +64,11 @@
         installPhase = ''
           runHook preInstall
           share=$out/share/afterglow
-          mkdir -p $share $out/lib/afterglow $out/bin
+          mkdir -p $share $out/lib/afterglow
           cp -r scripts lifter host third_party branding $share/
           # host sources include these four gpu headers by relative path
           cp --parents gpu/vk/vk_api.h gpu/render/rx_nvn.h gpu/render/nvn_api.h gpu/render/rx_bc7_block.h $share/
           cp work/afterglow_vk.so $out/lib/afterglow/
-          substitute ${./scripts/afterglow.sh} $out/bin/afterglow \
-            --subst-var-by share $share --subst-var-by lib $out/lib/afterglow
-          chmod +x $out/bin/afterglow
-          wrapProgram $out/bin/afterglow --prefix PATH : ${lib.makeBinPath toolchain} \
-            ${lib.concatStringsSep " " (lib.mapAttrsToList (k: v: "--set-default ${k} ${lib.escapeShellArg v}") buildEnv)} \
-            --set PYTHONDONTWRITEBYTECODE 1
           runHook postInstall
         '';
 
@@ -95,79 +89,80 @@
         root = ./.;
         fileset = lib.fileset.unions [
           ./tools/launcher
-          ./host/hos_sdl.c
-          ./host/pad_sdl.c
-          ./host/hid_map.h
-          ./host/hos.h
-          ./host/hos_sdl.h
-          ./host/posix
-          ./gpu/vk/vk_api.h
-          ./gpu/render/rx_nvn.h
-          ./gpu/render/nvn_api.h
-          ./third_party/ooz
-          ./branding/afterglow.ico
-          ./branding/afterglow-sigil.svg
+          # build.rs runs scripts/build.py --lib --runtime-only and scripts/build_vk.py --static.
+          ./scripts
+          ./host
+          ./gpu
+          ./lifter
+          ./third_party
+          ./branding
         ];
       };
-      afterglow-launcher = rustPlatform.buildRustPackage {
-        pname = "afterglow-launcher";
+      afterglowBinary = rustPlatform.buildRustPackage {
+        pname = "afterglow";
         version = "0-unstable-${self.shortRev or "dirty"}";
         src = launcherSrc;
         cargoRoot = "tools/launcher";
         buildAndTestSubdir = "tools/launcher";
         cargoLock.lockFile = ./tools/launcher/Cargo.lock;
-        nativeBuildInputs = [ pkgs.pkg-config pkgs.makeWrapper ];
-        buildInputs = runtimeLibs ++ [ pkgs.fontconfig pkgs.freetype ];
+        nativeBuildInputs = toolchain ++ [ pkgs.makeWrapper ];
+        buildInputs = runtimeLibs ++ gameLibs ++ [ pkgs.fontconfig pkgs.freetype ];
+        env = buildEnv;
+        # build.rs runs a64_rtgen, whose ctypes.CDLL needs libstdc++.so.6; clang++ links it
+        # from the Nix store but the dynamic loader does not search there by default.
+        preBuild = ''
+          export LD_LIBRARY_PATH=${lib.makeLibraryPath [ pkgs.gcc.cc.lib ]}''${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}
+        '';
         doCheck = true;
         postInstall = ''
           # online_package_test is the Windows test driver, not a shipped tool.
           rm -f $out/bin/online_package_test
-          # The launcher shells out to python3 (Lift/Build: build.py imports lz4 and ctypes/numpy,
-          # build_vk.py links with clang/lld) and starts afterglow_vk.so and duskbloods_game from
-          # the UI, so both shipped binaries need what the `afterglow` wrapper has: the toolchain
-          # on PATH, the store paths build.py reads, and LIBRARY_PATH for clang/lld linking.
-          for bin in afterglow-launcher ag_launcher; do
-            wrapProgram $out/bin/$bin \
-              --prefix PATH : ${lib.makeBinPath toolchain} \
-              --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath (runtimeLibs ++ gameLibs ++ [ pkgs.gcc.cc.lib ])} \
-              --prefix LIBRARY_PATH : ${lib.makeLibraryPath (gameLibs ++ [ pkgs.gcc.cc.lib ])} \
-              ${lib.concatStringsSep " " (lib.mapAttrsToList (k: v: "--set-default ${k} ${lib.escapeShellArg v}") buildEnv)} \
-              --set-default AFTERGLOW_PACKAGED_REPO ${afterglow}/share/afterglow \
-              --set-default AFTERGLOW_PACKAGED_VK ${afterglow}/lib/afterglow/afterglow_vk.so \
-              --set-default PYTHONDONTWRITEBYTECODE 1
-          done
-          install -Dm644 ${./branding/afterglow-sigil.svg} $out/share/icons/hicolor/scalable/apps/afterglow-launcher.svg
+          # The single Rust binary owns lift/build/run as well as the window. It shells out
+          # to python3 (build.py imports lz4 and ctypes/numpy; build_vk.py links with
+          # clang/lld), so it needs the toolchain on PATH, the store paths build.py reads,
+          # and LIBRARY_PATH for clang/lld linking. The share/renderer paths are found
+          # beside the binary but are set here too for compatibility with packaged env.
+          wrapProgram $out/bin/afterglow \
+            --prefix PATH : ${lib.makeBinPath toolchain} \
+            --prefix LD_LIBRARY_PATH : ${lib.makeLibraryPath (runtimeLibs ++ gameLibs ++ [ pkgs.gcc.cc.lib ])} \
+            --prefix LIBRARY_PATH : ${lib.makeLibraryPath (gameLibs ++ [ pkgs.gcc.cc.lib ])} \
+            ${lib.concatStringsSep " " (lib.mapAttrsToList (k: v: "--set-default ${k} ${lib.escapeShellArg v}") buildEnv)} \
+            --set-default AFTERGLOW_PACKAGED_REPO ${afterglowAssets}/share/afterglow \
+            --set-default AFTERGLOW_PACKAGED_VK ${afterglowAssets}/lib/afterglow/afterglow_vk.so \
+            --set-default PYTHONDONTWRITEBYTECODE 1
+          install -Dm644 ${./branding/afterglow-sigil.svg} $out/share/icons/hicolor/scalable/apps/afterglow.svg
           install -d $out/share/applications
-          cat > $out/share/applications/afterglow-launcher.desktop <<'EOF'
+          cat > $out/share/applications/afterglow.desktop <<'EOF'
           [Desktop Entry]
           Type=Application
           Name=Afterglow
           Comment=Afterglow launcher
-          Exec=afterglow-launcher
-          Icon=afterglow-launcher
-          StartupWMClass=afterglow-launcher
+          Exec=afterglow
+          Icon=afterglow
+          StartupWMClass=afterglow
           Terminal=false
           Categories=Game;
           EOF
         '';
         meta = {
-          description = "Afterglow launcher (Rust/gpui)";
+          description = "Native port of The Duskbloods by static recompilation (bring your own game dump)";
           license = lib.licenses.gpl3Plus;
           platforms = [ system ];
-          mainProgram = "afterglow-launcher";
+          mainProgram = "afterglow";
         };
+      };
+      # One package: bin/afterglow is the single Rust binary, share/afterglow the
+      # runtime sources and lib/afterglow/afterglow_vk.so the prebuilt renderer.
+      afterglow = pkgs.symlinkJoin {
+        name = "afterglow-${afterglowBinary.version}";
+        paths = [ afterglowAssets afterglowBinary ];
+        meta = afterglowBinary.meta;
       };
     in
     {
       packages.${system} = {
         afterglow = afterglow;
-        afterglow-launcher = afterglow-launcher;
-        # meta comes from afterglow, so mainProgram stays "afterglow"
-        default = pkgs.symlinkJoin {
-          name = "afterglow-${afterglow.version}";
-          paths = [ afterglow afterglow-launcher ];
-          meta = afterglow.meta;
-        };
+        default = afterglow;
       };
 
       devShells.${system}.default = pkgs.mkShell {

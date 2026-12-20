@@ -5,7 +5,7 @@
    guest main thread, run every module's DT_INIT in rtld's order (the SDK crt's _init: TLS registration with musl,
    then the module's constructors), then nninitStartup and nnMain.
 
-   Usage: <game>.exe [image.bin] [--romfs <dir>] [--user <dir>] [--trace] [--prepare-shaders]
+   Usage: <game>.exe [image.bin] [--romfs <dir>] [--user <dir>] [--trace] [--prepare-shaders] [--console]
                   [--check-online <ip:port> <ca> <ticket file> <pass file>]   ("" = not set)
    Environment: HOS_TRACE=1 (log HLE calls), HOS_MEMORY_MB (memory the game is told it has),
                 HOS_NVN_CONTINUE=1 (go on past nvnBootstrapLoader). */
@@ -19,6 +19,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <stdarg.h>
 #include "hos_version.h"   /* (AFTERGLOW_VERSION: branch, commit and gen stamp from scripts/build.py) */
 #if defined(_WIN32) || defined(__EMSCRIPTEN__)
 #define WIN32_LEAN_AND_MEAN
@@ -49,6 +50,12 @@
 #define SEP_S "/"
 #endif
 
+#ifdef _WIN32
+static int win_console_attached;
+static int win_stdio_redirected;
+static char win_log_path[MAX_PATH + 32];
+#endif
+
 #ifdef A64_MEM_ZERO
 /* web: guest address = wasm address; the guest window is wasm memory below the host's data (-sGLOBAL_BASE) */
 extern char __global_base;
@@ -75,6 +82,7 @@ static void no_power_throttling(void) {
 #endif
 
 /* gen/hos_image.c (build.py lift) */
+#ifndef AFTERGLOW_GAME_LIB
 extern const uint64_t hos_main_stack_size;
 extern const int hos_main_priority, hos_main_core, hos_module_count;
 extern const uint64_t hos_module_init[];
@@ -82,6 +90,7 @@ extern const char *const hos_module_name[];
 extern const uint64_t hos_entry_nninitStartup, hos_entry_nnMain;
 extern const uint64_t hos_entry_init_libc0, hos_entry_init_libc1, hos_entry_init_libc2, hos_entry_nnosInitialize,
     hos_entry_nninitInitializeSdkModule;
+#endif
 /* nn_fs.c */
 extern const char *hos_romfs_dir, *hos_user_dir;
 
@@ -506,8 +515,8 @@ float hos_aspect_ratio = 0;   /* (the window's default shape: host/display.c) */
 __declspec(dllexport) unsigned long NvOptimusEnablement = 1;
 __declspec(dllexport) int AmdPowerXpressRequestHighPerformance = 1;
 #endif
-/* (before the window, on the main thread: with no console (duskbloods_game_gui.exe, or started from its icon) the SDL
-   and display lines come first and must reach the file too) */
+/* (before the window, on the main thread: with no console (started from its icon) the SDL and display lines come
+   first and must reach the file too) */
 static void log_start(void) {
     {   // (started from its icon the game has nowhere to log to: afterglow_log.txt beside it, last run only, for players to send in)
         HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
@@ -524,11 +533,43 @@ static void log_start(void) {
                 MoveFileExA(from, to, MOVEFILE_REPLACE_EXISTING);
             }
             snprintf(path + n, sizeof path - n, "afterglow_log.txt");
+#ifdef _WIN32
+            snprintf(win_log_path, sizeof win_log_path, "%s", path);
+#endif
             if (freopen(path, "w", stderr)) setvbuf(stderr, NULL, _IONBF, 0);
         }
     }
     hos_log("afterglow %s", AFTERGLOW_VERSION);   /* (the log's first line: which build a report comes from) */
 }
+/* Print a fatal start-up line as before; on Windows with no console, also show it in a message box. */
+static void fatal_error(const char *fmt, ...) {
+    char line[2048];
+    va_list ap;
+    va_start(ap, fmt);
+    vfprintf(stderr, fmt, ap);
+    va_end(ap);
+    va_start(ap, fmt);
+    vsnprintf(line, sizeof line, fmt, ap);
+    va_end(ap);
+#ifdef _WIN32
+    if (!win_console_attached && !win_stdio_redirected) {
+        size_t n = strlen(line);
+        while (n && (line[n - 1] == '\n' || line[n - 1] == '\r')) line[--n] = 0;
+        char path[MAX_PATH + 32];
+        if (win_log_path[0]) snprintf(path, sizeof path, "%s", win_log_path);
+        else {
+            size_t m = hos_game_sub_prefix_a(path, MAX_PATH, "logs", 1);
+            snprintf(path + m, sizeof path - m, "afterglow_log.txt");
+        }
+        char msg[3072];
+        snprintf(msg, sizeof msg, "%s\n\nThe log is at %s", line, path);
+        wchar_t wmsg[3072], wtitle[] = L"Afterglow";
+        if (MultiByteToWideChar(CP_UTF8, 0, msg, -1, wmsg, (int)(sizeof wmsg / sizeof wmsg[0])))
+            MessageBoxW(NULL, wmsg, wtitle, MB_OK | MB_ICONERROR);
+    }
+#endif
+}
+
 static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow.env first) */
 #ifdef _WIN32
     {   // (the whole process, not only the window's thread: the renderer asks the window's size from its own, and on a 4K screen at 150%
@@ -585,7 +626,7 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
     }
     if (!image) image = getenv("HOS_IMAGE");
     if (!image) {
-        fprintf(stderr, "usage: %s [image.bin] [--romfs <dir>] [--user <dir>] [--trace] [--prepare-shaders]\n"
+        fatal_error("usage: %s [image.bin] [--romfs <dir>] [--user <dir>] [--trace] [--prepare-shaders] [--console]\n"
                         "       %s --check-online <ip:port> <ca> <ticket file> <pass file>\n", argv[0], argv[0]);
         return 2;
     }
@@ -598,7 +639,7 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
     {   // (--user C:/a/b/new: one kind of separator, as nn_fs.c builds its paths, and every missing parent made)
         static char user[MAX_PATH];
         if ((size_t)snprintf(user, sizeof user, "%s", hos_user_dir) >= sizeof user) {   /* (cut short it is another folder) */
-            fprintf(stderr, "the user folder's path is longer than %d characters: give a shorter one\n", MAX_PATH - 1);
+            fatal_error("the user folder's path is longer than %d characters: give a shorter one\n", MAX_PATH - 1);
             return 1;
         }
         for (char *p = user; *p; p++) if (*p == '/') *p = '\\';
@@ -623,7 +664,7 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
     CreateDirectoryA(hos_user_dir, NULL);
     gparam_fx_prepare();   /* HOS_GPARAM_FX: write the effect toggles' gparams into <user>/gparam_fx first */
     if (!reserve_guest(image)) {
-        fprintf(stderr, "cannot reserve the guest window\n");
+        fatal_error("cannot reserve the guest window\n");
         return 1;
     }
 #ifdef A64_MEM_ZERO
@@ -631,7 +672,7 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
     /* (the whole file, no range: the server sends it brotli-compressed, 85 -> 26 MB) */
     const int got = web_fetch_all(image, A64_MEM + IMAGE_BASE, GUEST_SPACE - IMAGE_BASE);
     if (got < 0) {
-        fprintf(stderr, "cannot fetch %s\n", image);
+        fatal_error("cannot fetch %s\n", image);
         return 1;
     }
     size_t n = (size_t)got;
@@ -650,7 +691,7 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
     {
         FILE *f = fopen(image, "rb");
         if (!f) {
-            fprintf(stderr, "cannot open %s\n", image);
+            fatal_error("cannot open %s\n", image);
             return 1;
         }
         /* exactly the file's size: a read into "the rest of the guest window" (~4 GB) made Windows commit physical memory
@@ -665,7 +706,7 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
     }
 #endif
     if (IMAGE_BASE + n != hos_image_end) {
-        fprintf(stderr, "%s: %zu bytes, the lifted code expects %#llx: lift and image do not match\n", image, n,
+        fatal_error("%s: %zu bytes, the lifted code expects %#llx: lift and image do not match\n", image, n,
                 (unsigned long long)(hos_image_end - IMAGE_BASE));
         return 1;
     }
@@ -851,7 +892,39 @@ static DWORD WINAPI game_thread(void *p) {
     (void)p;
     ExitProcess((UINT)game_main(game_argc, game_argv));
 }
+#ifdef _WIN32
+static int win_redirected(HANDLE h) {
+    const DWORD t = GetFileType(h);
+    if (t == FILE_TYPE_PIPE || t == FILE_TYPE_DISK) return 1;
+    DWORD mode;
+    return t == FILE_TYPE_CHAR && !GetConsoleMode(h, &mode);
+}
+/* GUI subsystem: attach to the caller's console, or --console opens one; redirected handles stay untouched. */
+static void win_console(int want) {
+    HANDLE in = GetStdHandle(STD_INPUT_HANDLE), out = GetStdHandle(STD_OUTPUT_HANDLE);
+    HANDLE err = GetStdHandle(STD_ERROR_HANDLE);
+    if (win_redirected(in) || win_redirected(out) || win_redirected(err)) { win_stdio_redirected = 1; return; }
+    if (want ? !AllocConsole() : !AttachConsole(ATTACH_PARENT_PROCESS)) return;
+    freopen("CONOUT$", "w", stdout);
+    freopen("CONOUT$", "w", stderr);
+    freopen("CONIN$", "r", stdin);
+    win_console_attached = 1;
+}
+#endif
+#ifdef AFTERGLOW_GAME_LIB
+int hos_main(int argc, char **argv) {
+#else
 int main(int argc, char **argv) {
+#endif
+    int want_console = 0;
+    for (int i = 1; i < argc; i++) {
+        if (!strcmp(argv[i], "--console")) {
+            want_console = 1;
+            for (int j = i--; j < argc; j++) argv[j] = argv[j + 1];
+            argc--;
+        }
+    }
+    (void)want_console;
 #ifndef _WIN32
     /* no core dumps by default (they land on the root disk); HOS_KEEP_CORE=1 keeps the inherited limit */
     if (!getenv("HOS_KEEP_CORE")) setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0});
@@ -863,6 +936,7 @@ int main(int argc, char **argv) {
 #endif
     setenv("SDL_NO_SIGNAL_HANDLERS", "1", 1);
 #else
+    win_console(want_console);
     _putenv("SDL_NO_SIGNAL_HANDLERS=1");
 #endif
     int hos_display_init(void);
@@ -884,7 +958,7 @@ int main(int argc, char **argv) {
     HANDLE t = CreateThread(NULL, 64u << 20, game_thread, NULL, 0, NULL);
 #endif
     if (!t) {
-        fprintf(stderr, "cannot start the game's thread\n");
+        fatal_error("cannot start the game's thread\n");
         return 1;
     }
     SetThreadDescription(t, L"Game");

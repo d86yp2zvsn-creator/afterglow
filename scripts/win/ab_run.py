@@ -12,14 +12,14 @@
                                      [--title-music] [--mark NAME[@N]=REGEX ...] [--span NAME=A:B ...] [--route FILE]
     python scripts/win/ab_run.py route <route file> [--folder RUN | --runs-dir DIR] [--keep-run] [--scan LOG ...]
 
-A variant is a folder <WORK_DIR>/ab/<name>: duskbloods_game.exe (+ .map, + .build.json: knobs and the stamp of the
+A variant is a folder <WORK_DIR>/ab/<name>: afterglow.exe (+ .map, + .build.json: knobs and the stamp of the
 lifted C), the renderer DLL and SDL3.dll beside it, sa/image as a junction to the image of the lift it was built from,
 the shader caches copied from the main work dir (warm for every variant), and optionally ab_env.txt: NAME=VALUE lines
 given to that variant's runs only (headless_run hides the player's afterglow_env.txt, so an env arm needs this).
 `prepare <name> --like base` with no --env is a clone of base: base vs that clone is the noise floor.
 A and B must come from the same lifted C (same gen stamp; they may differ by build knobs and / or ab_env.txt), or with
 --lift-ab from two lifts whose AG_LIFT_* knobs differ. `run` starts headless_run.py (it keeps its guards) for A, B,
-A, B ... (--abba: A B, B A, ...) with the same switches; a run counts only when no other duskbloods_game.exe ran and
+A, B ... (--abba: A B, B A, ...) with the same switches; a run counts only when no other afterglow.exe ran and
 the build slot was free the whole time. --simulate prints each run's variant, exe and env and the runner command, and
 starts nothing. Numbers per run, from the game's log after --skip seconds: fps (vi lines), GPU time a frame, and with
 HOS_PROFILE the CPU split, as % of a core and as CPU ms a frame; then pooled per variant.
@@ -57,7 +57,7 @@ No B: a series of A alone (a measurement, e.g. in-match fps / CPU split; A may b
 work dir). --sample NAME:DELAY:FOR: HOS_SAMPLE_ALL stack samples (host/win/prof.c, every 2 ms, every guest and
 renderer thread) while <samples>.go exists, made DELAY s after mark or route step NAME (r_<step>) and removed FOR s
 later; the samples go to <WORK_DIR>/ab/samples, and the report prints the prof_report.py line that names them (it
-needs the map of the exe that ran: duskbloods_game_gui.map through the launcher; AFTERGLOW_LINK_MAP=1).
+needs the map of the exe that ran: afterglow.map through the launcher; AFTERGLOW_LINK_MAP=1).
 --from MARK: the clock starts at that mark's line (its NAME@N: the Nth). --from r_<step>: at a route step's line (a
 check: its marker; a press: the last line read when it pressed), the same on every route that names its steps alike
 (casual_match.route and bot_match_trace_free.route: `go` = phase I begun); `report --route FILE --from r_<step>` takes
@@ -86,7 +86,7 @@ SLOT = r"C:\dusk\src\dusk-recomp\notes\afterglow\tools\build_slot.py"
 BESIDE = ("SDL3.dll", "afterglow_vk.dll", "afterglow_vk.map")
 CACHES = ("afterglow_programs.bin", "afterglow_programs.idx", "afterglow_pipelines.bin", "afterglow_pipeline_states.bin")
 MAIN_WORK = r"C:\dusk\afterglow-work"
-BUILT = ("duskbloods_game.exe", "duskbloods_game.map", "duskbloods_game.build.json")
+BUILT = ("afterglow.exe", "afterglow.map", "afterglow.build.json")
 ENV_FILE = "ab_env.txt"
 ENV_NAME = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
 STANDIN = os.path.join(os.path.dirname(HERE), "online_standin.py")   # (H3's stand-in servers, 127.0.0.1 only)
@@ -164,13 +164,13 @@ def prepare(a):
 
 
 def game_pids():
-    """every duskbloods_game*.exe (as headless_run's guard: duskbloods_game.exe, duskbloods_game_gui.exe ...)"""
+    """every afterglow.exe (as headless_run's guard)"""
     out = subprocess.run(["tasklist", "/FO", "CSV", "/NH"], capture_output=True, text=True).stdout
     pids = []
     for l in out.splitlines():
         f = l.split('","')
         n = f[0].strip('"').lower()
-        if len(f) > 1 and n.startswith("duskbloods_game") and n.endswith(".exe"):
+        if len(f) > 1 and n == "afterglow.exe":
             pids.append(int(f[1]))
     return pids
 
@@ -778,13 +778,12 @@ def sample_spec(a):
 
 
 def prof_cmd(name, samples):
-    """the prof_report.py line that names a run's samples: the map of the exe that ran (duskbloods_game.exe, or
-    duskbloods_game_gui.exe through the launcher: its own link, its own map), as the samples name it"""
-    exe = "duskbloods_game.exe"
+    """the prof_report.py line that names a run's samples: the map of afterglow.exe, as the samples name it"""
+    exe = "afterglow.exe"
     try:
         with open(samples, encoding="utf-8", errors="replace") as f:
             for _, line in zip(range(5000), f):
-                m = re.search(r"(duskbloods_game[A-Za-z0-9_]*\.exe)\+", line)
+                m = re.search(r"(afterglow[A-Za-z0-9_]*\.exe)\+", line)
                 if m:
                     exe = m.group(1)
                     break
@@ -986,7 +985,7 @@ def pooled(recs):
 
 def build_info(name):
     try:
-        with open(os.path.join(ab_dir(name), "duskbloods_game.build.json")) as f:
+        with open(os.path.join(ab_dir(name), "afterglow.build.json")) as f:
             return json.load(f)
     except OSError:
         return {}
@@ -1063,7 +1062,7 @@ def simulate(a):
         ["span_%s: t_%s - t_%s" % (n, y, x) for n, x, y in spans]) or "none"))
     busy = other_games(None), slot_busy()
     print("now: %s; build slot %s (a real series %s)" % (
-        "%d other duskbloods_game.exe" % len(busy[0]) if busy[0] else "no other game", "busy" if busy[1] else "free",
+        "%d other afterglow.exe" % len(busy[0]) if busy[0] else "no other game", "busy" if busy[1] else "free",
         "would be refused" if any(busy) or why else "may start"))
     for k, (name, tag) in enumerate(order(a), 1):
         cmd = runner_cmd(name, a, tag, samples_path(name, tag) if spec else None)
@@ -1084,7 +1083,7 @@ def run(a):
     if why:
         raise SystemExit("refused: " + why)
     if other_games(None) or slot_busy():
-        raise SystemExit("refused: another duskbloods_game.exe runs or the build slot is busy (timed runs run alone)")
+        raise SystemExit("refused: another afterglow.exe runs or the build slot is busy (timed runs run alone)")
     recs = []
     for name, tag in order(a):
         try:

@@ -133,11 +133,11 @@ class TestAppRunEnvironment(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.strip()
 
-    def test_launcher_keeps_host_ld_library_path(self):
-        appdir = self._appdir("afterglow-launcher")
-        self.assertEqual(self._run(appdir, [], None), "unset|" + str(appdir / "usr" / "bin" / "afterglow-launcher"))
+    def test_window_keeps_host_ld_library_path(self):
+        appdir = self._appdir("afterglow")
+        self.assertEqual(self._run(appdir, [], None), "unset|" + str(appdir / "usr" / "bin" / "afterglow"))
         self.assertEqual(self._run(appdir, [], "/host/lib"),
-                         "/host/lib|" + str(appdir / "usr" / "bin" / "afterglow-launcher"))
+                         "/host/lib|" + str(appdir / "usr" / "bin" / "afterglow"))
 
     def test_cli_keeps_host_ld_library_path(self):
         appdir = self._appdir("afterglow")
@@ -145,8 +145,8 @@ class TestAppRunEnvironment(unittest.TestCase):
                          "/host/lib|" + str(appdir / "usr" / "bin" / "afterglow"))
 
     def test_tool_env_still_set(self):
-        appdir = self._appdir("afterglow-launcher")
-        script = appdir / "usr" / "bin" / "afterglow-launcher"
+        appdir = self._appdir("afterglow")
+        script = appdir / "usr" / "bin" / "afterglow"
         script.write_text('#!/bin/sh\nprintf "%s|%s|%s\n" "$AFTERGLOW_BUNDLE_RUNTIME" '
                           '"$AFTERGLOW_PACKAGED_REPO" "$PATH"\n')
         out = self._run(appdir, [], None)
@@ -170,7 +170,6 @@ class TestAppImagePlan(unittest.TestCase):
             "THIRD_PARTY_NOTICES.md": "Third-party notices\n",
             "packaging/release_exclude.txt": "scripts/extra_entries.py\nscripts/win/routes/*\nscripts/ci/*\n",
             "scripts/ci/source_notice.py": (Path(__file__).resolve().parent.parent / "scripts" / "ci" / "source_notice.py").read_text(),
-            "scripts/afterglow.sh": "#!/bin/sh\n",
             "scripts/keep_me.py": "# stub\n",
             "scripts/extra_entries.py": "# stub\n",
             "scripts/win/routes/probe.route": "route\n",
@@ -191,7 +190,7 @@ class TestAppImagePlan(unittest.TestCase):
         subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
         subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
         stubs = {}
-        for name in ("launcher", "ag_launcher", "vk.so", "a64emit.so"):
+        for name in ("launcher", "vk.so", "a64emit.so"):
             path = root / name
             path.write_bytes(b"stub")
             stubs[name] = str(path)
@@ -204,7 +203,7 @@ class TestAppImagePlan(unittest.TestCase):
         r = subprocess.run(
             ["bash", str(APPIMAGE_DIR / "make_appimage.sh"), "--plan", "--skip-toolchain",
              "--src", str(repo), "--work", str(root / "work"),
-             "--launcher", stubs["launcher"], "--ag-launcher", stubs["ag_launcher"],
+             "--launcher", stubs["launcher"],
              "--vk", stubs["vk.so"], "--a64emit", stubs["a64emit.so"]],
             capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
@@ -212,9 +211,11 @@ class TestAppImagePlan(unittest.TestCase):
         self.assertIn("usr/share/licenses/afterglow/THIRD_PARTY_NOTICES.md", r.stdout)
         self.assertIn("usr/share/licenses/afterglow/SOURCE", r.stdout)
         self.assertRegex(r.stdout, r"(?m)^\s+\d+\s+usr/share/licenses/afterglow/SOURCE$")
-        # scripts/ bytes = afterglow.sh (10) + lift.py (7) + keep_me.py (7);
+        # scripts/ bytes = lift.py (7) + keep_me.py (7);
         # excluded extra_entries.py (7) and routes/probe.route (6) must not count
-        self.assertRegex(r.stdout, r"(?m)^\s+24\s+usr/share/afterglow/scripts/$")
+        self.assertRegex(r.stdout, r"(?m)^\s+14\s+usr/share/afterglow/scripts/$")
+        self.assertIn("usr/bin/afterglow", r.stdout)
+        self.assertNotIn("afterglow-launcher", r.stdout)
         self.assertNotIn("missing:", r.stderr)
 
 

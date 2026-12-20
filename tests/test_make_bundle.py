@@ -1,11 +1,12 @@
 """Unit tests for the bundle's pieces: make_bundle (launcher files, llvm-mingw staging, manifest flags, the dry run's
-commands), agconvert's --mingw link (tool names, the link command, the library list) and toolchain's host tool lookup.
+commands) and toolchain's host tool lookup.
 
 A missing launcher file stops the bundle before anything is placed; the files are copied (not hard-linked) so a later
 rebuild cannot change a bundle already handed out; a second run refreshes an older copy. --mingw stages the x86_64
 llvm-mingw pieces and only the runtime DLLs the link names; --runtime-only is a --dry-run option only.
 """
 import contextlib
+import hashlib
 import io
 import os
 import shutil
@@ -14,18 +15,18 @@ import sys
 import tempfile
 import types
 import unittest
+import zipfile
 from unittest import mock
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(REPO, "scripts", "converter"))
 sys.path.insert(0, os.path.join(REPO, "third_party", "a64-kit", "tools"))
 import make_bundle  # noqa: E402
-import agconvert  # noqa: E402
 import toolchain  # noqa: E402
 sys.path.insert(0, os.path.join(REPO, "scripts", "ci"))
 import source_notice  # noqa: E402
 
-EXE, AG, CMD = "Duskbloods PC.exe", "ag_launcher.exe", "Collect my logs.cmd"
+EXE = "afterglow.exe"
 
 MINGW_DLLS = ["SDL2.dll", "avcodec-63.dll", "swscale-10.dll", "swresample-7.dll", "avutil-61.dll", "libopus-0.dll",
               "libssl-4-x64.dll", "libcrypto-4-x64.dll"]
@@ -57,8 +58,6 @@ def place(root, src):
 def launcher_dir(d):
     src = os.path.join(d, "work", "launcher")
     put(os.path.join(src, EXE), b"MZ launcher")
-    put(os.path.join(src, AG), b"MZ console twin")
-    put(os.path.join(src, CMD), b"@echo off\r\n")
     return src
 
 
@@ -108,7 +107,6 @@ class TestSourceDocs(unittest.TestCase):
             ("online_standin.py", "scripts", False),
             ("lift.py", "scripts", True),
             ("ci/release_gate.py", "scripts", False),
-            ("converter/agconvert.py", "scripts", True),
             ("converter/make_bundle.py", "scripts", False),
             ("converter/sysinc/stdlib.h", "scripts", False),
             ("a64-kit/tests/insn_test.py", "third_party", False),
@@ -125,75 +123,63 @@ class TestSourceDocs(unittest.TestCase):
     def test_place_tree_with_prefixed_keep_drops_excluded_files(self):
         with tempfile.TemporaryDirectory() as d:
             src, dst = os.path.join(d, "src"), os.path.join(d, "dst")
-            for rel in ("win/ab_run.py", "win/lz4/block.py", "converter/agconvert.py",
+            for rel in ("win/ab_run.py", "win/lz4/block.py", "converter/keep.py",
                         "converter/make_bundle.py", "hooks/speed.txt"):
                 put(os.path.join(src, rel), rel.encode())
             prefix = "scripts"
             n = make_bundle.place_tree(src, dst, keep=lambda r: make_bundle.keep_source(r, prefix), link=False)
             kept = sorted(os.path.relpath(os.path.join(dp, f), dst)
                           for dp, _, fs in os.walk(dst) for f in fs)
-            self.assertEqual(kept, ["converter/agconvert.py", "hooks/speed.txt", "win/lz4/block.py"])
+            self.assertEqual(kept, ["converter/keep.py", "hooks/speed.txt", "win/lz4/block.py"])
             self.assertEqual(n, 3)
 
 
 class TestPlaceLauncher(unittest.TestCase):
-    def test_the_three_files(self):
-        self.assertEqual(tuple(make_bundle.LAUNCHER_FILES), (EXE, AG, CMD))
+    def test_the_one_file(self):
+        self.assertEqual(tuple(make_bundle.LAUNCHER_FILES), (EXE,))
 
     def test_missing_file_stops_without_touching_root(self):
         with tempfile.TemporaryDirectory() as d:
-            for missing in (EXE, AG, CMD):
-                src = launcher_dir(os.path.join(d, "case", missing))
-                os.remove(os.path.join(src, missing))
-                root = os.path.join(d, "bundle", missing)
-                with self.assertRaises(SystemExit) as e:
-                    self.assertIn(EXE, place(root, src))
-                self.assertIn(missing, str(e.exception))
-                self.assertIn("build_launcher.cmd", str(e.exception))
-                self.assertFalse(os.path.exists(root), "a missing file must not create the bundle folder")
+            src = launcher_dir(os.path.join(d, "case"))
+            os.remove(os.path.join(src, EXE))
+            root = os.path.join(d, "bundle", "case")
+            with self.assertRaises(SystemExit) as e:
+                place(root, src)
+            self.assertIn(EXE, str(e.exception))
+            self.assertIn("build_launcher.cmd", str(e.exception))
+            self.assertFalse(os.path.exists(root), "a missing file must not create the bundle folder")
 
     def test_missing_file_leaves_an_existing_root_alone(self):
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "work", "launcher")
-            put(os.path.join(src, AG), b"MZ ag")
-            put(os.path.join(src, CMD), b"@echo off\r\n")
+            os.makedirs(src)
             root = os.path.join(d, "bundle")
             put(os.path.join(root, EXE), b"old exe")
-            put(os.path.join(root, CMD), b"old cmd")
             with self.assertRaises(SystemExit) as e:
-                self.assertIn(EXE, place(root, src))
+                place(root, src)
             self.assertIn(EXE, str(e.exception))
             self.assertEqual(read(os.path.join(root, EXE)), b"old exe")
-            self.assertEqual(read(os.path.join(root, CMD)), b"old cmd")
-            self.assertEqual(sorted(os.listdir(root)), sorted((EXE, CMD)))
+            self.assertEqual(sorted(os.listdir(root)), [EXE])
 
-    def test_all_three_copy_byte_identically(self):
+    def test_copy_byte_identically(self):
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "work", "launcher")
-            put(os.path.join(src, EXE), bytes(range(256)) * 4)
-            put(os.path.join(src, AG), b"MZ twin" + bytes(range(256)))
-            put(os.path.join(src, CMD), b"@echo off\r\n\"%~dp0Duskbloods PC.exe\" --collect-logs\r\n")
+            data = bytes(range(256)) * 4
+            put(os.path.join(src, EXE), data)
             put(os.path.join(src, "not copied.dll"), b"other")
             root = os.path.join(d, "bundle")
             self.assertIn(EXE, place(root, src))
-            self.assertEqual(sorted(os.listdir(root)), sorted((EXE, AG, CMD)))
-            for f in (EXE, AG, CMD):
-                self.assertEqual(read(os.path.join(root, f)), read(os.path.join(src, f)), f)
+            self.assertEqual(sorted(os.listdir(root)), [EXE])
+            self.assertEqual(read(os.path.join(root, EXE)), data)
 
     def test_copy_not_link_a_rebuild_does_not_change_the_bundle(self):
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "work", "launcher")
             put(os.path.join(src, EXE), b"MZ first")
-            put(os.path.join(src, AG), b"MZ first ag")
-            put(os.path.join(src, CMD), b"@echo off\r\n")
             root = os.path.join(d, "bundle")
             self.assertIn(EXE, place(root, src))
             put(os.path.join(src, EXE), b"MZ rebuilt, longer than before")
-            put(os.path.join(src, AG), b"MZ rebuilt ag, longer than before")
-            put(os.path.join(src, CMD), b"@echo off\r\nrem rebuilt\r\n")
             self.assertEqual(read(os.path.join(root, EXE)), b"MZ first")
-            self.assertEqual(read(os.path.join(root, AG)), b"MZ first ag")
-            self.assertEqual(read(os.path.join(root, CMD)), b"@echo off\r\n")
             self.assertNotEqual(os.stat(os.path.join(root, EXE)).st_ino,
                                 os.stat(os.path.join(src, EXE)).st_ino)
 
@@ -201,16 +187,11 @@ class TestPlaceLauncher(unittest.TestCase):
         with tempfile.TemporaryDirectory() as d:
             src = os.path.join(d, "work", "launcher")
             put(os.path.join(src, EXE), b"MZ current")
-            put(os.path.join(src, AG), b"MZ current ag")
-            put(os.path.join(src, CMD), b"@echo off\r\n")
             root = os.path.join(d, "bundle")
             put(os.path.join(root, EXE), b"old exe, longer than the new one")
-            put(os.path.join(root, AG), b"old ag, longer than the new one")
-            put(os.path.join(root, CMD), b"old cmd")
             self.assertIn(EXE, place(root, src))
-            for f in (EXE, AG, CMD):
-                self.assertEqual(read(os.path.join(root, f)), read(os.path.join(src, f)), f)
-            self.assertEqual(sorted(os.listdir(root)), sorted((EXE, AG, CMD)))
+            self.assertEqual(read(os.path.join(root, EXE)), b"MZ current")
+            self.assertEqual(sorted(os.listdir(root)), [EXE])
 
 
 class TestMingwPieces(unittest.TestCase):
@@ -372,7 +353,7 @@ class TestMingwPieces(unittest.TestCase):
             self.assertEqual(man["clang_major"], "23")
             self.assertEqual(man["link_libs"], make_bundle.MINGW_LINK_LIBS)
             self.assertEqual(man["link_syslibs"], make_bundle.MINGW_SYS_LIBS)
-            self.assertEqual(man["link_flags"], ["-Wl,--stack,0x800000"])
+            self.assertEqual(man["link_flags"], ["-Wl,--stack,0x800000", "-mwindows"])
             self.assertEqual(man["system_libs"], [])
             self.assertEqual(man["libs"], [])
             self.assertEqual(man["runtime"], ["afterglow_vk.dll"] + MINGW_DLLS)
@@ -402,9 +383,17 @@ class TestMingwPieces(unittest.TestCase):
             self.assertEqual(read(os.path.join(conv, "sysroot", "licenses", "opus", "COPYING")), b"BSD-3-Clause")
             self.assertEqual(read(os.path.join(conv, "sysroot", "licenses", "SDL2", "LICENSE.txt")), b"zlib")
             rt = sorted(os.listdir(os.path.join(conv, "prebuilt", "runtime")))
-            self.assertEqual(rt, sorted(["afterglow_vk.dll"] + MINGW_DLLS))
+            self.assertEqual(rt, ["afterglow_vk.dll"])   # (not the sysroot runtime DLLs: those are at the root)
             self.assertNotIn("avfilter-12.dll", rt)
             self.assertEqual(read(os.path.join(conv, "prebuilt", "runtime", "afterglow_vk.dll")), b"MZ afterglow_vk")
+            # the launcher at the bundle root imports these DLLs directly: staged beside it, not duplicated
+            root = os.path.dirname(conv)
+            for f in MINGW_DLLS:
+                self.assertTrue(os.path.isfile(os.path.join(root, f)), f)
+                self.assertEqual(read(os.path.join(root, f)), b"MZ " + f.encode())
+                self.assertFalse(os.path.exists(os.path.join(conv, "prebuilt", "runtime", f)), f)
+            self.assertNotIn("avfilter-12.dll", os.listdir(root))
+            self.assertNotIn("afterglow_vk.dll", os.listdir(root))
             # lz4.dll is built here with the release's clang, for the mingw target, into the bundle's bin
             self.assertEqual(len(calls), 1)
             cmd = calls[0]
@@ -444,6 +433,12 @@ class TestMingwPieces(unittest.TestCase):
                 make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=runtime_from), man)
             self.assertEqual(man["runtime"][-1], "SDL3.dll")
             self.assertEqual(read(os.path.join(conv, "prebuilt", "runtime", "SDL3.dll")), b"MZ sdl3")
+            self.assertEqual(sorted(os.listdir(os.path.join(conv, "prebuilt", "runtime"))),
+                             ["SDL3.dll", "afterglow_vk.dll"])
+            root = os.path.dirname(conv)
+            for f in MINGW_DLLS:
+                self.assertTrue(os.path.isfile(os.path.join(root, f)), f)
+            self.assertNotIn("SDL3.dll", os.listdir(root))
 
     def test_place_mingw_stages_a_linked_generic_include_tree_once(self):
         # (llvm-mingw's x86_64-w64-mingw32/include is a symlink to ../generic-w64-mingw32/include; clang searches only
@@ -521,7 +516,7 @@ class TestMingwPieces(unittest.TestCase):
 class TestMingwMainValidation(unittest.TestCase):
     def _run_main(self, d, extra=(), env=None):
         out = os.path.join(d, "bundle")
-        argv = ["make_bundle.py", "--out", out, "--runtime-from", d, "--mingw", "--no-freeze"] + list(extra)
+        argv = ["make_bundle.py", "--out", out, "--runtime-from", d, "--mingw"] + list(extra)
         err = io.StringIO()
         with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, env or {}, clear=True), \
              mock.patch.object(toolchain, "windows",
@@ -564,7 +559,7 @@ class TestMingwMainValidation(unittest.TestCase):
                "PATH": os.environ.get("PATH", "")}
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "bundle")
-            argv = ["make_bundle.py", "--out", out, "--runtime-from", d, "--mingw", "--no-freeze"]
+            argv = ["make_bundle.py", "--out", out, "--runtime-from", d, "--mingw"]
             with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, env, clear=True), \
                  mock.patch.object(toolchain, "windows",
                                    lambda: os.environ.get("RX_TARGET", "").lower() == "windows"), \
@@ -577,13 +572,120 @@ class TestMingwMainValidation(unittest.TestCase):
         env = {"AFTERGLOW_MINGW": "/m", "RX_WIN_SYSROOT": "/s", "PATH": os.environ.get("PATH", "")}
         with tempfile.TemporaryDirectory() as d:
             out = os.path.join(d, "bundle")
-            argv = ["make_bundle.py", "--out", out, "--runtime-from", d, "--mingw", "--no-freeze"]
+            argv = ["make_bundle.py", "--out", out, "--runtime-from", d, "--mingw"]
             with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, env, clear=True), \
                  mock.patch.object(toolchain, "windows", return_value=True), \
                  mock.patch.object(make_bundle, "runtime_gen", side_effect=RuntimeError("reached")) as rg:
                 with self.assertRaisesRegex(RuntimeError, "reached"):
                     make_bundle.main()
             rg.assert_called_once()
+
+
+
+class TestSelftestTimeout(unittest.TestCase):
+    def test_selftest_timeout_raises_system_exit(self):
+        cmd = ["afterglow.exe", "--selftest"]
+        with mock.patch.object(make_bundle.subprocess, "run",
+                               side_effect=subprocess.TimeoutExpired(cmd, make_bundle.SELFTEST_TIMEOUT)) as run:
+            with self.assertRaises(SystemExit) as cm:
+                make_bundle.selftest_run(cmd, capture_output=True, text=True)
+        self.assertIn("selftest timed out", str(cm.exception))
+        self.assertEqual(run.call_args.kwargs["timeout"], make_bundle.SELFTEST_TIMEOUT)
+
+
+class TestStagePython(unittest.TestCase):
+    def _make_python_zip(self, path, pth=None):
+        if pth is None:
+            pth = b"python312.zip\r\n.\r\n\r\n# Uncomment to run site.main() automatically\r\n#import site\r\n"
+        with zipfile.ZipFile(path, "w") as z:
+            for name in ("python.exe", "python312.dll", "python312.zip", "LICENSE.txt"):
+                z.writestr(name, b"stub")
+            z.writestr("python312._pth", pth)
+
+    def _make_wheel(self, path):
+        with zipfile.ZipFile(path, "w") as z:
+            z.writestr("lz4/block/__init__.py", b"# lz4.block")
+            z.writestr("lz4/block/_block.cp312-win_amd64.pyd", b"MZ")
+            z.writestr("lz4-4.3.3.dist-info/LICENSE", b"BSD")
+
+    def _fixtures(self, d):
+        py_zip = os.path.join(d, "py.zip")
+        wheel = os.path.join(d, "lz4.whl")
+        self._make_python_zip(py_zip)
+        self._make_wheel(wheel)
+        return py_zip, wheel
+
+    def _download_fake(self, py_zip, wheel):
+        def fake(url, sha, dest):
+            self.assertEqual(sha, make_bundle.PINNED_PYTHON_SHA256 if url == make_bundle.PINNED_PYTHON_URL
+                             else make_bundle.PINNED_LZ4_SHA256)
+            with open(py_zip if url == make_bundle.PINNED_PYTHON_URL else wheel, "rb") as f:
+                put(dest, f.read())
+            return dest
+        return fake
+
+    def test_stage_python_unpacks_runtime_and_wheel_and_adds_site_packages_to_pth(self):
+        with tempfile.TemporaryDirectory() as d:
+            py_zip, wheel = self._fixtures(d)
+            root = os.path.join(d, "bundle")
+            with mock.patch.object(make_bundle, "download_pinned", side_effect=self._download_fake(py_zip, wheel)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                make_bundle.stage_python(root, os.path.join(root, "_make"))
+            py = os.path.join(root, "toolchain", "python")
+            for name in ("python.exe", "python312.dll", "python312.zip", "python312._pth", "LICENSE.txt"):
+                self.assertTrue(os.path.isfile(os.path.join(py, name)), name)
+            with open(os.path.join(py, "python312._pth"), "rb") as f:
+                pth = f.read()
+            self.assertEqual(pth, b"python312.zip\r\n.\r\nLib\\site-packages\r\n\r\n"
+                                   b"# Uncomment to run site.main() automatically\r\n#import site\r\n")
+            site = os.path.join(py, "Lib", "site-packages")
+            self.assertTrue(os.path.isfile(os.path.join(site, "lz4", "block", "__init__.py")))
+            self.assertTrue(os.path.isfile(os.path.join(site, "lz4", "block", "_block.cp312-win_amd64.pyd")))
+
+    def test_stage_python_refresh_removes_stale_files_and_does_not_duplicate_pth_entry(self):
+        with tempfile.TemporaryDirectory() as d:
+            py_zip, wheel = self._fixtures(d)
+            root = os.path.join(d, "bundle")
+            fake = self._download_fake(py_zip, wheel)
+            with mock.patch.object(make_bundle, "download_pinned", side_effect=fake), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                make_bundle.stage_python(root, os.path.join(root, "_make"))
+                stale = os.path.join(root, "toolchain", "python", "stale.txt")
+                with open(stale, "w") as f:
+                    f.write("stale")
+                make_bundle.stage_python(root, os.path.join(root, "_make"))
+            py = os.path.join(root, "toolchain", "python")
+            self.assertFalse(os.path.exists(stale))
+            with open(os.path.join(py, "python312._pth"), "rb") as f:
+                pth = f.read()
+            self.assertEqual(pth.count(b"Lib\\site-packages"), 1)
+
+    def test_extract_zip_rejects_path_traversal(self):
+        with tempfile.TemporaryDirectory() as d:
+            zpath = os.path.join(d, "bad.zip")
+            with zipfile.ZipFile(zpath, "w") as z:
+                z.writestr("../escape", b"x")
+            with self.assertRaises(SystemExit) as e:
+                make_bundle.extract_zip(zpath, os.path.join(d, "out"))
+            self.assertIn("escapes", str(e.exception))
+
+    def test_download_pinned_verifies_sha256_and_removes_a_mismatch(self):
+        data = b"pinned payload"
+        good = hashlib.sha256(data).hexdigest()
+        with tempfile.TemporaryDirectory() as d:
+            dest = os.path.join(d, "x.zip")
+            with mock.patch.object(make_bundle.urllib.request, "urlopen", return_value=io.BytesIO(data)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                make_bundle.download_pinned("https://example.invalid/x.zip", good, dest)
+            with open(dest, "rb") as f:
+                self.assertEqual(f.read(), data)
+            bad = os.path.join(d, "bad.zip")
+            with mock.patch.object(make_bundle.urllib.request, "urlopen", return_value=io.BytesIO(data)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                with self.assertRaises(SystemExit) as e:
+                    make_bundle.download_pinned("https://example.invalid/x.zip", "0" * 64, bad)
+            self.assertIn("sha256 mismatch", str(e.exception))
+            self.assertFalse(os.path.exists(bad))
 
 
 class TestLz4Source(unittest.TestCase):
@@ -631,56 +733,6 @@ class TestLz4Source(unittest.TestCase):
         # (reuse the helpers of TestMingwPieces without depending on its test order)
         t = TestMingwPieces()
         return t._fake_mingw(d)
-
-
-class TestAgconvertMingw(unittest.TestCase):
-    def test_tool_names_by_manifest(self):
-        b = "/bundle/converter"
-        self.assertEqual(agconvert.tool({}, b, "clang"), os.path.join(b, "bin", "clang.exe"))
-        self.assertEqual(agconvert.tool({"tool_suffix": ".exe", "tools": {"clangxx": "clang++.exe"}}, b, "clangxx"),
-                         os.path.join(b, "bin", "clang++.exe"))
-        self.assertEqual(agconvert.tool({}, b, "lld"), os.path.join(b, "bin", "lld-link.exe"))
-        self.assertEqual(agconvert.tool({"tool_suffix": ".exe"}, b, "cxxfilt"), os.path.join(b, "bin", "llvm-cxxfilt.exe"))
-        mingw_man = {"toolchain": "mingw", "tool_suffix": "", "tools": {"clang": "clang", "clangxx": "clang++"}}
-        self.assertEqual(agconvert.tool(mingw_man, b, "clang"), os.path.join(b, "bin", "clang"))
-        self.assertEqual(agconvert.tool(mingw_man, b, "clangxx"), os.path.join(b, "bin", "clang++"))
-        self.assertTrue(agconvert.mingw(mingw_man))
-        self.assertFalse(agconvert.mingw({"toolchain": "msvc"}))
-        self.assertFalse(agconvert.mingw({}))
-
-    def test_mingw_link_cmd_order_and_rsp(self):
-        with tempfile.TemporaryDirectory() as d:
-            b = os.path.join(d, "bundle")
-            out = os.path.join(d, "out")
-            rsp = os.path.join(out, "sa", "build", "converter_objs.rsp")
-            os.makedirs(os.path.dirname(rsp))
-            man = {"tools": {"clangxx": "clang++"}, "tool_suffix": "",
-                   "link_libs": ["-lSDL2", "-lcrypto"], "link_syslibs": ["-lws2_32", "-lkernel32"],
-                   "link_flags": ["-Wl,--stack,0x800000"]}
-            cmd = agconvert.mingw_link_cmd(b, man, out, ["C:\\x\\a.o", "/b/c.o"], ["D:\\p.o"], rsp, "game.exe")
-            with open(rsp, encoding="utf-8") as f:
-                text = f.read()
-            self.assertEqual(text, '"C:/x/a.o"\n"/b/c.o"\n"D:/p.o"\n')
-            expect = [os.path.join(b, "bin", "clang++"), "--target=x86_64-w64-mingw32", "-mcx16", "-fuse-ld=lld",
-                      "-static-libstdc++", "-static-libgcc", "@" + rsp, "-L" + os.path.join(b, "sysroot", "lib"),
-                      "-lSDL2", "-lcrypto", "-Wl,-Bstatic", "-lpthread", "-Wl,-Bdynamic", "-lws2_32", "-lkernel32",
-                      "-Wl,--stack,0x800000", "-o", "game.exe"]
-            self.assertEqual(cmd, expect)
-
-    def test_mingw_libs_used_resolves_in_bundle_order(self):
-        with tempfile.TemporaryDirectory() as d:
-            b = os.path.join(d, "bundle")
-            put(os.path.join(b, "sysroot", "lib", "libSDL2.dll.a"), b"!<arch>\n")
-            put(os.path.join(b, "sysroot", "lib", "libcrypto.dll.a"), b"!<arch>\n")
-            put(os.path.join(b, "x86_64-w64-mingw32", "lib", "libpthread.dll.a"), b"!<arch>\n")
-            put(os.path.join(b, "x86_64-w64-mingw32", "lib", "libpthread.a"), b"!<arch>\n")
-            put(os.path.join(b, "x86_64-w64-mingw32", "lib", "libws2_32.a"), b"!<arch>\n")
-            put(os.path.join(b, "x86_64-w64-mingw32", "lib", "libSDL2.a"), b"!<arch>\n")
-            man = {"link_libs": ["-lSDL2", "-lcrypto", "-lssl"], "link_syslibs": ["-lws2_32", "-lkernel32"]}
-            self.assertEqual(agconvert.mingw_libs_used(b, man),
-                             ["sysroot/lib/libSDL2.dll.a", "sysroot/lib/libcrypto.dll.a", "UNRESOLVED -lssl",
-                              "x86_64-w64-mingw32/lib/libpthread.a", "x86_64-w64-mingw32/lib/libws2_32.a",
-                              "UNRESOLVED -lkernel32"])
 
 
 class TestDryRunGate(unittest.TestCase):

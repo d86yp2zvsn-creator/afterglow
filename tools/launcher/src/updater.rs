@@ -22,7 +22,7 @@ pub const ASSET_KEY_LINUX: &str = "linux-x86_64-appimage";
 pub const ASSET_KEY_WINDOWS: &str = "windows-x86_64";
 
 /// Windows bundle program entry names; user data folders are never touched.
-pub const WINDOWS_EXE: &str = "Duskbloods PC.exe";
+pub const WINDOWS_EXE: &str = "afterglow.exe";
 /// Top-level bundle folders an update must never write into.
 pub const PROTECTED_TOP_DIRS: [&str; 4] = ["game", "user", "config", "logs"];
 
@@ -56,7 +56,7 @@ impl Channel {
 pub enum TargetKind {
     /// A Linux AppImage: `$APPIMAGE` is the writable file a new build atomically replaces.
     AppImage { path: PathBuf },
-    /// A Windows bundle folder holding `Duskbloods PC.exe` / `ag_launcher.exe`.
+    /// A Windows bundle folder holding `afterglow.exe`.
     WindowsBundle { dir: PathBuf },
     /// Nothing can be installed here (Nix store, cargo dev build, distro path, no AppImage, ...).
     ReadOnly { reason: String },
@@ -556,7 +556,7 @@ pub fn cli_check() -> i32 {
     let l = crate::layout::Layout::default();
     let cfg = config(&l);
     println!(
-        "Duskbloods PC launcher {} (check only: nothing is downloaded or changed)",
+        "Afterglow launcher {} (check only: nothing is downloaded or changed)",
         crate::version_string()
     );
     println!("  feed:     {} ({} channel)", cfg.feed, cfg.channel.as_str());
@@ -648,18 +648,20 @@ fn is_dev_target(here: &Path) -> bool {
 /// Find where a self-update could install, from the exe's folder and `$APPIMAGE`.
 pub fn detect_target(here: &Path) -> TargetKind {
     if cfg!(windows) {
-        let markers = here.join(WINDOWS_EXE).is_file() || here.join("ag_launcher.exe").is_file();
+        // A cargo target dir has the new binary name too; never treat it as a bundle.
+        if is_dev_target(here) {
+            return TargetKind::ReadOnly { reason: "cargo development build".to_string() };
+        }
+        let markers = here.join(WINDOWS_EXE).is_file();
         if markers && !under_store(here) && writable_dir(here) {
             return TargetKind::WindowsBundle { dir: here.to_path_buf() };
         }
-        let reason = if is_dev_target(here) {
-            "cargo development build"
-        } else if under_store(here) {
+        let reason = if under_store(here) {
             "inside the read-only /nix/store: update through Nix"
         } else if markers {
             "the launcher's folder is not writable"
         } else {
-            "not a Duskbloods PC bundle"
+            "not an Afterglow bundle"
         };
         return TargetKind::ReadOnly { reason: reason.to_string() };
     }
@@ -993,7 +995,9 @@ pub fn apply_script_text(version: &str, parent_pid: u32) -> String {
     add("$deadline = (Get-Date).AddSeconds(180)");
     add("while ((Get-Date) -lt $deadline) {");
     add("  $parent = Get-Process -Id $parentPid -ErrorAction SilentlyContinue");
-    add("  $busy = Get-Process -Name 'duskbloods_game','duskbloods_game_gui','agconvert','ag_launcher' -ErrorAction SilentlyContinue");
+    // (no agconvert: the converter runs in this launcher; a pre-PR update runs that old launcher's own apply script,
+    // which already waits for agconvert)
+    add("  $busy = Get-Process -Name 'afterglow' -ErrorAction SilentlyContinue");
     add("  if (-not $parent -and -not $busy) { break }");
     add("  Start-Sleep -Milliseconds 300");
     add("}");
@@ -1140,7 +1144,6 @@ pub fn spawn_apply_script(_script: &Path) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write as _;
     use std::net::TcpListener;
 
     fn asset(name: &str, url: &str) -> ReleaseAsset {
@@ -1271,7 +1274,7 @@ mod tests {
         format!(
             r#"{{"version":"{}","channel":"{}","commit":"a1b2c3d4e5f60718293a4b5c6d7e8f9012345678",
                 "published":"2026-12-17T12:00:00Z",{}"assets":{{"linux-x86_64-appimage":{{"name":"Afterglow-{}-x86_64.AppImage","sha256":"{}"}},
-                            "windows-x86_64":{{"name":"Duskbloods-PC-{}-win64.zip","sha256":"{}"}}}}}}"#,
+                            "windows-x86_64":{{"name":"afterglow-{}-windows-x86_64.zip","sha256":"{}"}}}}}}"#,
             version, channel, ct, version, TEST_SHA, version, TEST_SHA
         )
     }
@@ -1564,15 +1567,15 @@ mod tests {
         let zip = keep.path().join("u.zip");
         let dest = keep.path().join("payload");
         let bytes = make_zip(&[
-            ("Duskbloods PC.exe", b"launcher exe body", false),
-            ("converter/agconvert.exe", b"converter body ".repeat(50).as_slice(), true),
+            ("afterglow.exe", b"launcher exe body", false),
+            ("converter/manifest.json", b"converter body ".repeat(50).as_slice(), true),
             ("afterglow_vk.dll", b"dll", false),
         ]);
         fs::write(&zip, &bytes).unwrap();
         let names = extract_zip_safe(&zip, &dest).unwrap();
         assert_eq!(names.len(), 3);
-        assert_eq!(fs::read(dest.join("Duskbloods PC.exe")).unwrap(), b"launcher exe body");
-        assert_eq!(fs::read(dest.join("converter/agconvert.exe")).unwrap(), b"converter body ".repeat(50).as_slice());
+        assert_eq!(fs::read(dest.join("afterglow.exe")).unwrap(), b"launcher exe body");
+        assert_eq!(fs::read(dest.join("converter/manifest.json")).unwrap(), b"converter body ".repeat(50).as_slice());
         assert_eq!(fs::read(dest.join("afterglow_vk.dll")).unwrap(), b"dll");
     }
 
@@ -1593,7 +1596,7 @@ mod tests {
         ] {
             assert!(safe_zip_path(bad).is_err(), "{} should be rejected", bad);
         }
-        assert!(safe_zip_path("converter/agconvert.exe").is_ok());
+        assert!(safe_zip_path("converter/manifest.json").is_ok());
         assert!(safe_zip_path("game").is_err());
         assert!(safe_zip_path("gamer/x").is_ok());
 
@@ -1628,11 +1631,12 @@ mod tests {
         let script = apply_script_text("0.3.7", 4242);
         assert!(script.contains("$parentPid = 4242"), "{}", script);
         assert!(script.contains("0.3.7\\payload"), "{}", script);
-        assert!(script.contains("Duskbloods PC.exe"), "{}", script);
+        assert!(script.contains("afterglow.exe"), "{}", script);
         assert!(script.contains("applied"), "{}", script);
         assert!(script.contains("error.txt"), "{}", script);
-        assert!(script.contains("duskbloods_game"), "{}", script);
-        assert!(script.contains("'ag_launcher'"), "{}", script);
+        assert!(script.contains("Get-Process -Name 'afterglow'"), "{}", script);
+        assert!(!script.contains("agconvert"), "{}", script);
+        assert!(!script.contains("afterglow-launcher"), "{}", script);
         assert!(
             script.contains("if ($parent -or $busy) { throw 'timed out waiting for launcher or game to exit' }"),
             "{}",
@@ -1654,12 +1658,12 @@ mod tests {
         let bundle = keep.path().join("bundle");
         fs::create_dir_all(&bundle).unwrap();
         let zip = keep.path().join("u.zip");
-        let bytes = make_zip(&[("Duskbloods PC.exe", b"new exe", false), ("afterglow_vk.dll", b"new dll", false)]);
+        let bytes = make_zip(&[("afterglow.exe", b"new exe", false), ("afterglow_vk.dll", b"new dll", false)]);
         fs::write(&zip, &bytes).unwrap();
         let s = stage_windows_update(&bundle, "0.3.7", &zip, 99).unwrap();
         assert_eq!(s, bundle.join("_update").join("apply.ps1"));
         assert!(s.is_file());
-        assert_eq!(fs::read(bundle.join("_update/0.3.7/payload/Duskbloods PC.exe")).unwrap(), b"new exe");
+        assert_eq!(fs::read(bundle.join("_update/0.3.7/payload/afterglow.exe")).unwrap(), b"new exe");
         // protected zip is refused at staging and writes no payload file
         let bad = keep.path().join("bad.zip");
         fs::write(&bad, make_zip(&[("user/launcher_env.txt", b"x", false)])).unwrap();
@@ -1715,7 +1719,7 @@ mod tests {
             // a bundle without $APPIMAGE is read-only on linux
             let b = keep.path().join("bundle");
             fs::create_dir_all(&b).unwrap();
-            fs::write(b.join("Duskbloods PC.exe"), "x").unwrap();
+            fs::write(b.join("afterglow.exe"), "x").unwrap();
             assert!(matches!(detect_target(&b), TargetKind::ReadOnly { .. }));
         }
     }
@@ -1800,7 +1804,7 @@ mod tests {
             "assets":[{"name":"afterglow-manifest.json","browser_download_url":"/manifest","size":100},
                        {"name":"afterglow-manifest.json.sig","browser_download_url":"/manifest.sig","size":100},
                        {"name":"Afterglow-0.3.7-x86_64.AppImage","browser_download_url":"/app.AppImage","size":10},
-                       {"name":"Duskbloods-PC-0.3.7-win64.zip","browser_download_url":"/win.zip","size":10}]}]"#;
+                       {"name":"afterglow-0.3.7-windows-x86_64.zip","browser_download_url":"/win.zip","size":10}]}]"#;
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let rel_json = rel_json.replace("\"/manifest\"", &format!("\"http://127.0.0.1:{}/manifest\"", port));

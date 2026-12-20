@@ -1,0 +1,1830 @@
+//! (afterglow) The converter: check a game dump, lift its code to C with the bundled Python, compile the chunks with
+//! the bundled clang, and link the game or the split game library. The orchestration is in Rust; the lifter stays
+//! Python, run by `<bundle>/toolchain/python/python` or a dev Python.
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fs::{self, File, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Instant;
+
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+
+use crate::convert::code;
+use crate::util::{full, is_dir, is_file, resolve_python, show};
+
+pub const GAME_BUILD: &str = "14925e87e1acd4d5";
+const MODULES: [&str; 3] = ["main", "subsdk0", "sdk"];
+const STATE: &str = "converter_state.json";
+const GB: f64 = (1u64 << 30) as f64;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused(pub String);
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str(&self.0) }
+}
+impl std::error::Error for Refused {}
+
+#[derive(Debug, Clone)]
+pub(crate) struct Fail {
+    pub code: i32,
+    pub message: Option<String>,
+}
+impl Fail {
+    fn failed(msg: impl Into<String>) -> Fail { Fail { code: code::FAILED, message: Some(msg.into()) } }
+    fn coded(code: i32, msg: impl Into<String>) -> Fail { Fail { code, message: Some(msg.into()) } }
+    fn silent(code: i32) -> Fail { Fail { code, message: None } }
+}
+
+/// One converter bundle: its folder and parsed `manifest.json`.
+#[derive(Debug, Clone)]
+pub struct Bundle {
+    pub dir: PathBuf,
+    pub manifest: Value,
+}
+
+/// The closest bundle folder for a converter path: the path itself when it is a folder, its parent, or up to two
+/// parents above a converter executable (e.g. `<root>/converter/manifest.json` -> `<root>/converter`).
+pub fn resolve_bundle(tool: &Path) -> Option<PathBuf> {
+    let t = full(tool);
+    let mut dirs: Vec<PathBuf> = Vec::new();
+    if t.is_dir() {
+        dirs.push(t.clone());
+    }
+    if t.file_name().and_then(|n| n.to_str()) == Some("manifest.json") {
+        if let Some(p) = t.parent() { dirs.push(p.to_path_buf()); }
+    }
+    if let Some(p) = t.parent() { dirs.push(p.to_path_buf()); }
+    if let Some(p) = t.parent().and_then(|p| p.parent()) { dirs.push(p.to_path_buf()); }
+    let mut seen = HashSet::new();
+    for d in dirs {
+        if !seen.insert(d.clone()) { continue; }
+        if is_file(&d.join("manifest.json")) {
+            return Some(full(&d));
+        }
+    }
+    None
+}
+
+pub fn bundle_available(tool: &Path) -> bool { resolve_bundle(tool).is_some() }
+
+impl Bundle {
+    pub fn load(dir: &Path) -> Result<Bundle, String> {
+        let dir = full(dir);
+        let path = dir.join("manifest.json");
+        let text = fs::read_to_string(&path).map_err(|e| format!("cannot read {}: {e}", show(&path)))?;
+        let manifest: Value = serde_json::from_str(&text).map_err(|e| format!("{} is not valid JSON: {e}", show(&path)))?;
+        let manifest = if manifest.is_object() { manifest } else { return Err(format!("{} is not a JSON object", show(&path))) };
+        Ok(Bundle { dir, manifest })
+    }
+    pub fn is_mingw(&self) -> bool { self.manifest.get("toolchain").and_then(Value::as_str) == Some("mingw") }
+    fn str_field(&self, key: &str) -> Option<String> {
+        self.manifest.get(key).and_then(|v| v.as_str()).map(str::to_string)
+    }
+    fn array_field(&self, key: &str) -> Vec<String> {
+        self.manifest.get(key).and_then(Value::as_array).map(|a| a.iter().filter_map(|v| match v {
+            Value::String(s) => Some(s.clone()),
+            Value::Number(n) => Some(n.to_string()),
+            _ => None,
+        }).collect()).unwrap_or_default()
+    }
+    fn num_field(&self, key: &str, default: f64) -> f64 {
+        self.manifest.get(key).and_then(|v| v.as_f64()).unwrap_or(default)
+    }
+    fn flags(&self, which: &str) -> Vec<String> {
+        self.manifest.get("flags").and_then(|f| f.get(which)).and_then(Value::as_array).map(|a| {
+            a.iter().filter_map(|v| v.as_str().map(str::to_string)).collect()
+        }).unwrap_or_default()
+    }
+    /// A bundled tool path (`bin/<tools[name]>`; `lld`/`cxxfilt` defaults and `tool_suffix` from the manifest).
+    pub fn tool(&self, name: &str) -> PathBuf {
+        let from_map = self.manifest.get("tools").and_then(|t| t.get(name)).and_then(Value::as_str)
+            .filter(|s| !s.is_empty()).map(str::to_string);
+        let base = from_map.unwrap_or_else(|| match name {
+            "lld" => "lld-link".to_string(),
+            "cxxfilt" => "llvm-cxxfilt".to_string(),
+            _ => name.to_string(),
+        });
+        let suffix = self.manifest.get("tool_suffix").and_then(Value::as_str).unwrap_or(".exe");
+        self.dir.join("bin").join(format!("{base}{suffix}"))
+    }
+    pub fn lift_sig(&self) -> Value { self.manifest.get("lift_sig").cloned().unwrap_or(Value::Null) }
+    pub fn version(&self) -> Value { self.manifest.get("version").cloned().unwrap_or(Value::Null) }
+}
+
+#[derive(Debug, Clone)]
+pub struct Dump {
+    pub base: PathBuf,
+    pub exefs: PathBuf,
+    pub romfs: PathBuf,
+    pub build_ids: HashMap<String, String>,
+}
+
+/// The folder holding `exefs` and `romfs`: the game folder, its `base`, or a `romfs` whose parent is the game folder.
+pub fn find_base(game: &Path) -> Result<PathBuf, Refused> {
+    let raw = show(game);
+    let trimmed = raw.trim().trim_matches('"');
+    let base = full(Path::new(trimmed));
+    if is_file(&base) {
+        let ext = base.extension().and_then(|e| e.to_str()).map(|e| format!(".{}", e.to_ascii_lowercase())).unwrap_or_default();
+        if matches!(ext.as_str(), ".nsp" | ".xci" | ".nup" | ".nca") {
+            return Err(Refused(format!(
+                "{} is a packed game file. This tool reads the unpacked game folder (the one holding base\\exefs\\main and base\\romfs); unpacking a {} needs your own keys and is not done here.",
+                show(&base), ext
+            )));
+        }
+        return Err(Refused(format!("{} is a file, not the game folder.", show(&base))));
+    }
+    for cand in [base.join("base"), base.clone()] {
+        if is_file(&cand.join("exefs").join("main")) {
+            return Ok(cand);
+        }
+    }
+    if base.file_name().and_then(|n| n.to_str()) == Some("romfs") {
+        if let Some(parent) = base.parent() {
+            if is_file(&parent.join("exefs").join("main")) {
+                return Ok(parent.to_path_buf());
+            }
+        }
+    }
+    Err(Refused(format!(
+        "No game found in {} (No game dump found: expected the folder \"THE DUSKBLOODS NETWORK TEST VER\" (with base\\exefs\\main and base\\romfs)).",
+        show(&base)
+    )))
+}
+
+pub fn nso_header(path: &Path) -> Result<[u8; 0x100], Refused> {
+    let mut buf = [0u8; 0x100];
+    let ok = File::open(path).and_then(|mut f| f.read_exact(&mut buf)).is_ok();
+    if !ok || &buf[..4] != b"NSO0" {
+        return Err(Refused(format!("{} is not a Switch executable (NSO).", show(path))));
+    }
+    Ok(buf)
+}
+
+fn u32_at(b: &[u8], off: usize) -> u32 {
+    u32::from_le_bytes([b[off], b[off + 1], b[off + 2], b[off + 3]])
+}
+
+fn lz4_block_decompress(src: &[u8], expected: usize) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::with_capacity(expected);
+    let mut i = 0usize;
+    while i < src.len() {
+        let token = src[i]; i += 1;
+        let mut lit = (token >> 4) as usize;
+        if lit == 15 {
+            loop {
+                if i >= src.len() { return Err("truncated literal length".to_string()); }
+                let b = src[i]; i += 1;
+                lit += b as usize;
+                if b != 255 { break; }
+            }
+        }
+        if i + lit > src.len() { return Err("truncated literals".to_string()); }
+        out.extend_from_slice(&src[i..i + lit]);
+        i += lit;
+        if i >= src.len() { break; }
+        if i + 2 > src.len() { return Err("truncated match offset".to_string()); }
+        let offset = u16::from_le_bytes([src[i], src[i + 1]]) as usize;
+        i += 2;
+        if offset == 0 || offset > out.len() { return Err("bad match offset".to_string()); }
+        let mut mlen = (token & 0x0f) as usize + 4;
+        if (token & 0x0f) == 15 {
+            loop {
+                if i >= src.len() { return Err("truncated match length".to_string()); }
+                let b = src[i]; i += 1;
+                mlen += b as usize;
+                if b != 255 { break; }
+            }
+        }
+        for _ in 0..mlen {
+            let b = out[out.len() - offset];
+            out.push(b);
+        }
+    }
+    if out.len() != expected {
+        return Err(format!("unpacked {} bytes, expected {}", out.len(), expected));
+    }
+    Ok(out)
+}
+
+pub fn check_segments(path: &Path, head: &[u8; 0x100]) -> Result<(), Refused> {
+    let raw = fs::read(path).map_err(|e| Refused(format!("cannot read {}: {e}", show(path))))?;
+    let flags = u32_at(head, 0xC);
+    for i in 0..3usize {
+        let foff = u32_at(head, 0x10 + 0x10 * i) as usize;
+        let size = u32_at(head, 0x18 + 0x10 * i) as usize;
+        let csize = u32_at(head, 0x60 + 4 * i) as usize;
+        let end = foff.saturating_add(csize).min(raw.len());
+        let slice = if foff <= raw.len() { &raw[foff..end] } else { &[] };
+        let mut data: Vec<u8> = slice.to_vec();
+        if flags & (1 << i) != 0 {
+            data = lz4_block_decompress(slice, size).map_err(|e| {
+                Refused(format!("{} is damaged (segment {} cannot be unpacked: {}): dump the game again.", show(path), i, e))
+            })?;
+        }
+        if flags & (8 << i) != 0 {
+            let digest = Sha256::digest(&data);
+            let want = &head[0xA0 + 0x20 * i..0xC0 + 0x20 * i];
+            if digest.as_slice() != want {
+                return Err(Refused(format!(
+                    "{} is damaged (segment {} does not match its hash): dump the game again.", show(path), i
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn check_dump(game: &Path) -> Result<Dump, Refused> {
+    let base = find_base(game)?;
+    let exefs = base.join("exefs");
+    let romfs = base.join("romfs");
+    let mut ids = HashMap::new();
+    for m in MODULES {
+        let p = exefs.join(m);
+        if !is_file(&p) {
+            return Err(Refused(format!("{} is missing: the ExeFS dump is incomplete: the dump is incomplete.", show(&p))));
+        }
+        let head = nso_header(&p)?;
+        let raw = &head[0x40..0x60];
+        let end = raw.iter().rposition(|&b| b != 0).map(|i| i + 1).unwrap_or(0);
+        ids.insert(m.to_string(), hex::encode(&raw[..end]));
+    }
+    let main_id = ids.get("main").map(String::as_str).unwrap_or("");
+    if !main_id.starts_with(GAME_BUILD) {
+        let shown = if main_id.is_empty() { "(none)".to_string() } else { main_id.chars().take(16).collect() };
+        return Err(Refused(format!(
+            "This is not the supported game version: main has build id {}, this tool needs {} (THE DUSKBLOODS NETWORK TEST, the version the beta plays). Nothing was changed.",
+            shown, GAME_BUILD
+        )));
+    }
+    let romfs_ok = is_dir(&romfs) && fs::read_dir(&romfs).map(|mut r| r.next().is_some()).unwrap_or(false);
+    if !romfs_ok {
+        return Err(Refused(format!("{} is missing or empty: the ExeFS dump is incomplete: the dump is incomplete.", show(&romfs))));
+    }
+    for m in MODULES {
+        let p = exefs.join(m);
+        let head = nso_header(&p)?;
+        check_segments(&p, &head)?;
+    }
+    Ok(Dump { base, exefs, romfs, build_ids: ids })
+}
+
+// ---- processor level ------------------------------------------------------------------------------------------------
+const V3: [&str; 8] = ["avx", "avx2", "bmi", "bmi2", "fma", "f16c", "lzcnt", "movbe"];
+const V2: [&str; 4] = ["cx16", "popcnt", "sse4.2", "ssse3"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum March { V2, V3 }
+impl March {
+    pub fn parse(s: &str) -> Option<March> { match s { "v2" => Some(March::V2), "v3" => Some(March::V3), _ => None } }
+    pub fn as_str(self) -> &'static str { match self { March::V2 => "v2", March::V3 => "v3" } }
+}
+
+pub fn cpu_features() -> HashSet<String> {
+    #[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+    {
+        let mut have = HashSet::new();
+        if std::is_x86_feature_detected!("cmpxchg16b") { have.insert("cx16".to_string()); }
+        if std::is_x86_feature_detected!("popcnt") { have.insert("popcnt".to_string()); }
+        if std::is_x86_feature_detected!("sse4.2") { have.insert("sse4.2".to_string()); }
+        if std::is_x86_feature_detected!("ssse3") { have.insert("ssse3".to_string()); }
+        if std::is_x86_feature_detected!("avx") { have.insert("avx".to_string()); }
+        if std::is_x86_feature_detected!("avx2") { have.insert("avx2".to_string()); }
+        if std::is_x86_feature_detected!("bmi1") { have.insert("bmi".to_string()); }
+        if std::is_x86_feature_detected!("bmi2") { have.insert("bmi2".to_string()); }
+        if std::is_x86_feature_detected!("fma") { have.insert("fma".to_string()); }
+        if std::is_x86_feature_detected!("f16c") { have.insert("f16c".to_string()); }
+        if std::is_x86_feature_detected!("lzcnt") { have.insert("lzcnt".to_string()); }
+        if std::is_x86_feature_detected!("movbe") { have.insert("movbe".to_string()); }
+        have
+    }
+    #[cfg(not(any(target_arch = "x86", target_arch = "x86_64")))]
+    {
+        HashSet::new()
+    }
+}
+
+pub fn chunk_flags(bundle: &Bundle, march: March) -> Vec<String> {
+    let mut flags = bundle.flags("chunk");
+    if march == March::V2 {
+        flags = flags.into_iter().filter(|f| f != "-mfma")
+            .map(|f| if f == "-march=x86-64-v3" { "-march=x86-64-v2".to_string() } else { f }).collect();
+    }
+    flags
+}
+
+fn check_cpu_with(march: March, detect: impl Fn(&str) -> bool) -> Result<March, Refused> {
+    let lack2: Vec<&str> = V2.iter().copied().filter(|f| !detect(f)).collect();
+    if !lack2.is_empty() {
+        return Err(Refused(format!("This processor lacks {}, which every build needs.", lack2.join(", "))));
+    }
+    let lack3: Vec<&str> = V3.iter().copied().filter(|f| !detect(f)).collect();
+    if march == March::V3 && !lack3.is_empty() {
+        return Err(Refused(format!(
+            "This processor lacks {}, which the default build uses. Start again with --march v2: a build for this processor with the same results, slower.",
+            lack3.join(", ")
+        )));
+    }
+    Ok(if lack3.is_empty() { March::V3 } else { March::V2 })
+}
+
+pub fn check_cpu(_bundle: &Bundle, march: March) -> Result<March, Refused> {
+    let have = cpu_features();
+    check_cpu_with(march, |f| have.contains(f))
+}
+
+// ---- state and JSON formatting --------------------------------------------------------------------------------------
+#[derive(Debug, Clone, Default)]
+pub struct State { pub fields: Vec<(String, Value)> }
+impl State {
+    pub fn get(&self, k: &str) -> Option<&Value> { self.fields.iter().find(|(n, _)| n == k).map(|(_, v)| v) }
+    pub fn set(&mut self, k: &str, v: Value) {
+        if let Some((_, old)) = self.fields.iter_mut().find(|(n, _)| n == k) { *old = v; }
+        else { self.fields.push((k.to_string(), v)); }
+    }
+    pub fn remove(&mut self, k: &str) { self.fields.retain(|(n, _)| n != k); }
+    fn as_json(&self) -> Value {
+        let mut m = serde_json::Map::new();
+        for (k, v) in &self.fields { m.insert(k.clone(), v.clone()); }
+        Value::Object(m)
+    }
+}
+fn state_from_value(v: &Value) -> State {
+    let mut st = State::default();
+    if let Value::Object(m) = v {
+        for (k, v) in m { st.fields.push((k.clone(), v.clone())); }
+    }
+    st
+}
+pub fn load_state(out: &Path) -> State {
+    let p = out.join(STATE);
+    let Ok(text) = fs::read_to_string(&p) else { return State::default(); };
+    let Ok(v) = serde_json::from_str::<Value>(&text) else { return State::default(); };
+    state_from_value(&v)
+}
+pub fn save_state(out: &Path, st: &State) -> Result<(), String> {
+    let tmp = out.join(format!("{}.tmp", STATE));
+    let dst = out.join(STATE);
+    let mut text = String::new();
+    py_pretty(&st.as_json(), 0, &mut text);
+    if let Err(e) = fs::write(&tmp, text.as_bytes()) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot write {}: {e}", show(&tmp)));
+    }
+    if let Err(e) = fs::rename(&tmp, &dst) {
+        let _ = fs::remove_file(&dst);
+        if let Err(e2) = fs::rename(&tmp, &dst) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("cannot replace {}: {e} ({e2})", show(&dst)));
+        }
+    }
+    Ok(())
+}
+
+fn py_quote(s: &str) -> String {
+    let mut out = String::from("\"");
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) > 0x7e => {
+                let cp = c as u32;
+                if cp <= 0xffff { out.push_str(&format!("\\u{:04x}", cp)); }
+                else {
+                    let x = cp - 0x10000;
+                    out.push_str(&format!("\\u{:04x}\\u{:04x}", 0xD800 + (x >> 10), 0xDC00 + (x & 0x3FF)));
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+fn py_num(n: &serde_json::Number) -> String {
+    if n.is_i64() || n.is_u64() { return n.to_string(); }
+    let f = n.as_f64().unwrap_or(0.0);
+    let mut s = format!("{:?}", f);
+    if !s.contains('.') && !s.contains('e') && !s.contains('E') { s.push_str(".0"); }
+    s
+}
+
+fn py_pretty(v: &Value, level: usize, out: &mut String) {
+    match v {
+        Value::Null => out.push_str("null"),
+        Value::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+        Value::Number(n) => out.push_str(&py_num(n)),
+        Value::String(s) => out.push_str(&py_quote(s)),
+        Value::Array(a) => {
+            if a.is_empty() { out.push_str("[]"); return; }
+            out.push_str("[\n");
+            for (i, item) in a.iter().enumerate() {
+                out.push_str(&" ".repeat(level + 1));
+                py_pretty(item, level + 1, out);
+                if i + 1 < a.len() { out.push(','); }
+                out.push('\n');
+            }
+            out.push_str(&" ".repeat(level));
+            out.push(']');
+        }
+        Value::Object(m) => {
+            if m.is_empty() { out.push_str("{}"); return; }
+            out.push_str("{\n");
+            for (i, (k, val)) in m.iter().enumerate() {
+                out.push_str(&" ".repeat(level + 1));
+                out.push_str(&py_quote(k));
+                out.push_str(": ");
+                py_pretty(val, level + 1, out);
+                if i + 1 < m.len() { out.push(','); }
+                out.push('\n');
+            }
+            out.push_str(&" ".repeat(level));
+            out.push('}');
+        }
+    }
+}
+
+/// `converter_progress.json`, byte-compatible with `scripts/progress.py`'s `Compile`.
+pub struct ProgressWriter {
+    path: Option<PathBuf>,
+    pub count: usize,
+    weight_total: f64,
+    weight_done: f64,
+    compiled: f64,
+    pub done: usize,
+    seeded: usize,
+    rate: f64,
+    eta: Option<f64>,
+    step: &'static str,
+    finished: bool,
+    target: Option<String>,
+    jobs: usize,
+    t0: f64,
+    samples: VecDeque<(f64, f64)>,
+    clock: Box<dyn FnMut() -> f64>,
+}
+const WINDOW: f64 = 150.0;
+impl ProgressWriter {
+    pub fn new(out: &Path, jobs: usize, target: &Path) -> ProgressWriter {
+        let start = Instant::now();
+        let clock: Box<dyn FnMut() -> f64> = Box::new(move || start.elapsed().as_secs_f64());
+        Self::with_clock(out, jobs, Some(show(target)), clock)
+    }
+    pub fn with_clock(out: &Path, jobs: usize, target: Option<String>, mut clock: Box<dyn FnMut() -> f64>) -> ProgressWriter {
+        let path = out.join("converter_progress.json");
+        let now = clock();
+        let mut p = ProgressWriter {
+            path: Some(path), count: 0, weight_total: 1.0, weight_done: 0.0, compiled: 0.0,
+            done: 0, seeded: 0, rate: 0.0, eta: None, step: "compile", finished: false,
+            target, jobs, t0: now, samples: VecDeque::new(), clock,
+        };
+        p.samples.push_back((now, 0.0));
+        p.write();
+        p
+    }
+    pub fn new_with_now(out: &Path, jobs: usize, target: Option<String>, start: Instant) -> ProgressWriter {
+        let clock: Box<dyn FnMut() -> f64> = Box::new(move || start.elapsed().as_secs_f64());
+        let mut p = Self::with_clock(out, jobs, target, clock);
+        let _ = &mut p;
+        p
+    }
+    pub fn elapsed(&mut self) -> f64 { (self.clock)() - self.t0 }
+    pub fn percent(&self) -> usize {
+        // (percent uses no clock; elapsed not needed)
+        if self.count == 0 { return if self.finished { 100 } else { 0 }; }
+        let v = 100.0 * self.weight_done / self.weight_total;
+        let r = (v * 1.0).round_ties_even() as i64;
+        r.clamp(0, 100) as usize
+    }
+    pub fn plan(&mut self, count: usize, weight_total: f64) {
+        self.count = count;
+        self.weight_total = if weight_total > 0.0 { weight_total } else if count > 0 { count as f64 } else { 1.0 };
+        self.write();
+    }
+    fn sample(&mut self, now: f64) {
+        self.samples.push_back((now, self.compiled));
+        let keep = std::cmp::max(2, self.jobs + 1);
+        while self.samples.len() > keep && now - self.samples[1].0 >= WINDOW {
+            self.samples.pop_front();
+        }
+        if let Some(&(t0, w0)) = self.samples.front() {
+            if now > t0 {
+                let recent = (self.compiled - w0) / (now - t0);
+                let avg = if now > self.t0 { self.compiled / (now - self.t0) } else { 0.0 };
+                self.rate = recent.max(avg);
+            }
+        }
+    }
+    pub fn add(&mut self, weight: f64) {
+        self.done += 1;
+        self.weight_done += weight;
+        self.compiled += weight;
+        let now = (self.clock)();
+        self.sample(now);
+        let left = (self.weight_total - self.weight_done).max(0.0);
+        self.eta = if self.rate > 0.0 { Some(left / self.rate) } else { None };
+        self.write();
+    }
+    pub fn linking(&mut self) {
+        self.step = "link";
+        self.eta = None;
+        self.write();
+    }
+    pub fn finish(&mut self) {
+        self.finished = true;
+        self.write();
+    }
+    fn state_json(&mut self) -> String {
+        let elapsed = self.elapsed();
+        let elapsed_r = (elapsed * 10.0).round_ties_even() / 10.0;
+        let pct = self.percent();
+        let eta = match self.eta { Some(e) => {
+            let r = (e * 10.0).round_ties_even() / 10.0;
+            format!("{:.1}", r)
+        }, None => "null".to_string() };
+        let target = match &self.target { Some(t) => py_quote(t), None => "null".to_string() };
+        format!(
+            "{{\"step\": {}, \"done\": {}, \"total\": {}, \"percent\": {}, \"eta_seconds\": {}, \"elapsed\": {:.1}, \"seeded\": {}, \"jobs\": {}, \"target\": {}, \"finished\": {}, \"failed\": false}}",
+            py_quote(self.step), self.done, self.count, pct, eta, elapsed_r, self.seeded, self.jobs, target,
+            if self.finished { "true" } else { "false" }
+        )
+    }
+    fn write(&mut self) {
+        let Some(path) = self.path.clone() else { return; };
+        let json = self.state_json();
+        let tmp = PathBuf::from(format!("{}.tmp{}", show(&path), std::process::id()));
+        let res = fs::write(&tmp, json.as_bytes()).and_then(|_| fs::rename(&tmp, &path).or_else(|_| {
+            let _ = fs::remove_file(&path);
+            fs::rename(&tmp, &path)
+        }));
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp);
+            eprintln!("progress: cannot write {} ({e}): no more JSON progress", show(&path));
+            self.path = None;
+        }
+    }
+}
+
+// ---- resources ------------------------------------------------------------------------------------------------------
+pub fn dir_size(path: &Path) -> u64 {
+    let mut total = 0u64;
+    let Ok(rd) = fs::read_dir(path) else { return 0; };
+    for e in rd.flatten() {
+        let p = e.path();
+        if let Ok(ft) = e.file_type() {
+            if ft.is_dir() {
+                total = total.saturating_add(dir_size(&p));
+            } else if let Ok(m) = e.metadata() {
+                total = total.saturating_add(m.len());
+            }
+        }
+    }
+    total
+}
+
+pub fn memory() -> (u64, u64) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct MemStatus { length: u32, load: u32, phys: u64, avail_phys: u64, page: u64, avail_page: u64, virt: u64, avail_virt: u64, avail_ext: u64 }
+        extern "system" { fn GlobalMemoryStatusEx(lp: *mut MemStatus) -> i32; }
+        let mut m = MemStatus { length: std::mem::size_of::<MemStatus>() as u32, load: 0, phys: 0, avail_phys: 0, page: 0, avail_page: 0, virt: 0, avail_virt: 0, avail_ext: 0 };
+        if unsafe { GlobalMemoryStatusEx(&mut m) } != 0 { return (m.phys, m.avail_phys); }
+        (0, 0)
+    }
+    #[cfg(not(windows))]
+    { (0, 0) }
+}
+
+pub fn default_jobs(per_job_gb: f64) -> usize {
+    #[cfg(windows)]
+    {
+        let (_, avail) = memory();
+        let cpus = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(2) as i64;
+        let by_mem = ((avail as f64 / GB) * 0.8 / per_job_gb) as i64;
+        let n = std::cmp::max(1, std::cmp::min(cpus - 1, by_mem));
+        n.max(1) as usize
+    }
+    #[cfg(not(windows))]
+    { let _ = per_job_gb; 1 }
+}
+
+pub fn peak_mem() -> (u64, u64) {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        #[derive(Default)]
+        struct ProcessMemoryCounters { cb: u32, faults: u32, peak_ws: usize, ws: usize, qpp: usize, qp: usize, qnpp: usize, qnp: usize, commit: usize, peak_commit: usize }
+        extern "system" {
+            fn GetCurrentProcess() -> *mut std::ffi::c_void;
+            fn K32GetProcessMemoryInfo(handle: *mut std::ffi::c_void, counters: *mut ProcessMemoryCounters, cb: u32) -> i32;
+        }
+        let mut m = ProcessMemoryCounters::default();
+        m.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+        if unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &mut m, m.cb) } != 0 {
+            return (m.peak_ws as u64, m.peak_commit as u64);
+        }
+        (0, 0)
+    }
+    #[cfg(not(windows))]
+    { (0, 0) }
+}
+
+#[cfg(windows)]
+fn peak_mem_child(child: &Child) -> (u64, u64) {
+    use std::os::windows::io::AsRawHandle;
+    #[repr(C)]
+    #[derive(Default)]
+    struct ProcessMemoryCounters { cb: u32, faults: u32, peak_ws: usize, ws: usize, qpp: usize, qp: usize, qnpp: usize, qnp: usize, commit: usize, peak_commit: usize }
+    extern "system" { fn K32GetProcessMemoryInfo(handle: *mut std::ffi::c_void, counters: *mut ProcessMemoryCounters, cb: u32) -> i32; }
+    let mut m = ProcessMemoryCounters::default();
+    m.cb = std::mem::size_of::<ProcessMemoryCounters>() as u32;
+    let h = child.as_raw_handle();
+    if unsafe { K32GetProcessMemoryInfo(h as *mut std::ffi::c_void, &mut m, m.cb) } != 0 {
+        return (m.peak_ws as u64, m.peak_commit as u64);
+    }
+    (0, 0)
+}
+#[cfg(not(windows))]
+fn peak_mem_child(_child: &Child) -> (u64, u64) { (0, 0) }
+
+fn existing_ancestor(p: &Path) -> PathBuf {
+    let mut c = full(p);
+    loop {
+        if c.exists() { return c; }
+        if !c.pop() { break; }
+    }
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
+}
+
+pub fn disk_free(path: &Path) -> u64 {
+    let probe = existing_ancestor(path);
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        extern "system" { fn GetDiskFreeSpaceExW(dir: *const u16, avail: *mut u64, total: *mut u64, free: *mut u64) -> i32; }
+        let wide: Vec<u16> = probe.as_os_str().encode_wide().chain(std::iter::once(0)).collect();
+        let (mut avail, mut total, mut free) = (0u64, 0u64, 0u64);
+        if unsafe { GetDiskFreeSpaceExW(wide.as_ptr(), &mut avail, &mut total, &mut free) } != 0 {
+            return avail;
+        }
+        0
+    }
+    #[cfg(not(windows))]
+    {
+        let out = Command::new("df").arg("-Pk").arg(&probe).output();
+        if let Ok(o) = out {
+            let text = String::from_utf8_lossy(&o.stdout);
+            if let Some(line) = text.lines().rev().find(|l| !l.trim().is_empty()) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 4 {
+                    if let Ok(kb) = cols[3].parse::<u64>() { return kb.saturating_mul(1024); }
+                }
+            }
+        }
+        0
+    }
+}
+
+fn drive_of(path: &Path) -> String {
+    let s = show(&full(path));
+    if cfg!(windows) {
+        if s.len() >= 2 && s.as_bytes()[1] == b':' { return s[..2].to_string(); }
+        return s;
+    }
+    "/".to_string()
+}
+
+// ---- emitter / child processes --------------------------------------------------------------------------------------
+pub(crate) struct Emitter<'a> {
+    report: &'a mut dyn FnMut(&str),
+    log: Option<PathBuf>,
+}
+impl<'a> Emitter<'a> {
+    fn new(report: &'a mut dyn FnMut(&str), log: Option<PathBuf>) -> Emitter<'a> {
+        Emitter { report, log }
+    }
+    fn say(&mut self, msg: &str) {
+        let mut lines: Vec<&str> = msg.split('\n').collect();
+        if lines.last() == Some(&"") { lines.pop(); }
+        for line in lines {
+            (self.report)(line);
+            if let Some(p) = &self.log {
+                if let Some(parent) = p.parent() { let _ = fs::create_dir_all(parent); }
+                if let Ok(mut f) = OpenOptions::new().create(true).append(true).open(p) {
+                    let _ = writeln!(f, "{}", line);
+                }
+            }
+        }
+    }
+}
+
+fn windows_flags(cmd: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(0x0800_0000 | 0x0000_4000);
+    }
+    #[cfg(not(windows))]
+    { let _ = cmd; }
+}
+
+fn child_env(cmd: &mut Command, bundle: &Bundle) {
+    let sep = if cfg!(windows) { ";" } else { ":" };
+    let old = std::env::var("PATH").unwrap_or_default();
+    cmd.env("PATH", format!("{}{}{}", show(&bundle.dir.join("bin")), sep, old));
+    cmd.env("A64_LZ4_DLL", show(&bundle.dir.join("bin").join("lz4.dll")));
+    cmd.env("PYTHONDONTWRITEBYTECODE", "1");
+    cmd.env("PYTHONUNBUFFERED", "1");
+    cmd.env("PYTHONIOENCODING", "utf-8");
+}
+
+fn spawn_line_readers(child: &mut Child, tx: mpsc::Sender<String>) {
+    use std::sync::Arc;
+    use std::sync::Mutex;
+    let tx = Arc::new(Mutex::new(tx));
+    let mut handles = Vec::new();
+    for pipe in [
+        child.stdout.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+        child.stderr.take().map(|p| Box::new(p) as Box<dyn Read + Send>),
+    ].into_iter().flatten() {
+        let tx = Arc::clone(&tx);
+        handles.push(std::thread::spawn(move || {
+            let mut r = BufReader::new(pipe);
+            let mut buf = Vec::new();
+            loop {
+                buf.clear();
+                match r.read_until(b'\n', &mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        while buf.last().is_some_and(|&b| b == b'\n' || b == b'\r') { buf.pop(); }
+                        let s = String::from_utf8_lossy(&buf).into_owned();
+                        if let Ok(g) = tx.lock() { if g.send(s).is_err() { break; } }
+                    }
+                }
+            }
+        }));
+    }
+    // (readers finish when the pipes close; the caller joins via drop/close)
+    // Detach here: the channel closes when both Arc handles in the threads drop.
+    drop(handles);
+}
+
+fn run_streaming(mut cmd: Command, say: &mut dyn FnMut(&str)) -> Result<(i32, u64, u64), String> {
+    cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    windows_flags(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start: {e}"))?;
+    let (tx, rx) = mpsc::channel::<String>();
+    spawn_line_readers(&mut child, tx);
+    for line in rx {
+        say(&line);
+    }
+    let status = child.wait().map_err(|e| format!("wait failed: {e}"))?;
+    let peak = peak_mem_child(&child);
+    Ok((status.code().unwrap_or(1), peak.0, peak.1))
+}
+
+fn run_capture(cmd: Command) -> Result<(i32, String, u64), String> {
+    run_capture_with_input(cmd, None)
+}
+
+fn run_capture_with_input(mut cmd: Command, input: Option<&str>) -> Result<(i32, String, u64), String> {
+    cmd.stdin(if input.is_some() { Stdio::piped() } else { Stdio::null() })
+        .stdout(Stdio::piped()).stderr(Stdio::piped());
+    windows_flags(&mut cmd);
+    let mut child = cmd.spawn().map_err(|e| format!("cannot start: {e}"))?;
+    let (tx, rx) = mpsc::channel::<String>();
+    spawn_line_readers(&mut child, tx);
+    if let Some(text) = input {
+        if let Some(mut stdin) = child.stdin.take() {
+            let data = text.as_bytes().to_vec();
+            std::thread::spawn(move || { let _ = stdin.write_all(&data); });
+        }
+    }
+    let mut lines = Vec::new();
+    for line in rx { lines.push(line); }
+    let status = child.wait().map_err(|e| format!("wait failed: {e}"))?;
+    let peak = peak_mem_child(&child);
+    Ok((status.code().unwrap_or(1), lines.join("\n"), peak.0))
+}
+
+fn lift_done(bundle: &Bundle, dump: &Dump, out: &Path, st: &State) -> bool {
+    if st.get("lift") != Some(&json!({"lift": bundle.lift_sig(), "main": dump.build_ids.get("main").cloned().unwrap_or_default()})) {
+        return false;
+    }
+    if !is_file(&out.join("sa").join("image").join("image.bin")) { return false; }
+    let gen = out.join("sa").join("gen");
+    match fs::read_dir(&gen) {
+        Ok(rd) => rd.flatten().any(|e| e.file_name().to_string_lossy().starts_with("code_")),
+        Err(_) => false,
+    }
+}
+
+pub(crate) fn lift(bundle: &Bundle, dump: &Dump, out: &Path, st: &mut State, say: &mut Emitter) -> Result<(), Fail> {
+    let sig = json!({"lift": bundle.lift_sig(), "main": dump.build_ids.get("main").cloned().unwrap_or_default()});
+    if lift_done(bundle, dump, out, st) {
+        say.say("Lift: already done for this game and this converter, kept.");
+        return Ok(());
+    }
+    let _ = fs::remove_file(out.join("discovered_funcs.pkl"));
+    st.remove("lift");
+    st.set("lift_sig_seen", bundle.lift_sig());
+    save_state(out, st).map_err(Fail::failed)?;
+    say.say("Lift: turning the game's code into C (the first step reads all three game modules) ...");
+    let python = resolve_python(&bundle.dir, "Lift:").map_err(|e| Fail::failed(e))?;
+    let src = bundle.dir.join("src");
+    let lift_py = src.join("scripts").join("lift.py");
+    let mut cmd = Command::new(&python);
+    cmd.args([show(&lift_py), "--exefs".to_string(), show(&dump.exefs), "--work".to_string(), show(out),
+              "--host".to_string(), show(&src.join("host"))]);
+    child_env(&mut cmd, bundle);
+    let mut peak_ws = 0u64;
+    let mut peak_commit = 0u64;
+    let mut on_line = |line: &str| say.say(line);
+    match run_streaming(cmd, &mut on_line) {
+        Ok((rc, ws, commit)) => {
+            if ws > peak_ws { peak_ws = ws; }
+            if commit > peak_commit { peak_commit = commit; }
+            if rc != 0 {
+                return Err(Fail::coded(code::MANIFEST, "Lift: the lifter failed (see above); tell the organiser."));
+            }
+        }
+        Err(e) => return Err(Fail::failed(format!("Lift: {e}"))),
+    }
+    let check_py = src.join("scripts").join("overload_check.py");
+    let mut cmd = Command::new(&python);
+    cmd.args([show(&check_py), show(&src.join("host")), show(out)]);
+    child_env(&mut cmd, bundle);
+    let mut on_line = |line: &str| say.say(line);
+    match run_streaming(cmd, &mut on_line) {
+        Ok((rc, ws, commit)) => {
+            if ws > peak_ws { peak_ws = ws; }
+            if commit > peak_commit { peak_commit = commit; }
+            if rc != 0 {
+                say.say("Lift: the hook check failed (see above); tell the organiser.");
+                return Err(Fail::silent(code::MANIFEST));
+            }
+        }
+        Err(e) => {
+            say.say("Lift: the hook check failed (see above); tell the organiser.");
+            return Err(Fail::failed(format!("Lift: {e}")));
+        }
+    }
+    st.set("lift", sig);
+    st.set("lift_peak", json!([peak_ws, peak_commit]));
+    save_state(out, st).map_err(Fail::failed)?;
+    Ok(())
+}
+
+// ---- compile --------------------------------------------------------------------------------------------------------
+fn compile_line(n: usize, total: usize, pct: f64, label: &str, ws: u64) -> String {
+    format!("[{:3}/{:3}] {:3}%  {}  (compiler memory {:.1} GB)",
+            n, total, pct as u64, label, ws as f64 / GB)
+}
+
+fn read_depfile(depfile: &Path) -> Option<Vec<String>> {
+    let text = fs::read_to_string(depfile).ok()?;
+    let text = text.replace("\\\n", " ");
+    let sep = if cfg!(windows) { ": " } else { ":" };
+    let (_, after) = text.split_once(sep)?;
+    let after = after.replace("\\ ", "\u{0}");
+    let mut deps = Vec::new();
+    for dep in after.split_whitespace() {
+        let mut d = dep.replace('\u{0}', " ");
+        if d.len() > 1 && d.starts_with('"') && d.ends_with('"') { d = d[1..d.len() - 1].to_string(); }
+        deps.push(d);
+    }
+    Some(deps)
+}
+
+fn norm_path(p: &Path) -> String {
+    let abs = fs::canonicalize(p).unwrap_or_else(|_| full(p));
+    let mut s = show(&abs);
+    if cfg!(windows) { s = s.to_ascii_lowercase(); }
+    s
+}
+
+fn needs_build(src: &Path, obj: &Path, force: bool) -> bool {
+    if force || !obj.exists() { return true; }
+    let obj_meta = match fs::metadata(obj) { Ok(m) => m, Err(_) => return true };
+    let obj_mt = obj_meta.modified().ok();
+    let src_meta = match fs::metadata(src) { Ok(m) => m, Err(_) => return true };
+    if let (Some(sm), Some(om)) = (src_meta.modified().ok(), obj_mt) {
+        if sm > om { return true; }
+    }
+    let depfile = PathBuf::from(format!("{}.d", show(obj)));
+    let deps = match read_depfile(&depfile) { Some(d) if !d.is_empty() => d, _ => return true };
+    if norm_path(Path::new(&deps[0])) != norm_path(src) { return true; }
+    if let Some(om) = obj_mt {
+        for d in &deps {
+            match fs::metadata(d).and_then(|m| m.modified()) {
+                Ok(mt) => { if mt > om { return true; } }
+                Err(_) => return true,
+            }
+        }
+    }
+    false
+}
+
+#[derive(Clone)]
+struct Job { label: String, src: PathBuf, obj: PathBuf, cmd: Vec<String> }
+
+fn replace_placeholders(s: &str, gen: &Path, sysroot: &Path) -> String {
+    s.replace("{gen}", &show(gen)).replace("{sysroot}", &show(sysroot))
+}
+
+#[derive(Debug)]
+pub struct CompileOut {
+    pub obj_dir: PathBuf,
+    pub objs: Vec<PathBuf>,
+}
+
+pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut State, march: March,
+                          prog: &mut ProgressWriter, game_lib: bool, say: &mut Emitter) -> Result<CompileOut, Fail> {
+    let gen = out.join("sa").join("gen");
+    let obj_subdir = bundle.str_field("obj_subdir").unwrap_or_else(|| "obj".to_string());
+    let obj_dir = out.join("sa").join("build").join(obj_subdir);
+    fs::create_dir_all(&obj_dir).map_err(|e| Fail::failed(format!("cannot create {}: {e}", show(&obj_dir))))?;
+    let clang = bundle.tool("clang");
+    let sysinc: Vec<String> = if bundle.is_mingw() { Vec::new() } else {
+        vec!["-nostdlibinc".to_string(), "-isystem".to_string(), show(&bundle.dir.join("sysinc"))]
+    };
+    let sysroot = bundle.dir.join("sysroot");
+    let chunk = chunk_flags(bundle, march);
+    let gen_flags = bundle.flags("gen");
+    let flags_now = json!({"chunk": chunk.clone(), "gen": gen_flags.clone()});
+    let truthy = st.get("flags").map(|v| match v {
+        Value::Object(m) => !m.is_empty(), Value::Array(a) => !a.is_empty(), Value::String(s) => !s.is_empty(),
+        Value::Bool(b) => *b, Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0, _ => false,
+    }).unwrap_or(false);
+    let force = truthy && st.get("flags") != Some(&flags_now);
+
+    let mut specs: Vec<(String, PathBuf, String, Vec<String>)> = Vec::new();
+    let mut chunks: Vec<(String, u64)> = Vec::new();
+    if let Ok(rd) = fs::read_dir(&gen) {
+        for e in rd.flatten() {
+            let name = e.file_name().to_string_lossy().into_owned();
+            if name.starts_with("code_") && name.ends_with(".c") {
+                chunks.push((name, e.metadata().map(|m| m.len()).unwrap_or(0)));
+            }
+        }
+    }
+    chunks.sort_by(|a, b| b.1.cmp(&a.1));
+    for (f, _) in &chunks {
+        let stem = Path::new(f).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        specs.push((f.clone(), gen.join(f), format!("{}.o", stem), chunk.clone()));
+    }
+
+    let host_exports = if game_lib { Some(load_host_exports(bundle)?) } else { None };
+    let mut stub_done = false;
+    for f in bundle.array_field("gen_game") {
+        let p = gen.join(&f);
+        if !p.exists() { continue; }
+        if game_lib && f == "a64_stubs.c" {
+            let dst = out.join("sa").join("build").join("gen_lib_stubs.c");
+            filter_game_stubs_py(bundle, &p, &dst, host_exports.as_ref().unwrap()).map_err(Fail::failed)?;
+            specs.push((f.clone(), dst, "a64_stubs.o".to_string(), gen_flags.clone()));
+            stub_done = true;
+        } else {
+            let stem = Path::new(&f).file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            specs.push((f.clone(), p, format!("{}.o", stem), gen_flags.clone()));
+        }
+    }
+    if game_lib && !stub_done {
+        let p = gen.join("a64_stubs.c");
+        if p.exists() {
+            let dst = out.join("sa").join("build").join("gen_lib_stubs.c");
+            filter_game_stubs_py(bundle, &p, &dst, host_exports.as_ref().unwrap()).map_err(Fail::failed)?;
+            specs.push(("a64_stubs.c".to_string(), dst, "a64_stubs.o".to_string(), gen_flags.clone()));
+        }
+    }
+    if game_lib {
+        let build_dir = out.join("sa").join("build");
+        fs::create_dir_all(&build_dir).map_err(|e| Fail::failed(format!("cannot create {}: {e}", show(&build_dir))))?;
+        let def_path = build_dir.join("afterglow_game.def");
+        write_game_def_py(bundle, &def_path).map_err(Fail::failed)?;
+        let h = find_game_api_include(bundle)?;
+        let entry = build_dir.join("afterglow_game_entry.c");
+        write_game_entry_py(bundle, &entry).map_err(Fail::failed)?;
+        let mut eflags = gen_flags.clone();
+        eflags.push(format!("-I{}", show(&h)));
+        let posix = h.join("posix");
+        if !cfg!(windows) && !bundle.is_mingw() && is_dir(&posix) { eflags.push(format!("-I{}", show(&posix))); }
+        specs.push(("afterglow_game_entry.c".to_string(), entry, "afterglow_game_entry.o".to_string(), eflags));
+    }
+
+    let mut all_jobs: Vec<Job> = Vec::new();
+    let mut todo: Vec<Job> = Vec::new();
+    for (label, src, objname, flags) in specs {
+        let obj = obj_dir.join(&objname);
+        let mut cmd: Vec<String> = vec![show(&clang)];
+        for f in &flags { cmd.push(replace_placeholders(f, &gen, &sysroot)); }
+        cmd.extend(sysinc.iter().cloned());
+        cmd.push("-MD".to_string());
+        cmd.push("-MF".to_string());
+        cmd.push(format!("{}.d", show(&obj)));
+        cmd.push("-c".to_string());
+        cmd.push(show(&src));
+        cmd.push("-o".to_string());
+        cmd.push(show(&obj));
+        let job = Job { label, src: src.clone(), obj, cmd };
+        if needs_build(&src, &job.obj, force) { todo.push(job.clone()); }
+        all_jobs.push(job);
+    }
+
+    st.set("flags", flags_now);
+    save_state(out, st).map_err(Fail::failed)?;
+    let total_bytes: f64 = if todo.is_empty() { 1.0 } else {
+        todo.iter().map(|j| fs::metadata(&j.src).map(|m| m.len()).unwrap_or(0) as f64).sum::<f64>().max(1.0)
+    };
+    prog.plan(todo.len(), total_bytes);
+    let total_jobs = all_jobs.len();
+    say.say(&format!("Compile: {} files to compile, {} already done, {} at a time.",
+                     todo.len(), total_jobs.saturating_sub(todo.len()), jobs));
+    let mut done_bytes: u64 = 0;
+    let mut peak: u64 = st.get("compile_peak_ws").and_then(Value::as_u64).unwrap_or(0);
+    let todo_len = todo.len();
+    if todo_len > 0 {
+        let todo_arc = std::sync::Arc::new(todo);
+        let next = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let workers = std::cmp::max(1, jobs.min(todo_len));
+        let (tx, rx) = mpsc::channel::<(String, u64, i32, String, u64)>();
+        for _ in 0..workers {
+            let tx = tx.clone();
+            let todo_arc = std::sync::Arc::clone(&todo_arc);
+            let next = std::sync::Arc::clone(&next);
+            std::thread::spawn(move || loop {
+                let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                if i >= todo_arc.len() { break; }
+                let job = &todo_arc[i];
+                let _ = fs::remove_file(format!("{}.d", show(&job.obj)));
+                let mut cmd = Command::new(&job.cmd[0]);
+                cmd.args(&job.cmd[1..]);
+                let (rc, text, ws) = match run_capture(cmd) {
+                    Ok((rc, text, ws)) => (rc, text, ws),
+                    Err(e) => (-1, e, 0),
+                };
+                let size = fs::metadata(&job.src).map(|m| m.len()).unwrap_or(0);
+                if tx.send((job.label.clone(), size, rc, text, ws)).is_err() { break; }
+            });
+        }
+        drop(tx);
+        let mut n = 0usize;
+        let mut first_fail: Option<(String, String)> = None;
+        for (label, size, rc, text, ws) in rx {
+            n += 1;
+            if rc != 0 {
+                if first_fail.is_none() { first_fail = Some((label, text)); }
+                continue;
+            }
+            done_bytes = done_bytes.saturating_add(size);
+            if ws > peak { peak = ws; }
+            prog.add(size as f64);
+            let pct = if total_bytes > 0.0 { done_bytes as f64 * 100.0 / total_bytes } else { 0.0 };
+            say.say(&compile_line(n, todo_len, pct, &label, ws));
+        }
+        if let Some((label, text)) = first_fail {
+            for line in text.lines() { say.say(line); }
+            return Err(Fail::coded(code::FAILED, format!(
+                "Compile: {} failed. Start again to retry; if it fails again, tell the organiser.", label)));
+        }
+    }
+    st.set("compile_peak_ws", json!(peak));
+    save_state(out, st).map_err(Fail::failed)?;
+    Ok(CompileOut { obj_dir, objs: all_jobs.into_iter().map(|j| j.obj).collect() })
+}
+
+fn host_artifact_dirs(bundle: &Bundle) -> Vec<PathBuf> {
+    vec![bundle.dir.join("prebuilt").join("lib"), bundle.dir.join("lib"), bundle.dir.join("host"), bundle.dir.clone()]
+}
+fn find_host_artifact(bundle: &Bundle, name: &str) -> Option<PathBuf> {
+    for d in host_artifact_dirs(bundle) {
+        let p = d.join(name);
+        if is_file(&p) { return Some(p); }
+    }
+    None
+}
+fn parse_exports(path: &Path) -> Result<HashSet<String>, String> {
+    let text = fs::read_to_string(path).map_err(|e| format!("cannot read {}: {e}", show(path)))?;
+    let name = path.file_name().and_then(|n| n.to_str()).unwrap_or("").to_ascii_lowercase();
+    let mut set = HashSet::new();
+    if name.ends_with(".macos") {
+        for l in text.lines() {
+            let t = l.trim();
+            if t.is_empty() || t.starts_with('#') || t.starts_with(';') { continue; }
+            let sym = t.strip_prefix('_').unwrap_or(t);
+            if !sym.is_empty() { set.insert(sym.to_string()); }
+        }
+    } else if name.ends_with(".def") {
+        for l in text.lines() {
+            let t = l.trim();
+            if t.is_empty() || t.starts_with(';') || t.eq_ignore_ascii_case("EXPORTS") { continue; }
+            let sym = t.split_whitespace().next().unwrap_or("");
+            if !sym.is_empty() { set.insert(sym.to_string()); }
+        }
+    } else {
+        for l in text.lines() {
+            let t = l.trim();
+            if t.is_empty() || t == "{" || t == "};" || t.starts_with('#') { continue; }
+            let t = t.trim_end_matches(';').trim();
+            if !t.is_empty() { set.insert(t.to_string()); }
+        }
+    }
+    Ok(set)
+}
+fn load_host_exports(bundle: &Bundle) -> Result<HashSet<String>, Fail> {
+    let candidates: Vec<&str> = if cfg!(windows) {
+        vec!["afterglow_host.def", "afterglow_host.exports", "afterglow_host.exports.macos"]
+    } else if cfg!(target_os = "macos") {
+        vec!["afterglow_host.exports.macos", "afterglow_host.exports", "afterglow_host.def"]
+    } else {
+        vec!["afterglow_host.exports", "afterglow_host.def", "afterglow_host.exports.macos"]
+    };
+    for name in candidates {
+        if let Some(p) = find_host_artifact(bundle, name) {
+            let set = parse_exports(&p).map_err(Fail::failed)?;
+            if !set.is_empty() { return Ok(set); }
+        }
+    }
+    Err(Fail::failed("Game stubs: afterglow_host.exports or afterglow_host.def was not found in the bundle"))
+}
+
+fn find_game_api_include(bundle: &Bundle) -> Result<PathBuf, Fail> {
+    let mut searched = Vec::new();
+    for h in [bundle.dir.join("src").join("host"), bundle.dir.join("host")] {
+        let api = h.join("hos_game_api.h");
+        searched.push(show(&api));
+        if is_file(&api) { return Ok(h); }
+    }
+    Err(Fail::failed(format!(
+        "Game library: hos_game_api.h was not found (searched: {})", searched.join(", ")
+    )))
+}
+
+const BUILD_LIB_PY: &str = r#"
+import sys, os, json
+b = sys.argv[1]
+sys.path[:0] = [os.path.join(b, "src", "scripts")]
+sys.path[:0] = [os.path.join(b, "src", "scripts", "win")]
+import env
+sys.path[:0] = env.LIFTER_PATHS
+import build_lib
+op = sys.argv[2]
+if op == "filter_game_stubs":
+    exports = set(json.loads(sys.stdin.read()))
+    removed, kept = build_lib.filter_game_stubs(sys.argv[3], sys.argv[4], exports)
+    print("FILTERED=%d,%d" % (removed, kept))
+elif op == "write_game_entry":
+    build_lib.write_game_entry(sys.argv[3])
+elif op == "write_game_def":
+    build_lib.write_game_def(sys.argv[3])
+else:
+    raise SystemExit("build_lib: unknown operation: " + op)
+"#;
+
+fn run_build_lib(bundle: &Bundle, op: &str, args: &[&str], input: Option<&str>) -> Result<String, String> {
+    let python = resolve_python(&bundle.dir, "Lift:")?;
+    let mut cmd = Command::new(python);
+    cmd.args(["-c", BUILD_LIB_PY, &show(&bundle.dir), op]);
+    cmd.args(args);
+    child_env(&mut cmd, bundle);
+    let (rc, out, _) = run_capture_with_input(cmd, input)?;
+    if rc != 0 {
+        let tail: Vec<&str> = out.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+        let detail = if tail.is_empty() { String::new() } else { format!(": {}", tail.join(" | ")) };
+        return Err(format!("build_lib {} failed (exit {}){}", op, rc, detail));
+    }
+    Ok(out)
+}
+
+fn filter_game_stubs_py(bundle: &Bundle, src: &Path, dst: &Path,
+                        host_exports: &HashSet<String>) -> Result<(usize, usize), String> {
+    let mut exports: Vec<&str> = host_exports.iter().map(String::as_str).collect();
+    exports.sort_unstable();
+    let input = serde_json::to_string(&exports).map_err(|e| format!("build_lib filter_game_stubs: {e}"))?;
+    let src_s = show(src);
+    let dst_s = show(dst);
+    let out = run_build_lib(bundle, "filter_game_stubs", &[&src_s, &dst_s], Some(&input))?;
+    let line = out.lines().rev().find(|l| l.starts_with("FILTERED="))
+        .ok_or_else(|| format!("build_lib filter_game_stubs: missing FILTERED result: {}", out.trim()))?;
+    let mut nums = line["FILTERED=".len()..].split(',');
+    let removed = nums.next().and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(|| format!("build_lib filter_game_stubs: bad result: {line}"))?;
+    let kept = nums.next().and_then(|s| s.parse::<usize>().ok())
+        .ok_or_else(|| format!("build_lib filter_game_stubs: bad result: {line}"))?;
+    Ok((removed, kept))
+}
+
+fn write_game_entry_py(bundle: &Bundle, path: &Path) -> Result<(), String> {
+    let path_s = show(path);
+    run_build_lib(bundle, "write_game_entry", &[&path_s], None).map(|_| ())
+}
+
+fn write_game_def_py(bundle: &Bundle, path: &Path) -> Result<(), String> {
+    let path_s = show(path);
+    run_build_lib(bundle, "write_game_def", &[&path_s], None).map(|_| ())
+}
+
+// ---- link -----------------------------------------------------------------------------------------------------------
+fn write_rsp(path: &Path, objs: &[PathBuf], forward_slashes: bool) -> Result<(), String> {
+    if let Some(p) = path.parent() { fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {e}", show(p)))?; }
+    let mut s = String::new();
+    for o in objs {
+        let mut v = show(o);
+        if forward_slashes { v = v.replace('\\', "/"); }
+        s.push('"'); s.push_str(&v); s.push_str("\"\n");
+    }
+    fs::write(path, s.as_bytes()).map_err(|e| format!("cannot write {}: {e}", show(path)))
+}
+
+fn replace_file(tmp: &Path, dst: &Path) -> Result<(), String> {
+    if let Err(e) = fs::rename(tmp, dst) {
+        let _ = fs::remove_file(dst);
+        fs::rename(tmp, dst).map_err(|e2| format!("cannot replace {}: {e} ({e2})", show(dst)))
+    } else { Ok(()) }
+}
+
+fn log_cmd(mut cmd: Command, log: &Path, truncate: bool) -> Result<i32, String> {
+    if let Some(p) = log.parent() { fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {e}", show(p)))?; }
+    let file = if truncate { File::create(log) } else { OpenOptions::new().create(true).append(true).open(log) };
+    let f = file.map_err(|e| format!("cannot write {}: {e}", show(log)))?;
+    let f2 = f.try_clone().map_err(|e| format!("cannot write {}: {e}", show(log)))?;
+    cmd.stdin(Stdio::null()).stdout(Stdio::from(f)).stderr(Stdio::from(f2));
+    windows_flags(&mut cmd);
+    let status = cmd.status().map_err(|e| format!("cannot start link: {e}"))?;
+    Ok(status.code().unwrap_or(1))
+}
+
+fn link_failure(log: &Path) -> Fail {
+    let text = fs::read_to_string(log).unwrap_or_default();
+    let lines: Vec<String> = text.lines().filter(|l| l.to_lowercase().contains("error")).take(20).map(str::to_string).collect();
+    Fail::coded(code::FAILED, format!("*** LINK FAILED ***\n{}\n(the full log: {})", lines.join("\n"), show(log)))
+}
+
+fn rel_slash(base: &Path, path: &Path) -> String {
+    let b = full(base); let p = full(path);
+    if let Ok(rest) = p.strip_prefix(&b) {
+        let parts: Vec<String> = rest.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+        if parts.is_empty() { return ".".to_string(); }
+        return parts.join("/");
+    }
+    let bc: Vec<_> = b.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let pc: Vec<_> = p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect();
+    let mut i = 0usize;
+    while i < bc.len() && i < pc.len() && bc[i] == pc[i] { i += 1; }
+    let mut out: Vec<String> = Vec::new();
+    for _ in i..bc.len() { out.push("..".to_string()); }
+    for c in &pc[i..] { out.push(c.clone()); }
+    out.join("/")
+}
+
+pub fn mingw_libs_used(bundle: &Bundle) -> Vec<String> {
+    let dirs = [bundle.dir.join("sysroot").join("lib"), bundle.dir.join("x86_64-w64-mingw32").join("lib")];
+    let mut libs: Vec<String> = bundle.array_field("link_libs");
+    libs.push("-lpthread".to_string());
+    libs.extend(bundle.array_field("link_syslibs"));
+    let mut used = Vec::new();
+    for l in libs {
+        let name = l.strip_prefix("-l").unwrap_or(&l);
+        let cands: Vec<String> = if l == "-lpthread" {
+            vec![format!("lib{}.a", name)]
+        } else {
+            vec![format!("lib{}.dll.a", name), format!("lib{}.a", name)]
+        };
+        let mut found: Option<PathBuf> = None;
+        'outer: for d in &dirs {
+            for cand in &cands {
+                let p = d.join(cand);
+                if is_file(&p) { found = Some(p); break 'outer; }
+            }
+        }
+        used.push(match found {
+            Some(p) => rel_slash(&bundle.dir, &p),
+            None => format!("UNRESOLVED {}", l),
+        });
+    }
+    used
+}
+
+fn msvc_libs_used(log: &Path) -> Vec<String> {
+    let text = fs::read_to_string(log).unwrap_or_default();
+    let mut set = std::collections::BTreeSet::new();
+    for line in text.lines() {
+        if line.contains("Loaded ") && line.contains('(') {
+            if let Some((_, rest)) = line.split_once("Loaded ") {
+                if let Some((name, _)) = rest.split_once('(') {
+                    set.insert(name.to_string());
+                }
+            }
+        }
+    }
+    set.into_iter().collect()
+}
+
+fn copy_runtime(bundle: &Bundle, out: &Path) -> Result<(), String> {
+    for r in bundle.array_field("runtime") {
+        let staged = bundle.dir.join("prebuilt").join("runtime").join(&r);
+        let root = bundle.dir.parent().map(|p| p.join(&r)).unwrap_or_else(|| PathBuf::from(&r));
+        let src = if is_file(&staged) {
+            staged
+        } else if is_file(&root) {
+            root
+        } else {
+            return Err(format!(
+                "cannot copy runtime file {r}: not found at {} or {}",
+                show(&staged), show(&root)
+            ));
+        };
+        let dst = out.join(&r);
+        let s_meta = fs::metadata(&src).map_err(|e| format!("cannot read {}: {e}", show(&src)))?;
+        let need = match fs::metadata(&dst) {
+            Err(_) => true,
+            Ok(d_meta) => {
+                let d_mt = d_meta.modified().ok();
+                let s_mt = s_meta.modified().ok();
+                d_meta.len() != s_meta.len() || matches!((d_mt, s_mt), (Some(d), Some(s)) if d < s)
+            }
+        };
+        if need {
+            if let Some(p) = dst.parent() { fs::create_dir_all(p).map_err(|e| format!("cannot create {}: {e}", show(p)))?; }
+            fs::copy(&src, &dst).map_err(|e| format!("cannot copy {} to {}: {e}", show(&src), show(&dst)))?;
+            if let Ok(m) = fs::metadata(&src) {
+                if let (Ok(a), Ok(mt)) = (m.accessed(), m.modified()) {
+                    if let Ok(f) = OpenOptions::new().write(true).open(&dst) {
+                        let _ = f.set_times(fs::FileTimes::new().set_accessed(a).set_modified(mt));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn finish_link(bundle: &Bundle, out: &Path, log: &Path, exe: &Path, prog: Option<&mut ProgressWriter>,
+               say: &mut Emitter) -> Result<PathBuf, Fail> {
+    let used = if bundle.is_mingw() { mingw_libs_used(bundle) } else { msvc_libs_used(log) };
+    let mut text = used.join("\n");
+    text.push('\n');
+    fs::write(out.join("converter_libs_used.txt"), text.as_bytes())
+        .map_err(|e| Fail::failed(format!("cannot write converter_libs_used.txt: {e}")))?;
+    copy_runtime(bundle, out).map_err(Fail::failed)?;
+    let size = fs::metadata(exe).map(|m| m.len()).unwrap_or(0) as f64;
+    say.say(&format!("Successfully linked {} ({:.1} MB)", show(exe), size / (1024.0 * 1024.0)));
+    if let Some(p) = prog { p.finish(); }
+    Ok(exe.to_path_buf())
+}
+
+pub(crate) fn link_monolithic(bundle: &Bundle, out: &Path, objs: &[PathBuf], mut prog: Option<&mut ProgressWriter>,
+                              say: &mut Emitter) -> Result<PathBuf, Fail> {
+    let exe = out.join("afterglow.exe");
+    let tmp = out.join("afterglow.new.exe");
+    let pre: Vec<PathBuf> = bundle.array_field("prebuilt_objs").into_iter()
+        .map(|o| bundle.dir.join("prebuilt").join("obj").join(o)).collect();
+    let rsp = out.join("sa").join("build").join("converter_objs.rsp");
+    let mut all = objs.to_vec();
+    all.extend(pre.iter().cloned());
+    let log = out.join("converter_link.log");
+    say.say(&format!("Link: {} objects ...", all.len()));
+    if let Some(p) = prog.as_deref_mut() { p.linking(); }
+    let mut cmd;
+    if bundle.is_mingw() {
+        write_rsp(&rsp, &all, true).map_err(Fail::failed)?;
+        let mut args: Vec<String> = vec![
+            "--target=x86_64-w64-mingw32".into(), "-mcx16".into(), "-fuse-ld=lld".into(),
+            format!("@{}", show(&rsp)),
+            format!("-L{}", show(&bundle.dir.join("sysroot").join("lib"))),
+        ];
+        args.extend(bundle.array_field("link_libs"));
+        args.extend(["-Wl,-Bstatic".to_string(), "-lpthread".to_string(), "-Wl,-Bdynamic".to_string()]);
+        args.extend(bundle.array_field("link_syslibs"));
+        args.extend(bundle.array_field("link_flags"));
+        args.extend(["-o".to_string(), show(&tmp)]);
+        cmd = Command::new(bundle.tool("clang++"));
+        cmd.args(&args);
+        cmd.env("LIB", "").env("LIBPATH", "");
+    } else {
+        write_rsp(&rsp, &all, false).map_err(Fail::failed)?;
+        let mut libs: Vec<String> = bundle.array_field("libs").into_iter()
+            .map(|l| show(&bundle.dir.join("prebuilt").join("lib").join(l))).collect();
+        for l in bundle.array_field("system_libs") { libs.push(format!("{}.lib", l)); }
+        let mut libpath: Vec<String> = vec![format!("-libpath:{}", show(&bundle.dir.join("lib").join("clang")
+            .join(bundle.manifest.get("clang_major").map(|v| v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string())).unwrap_or_default())
+            .join("lib").join("windows")))];
+        for p in bundle.array_field("sysroot_libpaths") {
+            libpath.push(format!("-libpath:{}", show(&bundle.dir.join(p))));
+        }
+        let mut args: Vec<String> = vec![format!("-out:{}", show(&tmp)), "-defaultlib:libcmt".into(),
+                                        "-defaultlib:oldnames".into(), "-nologo".into(), format!("@{}", show(&rsp))];
+        args.extend(libs);
+        args.extend(bundle.array_field("link_flags"));
+        args.extend(libpath);
+        args.push("/verbose".into());
+        cmd = Command::new(bundle.tool("lld"));
+        cmd.args(&args);
+        cmd.env("LIB", "").env("LIBPATH", "");
+    }
+    let rc = log_cmd(cmd, &log, true).map_err(Fail::failed)?;
+    if rc != 0 || !is_file(&tmp) {
+        return Err(link_failure(&log));
+    }
+    replace_file(&tmp, &exe).map_err(Fail::failed)?;
+    finish_link(bundle, out, &log, &exe, prog, say)
+}
+
+pub fn game_lib_name() -> &'static str {
+    if cfg!(windows) { "afterglow_game.dll" }
+    else if cfg!(target_os = "macos") { "afterglow_game.dylib" }
+    else { "afterglow_game.so" }
+}
+
+pub(crate) fn link_game_lib(bundle: &Bundle, out: &Path, objs: &[PathBuf], mut prog: Option<&mut ProgressWriter>,
+                            say: &mut Emitter) -> Result<PathBuf, Fail> {
+    let exe = out.join(game_lib_name());
+    let rsp = out.join("sa").join("build").join("converter_objs.rsp");
+    let log = out.join("converter_link.log");
+    let build_dir = out.join("sa").join("build");
+    fs::create_dir_all(&build_dir).map_err(|e| Fail::failed(format!("cannot create {}: {e}", show(&build_dir))))?;
+    say.say(&format!("Link: {} objects ...", objs.len()));
+    if let Some(p) = prog.as_deref_mut() { p.linking(); }
+    let mut cmd;
+    #[cfg(windows)]
+    {
+        let host_def = find_host_artifact(bundle, "afterglow_host.def")
+            .ok_or_else(|| Fail::failed("Link: afterglow_host.def was not found in the bundle"))?;
+        let imp_lib = build_dir.join("afterglow_host.lib");
+        let game_def = build_dir.join("afterglow_game.def");
+        let mut imp_cmd = Command::new(bundle.tool("lld"));
+        imp_cmd.args(["/lib", "/nologo", "/machine:x64", &format!("/def:{}", show(&host_def)),
+                      &format!("/out:{}", show(&imp_lib))]);
+        let rc_imp = log_cmd(imp_cmd, &log, true).map_err(Fail::failed)?;
+        if rc_imp != 0 || !is_file(&imp_lib) {
+            return Err(link_failure(&log));
+        }
+        if bundle.is_mingw() {
+            write_rsp(&rsp, objs, true).map_err(Fail::failed)?;
+            cmd = Command::new(bundle.tool("clang"));
+            cmd.args(["-shared", "-fuse-ld=lld", "-static", &format!("@{}", show(&rsp)),
+                      &show(&imp_lib), "-o", &show(&exe)]);
+        } else {
+            write_rsp(&rsp, objs, false).map_err(Fail::failed)?;
+            cmd = Command::new(bundle.tool("lld"));
+            cmd.args(["/nologo", "/dll", "/machine:x64", "/opt:ref", "/opt:icf", "/incremental:no",
+                      &format!("/def:{}", show(&game_def)), &format!("/out:{}", show(&exe)),
+                      &format!("@{}", show(&rsp)), &show(&imp_lib)]);
+        }
+        cmd.env("LIB", "").env("LIBPATH", "");
+        let rc = log_cmd(cmd, &log, false).map_err(Fail::failed)?;
+        if rc != 0 || !is_file(&exe) { return Err(link_failure(&log)); }
+    }
+    #[cfg(not(windows))]
+    {
+        write_rsp(&rsp, objs, bundle.is_mingw()).map_err(Fail::failed)?;
+        #[cfg(target_os = "macos")]
+        {
+            cmd = Command::new(bundle.tool("clang"));
+            cmd.args(["-dynamiclib", "-Wl,-undefined,dynamic_lookup", "-Wl,-dead_strip",
+                      &format!("@{}", show(&rsp)), "-o", &show(&exe)]);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            cmd = Command::new(bundle.tool("clang"));
+            cmd.args(["-shared", "-fuse-ld=lld", &format!("-Wl,-soname,{}", game_lib_name()),
+                      "-Wl,--allow-shlib-undefined", &format!("@{}", show(&rsp)), "-lm", "-o", &show(&exe)]);
+        }
+        let rc = log_cmd(cmd, &log, true).map_err(Fail::failed)?;
+        if rc != 0 || !is_file(&exe) { return Err(link_failure(&log)); }
+    }
+    finish_link(bundle, out, &log, &exe, prog, say)
+}
+
+// ---- selftest -------------------------------------------------------------------------------------------------------
+const SELFTEST_PY: &str = r#"
+import sys, os
+b = sys.argv[1]
+sys.path[:0] = [os.path.join(b, "src", "scripts")]
+sys.path[:0] = [os.path.join(b, "src", "scripts", "win")]
+import env
+sys.path[:0] = env.LIFTER_PATHS
+import importlib
+for m in ("lift", "build", "overload_check", "kit", "nso2", "nso", "insn", "lift_fixes", "nx_image", "a64_lift", "a64emit", "a64_rtgen", "rtgen", "standalone", "chunks", "lz4.block"):
+    importlib.import_module(m)
+import a64emit
+texts, _ = a64emit.translate([(0x1000, 0xd503201f)])
+print("A64EMIT_BYTES=%d" % len(texts[0]))
+"#;
+
+pub fn selftest(bundle: &Bundle) -> Result<String, String> {
+    let tools_obj = bundle.manifest.get("tools").and_then(Value::as_object);
+    let needed: Vec<String> = match tools_obj {
+        Some(m) if !m.is_empty() => m.values().filter_map(|v| v.as_str().map(str::to_string)).collect(),
+        _ => vec!["clang.exe".into(), "lld-link.exe".into(), "llvm-cxxfilt.exe".into()],
+    };
+    for t in needed.iter().map(String::as_str).chain(std::iter::once("lz4.dll")) {
+        if !is_file(&bundle.dir.join("bin").join(t)) {
+            return Err(format!("selftest: bin\\{t} missing"));
+        }
+    }
+    let python = resolve_python(&bundle.dir, "Lift:")?;
+    let mut cmd = Command::new(&python);
+    cmd.args(["-c", SELFTEST_PY, &show(&bundle.dir)]);
+    child_env(&mut cmd, bundle);
+    let (rc, out, _) = run_capture(cmd)?;
+    if rc != 0 {
+        let tail: Vec<&str> = out.lines().rev().take(6).collect();
+        return Err(format!("selftest: the lifter modules failed (exit {}): {}", rc, tail.into_iter().rev().collect::<Vec<_>>().join(" | ")));
+    }
+    let n = out.lines().find_map(|l| l.strip_prefix("A64EMIT_BYTES=").and_then(|s| s.trim().parse::<usize>().ok())).unwrap_or(19);
+    Ok(format!("selftest: lifter modules, a64emit ({} bytes of C for a NOP), lz4 and the tools: OK", n))
+}
+
+// ---- main -----------------------------------------------------------------------------------------------------------
+#[derive(Debug, Clone)]
+pub struct Options {
+    pub bundle: PathBuf,
+    pub game: Option<PathBuf>,
+    pub out: Option<PathBuf>,
+    pub march: March,
+    pub jobs: Option<usize>,
+    pub check_only: bool,
+    pub dry_run: bool,
+    pub game_txt: Option<PathBuf>,
+    pub log: bool,
+    pub game_lib: bool,
+    pub selftest: bool,
+}
+
+pub fn run<F: FnMut(&str)>(opts: &Options, mut report: F) -> i32 {
+    let bundle_dir = full(&opts.bundle);
+    let default_out = bundle_dir.parent().map(|p| p.join("game")).unwrap_or_else(|| bundle_dir.join("game"));
+    let out = full(&opts.out.clone().unwrap_or(default_out));
+    let log = if opts.log && !opts.dry_run { Some(out.join("converter_log.txt")) } else { None };
+    let mut say = Emitter::new(&mut report, log);
+    let bundle = match Bundle::load(&bundle_dir) {
+        Ok(b) => b,
+        Err(e) => { say.say(&format!("converter: {e}")); return code::FAILED; }
+    };
+    if opts.selftest {
+        return match selftest(&bundle) {
+            Ok(msg) => { say.say(&msg); code::DONE }
+            Err(e) => { say.say(&e); code::FAILED }
+        };
+    }
+    let game = match opts.game.as_ref().filter(|p| !p.as_os_str().is_empty()) {
+        Some(g) => g,
+        None => { say.say("usage: --game is needed"); return code::USAGE; }
+    };
+    let dump = match check_dump(game) {
+        Ok(d) => d,
+        Err(Refused(msg)) => { say.say(&format!("REFUSED: {msg}")); return code::REFUSED; }
+    };
+    let main_id = dump.build_ids.get("main").map(String::as_str).unwrap_or("");
+    say.say(&format!("Game: {} (main build {}, checked)", show(&dump.base), main_id.chars().take(16).collect::<String>()));
+    let level = match check_cpu(&bundle, opts.march) {
+        Ok(l) => l,
+        Err(Refused(msg)) => { say.say(&format!("REFUSED: {msg}")); return code::PROCESSOR; }
+    };
+    say.say(&format!("Processor: x86-64-{}; building for x86-64-{}.", level.as_str(), opts.march.as_str()));
+    if opts.check_only {
+        if let Some(path) = &opts.game_txt {
+            if let Some(p) = path.parent() { if let Err(e) = fs::create_dir_all(p) { say.say(&format!("cannot create {}: {e}", show(p))); return code::FAILED; } }
+            if let Err(e) = fs::write(path, format!("{}\n", show(&dump.romfs))) {
+                say.say(&format!("cannot write {}: {e}", show(path))); return code::FAILED;
+            }
+        }
+        return code::DONE;
+    }
+    let jobs = match opts.jobs { Some(n) if n > 0 => n, _ => default_jobs(bundle.num_field("gb_per_job", 3.5)) };
+    let target = if opts.game_lib { out.join(game_lib_name()) } else { out.join("afterglow.exe") };
+    if opts.dry_run {
+        let st = load_state(&out);
+        say.say("Dry run: nothing is written.");
+        let gen = out.join("sa").join("gen");
+        if lift_done(&bundle, &dump, &out, &st) {
+            say.say(&format!("Lift: into {} (already done, kept).", show(&gen)));
+        } else {
+            say.say(&format!("Lift: into {} (no finished lift there).", show(&gen)));
+        }
+        say.say(&format!("Compile: the lift's chunk files and the game helpers, {} at a time, for x86-64-{}.", jobs, opts.march.as_str()));
+        say.say(&format!("Link: {}", show(&target)));
+        let used = if is_dir(&out.join("sa")) { dir_size(&out.join("sa")) as f64 } else { 0.0 };
+        let need = bundle.num_field("disk_need_gb", 4.0) * GB - used;
+        let free = disk_free(&out);
+        say.say(&format!("Disk: {:.1} GB needed, {:.1} GB free on {}.", need / GB, free as f64 / GB, drive_of(&out)));
+        if (free as f64) < need {
+            say.say(&format!("REFUSED: {} has {:.1} GB free; the conversion needs {:.1} GB more.",
+                             show(&out), free as f64 / GB, need / GB));
+            return code::DISK;
+        }
+        return code::DONE;
+    }
+    if let Err(e) = fs::create_dir_all(&out) {
+        say.say(&format!("cannot create {}: {e}", show(&out)));
+        return code::FAILED;
+    }
+    let mut st = load_state(&out);
+    let used = if is_dir(&out.join("sa")) { dir_size(&out.join("sa")) as f64 } else { 0.0 };
+    let need = bundle.num_field("disk_need_gb", 4.0) * GB - used;
+    let free = disk_free(&out);
+    if (free as f64) < need {
+        say.say(&format!("REFUSED: {} has {:.1} GB free; the conversion needs {:.1} GB more.",
+                         show(&out), free as f64 / GB, need / GB));
+        return code::DISK;
+    }
+    let t0 = Instant::now();
+    if let Err(f) = lift(&bundle, &dump, &out, &mut st, &mut say) {
+        if let Some(m) = f.message { say.say(&m); }
+        return f.code;
+    }
+    let lift_s = t0.elapsed().as_secs_f64();
+    let mut prog = ProgressWriter::new(&out, jobs, &target);
+    let t0 = Instant::now();
+    let comp = match compile_all(&bundle, &out, jobs, &mut st, opts.march, &mut prog, opts.game_lib, &mut say) {
+        Ok(c) => c,
+        Err(f) => { if let Some(m) = f.message { say.say(&m); } return f.code; }
+    };
+    let compile_s = t0.elapsed().as_secs_f64();
+    let t0 = Instant::now();
+    let link_res = if opts.game_lib {
+        link_game_lib(&bundle, &out, &comp.objs, Some(&mut prog), &mut say)
+    } else {
+        link_monolithic(&bundle, &out, &comp.objs, Some(&mut prog), &mut say)
+    };
+    let exe = match link_res {
+        Ok(e) => e,
+        Err(f) => { if let Some(m) = f.message { say.say(&m); } return f.code; }
+    };
+    let link_s = t0.elapsed().as_secs_f64();
+    st.set("done", json!({"exe": show(&exe), "main": main_id, "converter": bundle.version()}));
+    st.set("steps_s", json!({"lift": lift_s, "compile": compile_s, "link": link_s}));
+    let out_bytes = dir_size(&out);
+    st.set("out_bytes", json!(out_bytes));
+    if let Err(e) = save_state(&out, &st) {
+        say.say(&e);
+        return code::FAILED;
+    }
+    let lift_ws = st.get("lift_peak").and_then(|v| v.as_array()).and_then(|a| a.first()).and_then(|v| v.as_u64()).unwrap_or(0);
+    let comp_ws = st.get("compile_peak_ws").and_then(Value::as_u64).unwrap_or(0);
+    say.say(&format!("Done. Lift memory peak {:.1} GB, compiler memory peak {:.1} GB, output folder {:.1} GB.",
+                     lift_ws as f64 / GB, comp_ws as f64 / GB, out_bytes as f64 / GB));
+    code::DONE
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+    use std::rc::Rc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn tmp_dir(name: &str) -> PathBuf {
+        let n = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
+        let p = std::env::temp_dir().join(format!("afterglow-converter-{}-{}-{}", std::process::id(), name, n));
+        fs::create_dir_all(&p).unwrap();
+        p
+    }
+
+    #[test]
+    fn progress_json_matches_python_compile_writer_bytes() {
+        let dir = tmp_dir("progress");
+        let now = Rc::new(Cell::new(10.0));
+        let now2 = Rc::clone(&now);
+        let mut p = ProgressWriter::with_clock(&dir, 2, Some("lib x".into()),
+                                              Box::new(move || now2.get()));
+        let path = dir.join("converter_progress.json");
+        let expected = |done: usize, total: usize, percent: usize, eta: &str, elapsed: &str,
+                        step: &str, finished: bool| format!(
+            "{{\"step\": \"{}\", \"done\": {}, \"total\": {}, \"percent\": {}, \"eta_seconds\": {}, \"elapsed\": {}, \"seeded\": 0, \"jobs\": 2, \"target\": \"lib x\", \"finished\": {}, \"failed\": false}}",
+            step, done, total, percent, eta, elapsed, if finished { "true" } else { "false" });
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected(0, 0, 0, "null", "0.0", "compile", false));
+
+        now.set(12.0);
+        p.plan(4, 10.0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected(0, 4, 0, "null", "2.0", "compile", false));
+
+        p.add(5.0);
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected(1, 4, 50, "2.0", "2.0", "compile", false));
+
+        now.set(14.0);
+        p.linking();
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected(1, 4, 50, "null", "4.0", "link", false));
+
+        now.set(15.0);
+        p.finish();
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected(1, 4, 50, "null", "5.0", "link", true));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compile_line_matches_python_compile_log_format() {
+        assert_eq!(compile_line(7, 24, 33.9, "chunk_007.c", 1610612736),
+                   "[  7/ 24]  33%  chunk_007.c  (compiler memory 1.5 GB)");
+        assert_eq!(compile_line(12, 12, 100.0, "game_helpers.c", 0),
+                   "[ 12/ 12] 100%  game_helpers.c  (compiler memory 0.0 GB)");
+    }
+
+    #[test]
+    fn state_json_matches_python_indent_one_and_field_order() {
+        let dir = tmp_dir("state");
+        let mut st = State::default();
+        st.set("b", json!(1));
+        st.set("a", json!({"x": true, "y": [1, 2.5, "q\"\n"]}));
+        st.set("c", json!(null));
+        save_state(&dir, &st).unwrap();
+        let expected = "{\n \"b\": 1,\n \"a\": {\n  \"x\": true,\n  \"y\": [\n   1,\n   2.5,\n   \"q\\\"\\n\"\n  ]\n },\n \"c\": null\n}";
+        assert_eq!(fs::read_to_string(dir.join("converter_state.json")).unwrap(), expected);
+        let loaded = load_state(&dir);
+        let keys: Vec<&str> = loaded.fields.iter().map(|(k, _)| k.as_str()).collect();
+        assert_eq!(keys, ["b", "a", "c"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cpu_lack_maps_to_message_and_march() {
+        let all: HashSet<String> = ["cx16", "popcnt", "sse4.2", "ssse3", "avx", "avx2", "bmi", "bmi2", "fma", "f16c", "lzcnt", "movbe"]
+            .iter().map(|s| s.to_string()).collect();
+        let has = |have: &HashSet<String>| { let have = have.clone(); move |f: &str| have.contains(f) };
+        assert_eq!(check_cpu_with(March::V3, has(&all)), Ok(March::V3));
+        assert_eq!(check_cpu_with(March::V2, has(&all)), Ok(March::V3));
+        let v2: HashSet<String> = V2.iter().map(|s| s.to_string()).collect();
+        assert_eq!(check_cpu_with(March::V2, has(&v2)), Ok(March::V2));
+        let e = check_cpu_with(March::V3, has(&v2)).unwrap_err().to_string();
+        assert_eq!(e, "This processor lacks avx, avx2, bmi, bmi2, fma, f16c, lzcnt, movbe, which the default build uses. Start again with --march v2: a build for this processor with the same results, slower.");
+        let none = HashSet::new();
+        let e = check_cpu_with(March::V2, has(&none)).unwrap_err().to_string();
+        assert_eq!(e, "This processor lacks cx16, popcnt, sse4.2, ssse3, which every build needs.");
+    }
+
+    #[test]
+    fn exit_codes_and_missing_game_is_usage() {
+        assert_eq!((code::DONE, code::FAILED, code::REFUSED, code::DISK,
+                    code::MANIFEST, code::PROCESSOR, code::USAGE),
+                   (0, 1, 2, 3, 4, 5, 64));
+        let dir = tmp_dir("usage");
+        fs::write(dir.join("manifest.json"), "{}").unwrap();
+        let opts = Options {
+            bundle: dir.clone(), game: None, out: None, march: March::V3, jobs: None,
+            check_only: false, dry_run: false, game_txt: None, log: false, game_lib: false,
+            selftest: false,
+        };
+        let mut lines = Vec::new();
+        let rc = run(&opts, |line| lines.push(line.to_string()));
+        assert_eq!(rc, 64);
+        assert_eq!(lines, ["usage: --game is needed"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn copy_runtime_falls_back_to_bundle_root_and_fails_when_missing() {
+        let root = tmp_dir("runtime");
+        let bundle_dir = root.join("converter");
+        let staged_dir = bundle_dir.join("prebuilt").join("runtime");
+        fs::create_dir_all(&staged_dir).unwrap();
+        fs::write(staged_dir.join("staged.dll"), b"from prebuilt/runtime").unwrap();
+        fs::write(staged_dir.join("both.dll"), b"prebuilt wins").unwrap();
+        fs::write(root.join("both.dll"), b"root loses").unwrap();
+        fs::write(root.join("root.dll"), b"from bundle root").unwrap();
+        let out = root.join("out");
+        let bundle = Bundle {
+            dir: bundle_dir.clone(),
+            manifest: json!({"runtime": ["staged.dll", "root.dll", "both.dll"]}),
+        };
+        copy_runtime(&bundle, &out).unwrap();
+        assert_eq!(fs::read(out.join("staged.dll")).unwrap(), b"from prebuilt/runtime");
+        assert_eq!(fs::read(out.join("root.dll")).unwrap(), b"from bundle root");
+        assert_eq!(fs::read(out.join("both.dll")).unwrap(), b"prebuilt wins");
+
+        let missing = Bundle {
+            dir: bundle_dir.clone(),
+            manifest: json!({"runtime": ["missing.dll"]}),
+        };
+        let err = copy_runtime(&missing, &out).unwrap_err();
+        assert!(err.contains("missing.dll"), "{err}");
+        assert!(err.contains(&show(&staged_dir.join("missing.dll"))), "{err}");
+        assert!(err.contains(&show(&root.join("missing.dll"))), "{err}");
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn missing_game_api_header_is_a_hard_fail_that_names_searched_paths() {
+        let dir = tmp_dir("game_api_missing");
+        let bundle = Bundle { dir: dir.clone(), manifest: json!({}) };
+        let fail = find_game_api_include(&bundle).unwrap_err();
+        let msg = fail.message.unwrap_or_default();
+        assert_eq!(fail.code, code::FAILED);
+        assert!(msg.contains("hos_game_api.h"), "{msg}");
+        assert!(msg.contains(&show(&dir.join("src").join("host").join("hos_game_api.h"))), "{msg}");
+        assert!(msg.contains(&show(&dir.join("host").join("hos_game_api.h"))), "{msg}");
+        let _ = fs::remove_dir_all(&dir);
+    }
+}

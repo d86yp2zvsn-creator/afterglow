@@ -24,7 +24,7 @@ so objects with other flags are never linked together.
                                   LTO link keeps its small working set (about 3-4 GB RAM, 6-9 min). Never applied under
                                   AFTERGLOW_PGO_GEN=1 (LTO is off there). The chunk and lto_cache names carry top N and
                                   the order file's hash, so a flag change rebuilds and relinks in its own folders.
-  AFTERGLOW_LINK_MAP=1            the linker's map beside the exe (duskbloods_game.map): names the profiler's RVAs
+  AFTERGLOW_LINK_MAP=1            the linker's map beside the exe (afterglow.map): names the profiler's RVAs
   AFTERGLOW_CHUNK_MARCH=none|<cpu> chunks without -march=x86-64-v3 (none) or for that CPU (the gen helpers follow);
                                   with A64_FPX_FMA3=0 as well,
                                   chunks that run on x86-64 CPUs without AVX2 / FMA3 (A64_FPX_FMA3=0 is tagged too)
@@ -34,7 +34,7 @@ so objects with other flags are never linked together.
                                   rejection counts why it took the exact body, and stderr gets a one-line summary every
                                   AFTERGLOW_FPX_PROBE_SECS (default 5) seconds. A diagnostic, compiled out otherwise;
                                   needs a lift made after the header change (the probe text lives in a64_suyu.h)
-Every link writes duskbloods_game.build.json beside the exe: the knobs and a stamp of the lifted C it was built from
+Every link writes afterglow.build.json beside the exe: the knobs and a stamp of the lifted C it was built from
 (A/B pairs are valid only from the same lift).
   AFTERGLOW_LTO_JOBS=<n>          LTO backend threads at the link (default 4)
 """

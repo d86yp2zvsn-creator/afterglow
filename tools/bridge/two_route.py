@@ -319,7 +319,7 @@ KEEP_LIMITS = (("RX_VK_STAGING_KEEP_MB", 64), ("RX_VK_CAP_SPARE_MB", 32), ("RX_V
 NOCPU_MB = 1382         # cut 1's full move: 1395 MB of CPU_NO_ACCESS pools less the ~13 MB the game touches (H2's fix)
 GUARD_GB = 3.0          # headless_run's --min-free-ram-gb default (GiB)
 MARGIN_MB = 1500        # the PC's other programs move the available figure by about this within minutes
-GAMES_AND_EMUS = ("duskbloods_game*.exe", "lichii*.exe", "eglantine*.exe", "eden*.exe", "yuzu*.exe")
+GAMES_AND_EMUS = ("afterglow*.exe", "lichii*.exe", "eglantine*.exe", "eden*.exe", "yuzu*.exe")
 
 
 def num(v):
@@ -382,9 +382,9 @@ def build_carries(kj, env):
     out = {}
     work_a = kj.get("games", {}).get("A", {}).get("work", "")
     if (num(env.get("HOS_IMAGE_FILEVIEW")) or 0) != 0:
-        exe = os.path.join(work_a, "duskbloods_game.exe")
+        exe = os.path.join(work_a, "afterglow.exe")
         got = find_strings(exe, (b"HOS_IMAGE_FILEVIEW",))
-        bj = os.path.join(kj.get("work", ""), "duskbloods_game.build.json")
+        bj = os.path.join(kj.get("work", ""), "afterglow.build.json")
         wt = find_strings(bj, (b"-DA64_WRITE_TRACK",))
         if got is None:
             out["HOS_IMAGE_FILEVIEW"] = (True, "the kit has no exe to check: counted as given")
@@ -776,8 +776,8 @@ def selftest_gate(base):
               and lines[0].startswith(prefix[code]) and (code == 1 or lines[0].endswith("- starting"))
               and (code != 0 or "WARNING" not in lines[0]))
         bad += check(name, ok, "code %d, %d reads: %s" % (got, m.reads, lines))
-    got, lines = gate(full_env, FakeMachine([30000], names=("explorer.exe", "duskbloods_game.exe")), look_s=0)
-    bad += check("a running game refuses", got == 1 and "duskbloods_game.exe" in lines[-1], str(lines))
+    got, lines = gate(full_env, FakeMachine([30000], names=("explorer.exe", "afterglow.exe")), look_s=0)
+    bad += check("a running game refuses", got == 1 and "afterglow.exe" in lines[-1], str(lines))
     got, lines = gate(full_env, FakeMachine([30000], names=("Lichii.exe",)), look_s=0)
     bad += check("a running emulator refuses", got == 1 and "Lichii.exe" in lines[-1], str(lines))
     got, lines = gate(full_env, FakeMachine([]), look_s=0)
@@ -795,10 +795,10 @@ def selftest_gate(base):
     os.makedirs(work)
     os.makedirs(work_a)
     kj = {"work": work, "games": {"A": {"work": work_a}}}
-    with open(os.path.join(work, "duskbloods_game.build.json"), "w") as f:
+    with open(os.path.join(work, "afterglow.build.json"), "w") as f:
         f.write('{"flags": "-O2 -DA64_WRITE_TRACK"}')
     for has in (False, True):
-        with open(os.path.join(work_a, "duskbloods_game.exe"), "wb") as f:   # (the string across a 16 MB piece's end)
+        with open(os.path.join(work_a, "afterglow.exe"), "wb") as f:   # (the string across a 16 MB piece's end)
             f.write(b"\0" * ((16 << 20) - 5) + (b"HOS_IMAGE_FILEVIEW" if has else b"") + b"\0" * 64)
         with open(os.path.join(work_a, "afterglow_vk.dll"), "wb") as f:
             f.write(b"vk " + (b"RX_VK_NOCPU_DEVICE" if has else b""))

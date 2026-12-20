@@ -1,4 +1,4 @@
-/* ag_bridge: the loopback end of Afterglow's online path. duskbloods_game connects to 127.0.0.1:18443 (its forcing maps
+/* ag_bridge: the loopback end of Afterglow's online path. afterglow connects to 127.0.0.1:18443 (its forcing maps
  * 443 there); this forwards each such TCP connection, byte for byte, to our front door. TLS stays end to end (the game's
  * nn::ssl against the front door / NPLN stub), so the bridge never sees plain text.
  *

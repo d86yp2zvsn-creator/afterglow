@@ -102,7 +102,22 @@ if ([string]::IsNullOrWhiteSpace($workDir)) {
 Set-BuildEnv "WORK_DIR" $workDir
 
 $mingwBin = Join-Path $mingw "bin"
+$sysrootBin = Join-Path $sysroot "bin"
+if (-not (Test-Path -LiteralPath $sysrootBin)) {
+    throw "Windows sysroot has no bin\: it must hold the runtime DLLs (SDL2, FFmpeg, OpenSSL, opus)"
+}
+Add-Content -LiteralPath $env:GITHUB_PATH -Value $sysrootBin
 Add-Content -LiteralPath $env:GITHUB_PATH -Value $mingwBin
-$env:PATH = "$mingwBin;$env:PATH"
+$env:PATH = "$mingwBin;$sysrootBin;$env:PATH"
+
+# gnullvm needs the target-prefixed llvm-mingw tools; CXXSTDLIB_STATIC makes cc-rs link libc++ statically.
+Set-BuildEnv "CC_x86_64_pc_windows_gnullvm" (Join-Path $mingwBin "x86_64-w64-mingw32-clang.exe")
+Set-BuildEnv "CXX_x86_64_pc_windows_gnullvm" (Join-Path $mingwBin "x86_64-w64-mingw32-clang++.exe")
+Set-BuildEnv "AR_x86_64_pc_windows_gnullvm" (Join-Path $mingwBin "x86_64-w64-mingw32-ar.exe")
+Set-BuildEnv "CARGO_TARGET_X86_64_PC_WINDOWS_GNULLVM_LINKER" (Join-Path $mingwBin "x86_64-w64-mingw32-clang.exe")
+Set-BuildEnv "CXXSTDLIB_STATIC_x86_64_pc_windows_gnullvm" "1"
+$mingwLib = (Join-Path $mingw "x86_64-w64-mingw32\lib").Replace('\', '/')
+Set-BuildEnv "RUSTFLAGS" "-L native=$mingwLib"
+
 Write-Host "llvm-mingw: $mingw"
 Write-Host "Windows sysroot: $sysroot"

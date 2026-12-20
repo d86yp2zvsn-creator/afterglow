@@ -1308,11 +1308,19 @@ impl AdvKnob {
             _ => !v.is_empty() && v != "0",
         }
     }
+
+    /// Whether the Advanced tab shows this switch here (the console pair is Windows only).
+    pub fn visible(&self) -> bool {
+        cfg!(windows) || !matches!(self.key, "AG_LAUNCHER_CONSOLE" | "AG_GAME_CONSOLE")
+    }
 }
 
-pub static ADV_KNOBS: [AdvKnob; 67] = [
+pub static ADV_KNOBS: [AdvKnob; 70] = [
     AdvKnob { key: "RX_VK_PRECOMPILE", name: "Precompile shaders", on_value: "1", experimental: false, help: "Builds the noted shader programs and pipelines before the game starts, trading roughly a second at boot to avoid first-run stalls." },
     AdvKnob { key: "AG_CLOSE_ON_PLAY", name: "Close launcher after game launch", on_value: "1", experimental: false, help: "Closes this window once Play starts the game." },
+    AdvKnob { key: "AG_LAUNCHER_CONSOLE", name: "Show launcher console", on_value: "1", experimental: false, help: "Opens a console window with the launcher's own messages at start (Windows only)." },
+    AdvKnob { key: "AG_GAME_CONSOLE", name: "Show game console", on_value: "1", experimental: false, help: "Passes --console to the game so its log window opens (Windows only)." },
+    AdvKnob { key: "AG_START_DIRECT", name: "Start the game directly", on_value: "1", experimental: false, help: "Double-clicking Afterglow starts the game without opening this window when no update or conversion is pending." },
     AdvKnob { key: "RX_VK_ASYNC", name: "Async replay thread", on_value: "1", experimental: true, help: "Runs Vulkan command replay on a background thread; required by async queue and no-catchup knobs. May flash rare double-buffer frames." },
     AdvKnob { key: "RX_VK_UNITS", name: "Pre-translate command units", on_value: "1", experimental: true, help: "Translates NVN command buffers at EndRecording on game threads instead of serially at submit replay." },
     AdvKnob { key: "RX_VK_UNITS_SPANS", name: "Unit mapped memory span cache", on_value: "1", experimental: true, help: "Caches contiguous guest-to-host memory spans per translated unit (with RX_VK_UNITS=1)." },
@@ -2625,11 +2633,22 @@ mod tests {
 
     #[test]
     fn the_advanced_tab_switches_cover_preferences_and_experimental() {
-        assert_eq!(ADV_KNOBS.len(), 67);
+        assert_eq!(ADV_KNOBS.len(), 70);
         let prefs: Vec<_> = ADV_KNOBS.iter().filter(|k| !k.experimental).collect();
         let experimental: Vec<_> = ADV_KNOBS.iter().filter(|k| k.experimental).collect();
-        assert_eq!(prefs.iter().map(|k| k.key).collect::<Vec<_>>(), vec!["RX_VK_PRECOMPILE", "AG_CLOSE_ON_PLAY"]);
+        assert_eq!(
+            prefs.iter().map(|k| k.key).collect::<Vec<_>>(),
+            vec!["RX_VK_PRECOMPILE", "AG_CLOSE_ON_PLAY", "AG_LAUNCHER_CONSOLE", "AG_GAME_CONSOLE", "AG_START_DIRECT"]
+        );
         assert_eq!(experimental.len(), 65);
+        if cfg!(windows) {
+            assert!(adv_knob("AG_LAUNCHER_CONSOLE").unwrap().visible());
+            assert!(adv_knob("AG_GAME_CONSOLE").unwrap().visible());
+        } else {
+            assert!(!adv_knob("AG_LAUNCHER_CONSOLE").unwrap().visible());
+            assert!(!adv_knob("AG_GAME_CONSOLE").unwrap().visible());
+            assert!(adv_knob("AG_CLOSE_ON_PLAY").unwrap().visible());
+        }
         let keys: std::collections::HashSet<_> = ADV_KNOBS.iter().map(|k| k.key).collect();
         assert_eq!(keys.len(), ADV_KNOBS.len());
         // The ultrawide pair and lift-only knobs must stay absent from Advanced runtime switches.
