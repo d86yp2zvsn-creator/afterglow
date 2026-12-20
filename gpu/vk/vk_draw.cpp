@@ -32,6 +32,7 @@
 
 #include "vk_paths.h"
 #include "vk_draw.h"
+#include "pass_barrier_policy.h"
 #include "vk_dump.h"
 #include "vk_gprof.h"
 #include "vk_jobs.h"
@@ -3484,8 +3485,39 @@ struct Pass {
     std::vector<const Texture*> sampled;   // (rendered textures its draws sampled: a target among them is a hazard)
     uint16_t sampled_targets = 0;          // (colour i bit i, depth bit 8: targets earlier draws sampled)
     uint16_t written = 0;                  // (its targets written so far: colour i bit i, depth bit 8)
+    bool held_barrier = false;             // (RX_VK_GAME_BARRIER_IN_PASS: a barrier of the game's is owed at its end)
+    bool storage = false;                  // (a draw of it may touch a storage buffer it writes, or any storage image)
 };
 thread_local Pass pass;
+// RX_VK_GAME_BARRIER_IN_PASS=1 (off by default). The game puts a barrier before many single draws into the same targets, and each
+// ended the pass: a pass a draw. NVN's barrier orders the earlier work before the later, and makes textures rendered before it
+// readable. Between two draws of one pass Vulkan already orders their writes to the targets. What it does not order is a draw's
+// reads of what an earlier draw of the pass wrote, and that can only be:
+// - a target of the pass, sampled: checked at every draw (draw_hazards; with a barrier owed, also for a draw that writes that
+//   target itself). Such a draw gets its own pass, after the barrier, as before.
+// - a storage buffer or image: once a draw of the pass may write a storage buffer, or has any storage image (one only read may
+//   be a target of the pass, and gfx_sampled does not list it), no barrier is held any more.
+// So a barrier with only the bits 0x1 and 0x10, in a graphics recording mode, while a pass is open with no such draw, is held:
+// the pass stays open, and the barrier is recorded when the pass ends, whatever ends it.
+std::atomic<int64_t> st_held_barriers{0}, st_held_refused{0};
+bool game_barrier_in_pass_on() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_GAME_BARRIER_IN_PASS");
+        const bool v = e && atoi(e) != 0;
+        if (v) logf("vk: RX_VK_GAME_BARRIER_IN_PASS=1: a barrier of the game's between draws into the same targets is held to the pass's end");
+        return v;
+    }();
+    return on;
+}
+bool program_uses_storage(const Program& p) {
+    for (const Stage& st : p.stages) {
+        if (st.info.stores_global_memory) return true;
+        for (const auto& b : st.info.storage_buffers_descriptors)
+            if (b.is_written) return true;
+        if (!st.info.image_descriptors.empty() || !st.info.image_buffer_descriptors.empty()) return true;
+    }
+    return false;
+}
 thread_local bool work_since_barrier = false;   // (GPU work recorded since the last full barrier: a dispatch orders after it)
 // what the command buffer has bound (draws skip what is already there)
 thread_local bool last_desc_valid = false;
@@ -3906,6 +3938,7 @@ void begin_pass(VkCommandBuffer cmd, const Targets& at) {
     pass.wm_or = 0, pass.wm_n = 0;
     pass.clears = 0, pass.first_prog = 0;
     pass.sampled.clear(), pass.sampled_targets = 0, pass.written = 0, pass.sampled_seen.reset();
+    pass.held_barrier = false, pass.storage = false;
     vkCmdBeginRendering(cmd, &ri);
     pass.open = true;
     pass.inline_epoch = inline_later_epoch();
@@ -4371,9 +4404,10 @@ uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, 
     uint16_t writes = 0;
     for (int i = 0; i < at.n; i++)
         if (at.color[i] && target_write_mask(p, s, i)) writes |= (uint16_t)(1u << i);
-    if (at.depth && s.ds.dw) writes |= 1u << 8;
+    writes |= pbar::depth_stencil_write_bit(at.depth != nullptr, s.ds.dw, s.ds.st, s.stencil_mask[0], s.stencil_mask[1]);
     static const bool off = getenv("RX_VK_NO_PASS_HAZARDS") != nullptr;
-    if (off || !pass.open) return writes;
+    if (!pass.open) return writes;
+    if (off && !pass.held_barrier) return writes;
     bool same = pass.depth == at.depth_view && pass.n == at.n && pass.width == at.width && pass.height == at.height;
     for (int i = 0; i < at.n && same; i++) same = pass.color[i] == at.color_view[i];
     if (!same) return writes;   // (other targets: begin_pass ends this pass with a barrier anyway)
@@ -4383,11 +4417,18 @@ uint16_t draw_hazards(VkCommandBuffer cmd, const Program& p, const NvnState& s, 
         return at.depth == t ? 8 : -1;
     };
     const char* kind = nullptr;
-    for (const Texture* t : gfx_sampled) {
-        const int k = slot_of(t);
-        if (k >= 0 && (pass.written >> k & 1) && !(writes >> k & 1)) { kind = "samples a target the pass wrote"; break; }
+    if (pbar::storage_draw_flushes_held(pass.held_barrier, program_uses_storage(p))) {
+        kind = "uses storage after a held game barrier";
+    } else {
+        for (const Texture* t : gfx_sampled) {
+            const int k = slot_of(t);
+            if (pbar::sample_conflicts(pass.written, writes, k, pass.held_barrier)) {
+                kind = "samples a target the pass wrote";
+                break;
+            }
+        }
     }
-    if (!kind && writes_sampled_target(writes, pass.sampled_targets))
+    if (!kind && !off && writes_sampled_target(writes, pass.sampled_targets))
         kind = "writes a target an earlier draw sampled";
     if (!kind) return writes;
     static int logged;
@@ -4785,10 +4826,29 @@ void probe_log(uint64_t f) {
 // (amd-fix, diagnosis) in a frame dump, the indirect mesh draws' arguments as the GPU has them: noted at the draw (inside
 // the pass, where no copy can be recorded) and copied out once the pass ends ("dump buffer ... mesh indirect")
 thread_local std::vector<std::pair<uint64_t, uint64_t>> dump_mesh_indirect;   // (program key, indirect address)
+bool pass_hold_game_barrier(uint32_t bits, uint32_t rec_mode) {
+    if (!game_barrier_in_pass_on() || !pass.open) return false;
+    // (the recording modes and bits whose only order is the queue's: game_barrier_map.h)
+    if (!pbar::can_hold_game_barrier(true, true, bits, rec_mode, pass.storage, dump_on() || probe_on())) {
+        st_held_refused.fetch_add(1, std::memory_order_relaxed);
+        return false;
+    }
+    pass.held_barrier = true;
+    const int64_t n = st_held_barriers.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (n % 100000 == 0)
+        logf("vk: RX_VK_GAME_BARRIER_IN_PASS: %lld of the game's barriers held to their pass's end so far, %lld in an open pass not held "
+             "(other bits, a compute mode, or storage in the pass)", (long long)n, (long long)st_held_refused.load());
+    return true;
+}
+
 void end_pass(VkCommandBuffer cmd) {
     if (!pass.open) return;
     vkCmdEndRendering(cmd);
     pass.open = false;
+    if (pass.held_barrier) {   // (RX_VK_GAME_BARRIER_IN_PASS: the one owed)
+        pass.held_barrier = false;
+        full_barrier(cmd, "barrier (the game's, held to its pass's end)");
+    }
     if (dump_on() && !dump_mesh_indirect.empty()) {
         for (const auto& [key, addr] : dump_mesh_indirect) {
             const BufferRef r = gpu_buffer_bind_kind(addr, 16, false, (int)mirror2::BindKind::StorageRead);
@@ -6799,6 +6859,8 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     {
         FINE_SCOPE(FT_HAZARD);
         begin_pass(cmd, at);
+        // (after begin_pass: a pass it opens starts with the flag clear, and its first draw counts too)
+        if (game_barrier_in_pass_on() && !pass.storage && program_uses_storage(p)) pass.storage = true;
     }
     probe_draw(s, p, pass.draws);   // (afterglow: RX_VK_PROBE)
     gprof_run(cmd, p.key);   // (RX_VK_PASS_TIMING=2)

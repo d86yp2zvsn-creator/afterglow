@@ -10,6 +10,9 @@
 //
 // Without a window (HOS_HEADLESS) presents render into an image of their own; RX_VK_SHOTS=<dir> writes every
 // RX_VK_SHOT_EVERY-th one (default 300) there as a PNG.
+#ifdef AFTERGLOW_VK_PGO_FLUSH
+extern "C" int __llvm_profile_write_file(void);
+#endif
 #include <algorithm>
 #include <atomic>
 #include <chrono>
@@ -460,20 +463,32 @@ enum { UH_OTHER, UH_SUBMIT, UH_SLOT, UH_PRESENT, UH_COUNT };
 std::atomic<uint64_t> hand_floor{0};   // (RX_VK_UNITS_HAND; 0: none is to come)
 std::atomic<int> hand_n{0};            // (how many are)
 std::atomic<int> unit_holder{UH_OTHER};
+struct UnitsExclusive;
+bool units_release_qsubmit_on();
+bool units_release_wait_on();
+bool units_release_seg_on();
+void units_ex_release(UnitsExclusive* ex);
+bool units_ex_temp_unlock();
+void units_ex_temp_relock();
 /// The next recording slot, begun, for the submission that will signal value
-Recording& begin_recording(uint64_t value) {
+Recording& begin_recording(uint64_t value, bool already_unlocked = false, uint64_t seg_id = 0) {
     Recording& r = recordings[recording_index];
     recording_index = (recording_index + 1) % kRecordings;
+    bool need_relock = already_unlocked;
     if (r.value) {
         PROF(PROF_SLOTWAIT);
         const auto t0 = std::chrono::steady_clock::now();
-        const int held = unit_holder.exchange(UH_SLOT, std::memory_order_relaxed);
+        if (!need_relock && units_release_wait_on() && units_ex_temp_unlock()) need_relock = true;
+        const int held = unit_holder.exchange(need_relock ? UH_OTHER : UH_SLOT, std::memory_order_relaxed);
         recording_wait(r);
+        if (need_relock) { units_ex_temp_relock(); need_relock = false; }
         unit_holder.store(held, std::memory_order_relaxed);
         st_wait_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - t0).count();
         gpu_time_collect(r);
         gprof_collect(r.slot);
     }
+    if (need_relock) { units_ex_temp_relock(); need_relock = false; }
+    if (seg_id) { texture_async_readback_hold(true); texture_set_segment(seg_id); }
     vkResetCommandPool(dev.device, r.pool, 0);
     vkResetCommandPool(dev.device, r.upload_pool, 0);
     VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
@@ -489,12 +504,19 @@ Recording& begin_recording(uint64_t value) {
     return r;
 }
 void submit_recording(Recording& r, bool signal_value = true, uint64_t signal_at = 0,
-                      int why = SUBMIT_WHY_RECORDING) {
+                      int why = SUBMIT_WHY_RECORDING, UnitsExclusive* release_ex = nullptr,
+                      bool* temp_unlocked = nullptr) {
     const bool uploads = texture_uploads_recorded();
     gprof_submitted(r.slot, uploads);
     gpu_time_end(r);
     vkEndCommandBuffer(r.upload);
     vkEndCommandBuffer(r.cmd);
+    // (RX_VK_UNITS_RELEASE_QSUBMIT=1: release units_rw AFTER both command buffers are closed and without re-locking)
+    if (release_ex && units_release_qsubmit_on()) units_ex_release(release_ex);
+    else if (temp_unlocked && units_release_seg_on()) {
+        unit_holder.store(UH_OTHER, std::memory_order_relaxed);
+        *temp_unlocked = units_ex_temp_unlock();
+    }
     VkSemaphoreSubmitInfo signal{VK_STRUCTURE_TYPE_SEMAPHORE_SUBMIT_INFO};
     signal.semaphore = timeline;
     signal.value = signal_at ? signal_at : r.value;
@@ -1740,6 +1762,10 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
             const nvn_p_barrier gb = payload<nvn_p_barrier>(a, avail);   // (the bits, and the buffer's recording mode then)
             const int32_t bits = gb.bits;
             note_barrier_flags(bits);   // (RX_VK_BARRIER_FASTPATH=1: this thread's cache, else the map under its lock)
+            if (pass_hold_game_barrier((uint32_t)bits, gb.rec_mode)) {   // (RX_VK_GAME_BARRIER_IN_PASS: recorded at the pass's end)
+                st_barriers++;
+                break;
+            }
             end_pass(cmd);
             // (RX_VK_GAME_BARRIER_NARROW=1: as the driver's words for these bits ask, game_barrier_map.h; else, and for bits that
             // do not narrow, a full one)
@@ -2354,17 +2380,61 @@ std::atomic<int> unit_waiters{0};
 std::atomic<bool> rejoin_wait{false};
 std::atomic<int64_t> st_unit_gates{0}, st_unit_gate_ns{0}, st_unit_waited{0}, st_unit_waited_in{0}, st_unit_waited_ns{0};
 std::atomic<int64_t> st_unit_held_by[UH_COUNT];   // (command buffers refused, by it)
+bool units_release_qsubmit_on() {
+    static const bool v = getenv("RX_VK_UNITS_RELEASE_QSUBMIT") && atoi(getenv("RX_VK_UNITS_RELEASE_QSUBMIT")) != 0;
+    return v;
+}
+bool units_release_wait_on() {
+    static const bool v = getenv("RX_VK_UNITS_RELEASE_WAIT") && atoi(getenv("RX_VK_UNITS_RELEASE_WAIT")) != 0;
+    return v;
+}
+bool units_release_seg_on() {
+    static const bool v = getenv("RX_VK_UNITS_RELEASE_SEG") && atoi(getenv("RX_VK_UNITS_RELEASE_SEG")) != 0;
+    return v;
+}
+int units_reader_pref_us() {
+    static const int v = getenv("RX_VK_UNITS_READER_PREF") ? std::clamp(atoi(getenv("RX_VK_UNITS_READER_PREF")), 0, 2000) : 0;
+    return v;
+}
+inline void units_rw_lock_ex() {
+    if (units_rw.try_lock()) return;
+    if (const int us = units_reader_pref_us(); us > 0) {
+        const int64_t t0 = par_now_ns();
+        const int64_t lim = (int64_t)us * 1000ll;
+        while (par_now_ns() - t0 < lim) {
+            std::this_thread::yield();
+            if (units_rw.try_lock()) return;
+        }
+    }
+    units_rw.lock();
+}
+thread_local UnitsExclusive* tl_units_ex = nullptr;
 struct UnitsExclusive {
     bool on;
     UnitsExclusive() : on(units_on() != 0) {
-        if (!on || units_rw.try_lock()) return;
+        if (!on) return;
+        if (units_rw.try_lock()) { tl_units_ex = this; return; }
+        if (const int us = units_reader_pref_us(); us > 0) {
+            const int64_t p0 = par_now_ns();
+            const int64_t lim = (int64_t)us * 1000ll;
+            while (par_now_ns() - p0 < lim) {
+                std::this_thread::yield();
+                if (units_rw.try_lock()) { tl_units_ex = this; return; }
+            }
+        }
         const int64_t t0 = par_now_ns();
         units_rw.lock();
+        tl_units_ex = this;
         st_units_held_ns += par_now_ns() - t0;
     }
-    ~UnitsExclusive() {
-        if (on) unit_holder.store(UH_OTHER, std::memory_order_relaxed), units_rw.unlock();
+    void release() {
+        if (!on) return;
+        on = false;
+        if (tl_units_ex == this) tl_units_ex = nullptr;
+        unit_holder.store(UH_OTHER, std::memory_order_relaxed);
+        units_rw.unlock();
     }
+    ~UnitsExclusive() { release(); }
     /// The threads waiting for units_rw in, and their translations waited for (the caller's pass ended and a barrier recorded first)
     void let_in() {
         const int64_t t0 = par_now_ns();
@@ -2376,6 +2446,15 @@ struct UnitsExclusive {
     UnitsExclusive(const UnitsExclusive&) = delete;
     UnitsExclusive& operator=(const UnitsExclusive&) = delete;
 };
+void units_ex_release(UnitsExclusive* ex) { if (ex) ex->release(); }
+bool units_ex_temp_unlock() {
+    if (!tl_units_ex || !tl_units_ex->on) return false;
+    units_rw.unlock();
+    return true;
+}
+void units_ex_temp_relock() {
+    units_rw_lock_ex();
+}
 // (registrations the game made that the replay thread has not applied yet: the table a unit would read lags the game)
 std::atomic<int64_t> reg_issued{0}, reg_applied{0};
 
@@ -3175,7 +3254,9 @@ bool replay_units(VkCommandBuffer& cmd, const uint64_t* handles, int n, int cb, 
     end_pass(r.cmd);
     full_barrier(r.cmd);
     memory_sync_mirrors_before_segments();
-    submit_recording(r, false, 0, SUBMIT_WHY_SEGMENT);
+    bool seg_unlocked = false;
+    const int prev_holder = unit_holder.load(std::memory_order_relaxed);
+    submit_recording(r, false, 0, SUBMIT_WHY_SEGMENT, nullptr, &seg_unlocked);
     VkCommandBufferSubmitInfo cbi[kMaxRun];
     int64_t work = 0;
     for (int k = 0; k < count; k++) {
@@ -3201,9 +3282,8 @@ bool replay_units(VkCommandBuffer& cmd, const uint64_t* handles, int n, int cb, 
         for (int k = 0; k < count; k++) run[k]->state = UNIT_SUBMITTED, ts_pending[run[k]->r.slot] = res == VK_SUCCESS;
     }
     st_unit[US_SENT] += count, st_unit[US_SENT_WORK] += work, st_unit[US_RUNS]++;
-    texture_async_readback_hold(true);
-    texture_set_segment(++par_seq);
-    Recording& nr = begin_recording(rec_cur_value);
+    Recording& nr = begin_recording(rec_cur_value, seg_unlocked, ++par_seq);
+    if (seg_unlocked) unit_holder.store(prev_holder, std::memory_order_relaxed);
     full_barrier(nr.cmd);
     rec_cur = &nr;
     cmd = nr.cmd;
@@ -3804,18 +3884,18 @@ void burst_begin(uint64_t value) {
         if (!q.later.empty()) burst_value = std::max(burst_value, q.later.back().value);
     }
 }
-void finish_recording(uint64_t value);
+void finish_recording(uint64_t value, UnitsExclusive* ex = nullptr);
 void burst_end() {
     if (!burst_open) return;
     burst_open = false;
     unit_no_replay();
     std::lock_guard lk(replay_mu);
     UnitsExclusive units_ex;
-    if (rec_cur) finish_recording(burst_value);
+    if (rec_cur) finish_recording(burst_value, &units_ex);
 }
 
 /// The recording being made: ended and submitted, the timeline signalled as far as no older submission is unfinished
-void finish_recording(uint64_t value) {
+void finish_recording(uint64_t value, UnitsExclusive* ex) {
     (void)value;
     Recording& r = *rec_cur;
     rec_cur = nullptr;
@@ -3830,7 +3910,7 @@ void finish_recording(uint64_t value) {
     const uint64_t at = oldest == UINT64_MAX ? done_max : std::min(done_max, oldest - 1);
     const bool signal = at > signaled;
     if (signal) signaled = at;
-    submit_recording(r, signal, at);
+    submit_recording(r, signal, at, SUBMIT_WHY_RECORDING, ex);
 }
 
 /// A submission's command buffers from command buffer cb (op p; null: its start) on, into recordings of its own,
@@ -3911,7 +3991,7 @@ bool run_submit(const uint64_t* handles, int n, uint64_t value, uint64_t queue, 
         done_max = std::max(done_max, value);
         rec_open_values.push_back(value);
     }
-    if (!burst_open) finish_recording(value);   // (a burst's: at its end)
+    if (!burst_open) finish_recording(value, &units_ex);   // (a burst's: at its end)
     if (stop) return false;
     if (pushed.load() < value) pushed = value;
     st_submits++;
@@ -4769,6 +4849,12 @@ void do_present(const nvn_tex* t, const int crop[4]) {
         UnitsExclusive units_ex;
         unit_holder.store(UH_PRESENT, std::memory_order_relaxed);
         bench_frame(presents);
+#ifdef AFTERGLOW_VK_PGO_FLUSH
+        static const bool pgo_flush = getenv("RX_VK_PGO_FLUSH") && atoi(getenv("RX_VK_PGO_FLUSH")) != 0;
+        if (pgo_flush && presents > 0 && (presents % 600) == 0) {
+            __llvm_profile_write_file();
+        }
+#endif
         SlowWatch slow("present");
         frame_submits.clear();
         PROF(PROF_PRESENT);
@@ -4907,7 +4993,7 @@ void do_present(const nvn_tex* t, const int crop[4]) {
         }
         memory_end_submission(r.cmd);
         full_barrier(r.cmd);
-        submit_recording(r, true, 0, SUBMIT_WHY_PRESENT_COPY);   // (nothing is stopped at a present: drain)
+        submit_recording(r, true, 0, SUBMIT_WHY_PRESENT_COPY);   // (nothing is stopped at a present: drain; keep units_ex held for log_frame_stats)
         gprof_present();       // (RX_VK_GPU_PASSES: the frame's place count starts again; the report when its interval has passed)
         if (pushed.load() < value) pushed = value;
         done_max = std::max(done_max, value), signaled = std::max(signaled, value);

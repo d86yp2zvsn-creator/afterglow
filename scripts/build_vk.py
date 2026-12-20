@@ -340,6 +340,22 @@ def main():
         print(f"shader stamp 0x{stamp:016x} (the translator's {stamp_files} sources, {stamp_bytes} bytes, and its flags)")
     cxx_flags.append(f"-DAFTERGLOW_SHADER_STAMP=0x{stamp:016x}ull")
     cxx_flags.append(version_flag(args.repo))   # (the build's name, which the menu's header prints; not in the stamp)
+    pgo_gen = os.environ.get("AFTERGLOW_VK_PGO_GEN") == "1"
+    pgo_use = os.environ.get("AFTERGLOW_VK_PGO_USE") or ""
+    if pgo_gen:
+        if args.static:
+            sys.exit("error: AFTERGLOW_VK_PGO_GEN=1 is not supported with --static (no DLL link step for profile runtime)")
+        cxx_flags += ["-fprofile-instr-generate", "-DAFTERGLOW_VK_PGO_FLUSH"]
+        print("VK PGO: INSTRUMENTED (AFTERGLOW_VK_PGO_GEN=1)")
+    elif pgo_use:
+        if not os.path.isfile(pgo_use):
+            sys.exit(f"error: AFTERGLOW_VK_PGO_USE profile not found: {pgo_use}")
+        cxx_flags += [f"-fprofile-use={pgo_use}"]
+        print(f"VK PGO: OPTIMIZED ({pgo_use})")
+    vk_arch = os.environ.get("AFTERGLOW_VK_ARCH") or ""
+    if vk_arch:
+        cxx_flags.append(f"-march={vk_arch}")
+        print(f"VK ARCH: -march={vk_arch}")
     print("afterglow " + version_flag(args.repo).split('"')[1])
 
     c_flags = [
@@ -364,11 +380,16 @@ def main():
         cmd = c_flags + ["-MD", "-MF", obj + ".d", "-c", s, "-o", obj]
         all_jobs.append((cmd, s, obj))
 
+    flags_stamp_path = os.path.join(obj_dir, "flags.stamp")
+    flags_stamp_val = f"pgo_gen={int(pgo_gen)}\npgo_use={pgo_use}\nvk_arch={vk_arch}\nstatic={int(args.static)}\n"
+    prev_flags_stamp = open(flags_stamp_path).read() if os.path.isfile(flags_stamp_path) else ""
+    force_build = args.force or (prev_flags_stamp != flags_stamp_val)
+
     to_compile = []
     all_objs = []
     for idx, (cmd, s, obj) in enumerate(all_jobs, 1):
         all_objs.append(obj)
-        if needs_build(s, obj, args.force):
+        if needs_build(s, obj, force_build):
             to_compile.append((cmd, s, obj))
         if scan is not None:
             scan_batch += 1
@@ -396,6 +417,9 @@ def main():
                     sys.exit(1)
                 print(f"{prog.add(weights[s])} Compiled {bname:25s} in {elap:.1f}s")
         print(f"Compilation finished in {prog.elapsed():.1f}s")
+    if prev_flags_stamp != flags_stamp_val:
+        with open(flags_stamp_path, "w") as f:
+            f.write(flags_stamp_val)
 
     if args.static:
         print(f"Archiving {out_so} from {len(all_objs)} objects...")
@@ -419,10 +443,21 @@ def main():
             "kernel32.lib", "user32.lib", "gdi32.lib",
             "/out:" + out_so
         ]
+        if pgo_gen:
+            try:
+                res_dir = subprocess.check_output([cxx_flags[0], "-print-resource-dir"], text=True).strip()
+                prof_lib = os.path.join(res_dir, "lib", "windows", "clang_rt.profile-x86_64.lib")
+                if os.path.isfile(prof_lib):
+                    link_cmd.append(prof_lib)
+                else:
+                    link_cmd.append("clang_rt.profile-x86_64.lib")
+            except Exception:
+                link_cmd.append("clang_rt.profile-x86_64.lib")
     elif win_mingw:
         link_cmd = [win_cxx, "-shared"] + win_target + [
             "-fuse-ld=lld", "-Wl,--gc-sections",
             "-static",   # (libc++, libunwind and winpthread inside the DLL: no toolchain DLLs beside the game)
+            *(["-fprofile-instr-generate"] if pgo_gen else []),
             "@" + rsp,
             "-lkernel32", "-luser32", "-lgdi32",
             "-o", out_so
@@ -431,6 +466,7 @@ def main():
         loader_lib = os.path.join(vk_loader, "lib")
         link_cmd = [
             "clang++", "-dynamiclib", "-Wl,-dead_strip", "-undefined", "dynamic_lookup",
+            *(["-fprofile-instr-generate"] if pgo_gen else []),
             "-Wl,-rpath," + loader_lib,
             "-L" + loader_lib,
             "@" + rsp,
@@ -441,6 +477,7 @@ def main():
         loader_lib = os.path.join(vk_loader, "lib")
         link_cmd = [
             "clang++", "-fuse-ld=lld", "-shared",
+            *(["-fprofile-instr-generate"] if pgo_gen else []),
             "-Wl,-Bsymbolic", "-Wl,--gc-sections",
             "-static-libstdc++", "-static-libgcc",
             *linux_loader_rpath(loader_lib),

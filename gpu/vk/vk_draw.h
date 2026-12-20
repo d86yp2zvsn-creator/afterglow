@@ -55,6 +55,8 @@ void draw_reserve_recordings(int slots);   // (RX_VK_UNITS: the per-recording re
 bool stream_holds(const uint8_t* base, uint64_t at, uint64_t n);
 /// The open render pass ends (before transfers, clears, barriers and the recording's end)
 void end_pass(VkCommandBuffer cmd);
+/// (RX_VK_GAME_BARRIER_IN_PASS) a barrier of the game's with these bits: true when the open pass goes on and owes it at its end
+bool pass_hold_game_barrier(uint32_t bits, uint32_t rec_mode);
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d);
 /// (RX_VK_LOOKAHEAD) the look-ahead: draw_prepare asks for a draw's program and pipeline without recording it (vk_replay.cpp's walk,
 /// Mode::Scan, between lookahead_begin and lookahead_end); lookahead_at_wait (vk_replay.cpp) walks at a draw's first wait in a command
