@@ -812,6 +812,13 @@ fn checkin_plan_builds_the_cpp_command_line_and_the_no_console_redirect() {
     let yes = online::console_flags(&env_of(&[("AG_LAUNCHER_NO_CONSOLE", "1")]));
     assert_eq!(yes, (online::CREATE_NO_WINDOW, true));
     assert_eq!(online::console_flags(&no_env).0, online::CREATE_NEW_CONSOLE);
+    // game_console_flags suppresses the game console on interactive GUI launches without changing sign-in
+    assert_eq!(online::game_console_flags(&no_env, false), (online::CREATE_NEW_CONSOLE, false));
+    assert_eq!(online::game_console_flags(&no_env, true), (online::CREATE_NO_WINDOW, true));
+    assert_eq!(
+        online::game_console_flags(&env_of(&[("AG_LAUNCHER_NO_CONSOLE", "1")]), false),
+        (online::CREATE_NO_WINDOW, true)
+    );
 }
 
 #[test]
@@ -1106,6 +1113,6 @@ fn the_windows_only_choreography_has_a_clear_unix_stub() {
     let p = problem.expect("unix stub");
     assert!(p.contains("Windows only"), "{p}");
     let p = full_plan(&d);
-    let err = online::start_game(&p, &d.join("game.exe"), &[], &d, &no_env, None).unwrap_err();
+    let err = online::start_game(&p, &d.join("game.exe"), &[], &d, &no_env, None, false).unwrap_err();
     assert_eq!(err, "Online: ag_bridge and the game run on Windows only.");
 }

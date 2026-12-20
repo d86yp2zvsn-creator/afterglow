@@ -197,7 +197,7 @@ pub const USAGE_LINES: &[&str] = &[
     "                         AG_ONLINE_SYNC_HOST, AG_ONLINE_SYNC_CHANNEL, AG_ONLINE_SYNC_CA)",
     "  The window's online package row keeps its choice as AG_ONLINE in config/launcher_env.txt (AG_ONLINE=off: none);",
     "  without one, --online-package decides",
-    "  AG_LAUNCHER_NO_CONSOLE=1   (tests; the launcher's own environment, not launcher_env.txt) the sign-in and the game start",
+    "  AG_LAUNCHER_NO_CONSOLE=1   (launcher environment, not launcher_env.txt) the sign-in and the game start",
     "                         without a console window; the sign-in's lines go to <game>/logs/launcher_signin.txt",
     "  AG_PYTHON=<python>     the Python that Lift and Build run (one with lz4, such as a venv's); default python3 on PATH",
     "  AG_LAUNCH_ARGS=<cmd>   wrapper/env/arguments applied to the game command (also in Settings -> Advanced -> Preferences)",
@@ -210,7 +210,8 @@ pub fn usage() -> String {
 
 // ---- log and output ----
 static NO_LOG: AtomicBool = AtomicBool::new(false); // (--simulate: the log file is left alone too)
-static NO_CONSOLE: AtomicBool = AtomicBool::new(false); // (AG_LAUNCHER_NO_CONSOLE=1)
+static NO_CONSOLE: AtomicBool = AtomicBool::new(false); // (AG_LAUNCHER_NO_CONSOLE=1: sign-in and game)
+static GAME_NO_CONSOLE: AtomicBool = AtomicBool::new(false); // (interactive GUI / direct-start: game only)
 static DUMP: Mutex<Option<PathBuf>> = Mutex::new(None); // (--dump: a folder the log must not name)
 static RELAY: Mutex<Option<Relay>> = Mutex::new(None); // (active game log relay waited on until exit)
 static STANDIN: Mutex<Option<crate::standin::Plan>> = Mutex::new(None); // (--standin / AG_STANDIN_DIR: what prepare() read)
@@ -241,8 +242,27 @@ impl Drop for ClearActiveGame {
     }
 }
 
+/// Reads `AG_LAUNCHER_NO_CONSOLE=1` from the launcher's own environment (before `launcher_env.txt`)
+/// and removes it so child processes do not inherit it. When `hide_game_console` is true (interactive
+/// GUI and direct-start launches), only the game starts without a console window while sign-in keeps
+/// its console unless `AG_LAUNCHER_NO_CONSOLE=1` was explicitly set.
+pub fn init_console_mode(hide_game_console: bool) {
+    let quiet_all = env("AG_LAUNCHER_NO_CONSOLE") == "1";
+    if quiet_all {
+        NO_CONSOLE.store(true, Ordering::Relaxed);
+    }
+    if quiet_all || hide_game_console {
+        GAME_NO_CONSOLE.store(true, Ordering::Relaxed);
+    }
+    std::env::remove_var("AG_LAUNCHER_NO_CONSOLE");
+}
+
 pub fn no_console() -> bool {
     NO_CONSOLE.load(Ordering::Relaxed)
+}
+
+pub fn game_no_console() -> bool {
+    NO_CONSOLE.load(Ordering::Relaxed) || GAME_NO_CONSOLE.load(Ordering::Relaxed)
 }
 
 /// A start's local date/time stamp for log lines.
@@ -280,6 +300,9 @@ pub fn redactor(l: &Layout) -> crate::redact::Redact {
 
 /// The environment as online/standin read it: absent names as None, empty values as Some("").
 pub(crate) fn env_of(name: &str) -> Option<String> {
+    if name == "AG_LAUNCHER_NO_CONSOLE" && no_console() {
+        return Some("1".to_string());
+    }
     std::env::var(name).ok()
 }
 
@@ -616,7 +639,9 @@ pub fn prepare_with_way(l: &Layout, simulate: bool, status: &mut String, window_
         ),
     );
     if no_console() {
-        say(l, "AG_LAUNCHER_NO_CONSOLE=1 (test switch): the sign-in and the game start without a console window");
+        say(l, "AG_LAUNCHER_NO_CONSOLE=1: the sign-in and the game start without a console window");
+    } else if game_no_console() {
+        say(l, "the game starts without a console window");
     }
     if !l.problem.is_empty() {
         *status = l.problem.clone();
@@ -868,6 +893,7 @@ pub fn start_for_play(l: &Layout, status: &mut String, detach_log: bool) -> bool
             &l.game,
             &play_env,
             stdio.as_ref().map(|(i, o)| (i, o)),
+            game_no_console(),
         );
         drop(stdio);
         return match res {
@@ -898,7 +924,7 @@ pub fn start_for_play(l: &Layout, status: &mut String, detach_log: bool) -> bool
                         &format!(
                             "the game's log: {}{}",
                             show(&path),
-                            if no_console() { "" } else { " (and its window)" }
+                            if game_no_console() { "" } else { " (and its window)" }
                         ),
                     );
                     if let Ok(mut g) = RELAY.lock() {
@@ -930,6 +956,11 @@ pub fn start_for_play(l: &Layout, status: &mut String, detach_log: bool) -> bool
     {
         use std::os::unix::process::CommandExt;
         cmd.process_group(0);
+    }
+    #[cfg(windows)]
+    if game_no_console() {
+        use std::os::windows::process::CommandExt;
+        cmd.creation_flags(crate::online::CREATE_NO_WINDOW);
     }
     let spawned = if detach_log {
         if let Some((_, ref f)) = detached_log {
@@ -971,7 +1002,7 @@ pub fn start_for_play(l: &Layout, status: &mut String, detach_log: bool) -> bool
                     &format!(
                         "the game's log: {}{}",
                         show(&path),
-                        if no_console() { "" } else { " (and its window)" }
+                        if game_no_console() { "" } else { " (and its window)" }
                     ),
                 );
                 if let Ok(mut g) = RELAY.lock() {
@@ -1075,8 +1106,7 @@ pub fn run() -> i32 {
 }
 
 pub fn run_args(args: Vec<String>) -> i32 {
-    NO_CONSOLE.store(env("AG_LAUNCHER_NO_CONSOLE") == "1", Ordering::Relaxed); // (before launcher_env.txt)
-    std::env::remove_var("AG_LAUNCHER_NO_CONSOLE");
+    init_console_mode(false); // (before launcher_env.txt)
     let a = parse(&args);
     if a.check_update && a.bad.is_empty() && !a.help {
         // Read-only: asks the feed once and prints the verdict; nothing is downloaded or changed.

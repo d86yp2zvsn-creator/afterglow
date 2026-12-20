@@ -604,14 +604,21 @@ pub fn secrets(package: &Path) -> Vec<String> {
 
 // ---------------------------------------------------------------- the sign-in and the start ---------------------------------
 
-/// `console_flags()`: `AG_LAUNCHER_NO_CONSOLE=1` starts sign-in and game processes without a console window
-/// the game without a console window; the sign-in's lines then go to `<user>\launcher_signin.txt`.
+/// `console_flags()`: `AG_LAUNCHER_NO_CONSOLE=1` starts sign-in and game processes without a console window;
+/// the sign-in's lines then go to `<user>\launcher_signin.txt`.
 pub const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
 pub const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
-/// `console_flags()`: `(the creation flags, whether the launcher is in its no-console test mode)`.
+/// `console_flags()`: `(the creation flags, whether sign-in runs without a console window)`.
 pub fn console_flags(env: &dyn Fn(&str) -> Option<String>) -> (u32, bool) {
     let quiet = env("AG_LAUNCHER_NO_CONSOLE").map(|v| v == "1").unwrap_or(false);
+    (if quiet { CREATE_NO_WINDOW } else { CREATE_NEW_CONSOLE }, quiet)
+}
+
+/// `game_console_flags()`: creation flags for the game process. Uses `CREATE_NO_WINDOW` when
+/// `hide_console` is true (interactive GUI / direct-start launches) or `AG_LAUNCHER_NO_CONSOLE=1` is set.
+pub fn game_console_flags(env: &dyn Fn(&str) -> Option<String>, hide_console: bool) -> (u32, bool) {
+    let quiet = hide_console || env("AG_LAUNCHER_NO_CONSOLE").map(|v| v == "1").unwrap_or(false);
     (if quiet { CREATE_NO_WINDOW } else { CREATE_NEW_CONSOLE }, quiet)
 }
 
@@ -1086,6 +1093,7 @@ pub fn start_game(
     _cwd: &Path,
     _env: &dyn Fn(&str) -> Option<String>,
     _stdio: Option<(&std::fs::File, &std::fs::File)>,
+    _hide_console: bool,
 ) -> Result<Started, String> {
     Err("Online: ag_bridge and the game run on Windows only.".to_string())
 }
@@ -1102,6 +1110,7 @@ pub fn start_game(
     cwd: &Path,
     env: &dyn Fn(&str) -> Option<String>,
     stdio: Option<(&std::fs::File, &std::fs::File)>,
+    hide_console: bool,
 ) -> Result<Started, String> {
     use std::io::{Read, Write};
     use std::os::windows::process::CommandExt;
@@ -1203,7 +1212,7 @@ pub fn start_game(
         .env_clear()
         .envs(merged_env(&gset, &GAME_DROP, &parent))
         .envs(spec.envs)
-        .creation_flags(console_flags(env).0);
+        .creation_flags(game_console_flags(env, hide_console).0);
     if let Some((std_in, std_out)) = stdio {
         let files = (|| -> std::io::Result<(std::fs::File, std::fs::File, std::fs::File)> {
             Ok((std_in.try_clone()?, std_out.try_clone()?, std_out.try_clone()?))

@@ -38,6 +38,7 @@ fn main() {
         Some("package") => Some(UiTestMode::OnlinePackage),
         _ => args.iter().find_map(|arg| UiTestMode::parse(arg)),
     };
+    afterglow_launcher::cli::init_console_mode(test_mode.is_none());
     let mut direct_update: Option<Result<afterglow_launcher::updater::CheckOutcome, String>> = None;
     if args.is_empty() {
         let l = afterglow_launcher::layout::find_layout(&a);

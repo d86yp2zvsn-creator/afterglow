@@ -350,7 +350,7 @@ fn run(argv: &[std::ffi::OsString]) -> i32 {
     } else {
         None
     };
-    let res = online::start_game(&p, &exe, &game_args, &cwd, env, std_handles.as_ref().map(|(_, nul, wr)| (nul, wr)));
+    let res = online::start_game(&p, &exe, &game_args, &cwd, env, std_handles.as_ref().map(|(_, nul, wr)| (nul, wr)), false);
     // (the game's copies keep the pipe open until it ends): close this driver's write end and NUL before reading
     let rd = std_handles.map(|(rd, nul, wr)| {
         drop(wr);

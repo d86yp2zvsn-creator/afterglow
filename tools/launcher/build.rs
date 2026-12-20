@@ -95,7 +95,8 @@ fn resource_object(rc: &Path, out: &Path, here: &Path, repo: &Path) -> Option<Pa
         llvm_rc.push(PathBuf::from(w));
     }
     llvm_rc.push(PathBuf::from("llvm-rc"));
-    let wind = windres.iter().find(|w| run_windres(w, rc, here, repo, out));
+    let is_msvc = std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
+    let wind = if is_msvc { None } else { windres.iter().find(|w| run_windres(w, rc, here, repo, out)) };
     let llvm = if wind.is_none() { llvm_rc.iter().find(|w| run_llvm_rc(w, rc, here, repo, out)) } else { None };
     match (wind, llvm) {
         (Some(_), _) | (_, Some(_)) => Some(out.to_path_buf()),
