@@ -15,6 +15,7 @@ pub mod ini;
 pub mod layout;
 pub mod loader;
 pub mod online;
+pub mod online_sync;
 pub mod ops;
 pub mod options_model;
 pub mod padcheck;

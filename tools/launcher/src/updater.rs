@@ -378,7 +378,7 @@ fn feed_list_url(feed_base: &str) -> String {
     }
 }
 
-fn ensure_crypto_provider() {
+pub(crate) fn ensure_crypto_provider() {
     static ONCE: Once = Once::new();
     ONCE.call_once(|| {
         // ring is the provider this build links (no cmake, no aws-lc-rs); its deprecation note is about post-quantum

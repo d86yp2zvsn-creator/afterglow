@@ -49,6 +49,7 @@ pub struct Args {
     pub standin: Option<String>,
     pub test_online: Option<String>,
     pub online_real: bool,
+    pub sync_online: bool,
     pub check_update: bool,
     pub bad: String,
 }
@@ -104,6 +105,7 @@ pub fn parse(args: &[String]) -> Args {
             "--online-plugin" => a.online_plugin = value(args, &mut i, &mut a.bad, &s),
             "--online-bridge" => a.online_bridge = value(args, &mut i, &mut a.bad, &s),
             "--online-real" => a.online_real = true,
+            "--sync-online" => a.sync_online = true,
             "--check-update" => a.check_update = true,
             "--online-client" => a.online_client = value(args, &mut i, &mut a.bad, &s),
             "--online-switches" => a.online_switches = value(args, &mut i, &mut a.bad, &s),
@@ -190,6 +192,9 @@ pub const USAGE_LINES: &[&str] = &[
     "  --online-plugin <dll>  --online-bridge <exe>   instead of <game>/online/libdusk_plugin.so and ag_bridge",
     "  --online-client v<n>   the package's test client v<n>: the game gets its nx2_switches.txt (default: the normal client)",
     "  --online-switches off  no nx2_switches.txt for the game (default on)",
+    "  --sync-online          download or update the signed pc-online plugin files into <game>/online (reads",
+    "                         AG_ONLINE_SYNC_SERVER, AG_ONLINE_SYNC_PASS, AG_ONLINE_SYNC_PUBKEY, and optional",
+    "                         AG_ONLINE_SYNC_HOST, AG_ONLINE_SYNC_CHANNEL, AG_ONLINE_SYNC_CA)",
     "  The window's online package row keeps its choice as AG_ONLINE in config/launcher_env.txt (AG_ONLINE=off: none);",
     "  without one, --online-package decides",
     "  AG_LAUNCHER_NO_CONSOLE=1   (tests; the launcher's own environment, not launcher_env.txt) the sign-in and the game start",
@@ -1054,6 +1059,7 @@ pub fn console_job(a: &Args) -> bool {
     !a.bad.is_empty()
         || a.help
         || a.check_update
+        || a.sync_online
         || a.test_controller
         || (a.collect && !a.test_click)
         || (given(&a.botmatch) && !a.test_click)
@@ -1075,6 +1081,10 @@ pub fn run_args(args: Vec<String>) -> i32 {
     if a.check_update && a.bad.is_empty() && !a.help {
         // Read-only: asks the feed once and prints the verdict; nothing is downloaded or changed.
         return crate::updater::cli_check();
+    }
+    if a.sync_online && a.bad.is_empty() && !a.help {
+        let l = find_layout(&a);
+        return run_sync_online(&l);
     }
     crate::updater::startup_cleanup();
     NO_LOG.store(a.simulate && !a.test_click, Ordering::Relaxed); // (--test-click: the log is the test's answer)
@@ -1158,6 +1168,77 @@ pub fn run_args(args: Vec<String>) -> i32 {
     crate::ops::window(&l)
 }
 
+/// AG_ONLINE_SYNC_PUBKEY: the key itself (XML or PEM), or else the path of a file holding it.
+fn sync_pubkey(raw: &str) -> Result<String, String> {
+    let text = raw.trim().trim_start_matches('\u{feff}');
+    if text.is_empty() || text.starts_with('<') || text.starts_with("-----BEGIN") {
+        return Ok(text.to_string());
+    }
+    std::fs::read_to_string(text).map_err(|e| match e.kind() {
+        std::io::ErrorKind::NotFound => format!("AG_ONLINE_SYNC_PUBKEY: file not found: {}", text),
+        _ => format!("AG_ONLINE_SYNC_PUBKEY: could not read {}: {}", text, e),
+    })
+}
+
+fn run_sync_online(l: &Layout) -> i32 {
+    let dest_dir = if !l.game.as_os_str().is_empty() {
+        l.game.join("online")
+    } else if !l.root.as_os_str().is_empty() {
+        l.root.join("online")
+    } else {
+        PathBuf::from("online")
+    };
+    let pubkey = match sync_pubkey(&env("AG_ONLINE_SYNC_PUBKEY")) {
+        Ok(t) => t,
+        Err(why) => {
+            eprintln!("online sync failed: {}", why);
+            return 1;
+        }
+    };
+    let ca_raw = env("AG_ONLINE_SYNC_CA");
+    let cfg = crate::online_sync::SyncConfig {
+        server: env("AG_ONLINE_SYNC_SERVER"),
+        host_header: {
+            let h = env("AG_ONLINE_SYNC_HOST");
+            if h.is_empty() {
+                crate::online_sync::DEFAULT_HOST_HEADER.to_string()
+            } else {
+                h
+            }
+        },
+        pass: env("AG_ONLINE_SYNC_PASS"),
+        channel: {
+            let c = env("AG_ONLINE_SYNC_CHANNEL");
+            if c.is_empty() {
+                crate::online_sync::DEFAULT_CHANNEL.to_string()
+            } else {
+                c
+            }
+        },
+        ca_cert: (!ca_raw.is_empty()).then(|| PathBuf::from(ca_raw)),
+        pubkey,
+        dest_dir,
+        ..Default::default()
+    };
+    match crate::online_sync::sync_channel(&cfg) {
+        Ok(rep) => {
+            println!(
+                "online sync: channel {} v{} ok (downloaded {}, up-to-date {}, removed {})",
+                rep.channel,
+                rep.version,
+                rep.downloaded.len(),
+                rep.skipped.len(),
+                rep.removed.len()
+            );
+            0
+        }
+        Err(why) => {
+            eprintln!("online sync failed: {}", why);
+            1
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1179,6 +1260,7 @@ mod tests {
         assert_eq!(parse(&args(&["--online-real"])).online_real, true);
         assert_eq!(parse(&args(&["--console"])).console, true);
         assert!(!parse(&args(&[])).console);
+        assert_eq!(parse(&args(&["--sync-online"])).sync_online, true);
     }
 
     #[test]
@@ -1205,6 +1287,7 @@ mod tests {
             &["-h"],
             &["--nope"], // a.bad: the usage and exit 2
             &["--check-update"],
+            &["--sync-online"],
             &["--test-controller"],
             &["--collect-logs"],
             &["--botmatch", "on"],
@@ -1233,6 +1316,19 @@ mod tests {
         ] {
             assert!(!console_job(&parse(&args(v))), "{:?} must open the window", v);
         }
+    }
+
+    #[test]
+    fn sync_pubkey_takes_a_key_or_a_file() {
+        for key in ["", "<RSAKeyValue/>", "-----BEGIN PUBLIC KEY-----\nAA"] {
+            assert_eq!(sync_pubkey(key).as_deref(), Ok(key));
+        }
+        let dir = crate::util::TestDir::new("cli_sync_pubkey");
+        let file = dir.path().join("key.xml");
+        let name = file.to_str().unwrap();
+        assert!(sync_pubkey(name).unwrap_err().contains("file not found"));
+        std::fs::write(&file, "<RSAKeyValue/>").unwrap();
+        assert_eq!(sync_pubkey(name).as_deref(), Ok("<RSAKeyValue/>"));
     }
 
     #[test]
