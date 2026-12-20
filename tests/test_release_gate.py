@@ -80,6 +80,19 @@ class GateDecisionTest(unittest.TestCase):
         self.assertEqual(d["tag"], "v0.3.7")
         self.assertEqual(d["channel"], "stable")
 
+    def test_prerelease_tag_push_skips(self):
+        d = self.decide(None, ref="refs/tags/v0.0.0-e19d51a", sha=SHA, before="")
+        self.assertFalse(d["release"])
+        self.assertEqual(d["version"], "0.0.0-e19d51a")
+        self.assertEqual(d["tag"], "v0.0.0-e19d51a")
+        self.assertEqual(d["channel"], "prerelease")
+
+    def test_malformed_v_tag_raises(self):
+        for bad in ("refs/tags/v0.4", "refs/tags/v1.0.0-rc1", "refs/tags/vfoo"):
+            with self.subTest(ref=bad):
+                with self.assertRaises(ValueError):
+                    self.decide(None, ref=bad, sha=SHA, before="")
+
     def test_neutral_paths_are_exact(self):
         # ".gitea/workflows/ci.yml" is the only neutral workflow; sibling package dirs are not neutral
         self.assertTrue(release_gate.is_release_neutral(".gitea/workflows/ci.yml"))

@@ -71,7 +71,7 @@ def cargo_exe(name):
     """a cargo-built launcher/test exe (MSVC release from tools\\launcher\\build_launcher.cmd, or a debug/GNU build),
     or None when none is there"""
     root = os.path.join(str(env.REPO), "tools", "launcher", "target")
-    for triple in ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnu"):
+    for triple in ("x86_64-pc-windows-msvc", "x86_64-pc-windows-gnullvm", "x86_64-pc-windows-gnu"):
         for profile in ("release", "debug"):
             path = os.path.join(root, triple, profile, name)
             if os.path.isfile(path):

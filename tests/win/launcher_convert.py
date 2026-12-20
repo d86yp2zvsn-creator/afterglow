@@ -222,9 +222,10 @@ def part1(launcher_dir, base, bin_dir):
     code, o = run([cli, "--play", "--root", root], e, out)
     check(code == 0, "play: exit 0 after the converted game ended", o)
     r = open(ran, encoding="utf-8").read() if os.path.exists(ran) else ""
-    want = subprocess.list2cmdline([os.path.join(root, "game", "afterglow.exe"),
-                                    os.path.join(root, "game", "sa", "image", "image.bin"),
-                                    "--romfs", os.path.join(dump, "romfs"), "--user", os.path.join(root, "user")])
+    want_exe = os.path.join(root, "game", "afterglow.exe")
+    want = '"%s" %s' % (want_exe, subprocess.list2cmdline([
+        os.path.join(root, "game", "sa", "image", "image.bin"),
+        "--romfs", os.path.join(dump, "romfs"), "--user", os.path.join(root, "user")]))
     check(("command: " + want) in r, "play: starts as Play does (image, romfs, user)", r + "\n" + o)
 
     # the game's log (gamelog.rs): game\afterglow_log.txt through the launcher, private parts hidden
@@ -232,8 +233,11 @@ def part1(launcher_dir, base, bin_dir):
     glog = os.path.join(game, "logs", "afterglow_log.txt")
     gl = text_of(glog)
     profile = os.environ.get("USERPROFILE", "")
-    cmd_hidden = ('"<Afterglow>\\game\\afterglow.exe" "<Afterglow>\\game\\sa\\image\\image.bin" --romfs '
-                  '"<your game>\\romfs" --user "<Afterglow>\\user"')
+    q = lambda s, real: '"%s"' % s if " " in real else s
+    cmd_hidden = ('"<Afterglow>\\game\\afterglow.exe" %s --romfs %s --user %s' % (
+        q("<Afterglow>\\game\\sa\\image\\image.bin", root),
+        q("<your game>\\romfs", dump),
+        q("<Afterglow>\\user", root)))
     miss = has(gl, "[hos MainThread] command: " + cmd_hidden, "[hos MainThread] folder: <Afterglow>\\game\n",
                "connect to <ip>:443, then 127.0.0.1:443; Windows 10.0.26300.1\r\n", "[hos] secret <hidden>\n",
                "-> %USERPROFILE%\\Documents\\stub\n" if profile else "afterglow stub\n")

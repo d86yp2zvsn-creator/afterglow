@@ -3,7 +3,8 @@
 
 A push to main skips the build only when every changed file is release-neutral:
 *.md, docs/**, tests/**, .gitea/workflows/ci.yml or packaging/{arch,fedora,deb,fhs,common}/**.
-Tags, workflow_dispatch, a missing/all-zero `before` and a failed diff always release.
+Stable vX.Y.Z tags, workflow_dispatch, a missing/all-zero `before` and a failed diff always release;
+prerelease vX.Y.Z-<sha7> tags skip because main already published them.
 Prerelease version = <base>-<sha7>; base is the newest stable vX.Y.Z tag with its patch
 bumped, or tools/launcher/Cargo.toml's version when that is higher (or no stable tag exists).
 """
@@ -28,6 +29,7 @@ NEUTRAL_PREFIXES = (
 NEUTRAL_FILES = (".gitea/workflows/ci.yml",)
 
 STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
+PRERELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-[0-9a-f]{7}$")
 SEMVER_RE = re.compile(r"^(\d+)\.(\d+)\.(\d+)$")
 CARGO_VERSION_RE = re.compile(r'^\s*version\s*=\s*"([^"]+)"', re.MULTILINE)
 ZERO_SHA = "0000000000000000000000000000000000000000"
@@ -101,8 +103,13 @@ def decide(event_name, ref, sha, before, changed, tags, cargo_version):
     """
     if ref.startswith("refs/tags/v"):
         tag = ref[len("refs/tags/"):]
-        return {"release": True, "version": tag[1:], "tag": tag, "channel": "stable",
-                "reason": f"version tag {tag}"}
+        if STABLE_TAG_RE.match(tag):
+            return {"release": True, "version": tag[1:], "tag": tag, "channel": "stable",
+                    "reason": f"version tag {tag}"}
+        if PRERELEASE_TAG_RE.match(tag):
+            return {"release": False, "version": tag[1:], "tag": tag, "channel": "prerelease",
+                    "reason": f"prerelease tag {tag} already published by main"}
+        raise ValueError(f"tag {tag!r} is neither stable vX.Y.Z nor prerelease vX.Y.Z-<sha7>")
 
     if event_name == "workflow_dispatch":
         release, reason = True, "workflow_dispatch always releases"
