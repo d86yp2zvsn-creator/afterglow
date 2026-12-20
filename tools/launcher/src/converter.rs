@@ -102,13 +102,16 @@ impl Bundle {
     pub fn tool(&self, name: &str) -> PathBuf {
         let from_map = self.manifest.get("tools").and_then(|t| t.get(name)).and_then(Value::as_str)
             .filter(|s| !s.is_empty()).map(str::to_string);
-        let base = from_map.unwrap_or_else(|| match name {
-            "lld" => "lld-link".to_string(),
-            "cxxfilt" => "llvm-cxxfilt".to_string(),
-            _ => name.to_string(),
+        let file = from_map.unwrap_or_else(|| {
+            let base = match name {
+                "lld" => "lld-link",
+                "cxxfilt" => "llvm-cxxfilt",
+                _ => name,
+            };
+            let suffix = self.manifest.get("tool_suffix").and_then(Value::as_str).unwrap_or(".exe");
+            format!("{base}{suffix}")
         });
-        let suffix = self.manifest.get("tool_suffix").and_then(Value::as_str).unwrap_or(".exe");
-        self.dir.join("bin").join(format!("{base}{suffix}"))
+        self.dir.join("bin").join(file)
     }
     pub fn lift_sig(&self) -> Value { self.manifest.get("lift_sig").cloned().unwrap_or(Value::Null) }
     pub fn version(&self) -> Value { self.manifest.get("version").cloned().unwrap_or(Value::Null) }
@@ -1525,15 +1528,19 @@ print("A64EMIT_BYTES=%d" % len(texts[0]))
 "#;
 
 pub fn selftest(bundle: &Bundle) -> Result<String, String> {
-    let tools_obj = bundle.manifest.get("tools").and_then(Value::as_object);
-    let needed: Vec<String> = match tools_obj {
-        Some(m) if !m.is_empty() => m.values().filter_map(|v| v.as_str().map(str::to_string)).collect(),
-        _ => vec!["clang.exe".into(), "lld-link.exe".into(), "llvm-cxxfilt.exe".into()],
+    let tool_keys: Vec<String> = match bundle.manifest.get("tools").and_then(Value::as_object) {
+        Some(m) if !m.is_empty() => m.keys().cloned().collect(),
+        _ => vec!["clang".into(), "lld".into(), "cxxfilt".into()],
     };
-    for t in needed.iter().map(String::as_str).chain(std::iter::once("lz4.dll")) {
-        if !is_file(&bundle.dir.join("bin").join(t)) {
-            return Err(format!("selftest: bin\\{t} missing"));
+    for k in &tool_keys {
+        let p = bundle.tool(k);
+        if !is_file(&p) {
+            let name = p.file_name().and_then(|n| n.to_str()).unwrap_or(k);
+            return Err(format!("selftest: bin\\{name} missing"));
         }
+    }
+    if !is_file(&bundle.dir.join("bin").join("lz4.dll")) {
+        return Err("selftest: bin\\lz4.dll missing".to_string());
     }
     let python = resolve_python(&bundle.dir, "Lift:")?;
     let mut cmd = Command::new(&python);
@@ -1826,5 +1833,33 @@ mod tests {
         assert!(msg.contains(&show(&dir.join("src").join("host").join("hos_game_api.h"))), "{msg}");
         assert!(msg.contains(&show(&dir.join("host").join("hos_game_api.h"))), "{msg}");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bundle_tool_resolves_manifest_entries_and_fallback_suffix() {
+        let dir = PathBuf::from("bundle");
+        let with_exe = Bundle {
+            dir: dir.clone(),
+            manifest: json!({
+                "tool_suffix": ".exe",
+                "tools": { "clang": "clang.exe", "lld": "LLD-LINK.EXE" }
+            }),
+        };
+        assert_eq!(with_exe.tool("clang"), dir.join("bin").join("clang.exe"));
+        assert_eq!(with_exe.tool("lld"), dir.join("bin").join("LLD-LINK.EXE"));
+        assert_eq!(with_exe.tool("cxxfilt"), dir.join("bin").join("llvm-cxxfilt.exe"));
+
+        let no_suffix = Bundle {
+            dir: dir.clone(),
+            manifest: json!({ "tool_suffix": "" }),
+        };
+        assert_eq!(no_suffix.tool("clang"), dir.join("bin").join("clang"));
+        assert_eq!(no_suffix.tool("lld"), dir.join("bin").join("lld-link"));
+        assert_eq!(no_suffix.tool("cxxfilt"), dir.join("bin").join("llvm-cxxfilt"));
+
+        let empty = Bundle { dir: dir.clone(), manifest: json!({}) };
+        assert_eq!(empty.tool("clang"), dir.join("bin").join("clang.exe"));
+        assert_eq!(empty.tool("lld"), dir.join("bin").join("lld-link.exe"));
+        assert_eq!(empty.tool("cxxfilt"), dir.join("bin").join("llvm-cxxfilt.exe"));
     }
 }

@@ -130,13 +130,22 @@ fn python_path_candidates(windows: bool) -> &'static [&'static str] {
     if windows { &["python3.exe", "python.exe"] } else { &["python3"] }
 }
 
-/// Resolve the Python used by Lift and Build: the root's bundled toolchain/python first,
-/// then AG_PYTHON, then python3 on PATH (with a python.exe fallback on Windows).
+/// Resolve the Python used by Lift and Build: the root's bundled toolchain/python (or sibling
+/// `<root>/../toolchain/python` when `root` is `<bundle>/converter`) first, then AG_PYTHON, then
+/// python3 on PATH (with a python.exe fallback on Windows).
 /// `prefix` is the caller's message label, such as "afterglow:" or "Lift:".
 pub fn resolve_python(root: &Path, prefix: &str) -> Result<PathBuf, String> {
     let exe = if cfg!(windows) { "python.exe" } else { "python" };
     let expected = root.join("toolchain").join("python").join(exe);
     if is_file(&expected) { return Ok(expected); }
+    let sibling = root.parent().map(|p| p.join("toolchain").join("python").join(exe));
+    if let Some(ref s) = sibling {
+        if is_file(s) { return Ok(s.clone()); }
+    }
+    let expected_desc = match sibling {
+        Some(ref s) => format!("{} or {}", show(&expected), show(s)),
+        None => show(&expected),
+    };
     if let Ok(ag) = std::env::var("AG_PYTHON") {
         let ag = ag.trim();
         if !ag.is_empty() {
@@ -145,7 +154,7 @@ pub fn resolve_python(root: &Path, prefix: &str) -> Result<PathBuf, String> {
             if let Some(found) = find_in_path(ag) { return Ok(found); }
             return Err(format!(
                 "{prefix} Python was not found: AG_PYTHON is {} but is not executable; expected {}",
-                show(&p), show(&expected)
+                show(&p), expected_desc
             ));
         }
     }
@@ -154,7 +163,7 @@ pub fn resolve_python(root: &Path, prefix: &str) -> Result<PathBuf, String> {
     }
     Err(format!(
         "{prefix} Python was not found: expected {} (or set AG_PYTHON or put python3 on PATH).",
-        show(&expected)
+        expected_desc
     ))
 }
 
@@ -175,7 +184,11 @@ mod python_resolve_tests {
         let expected = d.join("toolchain").join("python").join(exe);
         fs::create_dir_all(expected.parent().unwrap()).unwrap();
         fs::write(&expected, b"placeholder").unwrap();
-        assert_eq!(resolve_python(&d, "afterglow:"), Ok(expected));
+        assert_eq!(resolve_python(&d, "afterglow:"), Ok(expected.clone()));
+        // Converter passes <bundle>/converter while make_bundle.py places toolchain/python at <bundle>/toolchain/python.
+        let conv = d.join("converter");
+        fs::create_dir_all(&conv).unwrap();
+        assert_eq!(resolve_python(&conv, "Lift:"), Ok(expected));
     }
 }
 

@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import sys
 from collections import defaultdict
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import env
 
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
