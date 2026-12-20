@@ -1,6 +1,6 @@
 # AGENTS.md
 
-Guide for coding agents working on Afterglow, a native port of *The Duskbloods* made by static recompilation. Read `README.md` first for what the project is and how the parts fit together.
+Guide for coding agents working on Afterglow, a native port of *The Duskbloods* made by static recompilation. Read `README.md` first for what the project is, then `docs/BUILDING.md` for how the parts fit together; `docs/OPTIONS.md` lists the run options and environment knobs.
 
 ## Layout
 
@@ -8,13 +8,16 @@ Guide for coding agents working on Afterglow, a native port of *The Duskbloods* 
 - `host/`: HLE of the Switch 2 OS (`hos_*.c`) and its services (`nn_*.c`).
 - `gpu/vk/`: NVN2 to Vulkan renderer, built as `afterglow_vk.so`. `gpu/vk/eden/` is Eden's shader recompiler, `gpu/vk/sirit/` the SPIR-V emitter. `gpu/vk/VULKAN.md` explains the design.
 - `scripts/`: lift, build and analysis scripts. `scripts/env.py` resolves paths.
-- `tests/`: `python3 -m unittest tests.test_pac` checks the lifter's PAC lowering.
+- `tools/launcher/`: the Rust launcher (GPUI window and CLI). It converts a dump in-process, edits `config/afterglow_options.ini`, collects logs, updates itself, and starts the game with `--play`.
+- `tools/bridge/`: the online plugin bridge and its self-checks.
+- `packaging/`: AppImage, Arch, Fedora, Debian and FHS packaging. `.gitea/workflows/`: CI and release.
+- `tests/`: Python unit tests. CI runs the module list in `.gitea/workflows/ci.yml`; `python3 -m unittest tests.test_pac` checks the lifter's PAC lowering.
 
 ## Setup
 
 Copy `scripts/.env.example` to `scripts/.env` and set `WORK_DIR` and `GAME_DIR`. Never hardcode a machine-specific path in a tracked file. New scripts import `env` and use `env.WORK_DIR`, `env.GAME_DIR`, `env.LIFTER_PATHS` or `env.REPO`.
 
-You need clang, lld, pkg-config and Python 3 with the `lz4` package (the lifter reads compressed NSOs with it) on PATH, plus a Vulkan driver with `VK_EXT_mesh_shader` and `VK_EXT_external_memory_host`.
+You need clang, lld, pkg-config and Python 3 with the `lz4` package (the lifter reads compressed NSOs with it) on PATH, plus a Vulkan driver with `VK_EXT_mesh_shader` and `VK_EXT_external_memory_host`. The launcher needs Rust 1.100 or newer; `nix develop` pins it.
 
 ## Build
 
@@ -27,6 +30,8 @@ python3 scripts/build.py      # afterglow
 - Without lld the error is `invalid linker name in argument '-fuse-ld=lld'`; do not drop `-fuse-ld=lld`.
 - Touching the shader translator (`gpu/vk/eden/`, `gpu/vk/sirit/`) rebuilds most of the renderer's objects.
 - `scripts/lift.py` regenerates all lifted C and is slow. Rerun it only after a lifter change.
+- Windows and macOS builds are in `docs/BUILDING.md` (`RX_TARGET=windows` cross-builds on Linux).
+- Launcher: `cargo build` in `tools/launcher/`. Test it with `cargo test --lib` and `cargo test --test ops` there.
 
 ## Shader program cache
 
@@ -54,10 +59,11 @@ Most diagnostics are environment knobs, read with `getenv` and off by default. G
 ## Rules
 
 - No game code, game data, keys or generated C in git. Run `scripts/check_content.sh` before committing.
-- Online stays local. Sockets are forced to 127.0.0.1 and port 443 maps to 18443 (`host/nn_socket.c`). Do not weaken either.
+- Online stays local. Sockets are forced to 127.0.0.1 and port 443 maps to 18443 (`host/nn_socket.c`). Do not weaken either; the only exception is the owner-gated `AG_PLUGIN_REAL_NET=1` path, which stays opt-in.
 - New behaviour goes behind an environment knob that is off by default until it is proven, then becomes the default in its own change.
 - Performance claims need interleaved A/B runs (at least 3 + 3) on the same build, with pooled fps and GPU time. One run against an older baseline is not a result.
 - Verify visual claims against the Switch 2 original before calling a difference cosmetic or a bug.
 - Third-party code: copy only GPL-3.0-compatible code, and add a `THIRD_PARTY_NOTICES.md` entry naming the project and the exact commit you read.
 - Commits use Conventional Commits (`feat:`, `fix(vk):`, `docs:`, ...). Plans and scratch notes are not committed.
+- Work goes on a branch from `main` and lands by a squash-merged PR, so the PR title and body become the commit on `main`. Never commit to `main` or force-push a pushed branch.
 - Comments: one line where possible, at most two, and only for what the code cannot show.
