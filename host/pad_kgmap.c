@@ -4,6 +4,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _MSC_VER
+#define strtok_r strtok_s
+#endif
 #include "pad_kgmap.h"
 #include "pad_lastdev.h"
 

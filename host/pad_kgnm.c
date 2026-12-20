@@ -5,7 +5,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
-#include <time.h>
+#ifdef _MSC_VER
+#define strtok_r strtok_s
+#endif
 #include "pad_kgnm.h"
 #include "pad_kgmap.h"
 #include "pad_ctx.h"
@@ -283,13 +285,11 @@ static unsigned kgk_n, kgk_calls, kgk_full;
 static int kgk_gate(void) {
     static int state = -1;
     static uint64_t last_ms;
-    struct timespec ts;
     struct stat st;
     static const char *path;
     if (!path) path = getenv("HOS_PAD_KGON");
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    const uint64_t now = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-    if (now == last_ms) return state == 1;
+    const uint64_t now = (uint64_t)(hos_now_ns() / 1000000);
+    if (state >= 0 && now == last_ms) return state == 1;
     last_ms = now;
     if (stat(path ? path : "kgcode.on", &st) == 0) {
         if (state != 1) { state = 1; kgk_n = 0, kgk_full = 0, kgk_calls = 0; hos_log("pad_kgnm: kgcode gate ON (%s) table and count cleared, calls=%u", path ? path : "kgcode.on", kgk_calls); }
