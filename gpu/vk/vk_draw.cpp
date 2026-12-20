@@ -4062,13 +4062,16 @@ void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, Vk
     d.bias_en = s.poly.offset_en != 0;
     {   // (afterglow) The characters' own shadow maps (square, depth only, 768 and less; 1e26755d projects them on the screen): their
         // stored depth is moved away from the light, or they shadow themselves whole: Link and the ferns black in the shade, while
-        // the ground behind them keeps their shadow. RX_VK_SHADOW_BIAS=<units>,<slope>; 0: as the game asks
-        static float units = -1, slope = 0;
-        if (units < 0) {
-            units = 250000.0f, slope = 0.0f;
-            if (const char* e = getenv("RX_VK_SHADOW_BIAS")) sscanf(e, "%f,%f", &units, &slope);
-        }
-        if (units > 0 && at.n == 0 && at.width == at.height && at.width <= 768 && at.depth) {
+        // the ground behind them keeps their shadow. RX_VK_SHADOW_BIAS=<units>,<slope>; 0: as the game asks.
+        // Default +250000 bias applies only to standard-Z (dt=1, LESS/LEQUAL); reverse-Z (GREATER/GEQUAL) would clamp toward near.
+        static float units = 250000.0f, slope = 0.0f;
+        static const bool explicit_bias = [] {
+            const char* e = getenv("RX_VK_SHADOW_BIAS");
+            return e && sscanf(e, "%f,%f", &units, &slope) >= 1;
+        }();
+        const VkCompareOp shadow_dop = compare_op(s.ds.df);
+        const bool standard_z = s.ds.dt && (shadow_dop == VK_COMPARE_OP_LESS || shadow_dop == VK_COMPARE_OP_LESS_OR_EQUAL);
+        if ((units != 0.0f || slope != 0.0f) && (explicit_bias || standard_z) && at.n == 0 && at.width == at.height && at.width <= 768 && at.depth) {
             d.bias[0] += units, d.bias[2] += slope;
             d.bias_en = true;
         }
