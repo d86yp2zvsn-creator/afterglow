@@ -1,7 +1,7 @@
 //! (afterglow) The converter: check a game dump, lift its code to C with the bundled Python, compile the chunks with
 //! the bundled clang, and link the game or the split game library. The orchestration is in Rust; the lifter stays
 //! Python, run by `<bundle>/toolchain/python/python` or a dev Python.
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
@@ -948,6 +948,196 @@ fn replace_placeholders(s: &str, gen: &Path, sysroot: &Path) -> String {
     s.replace("{gen}", &show(gen)).replace("{sysroot}", &show(sysroot))
 }
 
+// ---- ENTRY_HOOK(addr) (host/hos.h:49-54): splice `if (entry_0x<addr>(c)) return;` into the lifted function ----------
+// Mirrors scripts/build.py::collect_entry_hooks + build_hooked_chunks so converter builds wire up hos_patches.c and
+// other host ENTRY_HOOKs (HOS_DRAW_THREAD, HOS_GX_WORKERS, guards, etc.) into gen_hooked/code_*.c with unchanged .o names.
+fn parse_entry_hook_line(line: &str) -> Option<u32> {
+    let s = line.trim_start();
+    if s.starts_with('#') { return None; }
+    let rest = s.strip_prefix("ENTRY_HOOK(")?.trim_start();
+    let hex_rest = rest.strip_prefix("0x").or_else(|| rest.strip_prefix("0X"))?;
+    let n = hex_rest.bytes().take_while(|b| b.is_ascii_hexdigit()).count();
+    if n == 0 || n > 8 { return None; }
+    let after = hex_rest[n..].trim_start();
+    if !after.starts_with(')') { return None; }
+    u32::from_str_radix(&hex_rest[..n], 16).ok()
+}
+
+fn collect_entry_hooks(host_dir: &Path, win_any: bool) -> Result<BTreeMap<u32, String>, String> {
+    if !is_dir(host_dir) {
+        return Err(format!("ENTRY_HOOK: host source directory not found: {}", show(host_dir)));
+    }
+    // Mirror scripts/build.py:930-940 per-platform host C source list.
+    let mut files: Vec<PathBuf> = Vec::new();
+    let collect_dir = |dir: &Path, only: Option<&[&str]>, out: &mut Vec<PathBuf>| -> Result<(), String> {
+        let rd = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", show(dir)))?;
+        let mut dir_files: Vec<PathBuf> = rd.flatten()
+            .map(|e| e.path())
+            .filter(|p| {
+                if p.extension().and_then(|x| x.to_str()) != Some("c") { return false; }
+                match only {
+                    Some(allow) => p.file_name().and_then(|n| n.to_str()).map(|n| allow.contains(&n)).unwrap_or(false),
+                    None => true,
+                }
+            })
+            .collect();
+        dir_files.sort();
+        out.extend(dir_files);
+        Ok(())
+    };
+    collect_dir(host_dir, None, &mut files)?;
+    let posix_dir = host_dir.join("posix");
+    if is_dir(&posix_dir) {
+        let allow: Option<&[&str]> = if win_any { Some(&["display_sdl.c", "linux_stubs.c"]) } else { None };
+        collect_dir(&posix_dir, allow, &mut files)?;
+    }
+    if win_any {
+        let win_dir = host_dir.join("win");
+        if is_dir(&win_dir) {
+            collect_dir(&win_dir, None, &mut files)?;
+        }
+    }
+
+    let mut hooks: BTreeMap<u32, String> = BTreeMap::new();
+    for path in files {
+        let bytes = fs::read(&path).map_err(|e| format!("cannot read {}: {e}", show(&path)))?;
+        let text = String::from_utf8_lossy(&bytes);
+        for (idx, line) in text.lines().enumerate() {
+            if let Some(addr) = parse_entry_hook_line(line) {
+                let loc = format!("{}:{}", show(&path), idx + 1);
+                if let Some(prev) = hooks.insert(addr, loc.clone()) {
+                    return Err(format!("ENTRY_HOOK(0x{addr:08x}): defined twice, {prev} and {loc}"));
+                }
+            }
+        }
+    }
+    Ok(hooks)
+}
+
+fn atomic_write(dst: &Path, bytes: &[u8]) -> Result<(), String> {
+    let fname = dst.file_name().and_then(|n| n.to_str()).unwrap_or("tmp");
+    let tmp = dst.with_file_name(format!("{fname}.tmp.{}", std::process::id()));
+    fs::write(&tmp, bytes).map_err(|e| format!("cannot write {}: {e}", show(&tmp)))?;
+    if fs::rename(&tmp, dst).is_ok() {
+        return Ok(());
+    }
+    // On Windows fs::rename fails when dst already exists; remove and retry.
+    let _ = fs::remove_file(dst);
+    fs::rename(&tmp, dst).map_err(|e| {
+        let _ = fs::remove_file(&tmp);
+        format!("cannot replace {}: {e}", show(dst))
+    })
+}
+
+fn splice_entry_hooks(gen_dir: &Path, hook_dir: &Path, hooks: &BTreeMap<u32, String>,
+                      say: &mut Emitter) -> Result<HashMap<String, PathBuf>, String> {
+    if hooks.is_empty() { return Ok(HashMap::new()); }
+    let mut chunks: Vec<PathBuf> = fs::read_dir(gen_dir)
+        .map_err(|e| format!("cannot read {}: {e}", show(gen_dir)))?
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| {
+            p.file_name().and_then(|n| n.to_str())
+                .map(|n| n.starts_with("code_") && n.ends_with(".c"))
+                .unwrap_or(false)
+        })
+        .collect();
+    chunks.sort();
+
+    let mut found: HashMap<u32, Vec<(PathBuf, usize)>> = HashMap::new();
+    for path in &chunks {
+        let file = File::open(path).map_err(|e| format!("cannot read {}: {e}", show(path)))?;
+        let mut reader = BufReader::new(file);
+        let mut buf = Vec::new();
+        let mut idx = 0usize;
+        loop {
+            buf.clear();
+            let n = reader.read_until(b'\n', &mut buf)
+                .map_err(|e| format!("cannot read {}: {e}", show(path)))?;
+            if n == 0 { break; }
+            let line = String::from_utf8_lossy(&buf);
+            if let Some(rest) = line.strip_prefix("void f_") {
+                if rest.len() >= 9 && rest.as_bytes()[8] == b'('
+                    && rest.as_bytes()[..8].iter().all(|b| b.is_ascii_hexdigit())
+                    && line.trim_end().ends_with('{')
+                {
+                    if let Ok(addr) = u32::from_str_radix(&rest[..8], 16) {
+                        if hooks.contains_key(&addr) {
+                            found.entry(addr).or_default().push((path.clone(), idx));
+                        }
+                    }
+                }
+            }
+            idx += 1;
+        }
+    }
+
+    let mut by_chunk: BTreeMap<PathBuf, Vec<(u32, usize)>> = BTreeMap::new();
+    for &addr in hooks.keys() {
+        let hits = found.remove(&addr).unwrap_or_default();
+        if hits.len() != 1 {
+            return Err(format!(
+                "ENTRY_HOOK(0x{addr:08x}): expected one definition of f_{addr:08x} in {}, found {}",
+                show(gen_dir), hits.len()
+            ));
+        }
+        let (path, idx) = hits.into_iter().next().unwrap();
+        by_chunk.entry(path).or_default().push((addr, idx));
+    }
+
+    fs::create_dir_all(hook_dir).map_err(|e| format!("cannot create {}: {e}", show(hook_dir)))?;
+    let mut out: HashMap<String, PathBuf> = HashMap::new();
+    for (src_path, mut entries) in by_chunk {
+        entries.sort_by_key(|&(addr, _)| addr);
+        let fname = src_path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let stem = src_path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+        let dst = hook_dir.join(&fname);
+        let src_meta = fs::metadata(&src_path).map_err(|e| format!("cannot stat {}: {e}", show(&src_path)))?;
+        let addrs_str: Vec<String> = entries.iter().map(|(a, _)| format!("ENTRY_HOOK(0x{a:08x})")).collect();
+        let stamp = format!("/* converter entry_hooks v1: {} from {} ({} bytes) */",
+                            addrs_str.join(" "), fname, src_meta.len());
+        let fresh = fs::File::open(&dst).ok().and_then(|f| {
+            let mut first = String::new();
+            BufReader::new(f).read_line(&mut first).ok()?;
+            if first.trim_end_matches(&['\r', '\n'][..]) != stamp { return Some(false); }
+            let dm = fs::metadata(&dst).ok()?.modified().ok()?;
+            let sm = src_meta.modified().ok()?;
+            Some(dm >= sm)
+        }).unwrap_or(false);
+
+        if !fresh {
+            let bytes = fs::read(&src_path)
+                .map_err(|e| format!("cannot read {}: {e}", show(&src_path)))?;
+            let text = String::from_utf8_lossy(&bytes);
+            let mut lines: Vec<String> = text.split_inclusive('\n').map(|s| s.to_string()).collect();
+            entries.sort_by(|a, b| b.1.cmp(&a.1));
+            for (addr, idx) in entries {
+                let head = lines.get(idx).cloned().unwrap_or_default();
+                if !head.trim_end().ends_with('{') {
+                    return Err(format!(
+                        "ENTRY_HOOK(0x{addr:08x}): {}:{} is not a one-line function head",
+                        show(&src_path), idx + 1
+                    ));
+                }
+                let spliced = vec![
+                    format!("int entry_0x{addr:08x}(Ctx *c);\n"),
+                    head,
+                    format!("  if (entry_0x{addr:08x}(c)) return;\n"),
+                ];
+                lines.splice(idx..=idx, spliced);
+            }
+            let mut body = String::with_capacity(stamp.len() + 1 + text.len() + 256);
+            body.push_str(&stamp);
+            body.push('\n');
+            for l in lines { body.push_str(&l); }
+            atomic_write(&dst, body.as_bytes())?;
+        }
+        out.insert(stem, dst);
+    }
+    say.say(&format!("ENTRY_HOOK: spliced {} hook(s) into {} chunk(s)", hooks.len(), out.len()));
+    Ok(out)
+}
+
 #[derive(Debug)]
 pub struct CompileOut {
     pub obj_dir: PathBuf,
@@ -974,6 +1164,12 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
     }).unwrap_or(false);
     let force = truthy && st.get("flags") != Some(&flags_now);
 
+    let host_dir = bundle.dir.join("src").join("host");
+    let win_any = cfg!(windows) || bundle.is_mingw();
+    let entry_hooks = collect_entry_hooks(&host_dir, win_any).map_err(Fail::failed)?;
+    let hook_dir = out.join("sa").join("build").join("gen_hooked");
+    let hooked = splice_entry_hooks(&gen, &hook_dir, &entry_hooks, say).map_err(Fail::failed)?;
+
     let mut specs: Vec<(String, PathBuf, String, Vec<String>)> = Vec::new();
     let mut chunks: Vec<(String, u64)> = Vec::new();
     if let Ok(rd) = fs::read_dir(&gen) {
@@ -987,7 +1183,8 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
     chunks.sort_by(|a, b| b.1.cmp(&a.1));
     for (f, _) in &chunks {
         let stem = Path::new(f).file_stem().unwrap_or_default().to_string_lossy().into_owned();
-        specs.push((f.clone(), gen.join(f), format!("{}.o", stem), chunk.clone()));
+        let src_path = hooked.get(&stem).cloned().unwrap_or_else(|| gen.join(f));
+        specs.push((f.clone(), src_path, format!("{}.o", stem), chunk.clone()));
     }
 
     let host_exports = if game_lib { Some(load_host_exports(bundle)?) } else { None };
@@ -1903,6 +2100,91 @@ mod tests {
         let bundle = Bundle { dir: dir.clone(), manifest: json!({}) };
         assert_eq!(resolve_link_lib(&bundle, "ooz.lib"), show(&pre.join("ooz.lib")));
         assert_eq!(resolve_link_lib(&bundle, "clang_rt.builtins-x86_64.lib"), "clang_rt.builtins-x86_64.lib");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn entry_hooks_collect_splice_and_cache() {
+        let dir = tmp_dir("entry_hooks");
+        let host = dir.join("host");
+        let posix = host.join("posix");
+        let win = host.join("win");
+        let gen = dir.join("gen");
+        let hook_dir = dir.join("gen_hooked");
+        fs::create_dir_all(&posix).unwrap();
+        fs::create_dir_all(&win).unwrap();
+        fs::create_dir_all(&gen).unwrap();
+
+        // Missing host dir must error loudly.
+        assert!(collect_entry_hooks(&dir.join("no_such_host"), true).unwrap_err().contains("not found"));
+
+        fs::write(host.join("hos.h"), "#define ENTRY_HOOK(addr) int entry_##addr(Ctx *c)\n").unwrap();
+        // Include a non-UTF-8 byte in a comment to verify lossy reading.
+        let mut patches = b"#define ENTRY_HOOK(x) ignored\n/* \xff non-utf8 */\nENTRY_HOOK(0x81234560) { return 0; }\n".to_vec();
+        patches.extend_from_slice(b"  ENTRY_HOOK( 0x81234570 ) { return 1; }\n");
+        fs::write(host.join("hos_patches.c"), &patches).unwrap();
+        // POSIX-only file ignored on Windows, included on non-Windows; host/win included on Windows.
+        fs::write(posix.join("crash.c"), "ENTRY_HOOK(0x81234580) { return 0; }\n").unwrap();
+        fs::write(posix.join("display_sdl.c"), "ENTRY_HOOK(0x81234590) { return 0; }\n").unwrap();
+        fs::write(win.join("prof.c"), "ENTRY_HOOK(0x812345a0) { return 0; }\n").unwrap();
+
+        let win_hooks = collect_entry_hooks(&host, true).expect("collect win hooks");
+        assert!(win_hooks.contains_key(&0x81234560));
+        assert!(win_hooks.contains_key(&0x81234570));
+        assert!(win_hooks.contains_key(&0x81234590));
+        assert!(win_hooks.contains_key(&0x812345a0));
+        assert!(!win_hooks.contains_key(&0x81234580));
+
+        let unix_hooks = collect_entry_hooks(&host, false).expect("collect unix hooks");
+        assert!(unix_hooks.contains_key(&0x81234580));
+        assert!(!unix_hooks.contains_key(&0x812345a0));
+
+        // Trim back to the two hos_patches.c hooks for splicing tests.
+        fs::remove_file(posix.join("display_sdl.c")).unwrap();
+        fs::remove_file(win.join("prof.c")).unwrap();
+        let hooks = collect_entry_hooks(&host, true).expect("collect hooks");
+        assert_eq!(hooks.len(), 2);
+
+        fs::write(gen.join("code_000.c"),
+                  "void f_81234560(Ctx *c);\nvoid f_81234560(Ctx *c) {\n  c->x[0] = 1;\n}\nvoid f_81234570(Ctx *c) {\n  c->x[0] = 2;\n}\n").unwrap();
+
+        let mut sink = |_: &str| {};
+        let mut say = Emitter::new(&mut sink, None);
+        let spliced = splice_entry_hooks(&gen, &hook_dir, &hooks, &mut say).expect("splice");
+        let dst = spliced.get("code_000").expect("code_000 spliced").clone();
+        let text = fs::read_to_string(&dst).unwrap();
+        assert!(text.starts_with("/* converter entry_hooks v1: ENTRY_HOOK(0x81234560) ENTRY_HOOK(0x81234570) from code_000.c"));
+        assert!(text.contains("int entry_0x81234560(Ctx *c);\nvoid f_81234560(Ctx *c) {\n  if (entry_0x81234560(c)) return;\n"));
+        assert!(text.contains("int entry_0x81234570(Ctx *c);\nvoid f_81234570(Ctx *c) {\n  if (entry_0x81234570(c)) return;\n"));
+
+        // Second call with unchanged src & hooks must hit cache and leave dst untouched.
+        let marker = format!("{}\n/* cache sentinel */\n", text.lines().next().unwrap());
+        fs::write(&dst, marker.as_bytes()).unwrap();
+        splice_entry_hooks(&gen, &hook_dir, &hooks, &mut say).expect("cached splice");
+        assert!(fs::read_to_string(&dst).unwrap().contains("/* cache sentinel */"), "cached dst should not be rewritten");
+
+        // Changed hook set must rewrite dst.
+        let mut hooks_one = hooks.clone();
+        hooks_one.remove(&0x81234570);
+        splice_entry_hooks(&gen, &hook_dir, &hooks_one, &mut say).expect("rewritten splice");
+        let after_change = fs::read_to_string(&dst).unwrap();
+        assert!(!after_change.contains("/* cache sentinel */"));
+        assert!(!after_change.contains("entry_0x81234570"));
+
+        // Missing definition (found == 0) must error.
+        let mut missing = hooks_one.clone();
+        missing.insert(0x89999990, "hos_patches.c:99".to_string());
+        assert!(splice_entry_hooks(&gen, &hook_dir, &missing, &mut say).unwrap_err().contains("found 0"));
+
+        // Multiple definitions (found > 1) must error.
+        fs::write(gen.join("code_001.c"), "void f_81234560(Ctx *c) {\n}\n").unwrap();
+        assert!(splice_entry_hooks(&gen, &hook_dir, &hooks_one, &mut say).unwrap_err().contains("found 2"));
+
+        // Duplicate ENTRY_HOOK in another host .c must error.
+        fs::write(host.join("dup.c"), "ENTRY_HOOK(0x81234560) { return 0; }\n").unwrap();
+        let err = collect_entry_hooks(&host, true).unwrap_err();
+        assert!(err.contains("defined twice"), "{err}");
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
