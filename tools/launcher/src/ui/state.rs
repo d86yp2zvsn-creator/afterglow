@@ -172,6 +172,7 @@ pub enum BuildStep {
     Lift,
     Compile,
     Link,
+    Shaders,
     Failed,
     Done,
 }
@@ -183,6 +184,7 @@ impl BuildStep {
             BuildStep::Lift => "lift",
             BuildStep::Compile => "compile",
             BuildStep::Link => "link",
+            BuildStep::Shaders => "shaders",
             BuildStep::Failed => "failed",
             BuildStep::Done => "done",
         }
@@ -397,6 +399,8 @@ pub enum ActionRequest {
     Cancel,
     StopGame,
     Play,
+    /// Run the game's `--prepare-shaders` (a job of its own, with Cancel).
+    PrepareShaders,
     CollectLogs,
     TestPads,
     OpenOptions,
@@ -706,6 +710,44 @@ impl LauncherModel {
         self.notice.clear();
         self.notice_path = None;
         self.log.push(format!("starting: {} files to build", total));
+    }
+
+    /// Prepare shaders is offered only once the game is built and nothing is running.
+    pub fn can_prepare_shaders(&self) -> bool {
+        self.check == CheckBadge::Ready && self.can_play && !self.running && !self.game_running
+    }
+
+    pub fn start_shaders(&mut self) {
+        self.progress = Some(Progress { step: BuildStep::Shaders, ..Progress::new(1000) });
+        self.running = true;
+        self.game_running = false;
+        self.cancelling = false;
+        self.notice.clear();
+        self.notice_path = None;
+        self.log.push("window: Prepare shaders".to_string());
+    }
+
+    /// A `--prepare-shaders` run ended: clear the bar on success, keep the error on failure.
+    pub fn finish_shaders(&mut self, ok: bool, detail: &str) {
+        self.running = false;
+        self.game_running = false;
+        self.cancelling = false;
+        self.notice_path = None;
+        if ok {
+            self.progress = None;
+            self.notice = "Shaders prepared".to_string();
+        } else {
+            if let Some(p) = self.progress.as_mut() {
+                p.step = BuildStep::Failed;
+                p.detail = detail.to_string();
+            }
+            self.notice = if detail.is_empty() {
+                "Prepare shaders failed".to_string()
+            } else {
+                format!("Prepare shaders: {detail}")
+            };
+        }
+        self.log.push(self.notice.clone());
     }
 
     pub fn can_cancel(&self) -> bool {
@@ -3332,5 +3374,64 @@ mod tests {
         assert!(m.apply_update_check(Err("late".to_string())).is_none());
         assert!(matches!(&m.update, UpdateUiState::RestartReady(_)));
         assert!(!m.begin_update_check(), "no check after the install");
+    }
+
+    #[test]
+    fn prepare_shaders_is_disabled_until_ready_and_idle() {
+        let mut m = LauncherModel::new();
+        assert!(!m.can_prepare_shaders());
+        m.check = CheckBadge::Ready;
+        m.can_play = true;
+        assert!(m.can_prepare_shaders());
+        m.running = true;
+        assert!(!m.can_prepare_shaders());
+        m.running = false;
+        m.game_running = true;
+        assert!(!m.can_prepare_shaders());
+        m.game_running = false;
+        m.check = CheckBadge::NeedsRebuild;
+        assert!(!m.can_prepare_shaders());
+        m.check = CheckBadge::Checking;
+        assert!(!m.can_prepare_shaders());
+    }
+
+    #[test]
+    fn start_shaders_shows_the_shaders_step_and_can_cancel() {
+        let mut m = LauncherModel::new();
+        m.check = CheckBadge::Ready;
+        m.can_play = true;
+        m.start_shaders();
+        assert!(m.running && !m.game_running);
+        assert_eq!(m.progress.as_ref().unwrap().step, BuildStep::Shaders);
+        assert_eq!(m.progress.as_ref().unwrap().line(), "shaders 0/1000 - 0% - ETA --:--");
+        assert!(m.can_cancel());
+        assert_eq!(m.secondary_stop(), Some(("cancel-job", "Cancel", ActionRequest::Cancel)));
+        assert!(!m.primary_enabled());
+        assert!(m.begin_cancel());
+        assert_eq!(m.cancel_label(), "Cancelling...");
+        m.cancel_finished("Prepare shaders");
+        assert!(!m.running && m.progress.is_none());
+        assert!(m.can_prepare_shaders());
+    }
+
+    #[test]
+    fn finish_shaders_clears_on_success_and_keeps_the_error_on_failure() {
+        let mut m = LauncherModel::new();
+        m.check = CheckBadge::Ready;
+        m.can_play = true;
+        m.start_shaders();
+        m.report_with(BuildStep::Shaders, 500, 1000, Some(50), None, Duration::from_secs(1));
+        m.finish_shaders(true, "");
+        assert!(!m.running && m.progress.is_none());
+        assert_eq!(m.notice, "Shaders prepared");
+        m.start_shaders();
+        m.finish_shaders(false, "no usable Vulkan here");
+        let p = m.progress.as_ref().unwrap();
+        assert_eq!(p.step, BuildStep::Failed);
+        assert_eq!(p.detail, "no usable Vulkan here");
+        assert!(m.notice.contains("no usable Vulkan here"));
+        // A failed run keeps its bar on screen and lets the button work again.
+        assert!(m.primary_enabled());
+        assert!(m.can_prepare_shaders());
     }
 }

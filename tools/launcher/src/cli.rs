@@ -596,6 +596,15 @@ pub fn launch_target(l: &Layout) -> (PathBuf, Vec<String>) {
     }
 }
 
+/// The program and arguments that prepare the game's shaders (`--prepare-shaders`):
+/// the same target as a start (the loader with AG_GAME_LIB=1), so the image still
+/// comes first for the loader.
+pub fn prepare_target(l: &Layout) -> (PathBuf, Vec<String>) {
+    let (program, mut args) = launch_target(l);
+    args.push("--prepare-shaders".to_string());
+    (program, args)
+}
+
 /// Whether `AG_START_DIRECT` is on in launcher_env.txt (or the environment).
 pub fn direct_start_enabled(l: &Layout) -> bool {
     crate::ui::state::adv_knob("AG_START_DIRECT")
@@ -1476,6 +1485,29 @@ mod tests {
         assert_eq!(program, l.exe.clone());
         assert_eq!(args[0], show(&l.image));
         assert!(!command_line(&l).contains(" --play "));
+        std::fs::remove_dir_all(&l.root).unwrap();
+    }
+
+    #[test]
+    fn prepare_target_appends_the_flag_to_both_launch_forms() {
+        let mut l = layout("prepare_target");
+        l.image = l.game.join("sa").join("image").join("image.bin");
+        std::fs::create_dir_all(&l.game).unwrap();
+        std::fs::create_dir_all(&l.config_dir).unwrap();
+        std::fs::write(&l.env_file, b"AG_GAME_LIB=1\r\n").unwrap();
+        let (program, args) = prepare_target(&l);
+        assert_eq!(program, std::env::current_exe().unwrap());
+        assert_eq!(args[0], "--play");
+        assert_eq!(args[1], show(&l.image));
+        assert_eq!(args.last().map(String::as_str), Some("--prepare-shaders"));
+        assert!(crate::loader::is_play_loader(&args));
+        std::fs::write(l.game.join(crate::layout::game_lib_name()), b"lib").unwrap();
+        assert!(crate::loader::resolve_game_lib(&program, &l.game, &args[1..]).is_some());
+        std::fs::write(l.env_file.clone(), b"AG_GAME_LIB=0\r\n").unwrap();
+        let (program, args) = prepare_target(&l);
+        assert_eq!(program, l.exe.clone());
+        assert_eq!(args[0], show(&l.image));
+        assert_eq!(args.last().map(String::as_str), Some("--prepare-shaders"));
         std::fs::remove_dir_all(&l.root).unwrap();
     }
 

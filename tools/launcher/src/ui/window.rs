@@ -35,7 +35,7 @@ pub type RequestHandler = Rc<dyn Fn(ActionRequest)>;
 /// window holds the cards, the header and the footer; opening the log adds the
 /// log's own box. `main.rs` opens at the closed size.
 pub const WINDOW_W: f32 = 840.;
-pub const COLLAPSED_H: f32 = 425.;
+pub const COLLAPSED_H: f32 = 479.;
 
 /// The Play & Setup window's state and rendering.
 pub struct LauncherView {
@@ -213,6 +213,8 @@ impl LauncherView {
                 self.backend.refresh();
                 if heading == "Build" || heading == "Lift" {
                     self.model.finish(ok, &heading, &detail);
+                } else if heading == "Prepare shaders" {
+                    self.model.finish_shaders(ok, &detail);
                 } else if heading == "Conversion" {
                     self.model.running = false;
                     self.model.game_running = false;
@@ -411,6 +413,14 @@ impl LauncherView {
                     std::thread::spawn(move || {
                         backend.stop_game();
                     });
+                }
+            }
+            ActionRequest::PrepareShaders => {
+                if !self.model.can_prepare_shaders() {
+                    self.model.log.push("window button: Prepare shaders is not available".to_string());
+                } else {
+                    self.model.start_shaders();
+                    self.backend.start_prepare_shaders(self.events_tx.clone());
                 }
             }
             ActionRequest::Play => {
@@ -937,9 +947,22 @@ impl LauncherView {
         } else {
             primary.w_full().into_any_element()
         };
+        let prepare_ready = self.model.can_prepare_shaders();
         v_flex()
             .gap_1()
             .child(action_bar)
+            .child(
+                gpui_component::h_flex().gap_2().items_center().child(
+                    Button::new("prepare-shaders")
+                        .label("Prepare shaders")
+                        .small()
+                        .ghost()
+                        .disabled(!prepare_ready)
+                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                            this.handle(ActionRequest::PrepareShaders, window, cx);
+                        })),
+                ),
+            )
             .when(!notice.is_empty(), |this| {
                 if let Some(path) = self.model.notice_path.clone() {
                     let label = path.display().to_string();

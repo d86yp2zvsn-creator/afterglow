@@ -2,7 +2,7 @@
 //! the start L9 owns. The view never blocks on one of these: a job runs on its
 //! own thread and reports `Event`s back to the GPUI thread.
 
-use std::io::{Read, Write};
+use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -96,6 +96,56 @@ fn parse_check(out: &str) -> Result<String, String> {
         }
     }
     Err("The game gave no answer: this build may be too old for the check. Build it again.".to_string())
+}
+
+/// One `@@` line the game's `--prepare-shaders` prints.
+#[derive(Clone, Debug, PartialEq)]
+pub enum PrepareLine {
+    Stage { key: String, label: String },
+    Progress(f64),
+    Done,
+    Error(String),
+}
+
+/// Estimate the remaining shader-preparation time from the recent progress
+/// delta, not from zero: the game's ticks are sparse and start near 0.900.
+fn shader_eta(base: &mut Option<(Duration, f64)>, elapsed: Duration, f: f64) -> Option<f64> {
+    let Some((t0, f0)) = *base else {
+        *base = Some((elapsed, f));
+        return None;
+    };
+    if f < f0 {
+        *base = Some((elapsed, f));
+        return None;
+    }
+    let df = f - f0;
+    let dt = elapsed.saturating_sub(t0).as_secs_f64();
+    if f >= 1.0 || df < 0.005 || dt < 0.5 {
+        return None;
+    }
+    let eta = (1.0 - f) * dt / df;
+    (eta.is_finite() && eta >= 0.0).then_some(eta)
+}
+
+/// Parse a `--prepare-shaders` line: `@@stage shaders <label>`, `@@progress <0..1>`,
+/// `@@done shaders` or `@@error <why>`.
+pub fn parse_prepare_line(line: &str) -> Option<PrepareLine> {
+    let rest = line.trim_end().strip_prefix("@@")?;
+    if let Some(msg) = rest.strip_prefix("error ") {
+        return Some(PrepareLine::Error(msg.trim().to_string()));
+    }
+    if let Some(v) = rest.strip_prefix("progress ") {
+        return v.trim().parse::<f64>().ok().filter(|v| v.is_finite()).map(PrepareLine::Progress);
+    }
+    if let Some(v) = rest.strip_prefix("stage ") {
+        let v = v.trim();
+        let (key, label) = v.split_once(' ').unwrap_or((v, ""));
+        return Some(PrepareLine::Stage { key: key.to_string(), label: label.trim().to_string() });
+    }
+    if rest == "done shaders" {
+        return Some(PrepareLine::Done);
+    }
+    None
 }
 
 impl LiveBackend {
@@ -548,6 +598,169 @@ impl LiveBackend {
             let _ = tx.send(Event::Running(false));
         });
     }
+
+    /// Run the game's `--prepare-shaders` and report its stage, progress and result.
+    pub fn start_prepare_shaders(&self, tx: Sender<Event>) {
+        self.reset_cancel();
+        let mut backend = self.clone();
+        thread::spawn(move || {
+            backend.refresh();
+            backend.run_prepare_shaders(tx);
+        });
+    }
+
+    fn run_prepare_shaders(&self, tx: Sender<Event>) {
+        let l = &self.layout;
+        if !l.has_game() {
+            self.send_done(&tx, false, "Prepare shaders", "the game is not built yet".to_string());
+            return;
+        }
+        if self.is_cancelled() {
+            self.send_cancelled(&tx, "Prepare shaders");
+            return;
+        }
+        // The game itself, never an AG_LAUNCH_ARGS wrapper: gamescope or mangohud would
+        // open a window or mix its own output into the @@ lines.
+        let (program, args) = crate::cli::prepare_target(l);
+        let mut cmd = std::process::Command::new(&program);
+        cmd.args(&args)
+            .current_dir(&l.game)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        // launcher_env.txt goes to the child, not to this process: the game reads
+        // afterglow_env.txt, so a prepare must not depend on the launcher having applied it.
+        for e in crate::envfile::env_file_lines(l) {
+            if e.name.is_empty() || !e.ok {
+                continue;
+            }
+            if e.value.is_empty() {
+                cmd.env_remove(&e.name);
+            } else {
+                cmd.env(&e.name, &e.value);
+            }
+        }
+        // No window handle for a headless prepare: the game must not try to open one.
+        cmd.env("HOS_HEADLESS", "1");
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(crate::online::CREATE_NO_WINDOW);
+        }
+        if self.is_cancelled() {
+            self.send_cancelled(&tx, "Prepare shaders");
+            return;
+        }
+        let mut child = match cmd.spawn() {
+            Ok(c) => c,
+            Err(e) => {
+                self.send_done(&tx, false, "Prepare shaders", format!("could not be started: {e}"));
+                return;
+            }
+        };
+        let _active = crate::rebuild::ActivePidGuard::register(child.id());
+        let stopper = crate::rebuild::BuildStopper::for_child(child.id(), None, crate::convert::job_object_for(&child));
+        if let Ok(mut g) = self.active_stop.lock() {
+            *g = Some(stopper);
+        }
+        // cancel_active may have run between the check above and the store: stop it now
+        // and let the wait below report the cancellation.
+        if self.is_cancelled() {
+            if let Ok(mut g) = self.active_stop.lock() {
+                if let Some(stopper) = g.take() {
+                    stopper.stop();
+                }
+            }
+        }
+        let started = std::time::Instant::now();
+        let (line_tx, line_rx) = mpsc::channel::<(bool, String)>();
+        let mut readers = Vec::new();
+        if let Some(pipe) = child.stdout.take() {
+            let t = line_tx.clone();
+            readers.push(thread::spawn(move || {
+                for line in std::io::BufReader::new(pipe).lines().map_while(Result::ok) {
+                    if t.send((false, line)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        if let Some(pipe) = child.stderr.take() {
+            let t = line_tx.clone();
+            readers.push(thread::spawn(move || {
+                for line in std::io::BufReader::new(pipe).lines().map_while(Result::ok) {
+                    if t.send((true, line)).is_err() {
+                        break;
+                    }
+                }
+            }));
+        }
+        drop(line_tx);
+        let mut error: Option<String> = None;
+        let mut saw_done = false;
+        let mut eta_base: Option<(Duration, f64)> = None;
+        for (from_err, line) in line_rx {
+            if line.trim().is_empty() {
+                continue;
+            }
+            match (!from_err).then(|| parse_prepare_line(&line)).flatten() {
+                Some(PrepareLine::Stage { key, label }) => {
+                    let text = if label.is_empty() { format!("shaders: {key}") } else { format!("shaders: {label}") };
+                    self.emit_log(&tx, text);
+                }
+                Some(PrepareLine::Progress(f)) => {
+                    let f = f.clamp(0.0, 1.0);
+                    let elapsed = started.elapsed();
+                    let eta_seconds = shader_eta(&mut eta_base, elapsed, f);
+                    let _ = tx.send(Event::Progress {
+                        step: BuildStep::Shaders,
+                        done: (f * 1000.0).round() as u64,
+                        total: 1000,
+                        percent: Some((f * 100.0).round() as u8),
+                        eta_seconds,
+                        elapsed,
+                    });
+                }
+                Some(PrepareLine::Done) => saw_done = true,
+                Some(PrepareLine::Error(msg)) => {
+                    error = Some(msg);
+                }
+                None => self.emit_log(&tx, line),
+            }
+        }
+        for t in readers {
+            let _ = t.join();
+        }
+        let status = child.wait();
+        if let Ok(mut g) = self.active_stop.lock() {
+            g.take();
+        }
+        if self.is_cancelled() {
+            self.send_cancelled(&tx, "Prepare shaders");
+            return;
+        }
+        let exited_ok = status.as_ref().map(|s| s.success()).unwrap_or(false);
+        let ok = exited_ok && saw_done && error.is_none();
+        let detail = if let Some(msg) = error {
+            msg
+        } else if ok {
+            String::new()
+        } else if exited_ok {
+            // A silent early exit 0 is not a finished preparation.
+            "the game exited without completing shader preparation".to_string()
+        } else if let Ok(s) = &status {
+            s.code().map(|c| format!("the game exited with code {c}")).unwrap_or_else(|| "the game did not finish".to_string())
+        } else {
+            "the game did not finish".to_string()
+        };
+        self.send_done(&tx, ok, "Prepare shaders", detail);
+    }
+
 
     /// The bot-match switch file, as the checkbox says. False: the file could
     /// not be written and the checkbox is put back by the view.
@@ -1639,6 +1852,204 @@ mod tests {
         let _ = std::fs::remove_dir_all(&p);
         std::fs::create_dir_all(&p).unwrap();
         p
+    }
+
+    #[test]
+    fn shader_eta_uses_the_recent_progress_delta() {
+        let mut base = None;
+        assert_eq!(shader_eta(&mut base, Duration::ZERO, 0.900), None);
+        assert_eq!(shader_eta(&mut base, Duration::from_millis(100), 0.910), None);
+        let eta = shader_eta(&mut base, Duration::from_secs(1), 0.920).unwrap();
+        assert!((eta - 4.0).abs() < 1e-9, "{eta} is not ~4 s (linear from zero gives 0.087)");
+        assert_eq!(shader_eta(&mut base, Duration::from_secs(2), 1.0), None);
+        assert_eq!(shader_eta(&mut base, Duration::from_secs(3), 0.5), None);
+        assert_eq!(base, Some((Duration::from_secs(3), 0.5)));
+        assert_eq!(shader_eta(&mut base, Duration::from_secs(4), 0.75), Some(1.0));
+    }
+
+    #[test]
+    fn prepare_lines_parse_stage_progress_done_and_error() {
+        assert_eq!(
+            parse_prepare_line("@@stage shaders Preparing shaders"),
+            Some(PrepareLine::Stage { key: "shaders".into(), label: "Preparing shaders".into() })
+        );
+        assert_eq!(parse_prepare_line("@@stage shaders"), Some(PrepareLine::Stage { key: "shaders".into(), label: String::new() }));
+        assert_eq!(parse_prepare_line("@@progress 0.250"), Some(PrepareLine::Progress(0.25)));
+        assert_eq!(parse_prepare_line("@@progress 1.000"), Some(PrepareLine::Progress(1.0)));
+        assert_eq!(parse_prepare_line("@@done shaders"), Some(PrepareLine::Done));
+        assert_eq!(
+            parse_prepare_line("@@error no usable Vulkan here: the game prepares its shaders at its first start"),
+            Some(PrepareLine::Error("no usable Vulkan here: the game prepares its shaders at its first start".into()))
+        );
+        assert_eq!(parse_prepare_line("@@progress nope"), None);
+        assert_eq!(parse_prepare_line("@@done something-else"), None);
+        assert_eq!(parse_prepare_line("vk: prepared 3 programs"), None);
+    }
+
+    #[cfg(unix)]
+    fn prepare_backend(name: &str, script: &str) -> (LiveBackend, PathBuf) {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = temp_dir(name);
+        let l = Layout {
+            root: dir.clone(),
+            game: dir.clone(),
+            exe: dir.join("afterglow"),
+            image: dir.join("sa/image/image.bin"),
+            romfs: dir.join("romfs"),
+            user: dir.join("user"),
+            env_file: dir.join("config/launcher_env.txt"),
+            log_file: dir.join("logs/launcher_log.txt"),
+            logs_dir: dir.join("logs"),
+            config_dir: dir.join("config"),
+            ..Layout::default()
+        };
+        std::fs::create_dir_all(&l.logs_dir).unwrap();
+        std::fs::create_dir_all(&l.config_dir).unwrap();
+        std::fs::write(&l.env_file, b"AG_GAME_LIB=0\r\n").unwrap();
+        std::fs::write(&l.exe, script).unwrap();
+        std::fs::set_permissions(&l.exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let args = crate::cli::Args { game: Some(dir.to_string_lossy().into_owned()), ..Default::default() };
+        (LiveBackend { args, layout: l, ..Default::default() }, dir)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_shaders_reports_stage_progress_and_done() {
+        let (backend, dir) = prepare_backend(
+            "backend-prepare-ok",
+            "#!/bin/sh\nprintf '@@stage shaders Preparing shaders\\n'\nprintf '@@progress 0.500\\n'\nprintf '@@done shaders\\n'\nexit 0\n",
+        );
+        let (tx, rx) = mpsc::channel();
+        backend.run_prepare_shaders(tx);
+        let evs: Vec<Event> = rx.try_iter().collect();
+        assert!(
+            evs.iter().any(|e| matches!(e, Event::Progress { step: BuildStep::Shaders, done: 500, total: 1000, percent: Some(50), .. })),
+            "{evs:?}"
+        );
+        assert!(evs.iter().any(|e| matches!(e, Event::Log(s) if s == "shaders: Preparing shaders")), "{evs:?}");
+        assert!(evs.iter().any(|e| matches!(e, Event::Done { ok: true, heading, .. } if heading == "Prepare shaders")), "{evs:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_shaders_reports_the_error_line_and_exit_code() {
+        let (backend, dir) = prepare_backend(
+            "backend-prepare-error",
+            "#!/bin/sh\nprintf '@@error no usable Vulkan here\\n'\nexit 3\n",
+        );
+        let (tx, rx) = mpsc::channel();
+        backend.run_prepare_shaders(tx);
+        let evs: Vec<Event> = rx.try_iter().collect();
+        assert!(
+            evs.iter().any(|e| matches!(e, Event::Done { ok: false, heading, detail } if heading == "Prepare shaders" && detail == "no usable Vulkan here")),
+            "{evs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_shaders_can_be_cancelled() {
+        let (backend, dir) = prepare_backend(
+            "backend-prepare-cancel",
+            "#!/bin/sh\nprintf '@@stage shaders Preparing shaders\\n'\nexec sleep 30\n",
+        );
+        let (tx, rx) = mpsc::channel();
+        backend.start_prepare_shaders(tx);
+        let mut waited = 0;
+        while backend.active_stop.lock().map(|g| g.is_none()).unwrap_or(true) && waited < 200 {
+            thread::sleep(Duration::from_millis(10));
+            waited += 1;
+        }
+        assert!(waited < 200, "the child was never registered");
+        backend.cancel_active();
+        assert!(backend.is_cancelled());
+        let mut cancelled = false;
+        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+            if matches!(ev, Event::Cancelled { ref what, .. } if what == "Prepare shaders") {
+                cancelled = true;
+                break;
+            }
+        }
+        assert!(cancelled, "no Cancelled event");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_shaders_forwards_launcher_env_and_runs_headless() {
+        let (backend, dir) = prepare_backend(
+            "backend-prepare-env",
+            "#!/bin/sh\nprintf 'probe AG_SH2_PROBE=%s HOS_SH2_EMPTY=%s HOS_HEADLESS=%s\\n' \"${AG_SH2_PROBE-unset}\" \"${HOS_SH2_EMPTY-unset}\" \"${HOS_HEADLESS-unset}\"\nprintf '@@done shaders\\n'\nexit 0\n",
+        );
+        std::fs::write(&backend.layout.env_file, b"AG_GAME_LIB=0\nAG_SH2_PROBE=hello\nHOS_SH2_EMPTY=\n").unwrap();
+        std::env::set_var("HOS_SH2_EMPTY", "present");
+        let (tx, rx) = mpsc::channel();
+        backend.run_prepare_shaders(tx);
+        std::env::remove_var("HOS_SH2_EMPTY");
+        let evs: Vec<Event> = rx.try_iter().collect();
+        assert!(
+            evs.iter().any(|e| matches!(e, Event::Log(s) if s == "probe AG_SH2_PROBE=hello HOS_SH2_EMPTY=unset HOS_HEADLESS=1")),
+            "{evs:?}"
+        );
+        assert!(evs.iter().any(|e| matches!(e, Event::Done { ok: true, heading, .. } if heading == "Prepare shaders")), "{evs:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_shaders_ignores_the_launch_wrapper() {
+        use std::os::unix::fs::PermissionsExt;
+        let (backend, dir) = prepare_backend("backend-prepare-wrapper", "#!/bin/sh\nprintf '@@done shaders\\n'\nexit 0\n");
+        let sentinel = dir.join("wrapper-ran");
+        let wrapper = dir.join("wrapper.sh");
+        std::fs::write(&wrapper, format!("#!/bin/sh\ntouch '{}'\nexit 0\n", sentinel.display())).unwrap();
+        std::fs::set_permissions(&wrapper, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(
+            &backend.layout.env_file,
+            format!("AG_GAME_LIB=0\nAG_LAUNCH_ARGS={} --anything\n", wrapper.display()),
+        )
+        .unwrap();
+        let (tx, rx) = mpsc::channel();
+        backend.run_prepare_shaders(tx);
+        let evs: Vec<Event> = rx.try_iter().collect();
+        assert!(!sentinel.exists(), "the AG_LAUNCH_ARGS wrapper was run");
+        assert!(evs.iter().any(|e| matches!(e, Event::Done { ok: true, heading, .. } if heading == "Prepare shaders")), "{evs:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_shaders_cancelled_before_start_spawns_nothing() {
+        let sentinel = std::env::temp_dir().join(format!("afterglow-prepare-never-{}", std::process::id()));
+        let _ = std::fs::remove_file(&sentinel);
+        let (backend, dir) = prepare_backend(
+            "backend-prepare-precancel",
+            &format!("#!/bin/sh\ntouch '{}'\nprintf '@@done shaders\\n'\nexit 0\n", sentinel.display()),
+        );
+        backend.cancel_active();
+        assert!(backend.is_cancelled());
+        let (tx, rx) = mpsc::channel();
+        backend.run_prepare_shaders(tx);
+        let evs: Vec<Event> = rx.try_iter().collect();
+        assert!(!sentinel.exists(), "the child was spawned after cancellation");
+        assert!(evs.iter().any(|e| matches!(e, Event::Cancelled { what, .. } if what == "Prepare shaders")), "{evs:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn prepare_shaders_without_done_marker_is_a_failure() {
+        let (backend, dir) = prepare_backend("backend-prepare-nodone", "#!/bin/sh\nexit 0\n");
+        let (tx, rx) = mpsc::channel();
+        backend.run_prepare_shaders(tx);
+        let evs: Vec<Event> = rx.try_iter().collect();
+        assert!(
+            evs.iter().any(|e| matches!(e, Event::Done { ok: false, heading, detail } if heading == "Prepare shaders" && detail == "the game exited without completing shader preparation")),
+            "{evs:?}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
