@@ -546,13 +546,25 @@ pub fn config(l: &crate::layout::Layout) -> UpdateConfig {
     }
 }
 
-/// Whether the startup auto-check is on (off by default).
+/// Whether the startup auto-check is on (off by default; Nix installs never check).
 pub fn auto_check_enabled(l: &crate::layout::Layout) -> bool {
-    config(l).auto_check
+    !nix_managed_now() && config(l).auto_check
 }
 
 /// `--check-update`: read-only status print. Exit 0 up to date, 1 update available, 2 unavailable/failed.
 pub fn cli_check() -> i32 {
+    cli_check_at(exe_dir().as_deref().unwrap_or(Path::new("")))
+}
+
+/// `--check-update` for a launcher in `here`; a Nix store install never contacts the feed.
+pub fn cli_check_at(here: &Path) -> i32 {
+    if under_store(here) {
+        println!(
+            "Afterglow launcher {}: updates are managed by Nix (nothing to check)",
+            crate::version_string()
+        );
+        return 2;
+    }
     let l = crate::layout::Layout::default();
     let cfg = config(&l);
     println!(
@@ -560,11 +572,7 @@ pub fn cli_check() -> i32 {
         crate::version_string()
     );
     println!("  feed:     {} ({} channel)", cfg.feed, cfg.channel.as_str());
-    let here = std::env::current_exe()
-        .ok()
-        .and_then(|p| p.parent().map(Path::to_path_buf))
-        .unwrap_or_default();
-    let kind = detect_target(&here);
+    let kind = detect_target(here);
     println!("  target:   {}", kind.label());
     match check(&cfg.feed, cfg.channel) {
         Ok(CheckOutcome::UpToDate { detail, .. }) => {
@@ -610,6 +618,16 @@ fn short_sha_or_unknown(s: &str) -> String {
 
 fn under_store(p: &Path) -> bool {
     p.starts_with("/nix/store")
+}
+
+/// The folder the running executable lives in; None when unknown.
+pub fn exe_dir() -> Option<PathBuf> {
+    std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))
+}
+
+/// Nix owns updates when the launcher runs from the store (the store is read-only).
+pub fn nix_managed_now() -> bool {
+    exe_dir().is_some_and(|d| under_store(&d))
 }
 
 fn system_owned(dir: &Path) -> bool {
@@ -1083,7 +1101,7 @@ pub fn cleanup_applied(bundle: &Path) -> bool {
 
 /// Best-effort startup cleanup using the running executable's folder.
 pub fn startup_cleanup() -> bool {
-    let Some(here) = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf)) else {
+    let Some(here) = exe_dir() else {
         return false;
     };
     cleanup_applied(&here)
@@ -1117,7 +1135,7 @@ pub fn pending_update_error(bundle: &Path) -> Option<String> {
 
 /// Best-effort startup check for a failed Windows update using the running executable's folder.
 pub fn startup_update_error() -> Option<String> {
-    let here = std::env::current_exe().ok().and_then(|p| p.parent().map(Path::to_path_buf))?;
+    let here = exe_dir()?;
     pending_update_error(&here)
 }
 
@@ -1900,5 +1918,18 @@ mod tests {
 
         fs::write(&l.env_file, "AG_AUTO_UPDATE=true\n").unwrap();
         assert!(config(&l).auto_check);
+    }
+
+    #[test]
+    fn under_store_matches_nix_store_only() {
+        assert!(under_store(Path::new("/nix/store/abc/bin")));
+        assert!(!under_store(Path::new("/tmp/x/bin")));
+        assert!(!under_store(Path::new("/usr/bin")));
+        assert!(!under_store(Path::new("/run/current-system/sw/bin")));
+    }
+
+    #[test]
+    fn cli_check_at_store_path_returns_2() {
+        assert_eq!(cli_check_at(Path::new("/nix/store/abc/bin")), 2);
     }
 }

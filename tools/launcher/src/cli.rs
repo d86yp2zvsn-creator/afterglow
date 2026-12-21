@@ -229,7 +229,8 @@ pub const USAGE_LINES: &[&str] = &[
     "  --check-update         ask the release feed once and print whether a newer build exists; nothing is downloaded or",
     "                         changed (exit 0 up to date, 1 update available, 2 unavailable or failed). AG_UPDATE_CHANNEL",
     "                         picks stable (default) or prerelease; AG_UPDATE_URL overrides the feed; AG_AUTO_UPDATE=1",
-    "                         checks at start (off by default)",
+    "                         checks at start (off by default); a Nix store build never checks (updates come from Nix,",
+    "                         exit 2)",
     "  --test-click           (tests) the window is never shown: it presses its button once, logs what it says and closes;",
     "                         it never opens the folder picker",
     "  --test-collect         (tests) the same with the \"Collect my logs\" button",
@@ -663,9 +664,13 @@ pub fn direct_start_enabled(l: &Layout) -> bool {
 }
 
 /// A double-click needs the window when the game is not ready or an update is available.
-pub fn direct_pending(badge: crate::ui::state::CheckBadge, update: &Result<crate::updater::CheckOutcome, String>) -> bool {
+/// `None` means no update check ran (Nix-managed launcher).
+pub fn direct_pending(
+    badge: crate::ui::state::CheckBadge,
+    update: Option<&Result<crate::updater::CheckOutcome, String>>,
+) -> bool {
     badge != crate::ui::state::CheckBadge::Ready
-        || matches!(update, Ok(crate::updater::CheckOutcome::Available(_)))
+        || matches!(update, Some(Ok(crate::updater::CheckOutcome::Available(_))))
 }
 
 /// The game's command line: the wrapper (if any), the exe, the image, then the folders quoted.
@@ -1664,9 +1669,11 @@ mod tests {
         std::fs::write(&l.env_file, "AG_START_DIRECT=1\n").unwrap();
         assert!(direct_start_enabled(&l));
         let up_to_date = Ok(crate::updater::CheckOutcome::UpToDate { current: "0".into(), detail: "ok".into() });
-        assert!(!direct_pending(crate::ui::state::CheckBadge::Ready, &up_to_date));
-        assert!(direct_pending(crate::ui::state::CheckBadge::NeedsGame, &up_to_date));
-        assert!(!direct_pending(crate::ui::state::CheckBadge::Ready, &Err("offline".into())));
+        assert!(!direct_pending(crate::ui::state::CheckBadge::Ready, Some(&up_to_date)));
+        assert!(direct_pending(crate::ui::state::CheckBadge::NeedsGame, Some(&up_to_date)));
+        assert!(!direct_pending(crate::ui::state::CheckBadge::Ready, Some(&Err("offline".into()))));
+        assert!(!direct_pending(crate::ui::state::CheckBadge::Ready, None));
+        assert!(direct_pending(crate::ui::state::CheckBadge::NeedsGame, None));
         std::fs::remove_dir_all(&l.root).unwrap();
     }
 

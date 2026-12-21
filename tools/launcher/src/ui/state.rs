@@ -1678,6 +1678,8 @@ pub struct OptionsModel {
     /// Release channel (`AG_UPDATE_CHANNEL`, stable default), staged.
     update_channel: crate::updater::Channel,
     saved_update_channel: crate::updater::Channel,
+    /// Nix owns updates for this build: the update rows are hidden and Reset leaves them alone.
+    nix_managed: bool,
     /// The Advanced tab's switches, by `ADV_KNOBS` index.
     knobs: Vec<bool>,
     saved_knobs: Vec<bool>,
@@ -1717,6 +1719,7 @@ impl Default for OptionsModel {
             saved_auto_update: false,
             update_channel: crate::updater::Channel::Stable,
             saved_update_channel: crate::updater::Channel::Stable,
+            nix_managed: false,
             knobs: vec![false; ADV_KNOBS.len()],
             saved_knobs: vec![false; ADV_KNOBS.len()],
             pad,
@@ -1980,6 +1983,15 @@ impl OptionsModel {
     pub fn adopt_update_channel(&mut self, channel: crate::updater::Channel) {
         self.update_channel = channel;
         self.saved_update_channel = channel;
+    }
+
+    /// Whether Nix owns updates for this build (`AG_AUTO_UPDATE` / `AG_UPDATE_CHANNEL` are hidden).
+    pub fn nix_managed(&self) -> bool {
+        self.nix_managed
+    }
+
+    pub fn adopt_nix_managed(&mut self, on: bool) {
+        self.nix_managed = on;
     }
 
     /// An Advanced tab switch, as its row shows it.
@@ -2257,8 +2269,11 @@ impl OptionsModel {
         self.direct = DirectOnline::default();
         self.local_server = true;
         self.launch_args.clear();
-        self.auto_update = false;
-        self.update_channel = crate::updater::Channel::Stable;
+        // Hidden under Nix: resetting them would dirty a row the user cannot see.
+        if !self.nix_managed {
+            self.auto_update = false;
+            self.update_channel = crate::updater::Channel::Stable;
+        }
         self.reset_controls();
         for on in self.knobs.iter_mut() {
             *on = false;
@@ -3329,6 +3344,18 @@ mod tests {
         o.reset();
         assert!(!o.auto_update());
         assert_eq!(o.update_channel(), crate::updater::Channel::Stable);
+    }
+
+    #[test]
+    fn nix_managed_reset_keeps_hidden_update_settings() {
+        let mut o = OptionsModel::new();
+        o.adopt_nix_managed(true);
+        o.adopt_auto_update(true);
+        o.adopt_update_channel(crate::updater::Channel::Prerelease);
+        o.reset();
+        assert!(o.auto_update(), "Reset must not touch the hidden auto-update switch");
+        assert_eq!(o.update_channel(), crate::updater::Channel::Prerelease);
+        assert!(o.dirty_rows().is_empty(), "{:?}", o.dirty_rows());
     }
 
     #[test]

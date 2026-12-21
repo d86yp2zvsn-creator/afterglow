@@ -46,12 +46,17 @@ fn main() {
             let backend = afterglow_launcher::ui::backend::LiveBackend::new(a.clone());
             afterglow_launcher::updater::startup_cleanup();
             let (badge, _) = backend.check();
-            let cfg = afterglow_launcher::updater::config(&backend.layout);
-            let upd = afterglow_launcher::updater::check(&cfg.feed, cfg.channel);
-            if !afterglow_launcher::cli::direct_pending(badge, &upd) {
+            // A Nix store launcher never asks the feed; only a not-ready badge keeps the window.
+            let upd = if afterglow_launcher::updater::nix_managed_now() {
+                None
+            } else {
+                let cfg = afterglow_launcher::updater::config(&backend.layout);
+                Some(afterglow_launcher::updater::check(&cfg.feed, cfg.channel))
+            };
+            if !afterglow_launcher::cli::direct_pending(badge, upd.as_ref()) {
                 std::process::exit(afterglow_launcher::cli::run_args(vec!["--play".to_string()]));
             }
-            direct_update = Some(upd);
+            direct_update = upd;
         }
     }
     let stub_folder = std::env::var_os("AFTERGLOW_TEST_FOLDER").map(std::path::PathBuf::from);

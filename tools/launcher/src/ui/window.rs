@@ -44,6 +44,8 @@ pub struct LauncherView {
     pub backend: LiveBackend,
     /// Where a self-update could install for this build, probed once at start.
     update_target: crate::updater::TargetKind,
+    /// Nix owns updates for this build (the executable lives in /nix/store), probed once at start.
+    nix_managed: bool,
     /// A folder the picker returns without opening a dialog: `--test-*` and
     /// headless runs set it, so no window system is needed to finish a flow.
     pub stub_folder: Option<PathBuf>,
@@ -100,10 +102,12 @@ impl LauncherView {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let update_target = backend.update_target();
+        let nix_managed = crate::updater::nix_managed_now();
         let mut view = LauncherView {
             model,
             backend,
             update_target,
+            nix_managed,
             stub_folder,
             on_request: None,
             test_mode: None,
@@ -156,9 +160,19 @@ impl LauncherView {
         });
     }
 
-    /// Ask the release feed once, off the UI thread. Auto at start only when AG_AUTO_UPDATE says so.
+    /// Ask the release feed once, off the UI thread. Auto at start only when AG_AUTO_UPDATE says so;
+    /// a Nix store launcher never checks, since its updates come from Nix.
     fn start_update_check(&mut self) {
+        if self.nix_managed {
+            self.model.log.push("update: managed by Nix".to_string());
+            return;
+        }
+        if matches!(self.model.update, UpdateUiState::RestartReady(_)) {
+            self.model.log.push("update: already installed, restart to use it".to_string());
+            return;
+        }
         if !self.model.begin_update_check() {
+            self.model.log.push("update: a check or install is already running".to_string());
             return;
         }
         self.model.log.push("window: Check for updates".to_string());
@@ -437,16 +451,7 @@ impl LauncherView {
                 self.model.log.push("window: Collect my logs".to_string());
                 self.backend.start_logs(self.events_tx.clone());
             }
-            ActionRequest::CheckUpdate => {
-                if matches!(self.model.update, UpdateUiState::RestartReady(_)) {
-                    self.model.log.push("update: already installed, restart to use it".to_string());
-                } else if !self.model.begin_update_check() {
-                    self.model.log.push("update: a check or install is already running".to_string());
-                } else {
-                    self.model.log.push("window: Check for updates".to_string());
-                    self.backend.start_update_check(self.events_tx.clone());
-                }
-            }
+            ActionRequest::CheckUpdate => self.start_update_check(),
             ActionRequest::InstallUpdate => {
                 let plan = match &self.model.update {
                     UpdateUiState::Available(plan) => Some(plan.clone()),
@@ -992,6 +997,15 @@ impl LauncherView {
     /// The update status banner: manual Check for updates, Install update and Restart controls.
     fn update_banner(&self, cx: &mut Context<Self>) -> AnyElement {
         let muted = cx.theme().muted_foreground;
+        if self.nix_managed {
+            return theme::card()
+                .child(
+                    gpui_component::h_flex().gap_2().items_center().child(
+                        div().flex_1().min_w(px(0.)).text_xs().text_color(muted).child(NIX_UPDATES_NOTE),
+                    ),
+                )
+                .into_any_element();
+        }
         let danger = cx.theme().danger;
         let fg = cx.theme().foreground;
         let target = &self.update_target;
@@ -1140,6 +1154,10 @@ impl Drop for LauncherView {
         self.backend.cancel_active();
     }
 }
+
+/// The banner line a Nix store launcher shows instead of update controls.
+const NIX_UPDATES_NOTE: &str =
+    "Updates are managed by Nix (e.g. nix flake update or nix profile upgrade afterglow).";
 
 impl Render for LauncherView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {

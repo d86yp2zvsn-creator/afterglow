@@ -301,6 +301,7 @@ impl OptionsView {
         model.adopt_auto_update(auto_update);
         let update_channel = crate::updater::Channel::parse(&setting("AG_UPDATE_CHANNEL"));
         model.adopt_update_channel(update_channel);
+        model.adopt_nix_managed(crate::updater::nix_managed_now());
         for knob in ADV_KNOBS.iter() {
             model.adopt_knob(knob.key, knob.is_active(&setting(knob.key)));
         }
@@ -1323,37 +1324,40 @@ impl OptionsView {
             rows.push(self.knob_row(cx, knob));
             rows.push(Separator::horizontal().into_any_element());
         }
-        let auto_switch = Switch::new(ElementId::Name("switch-AG_AUTO_UPDATE".into()))
-            .checked(self.model.auto_update())
-            .disabled(self.model.running)
-            .on_change(cx.listener(|this, checked: &bool, window, cx| {
-                if this.model.set_auto_update(*checked) {
-                    this.sync_controls(window, cx, true);
-                }
-                cx.notify();
-            }));
-        rows.push(self.setting_row(
-            cx,
-            "AG_AUTO_UPDATE",
-            "Check for updates on launch",
-            "Off by default: when on, a start asks the release feed once. On writes AG_AUTO_UPDATE=1 to config/launcher_env.txt.",
-            1.0,
-            auto_switch.into_any_element(),
-        ));
-        rows.push(Separator::horizontal().into_any_element());
-        rows.push(self.setting_row(
-            cx,
-            "AG_UPDATE_CHANNEL",
-            "Update channel",
-            "Stable takes released versions; Pre-release follows the newest pre-release build (vX.Y.Z-<sha>). Saved as AG_UPDATE_CHANNEL in config/launcher_env.txt.",
-            1.0,
-            Select::new(&self.channel_select)
-                .small()
-                .w(px(130.))
+        // A Nix store launcher cannot self-update: no update rows to show.
+        if !self.model.nix_managed() {
+            let auto_switch = Switch::new(ElementId::Name("switch-AG_AUTO_UPDATE".into()))
+                .checked(self.model.auto_update())
                 .disabled(self.model.running)
-                .into_any_element(),
-        ));
-        rows.push(Separator::horizontal().into_any_element());
+                .on_change(cx.listener(|this, checked: &bool, window, cx| {
+                    if this.model.set_auto_update(*checked) {
+                        this.sync_controls(window, cx, true);
+                    }
+                    cx.notify();
+                }));
+            rows.push(self.setting_row(
+                cx,
+                "AG_AUTO_UPDATE",
+                "Check for updates on launch",
+                "Off by default: when on, a start asks the release feed once. On writes AG_AUTO_UPDATE=1 to config/launcher_env.txt.",
+                1.0,
+                auto_switch.into_any_element(),
+            ));
+            rows.push(Separator::horizontal().into_any_element());
+            rows.push(self.setting_row(
+                cx,
+                "AG_UPDATE_CHANNEL",
+                "Update channel",
+                "Stable takes released versions; Pre-release follows the newest pre-release build (vX.Y.Z-<sha>). Saved as AG_UPDATE_CHANNEL in config/launcher_env.txt.",
+                1.0,
+                Select::new(&self.channel_select)
+                    .small()
+                    .w(px(130.))
+                    .disabled(self.model.running)
+                    .into_any_element(),
+            ));
+            rows.push(Separator::horizontal().into_any_element());
+        }
         rows.push(self.setting_row(
             cx,
             "AG_LAUNCH_ARGS",

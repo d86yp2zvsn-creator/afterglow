@@ -124,6 +124,8 @@ Online play is optional: the window's **Online package** row takes the folder of
 
 `nix build .#afterglow` (also `packages.default`) builds the renderer and packages the single Rust binary as `bin/afterglow`, with the runtime sources under `share/afterglow` and the renderer at `lib/afterglow/afterglow_vk.so`. The binary links Wayland, X11, Vulkan, fontconfig and freetype at run time, and the packaged wrapper puts them on `LD_LIBRARY_PATH`. It needs Rust 1.100.0 (`gpui` 0.3.0 uses `trim_prefix_suffix` and `drop_guard`, stable since then), which the flake pins with rust-overlay; `nix develop` has the same toolchain and the mingw linker for the Windows target.
 
+A launcher running from the store never checks the release feed: the window says updates are managed by Nix, Settings hides the update rows, and `--check-update` prints that and exits 2.
+
 ### On Windows
 
 `tools/launcher/` is the Windows launcher too: `tools/launcher/build_launcher.cmd` builds it with `cargo` into `%WORK_DIR%\launcher`, staging `afterglow.exe` (one binary for the window and the command line). It also cross-builds on Linux for `x86_64-pc-windows-gnu`, like the game's own Windows build.
