@@ -2551,14 +2551,12 @@ Pool* pool_lookup(uint64_t guest, uint64_t size) {
                 if (it->second.hi > hi) hi = it->second.hi, grew = true;
             }
         }
-        if (hi - lo > (1ull << 30)) {   // (no larger than 1 GB: then as before, the chunk's pool alone, overlaps logged)
+        if (hi - lo > (1ull << 30)) {   // (no larger than 1 GB: never leave overlapping pools in `imported`)
             static int logged_big;
             if (logged_big++ < 8)
-                logf("vk: pool %#llx..%#llx would take in %zu pools, %llu MB: left overlapping", (unsigned long long)lo,
+                logf("vk: pool %#llx..%#llx would take in %zu pools, %llu MB: refused (over 1 GB)", (unsigned long long)lo,
                      (unsigned long long)hi, overlapped.size(), (unsigned long long)((hi - lo) >> 20));
-            lo = want_lo, hi = std::max(want_hi, imp != imported.end() ? imp->second.hi : 0);
-            overlapped.clear();
-            if (imp != imported.end()) overlapped.push_back(imp->first);
+            return nullptr;
         }
         Pool p;
         const auto t0 = std::chrono::steady_clock::now();

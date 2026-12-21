@@ -2715,7 +2715,9 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 // one whose size word is not a size inside its pool is taken the same way
                 if (d.count == 1 && d.cbuf_index != 0 && addr && !(addr & 3) && unit_mapped(addr)) {
                     const uint64_t end = gpu_pool_end(addr);
-                    bool sized = size && !stage_cbuf_word(s, st, d.cbuf_index, off + 12) && end > addr && size <= end - addr;
+                    // (afterglow) cap at 256 MB (matching table plausibility) so float/garbage words after bare pointers fall back.
+                    bool sized = size && size <= (256ull << 20) && !stage_cbuf_word(s, st, d.cbuf_index, off + 12) &&
+                                 end > addr && size <= end - addr;
                     // two pointers packed 8 bytes apart leave no room for a size word, so a single storage descriptor
                     // within 16 bytes of this one in the same cbuf never takes the sized path (RX_VK_SSBO_PAIR_BARE=0 turns it off)
                     static const bool pair_bare = [] { const char* v = getenv("RX_VK_SSBO_PAIR_BARE"); return !v || strcmp(v, "0"); }();
@@ -2730,6 +2732,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 }
                 const uint64_t base = addr & ~(salign - 1);
                 uint64_t n = std::max<uint64_t>(((size + (addr - base)) + 3) & ~3ull, 16);
+                const uint64_t raw_n = n;
                 {   // (afterglow, on by default, RX_VK_SSBO_STRETCH=0 turns it off: a read-only buffer bound to its pool's end, up to 64 MB)
                     static const bool stretch = [] { const char* v = getenv("RX_VK_SSBO_STRETCH"); return !v || strcmp(v, "0"); }();
                     if (stretch && !d.is_written && addr && d.count == 1)
@@ -2751,6 +2754,20 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 // end are whatever the constant buffer holds there, bound only when they look like a buffer
                 const bool plausible = d.count == 1 || (size && size <= (256ull << 20) && unit_mapped(base));
                 BufferRef b = addr && plausible ? gpu_buffer_bind_kind(base, n, d.is_written && !bare, (int)mirror2::BindKind::StorageRead) : BufferRef{};
+                // (afterglow) a stretched or bare single SSBO near a >1 GB pool boundary may be refused; retry un-stretched / smaller.
+                if (!b.buffer && d.count == 1 && addr && plausible) {
+                    if (n > raw_n) {
+                        b = gpu_buffer_bind_kind(base, raw_n, d.is_written && !bare, (int)mirror2::BindKind::StorageRead);
+                        if (b.buffer) n = raw_n;
+                    }
+                    if (!b.buffer && bare) {
+                        uint64_t m = (std::min(n, raw_n) / 2) & ~3ull;
+                        for (; !b.buffer && m >= (1ull << 20); m = (m / 2) & ~3ull) {
+                            b = gpu_buffer_bind_kind(base, m, d.is_written && !bare, (int)mirror2::BindKind::StorageRead);
+                            if (b.buffer) { n = m; break; }
+                        }
+                    }
+                }
                 // (AyyBeeDee20738, PR 138) a table entry's region that does not fit its pool this moment bound nothing, and the next
                 // frame bound it again: its reads flipped between the data and 0, the picture between bright and dark. Smaller,
                 // down to 1 MB, rather than nothing (and past what is bound the shaders' search now goes on to the page table)
