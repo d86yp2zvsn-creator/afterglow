@@ -1481,7 +1481,7 @@ pub struct LauncherChanges {
     pub launch_args: Option<String>,
     /// Startup update check (`AG_AUTO_UPDATE`, default off), when changed.
     pub auto_update: Option<bool>,
-    /// Release channel (`AG_UPDATE_CHANNEL`, stable default), when changed.
+    /// Release channel (`AG_UPDATE_CHANNEL`, the build's channel when unset), when changed.
     pub update_channel: Option<crate::updater::Channel>,
     /// The Advanced switches that moved, with their new state.
     pub knobs: Vec<(&'static str, bool)>,
@@ -1675,7 +1675,7 @@ pub struct OptionsModel {
     /// Startup update check (`AG_AUTO_UPDATE`, default off), staged.
     auto_update: bool,
     saved_auto_update: bool,
-    /// Release channel (`AG_UPDATE_CHANNEL`, stable default), staged.
+    /// Release channel (`AG_UPDATE_CHANNEL`, the build's channel when unset), staged.
     update_channel: crate::updater::Channel,
     saved_update_channel: crate::updater::Channel,
     /// Nix owns updates for this build: the update rows are hidden and Reset leaves them alone.
@@ -1717,8 +1717,8 @@ impl Default for OptionsModel {
             saved_launch_args: String::new(),
             auto_update: false,
             saved_auto_update: false,
-            update_channel: crate::updater::Channel::Stable,
-            saved_update_channel: crate::updater::Channel::Stable,
+            update_channel: crate::updater::default_channel(),
+            saved_update_channel: crate::updater::default_channel(),
             nix_managed: false,
             knobs: vec![false; ADV_KNOBS.len()],
             saved_knobs: vec![false; ADV_KNOBS.len()],
@@ -2272,7 +2272,7 @@ impl OptionsModel {
         // Hidden under Nix: resetting them would dirty a row the user cannot see.
         if !self.nix_managed {
             self.auto_update = false;
-            self.update_channel = crate::updater::Channel::Stable;
+            self.update_channel = crate::updater::default_channel();
         }
         self.reset_controls();
         for on in self.knobs.iter_mut() {
@@ -2483,6 +2483,15 @@ mod tests {
     fn row(name: &str) -> &'static OptionsRow {
         let i = OptionsModel::index_of(name).unwrap_or_else(|| panic!("no row {name}"));
         &OPTIONS_ROWS[i]
+    }
+
+    /// The other release channel: the opposite of `default`.
+    fn other_channel(default: crate::updater::Channel) -> crate::updater::Channel {
+        if default == crate::updater::Channel::Stable {
+            crate::updater::Channel::Prerelease
+        } else {
+            crate::updater::Channel::Stable
+        }
     }
 
     #[test]
@@ -3307,20 +3316,23 @@ mod tests {
 
     #[test]
     fn options_model_stages_update_settings_until_saved() {
+        let default = crate::updater::default_channel();
+        let other = other_channel(default);
         let mut o = OptionsModel::new();
         assert!(!o.auto_update(), "AG_AUTO_UPDATE defaults off");
-        assert_eq!(o.update_channel(), crate::updater::Channel::Stable);
+        assert_eq!(o.update_channel(), default);
+        assert!(!o.is_dirty(), "a fresh model has nothing to save: {:?}", o.dirty_rows());
         assert!(!o.set_auto_update(false));
-        assert!(!o.set_update_channel(crate::updater::Channel::Stable));
+        assert!(!o.set_update_channel(default));
         assert!(o.set_auto_update(true));
-        assert!(o.set_update_channel(crate::updater::Channel::Prerelease));
+        assert!(o.set_update_channel(other));
         assert!(o.is_dirty());
         assert_eq!(o.dirty_rows(), vec!["Check for updates on launch", "Update channel"]);
         assert_eq!(
             o.launcher_changes(),
             LauncherChanges {
                 auto_update: Some(true),
-                update_channel: Some(crate::updater::Channel::Prerelease),
+                update_channel: Some(other),
                 ..Default::default()
             }
         );
@@ -3330,31 +3342,32 @@ mod tests {
         o.running = false;
         let saved = o.save().unwrap();
         assert_eq!(saved.launcher.auto_update, Some(true));
-        assert_eq!(saved.launcher.update_channel, Some(crate::updater::Channel::Prerelease));
+        assert_eq!(saved.launcher.update_channel, Some(other));
         assert!(!o.is_dirty());
         assert_eq!(o.save(), Err(SaveError::NothingChanged));
 
         // Adopt reads the values back from the env file without dirtying.
         let mut o = OptionsModel::new();
         o.adopt_auto_update(true);
-        o.adopt_update_channel(crate::updater::Channel::Prerelease);
+        o.adopt_update_channel(other);
         assert!(!o.is_dirty());
         assert!(o.auto_update());
-        assert_eq!(o.update_channel(), crate::updater::Channel::Prerelease);
+        assert_eq!(o.update_channel(), other);
         o.reset();
         assert!(!o.auto_update());
-        assert_eq!(o.update_channel(), crate::updater::Channel::Stable);
+        assert_eq!(o.update_channel(), default);
     }
 
     #[test]
     fn nix_managed_reset_keeps_hidden_update_settings() {
+        let other = other_channel(crate::updater::default_channel());
         let mut o = OptionsModel::new();
         o.adopt_nix_managed(true);
         o.adopt_auto_update(true);
-        o.adopt_update_channel(crate::updater::Channel::Prerelease);
+        o.adopt_update_channel(other);
         o.reset();
         assert!(o.auto_update(), "Reset must not touch the hidden auto-update switch");
-        assert_eq!(o.update_channel(), crate::updater::Channel::Prerelease);
+        assert_eq!(o.update_channel(), other);
         assert!(o.dirty_rows().is_empty(), "{:?}", o.dirty_rows());
     }
 

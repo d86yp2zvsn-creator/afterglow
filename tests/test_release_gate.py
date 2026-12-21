@@ -262,6 +262,40 @@ class GateCliGitTest(unittest.TestCase):
         self.assertEqual(out["tag"], "v0.3.6")
         self.assertEqual(out["channel"], "stable")
 
+WANTED_CHANNEL = "AFTERGLOW_BUILD_CHANNEL: ${{ needs.changes.outputs.channel }}"
+
+
+def launcher_build_steps(text):
+    """(name, body) of every step in release.yml that builds the launcher (steps start with six spaces and "- ")."""
+    steps, name, body = [], None, []
+    for line in text.splitlines():
+        if line.startswith("      - "):
+            if name is not None:
+                steps.append((name, "\n".join(body)))
+            name, body = line[len("      - "):].strip(), []
+        elif name is not None:
+            body.append(line)
+    if name is not None:
+        steps.append((name, "\n".join(body)))
+    return [(n, b) for n, b in steps if "cargo build" in b and "launcher" in n.lower()]
+
+
+class ReleaseWorkflowChannelTest(unittest.TestCase):
+    """A pre-release build must start on the pre-release channel: the launcher build steps bake it in."""
+
+    WORKFLOW = ROOT / ".gitea" / "workflows" / "release.yml"
+
+    def test_every_launcher_build_step_passes_the_release_channel(self):
+        steps = launcher_build_steps(self.WORKFLOW.read_text(encoding="utf-8"))
+        self.assertEqual(
+            sorted(n for n, _ in steps),
+            ["name: Build the Linux launcher", "name: Build the Windows launcher"],
+            "release.yml no longer has the two launcher build steps this test checks",
+        )
+        for name, body in steps:
+            with self.subTest(step=name):
+                self.assertIn(WANTED_CHANNEL, [l.strip() for l in body.splitlines()])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -60,7 +60,7 @@ impl SelectItem for ChoiceItem {
     }
 }
 
-/// The release-channel choice: Stable (default) or Pre-release; the values are the saved AG_UPDATE_CHANNEL spellings.
+/// The release-channel choice: Stable or Pre-release; the values are the saved AG_UPDATE_CHANNEL spellings.
 pub fn update_channel_items() -> Vec<ChoiceItem> {
     vec![ChoiceItem::new(0, "Stable"), ChoiceItem::new(1, "Pre-release")]
 }
@@ -299,7 +299,7 @@ impl OptionsView {
             v == "1" || v.eq_ignore_ascii_case("true")
         };
         model.adopt_auto_update(auto_update);
-        let update_channel = crate::updater::Channel::parse(&setting("AG_UPDATE_CHANNEL"));
+        let update_channel = crate::updater::channel(&backend.layout);
         model.adopt_update_channel(update_channel);
         model.adopt_nix_managed(crate::updater::nix_managed_now());
         for knob in ADV_KNOBS.iter() {
@@ -1348,7 +1348,7 @@ impl OptionsView {
                 cx,
                 "AG_UPDATE_CHANNEL",
                 "Update channel",
-                "Stable takes released versions; Pre-release follows the newest pre-release build (vX.Y.Z-<sha>). Saved as AG_UPDATE_CHANNEL in config/launcher_env.txt.",
+                "Stable takes released versions; Pre-release follows the newest pre-release build (vX.Y.Z-<sha>). A pre-release download starts on Pre-release. Saved as AG_UPDATE_CHANNEL in config/launcher_env.txt.",
                 1.0,
                 Select::new(&self.channel_select)
                     .small()

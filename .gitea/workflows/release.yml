@@ -110,6 +110,7 @@ jobs:
         env:
           AFTERGLOW_GIT_COMMIT: ${{ github.sha }}
           AFTERGLOW_GIT_COMMIT_TIME: ${{ needs.changes.outputs.commit_time }}
+          AFTERGLOW_BUILD_CHANNEL: ${{ needs.changes.outputs.channel }}
           VULKAN_HEADERS_DIR: /usr
           SPIRV_HEADERS_DIR: /usr
           VMA_DIR: ${{ github.workspace }}/gpu/vk/compat/vma_direct
@@ -227,6 +228,7 @@ jobs:
         env:
           AFTERGLOW_GIT_COMMIT: ${{ github.sha }}
           AFTERGLOW_GIT_COMMIT_TIME: ${{ needs.changes.outputs.commit_time }}
+          AFTERGLOW_BUILD_CHANNEL: ${{ needs.changes.outputs.channel }}
         run: |
           Push-Location tools/launcher
           cargo build --release --target x86_64-pc-windows-gnullvm

@@ -2801,7 +2801,7 @@ GAME_DIR=/repo/dump
         assert_eq!(crate::envfile::setting(&backend.layout, "AG_AUTO_UPDATE"), "");
         assert_eq!(crate::envfile::setting(&backend.layout, "AG_UPDATE_CHANNEL"), "");
         assert!(!crate::updater::auto_check_enabled(&backend.layout));
-        assert_eq!(crate::updater::config(&backend.layout).channel, crate::updater::Channel::Stable);
+        assert_eq!(crate::updater::config(&backend.layout).channel, crate::updater::default_channel());
 
         backend
             .save_launcher(&LauncherChanges {

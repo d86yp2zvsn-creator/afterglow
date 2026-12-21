@@ -198,6 +198,18 @@ fn git_commit_time(repo: &Path) -> Option<u64> {
     String::from_utf8_lossy(&out.stdout).trim().parse().ok()
 }
 
+// Release channel of a shipped build: AFTERGLOW_BUILD_CHANNEL (CI) is stable or prerelease; unset or empty emits nothing.
+fn build_channel() {
+    println!("cargo:rerun-if-env-changed=AFTERGLOW_BUILD_CHANNEL");
+    let Ok(v) = std::env::var("AFTERGLOW_BUILD_CHANNEL") else { return };
+    let v = v.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "" => {}
+        "stable" | "prerelease" => println!("cargo:rustc-env=AG_BUILD_CHANNEL={v}"),
+        other => panic!("AFTERGLOW_BUILD_CHANNEL is not stable or prerelease: {other}"),
+    }
+}
+
 fn require_tool(name: &str) {
     match Command::new(name).arg("--version").output() {
         Ok(o) if o.status.success() => {}
@@ -325,6 +337,7 @@ fn main() {
     if let Some(t) = git_commit_time(&repo) {
         println!("cargo:rustc-env=AG_GIT_COMMIT_TIME={}", t);
     }
+    build_channel();
 
     // Bot Match text mod (botmatch_text.cpp calls host hos_kraken_decode)
     let zinc = zlib_include().unwrap_or_else(|| panic!("zlib.h was not found: libz-sys should have brought it"));

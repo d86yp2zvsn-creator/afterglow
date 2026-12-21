@@ -531,17 +531,38 @@ pub struct UpdateConfig {
     pub auto_check: bool,
 }
 
-/// `AG_UPDATE_URL` / `AG_UPDATE_CHANNEL` (stable default) / `AG_AUTO_UPDATE` (off unless `1` or `true`),
+/// The channel a build of this kind starts on: `AG_BUILD_CHANNEL` from build.rs, else `Stable`.
+pub fn default_channel() -> Channel {
+    match option_env!("AG_BUILD_CHANNEL") {
+        Some("prerelease") => Channel::Prerelease,
+        _ => Channel::Stable,
+    }
+}
+
+/// A saved `AG_UPDATE_CHANNEL` value, or `default` when it is empty.
+pub fn channel_or_default(s: &str, default: Channel) -> Channel {
+    if s.trim().is_empty() {
+        default
+    } else {
+        Channel::parse(s)
+    }
+}
+
+/// The channel a start follows: `AG_UPDATE_CHANNEL` when set, else the build's own channel.
+pub fn channel(l: &crate::layout::Layout) -> Channel {
+    channel_or_default(&crate::envfile::setting(l, "AG_UPDATE_CHANNEL"), default_channel())
+}
+
+/// `AG_UPDATE_URL` / `AG_UPDATE_CHANNEL` (the build's channel when unset) / `AG_AUTO_UPDATE` (off unless `1` or `true`),
 /// from `config/launcher_env.txt` or the process environment.
 pub fn config(l: &crate::layout::Layout) -> UpdateConfig {
     let url = crate::envfile::setting(l, "AG_UPDATE_URL");
     let url = url.trim();
-    let ch = crate::envfile::setting(l, "AG_UPDATE_CHANNEL");
     let auto = crate::envfile::setting(l, "AG_AUTO_UPDATE");
     let auto = auto.trim();
     UpdateConfig {
         feed: if url.is_empty() { FEED_URL.to_string() } else { url.to_string() },
-        channel: Channel::parse(&ch),
+        channel: channel(l),
         auto_check: auto == "1" || auto.eq_ignore_ascii_case("true"),
     }
 }
@@ -1897,7 +1918,7 @@ mod tests {
         std::env::remove_var("AG_UPDATE_URL");
         let c = config(&l);
         assert!(!c.auto_check, "AG_AUTO_UPDATE defaults off");
-        assert_eq!(c.channel, Channel::Stable);
+        assert_eq!(c.channel, default_channel());
         assert_eq!(c.feed, FEED_URL);
         assert!(!auto_check_enabled(&l));
 
@@ -1918,6 +1939,18 @@ mod tests {
 
         fs::write(&l.env_file, "AG_AUTO_UPDATE=true\n").unwrap();
         assert!(config(&l).auto_check);
+        // An empty AG_UPDATE_CHANNEL is no choice: the build's own channel applies.
+        assert_eq!(config(&l).channel, default_channel());
+    }
+
+    #[test]
+    fn channel_or_default_keeps_an_explicit_choice_over_the_build_channel() {
+        assert_eq!(channel_or_default("", Channel::Prerelease), Channel::Prerelease);
+        assert_eq!(channel_or_default("  ", Channel::Prerelease), Channel::Prerelease);
+        assert_eq!(channel_or_default("", Channel::Stable), Channel::Stable);
+        assert_eq!(channel_or_default("stable", Channel::Prerelease), Channel::Stable);
+        assert_eq!(channel_or_default("prerelease", Channel::Stable), Channel::Prerelease);
+        assert_eq!(channel_or_default(" Prerelease ", Channel::Stable), Channel::Prerelease);
     }
 
     #[test]
