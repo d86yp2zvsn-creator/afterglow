@@ -10,6 +10,7 @@ import hashlib
 import io
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import tempfile
@@ -806,6 +807,90 @@ class TestToolchainHostWhich(unittest.TestCase):
                 self.assertTrue(toolchain.in_mingw(os.path.join(mroot, "bin", "clang++")))
                 self.assertTrue(toolchain.in_mingw(os.path.join(link, "bin", "clang++")))
                 self.assertFalse(toolchain.in_mingw(os.path.join(d, "elsewhere", "clang++")))
+
+
+def _minimal_pe64(dll_names):
+    """Build a minimal synthetic PE32+ image whose import directory names dll_names."""
+    pe_off = 0x80
+    opt_sz = 240
+    sec_rva = 0x1000
+    sec_raw = 0x200
+    # Import descriptors (20 bytes each + 20-byte null terminator), followed by NUL-terminated ASCII DLL names
+    desc_bytes = (len(dll_names) + 1) * 20
+    name_blobs = bytearray()
+    descs = bytearray()
+    for name in dll_names:
+        name_rva = sec_rva + desc_bytes + len(name_blobs)
+        name_blobs.extend(name.encode("ascii") + b"\x00")
+        descs.extend(struct.pack("<IIIII", 0, 0, 0, name_rva, 0))
+    descs.extend(b"\x00" * 20)
+    sec_data = bytes(descs + name_blobs)
+
+    buf = bytearray(sec_raw + len(sec_data))
+    buf[0:2] = b"MZ"
+    struct.pack_into("<I", buf, 0x3C, pe_off)
+    buf[pe_off:pe_off + 4] = b"PE\x00\x00"
+    struct.pack_into("<HH", buf, pe_off + 6, 1, 0)
+    struct.pack_into("<H", buf, pe_off + 20, opt_sz)
+    opt_off = pe_off + 24
+    struct.pack_into("<H", buf, opt_off, 0x20B)  # PE32+
+    # DataDirectory[1] = IMAGE_DIRECTORY_ENTRY_IMPORT at opt_off + 112 + 8
+    struct.pack_into("<II", buf, opt_off + 120, sec_rva, len(descs))
+    # Single section header (.rdata)
+    sec_off = opt_off + opt_sz
+    buf[sec_off:sec_off + 8] = b".rdata\x00\x00"
+    struct.pack_into("<IIII", buf, sec_off + 8, len(sec_data), sec_rva, len(sec_data), sec_raw)
+    buf[sec_raw:sec_raw + len(sec_data)] = sec_data
+    return bytes(buf)
+
+
+class TestPeImportsAndMingwToolDeps(unittest.TestCase):
+    def test_pe_dll_imports_reads_synthetic_pe32plus_and_ignores_non_pe(self):
+        with tempfile.TemporaryDirectory() as d:
+            pe = os.path.join(d, "tool.exe")
+            put(pe, _minimal_pe64(["libLLVM-23.dll", "KERNEL32.dll", "libc++.dll"]))
+            self.assertEqual(make_bundle._pe_dll_imports(pe), ["libLLVM-23.dll", "KERNEL32.dll", "libc++.dll"])
+            non_pe = os.path.join(d, "script.sh")
+            put(non_pe, b"#!/bin/sh\necho hi\n")
+            self.assertEqual(make_bundle._pe_dll_imports(non_pe), [])
+
+    def test_place_mingw_tool_deps_stages_stub_driver_and_transitive_dlls(self):
+        with tempfile.TemporaryDirectory() as d:
+            mroot = os.path.join(d, "mingw")
+            conv = os.path.join(d, "conv")
+            put(os.path.join(conv, "bin", "clang.exe"), _minimal_pe64(["KERNEL32.dll"]))
+            put(os.path.join(conv, "bin", "llvm-cxxfilt.exe"), _minimal_pe64(["libLLVM-23.dll"]))
+            put(os.path.join(mroot, "bin", "clang-23.exe"), _minimal_pe64(["libclang-cpp.dll"]))
+            put(os.path.join(mroot, "bin", "libLLVM-23.dll"), _minimal_pe64(["libc++.dll"]))
+            put(os.path.join(mroot, "bin", "libclang-cpp.dll"), _minimal_pe64(["libLLVM-23.dll"]))
+            put(os.path.join(mroot, "bin", "libc++.dll"), _minimal_pe64(["libunwind.dll"]))
+            put(os.path.join(mroot, "bin", "libunwind.dll"), _minimal_pe64(["KERNEL32.dll"]))
+            put(os.path.join(mroot, "bin", "liblldb.dll"), _minimal_pe64(["KERNEL32.dll"]))
+            make_bundle._place_mingw_tool_deps(mroot, conv, "23", ".exe")
+            staged = sorted(os.listdir(os.path.join(conv, "bin")))
+            self.assertEqual(
+                staged,
+                ["clang-23.exe", "clang.exe", "libLLVM-23.dll", "libc++.dll",
+                 "libclang-cpp.dll", "libunwind.dll", "llvm-cxxfilt.exe"],
+            )
+
+    def test_place_mingw_tool_deps_skips_full_clang_and_non_exe_host(self):
+        with tempfile.TemporaryDirectory() as d:
+            mroot = os.path.join(d, "mingw")
+            conv = os.path.join(d, "conv")
+            # Full-size clang.exe (>= 512 KB) should not duplicate clang-23.exe
+            put(os.path.join(conv, "bin", "clang.exe"), _minimal_pe64(["KERNEL32.dll"]) + b"\x00" * (512 * 1024))
+            put(os.path.join(mroot, "bin", "clang-23.exe"), _minimal_pe64(["libLLVM-23.dll"]))
+            put(os.path.join(mroot, "bin", "libLLVM-23.dll"), _minimal_pe64(["KERNEL32.dll"]))
+            make_bundle._place_mingw_tool_deps(mroot, conv, "23", ".exe")
+            self.assertEqual(sorted(os.listdir(os.path.join(conv, "bin"))), ["clang.exe"])
+
+            # Linux-host cross-build (suffix == "") must not stage clang-23
+            conv_lin = os.path.join(d, "conv-lin")
+            put(os.path.join(conv_lin, "bin", "clang"), b"ELF")
+            put(os.path.join(mroot, "bin", "clang-23"), b"ELF")
+            make_bundle._place_mingw_tool_deps(mroot, conv_lin, "23", "")
+            self.assertEqual(sorted(os.listdir(os.path.join(conv_lin, "bin"))), ["clang"])
 
 
 if __name__ == "__main__":

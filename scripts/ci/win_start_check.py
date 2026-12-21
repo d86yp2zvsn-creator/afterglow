@@ -16,20 +16,43 @@ LOADER_CODES = {
 
 
 def main(argv=None):
-    argv = sys.argv[1:] if argv is None else argv
-    if len(argv) != 1:
-        print("usage: win_start_check.py <exe>")
+    argv = list(sys.argv[1:] if argv is None else argv)
+    clean_path = False
+    probe_arg = "--help"
+    pos = []
+    i = 0
+    while i < len(argv):
+        if argv[i] == "--clean-path":
+            clean_path = True
+        elif argv[i] == "--arg" and i + 1 < len(argv):
+            i += 1
+            probe_arg = argv[i]
+        else:
+            pos.append(argv[i])
+        i += 1
+    if len(pos) != 1:
+        print("usage: win_start_check.py [--clean-path] [--arg <flag>] <exe>")
         return 2
-    exe = argv[0]
+    exe = pos[0]
     if os.name != "nt":
         print("win_start_check: Windows only")
         return 2
+    env = None
+    if clean_path:
+        sysroot = os.environ.get("SystemRoot", r"C:\Windows")
+        env = {
+            "SystemRoot": sysroot,
+            "SystemDrive": os.environ.get("SystemDrive", "C:"),
+            "PATH": "%s\\System32;%s" % (sysroot, sysroot),
+            "TEMP": os.environ.get("TEMP", sysroot + "\\Temp"),
+            "TMP": os.environ.get("TMP", sysroot + "\\Temp"),
+        }
     ctypes.windll.kernel32.SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX | SEM_NOOPENFILEERRORBOX)
     try:
-        p = subprocess.run([exe, "--help"], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.PIPE, timeout=60)
+        p = subprocess.run([exe, probe_arg], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, env=env, timeout=60)
     except (OSError, subprocess.TimeoutExpired) as e:
-        print("FAIL %s --help: %s" % (exe, e))
+        print("FAIL %s %s: %s" % (exe, probe_arg, e))
         return 1
     code = p.returncode & 0xFFFFFFFF
     out = p.stdout.decode("utf-8", "replace")
@@ -40,9 +63,9 @@ def main(argv=None):
     if err.strip():
         print(err.strip()[:400])
     if code != 0:
-        print("FAIL %s --help exited 0x%08X" % (exe, code))
+        print("FAIL %s %s exited 0x%08X" % (exe, probe_arg, code))
         return 1
-    print("OK %s --help" % exe)
+    print("OK %s %s" % (exe, probe_arg))
     return 0
 
 

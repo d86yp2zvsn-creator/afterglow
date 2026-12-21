@@ -23,6 +23,7 @@ import hashlib
 import json
 import os
 import shutil
+import struct
 import subprocess
 import sys
 import urllib.request
@@ -403,6 +404,97 @@ def python_import_check(root, scratch=None, lz4_src=None):
     return selftest_run([exe, "-c", code, src], capture_output=True, text=True, env=child_env)
 
 
+def _pe_dll_imports(path):
+    """Return the imported DLL names of a PE32/PE32+ image (empty list for non-PE files)."""
+    with open(path, "rb") as f:
+        data = f.read()
+    if len(data) < 0x40 or data[:2] != b"MZ":
+        return []
+    pe_off = struct.unpack_from("<I", data, 0x3C)[0]
+    if pe_off + 24 > len(data) or data[pe_off:pe_off + 4] != b"PE\x00\x00":
+        return []
+    n_sec = struct.unpack_from("<H", data, pe_off + 6)[0]
+    opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+    opt_off = pe_off + 24
+    if opt_off + opt_sz > len(data) or opt_sz < 96:
+        return []
+    magic = struct.unpack_from("<H", data, opt_off)[0]
+    if magic == 0x20B:      # PE32+
+        dd_off = opt_off + 112
+    elif magic == 0x10B:    # PE32
+        dd_off = opt_off + 96
+    else:
+        return []
+    if dd_off + 16 > opt_off + opt_sz:
+        return []
+    imp_rva, imp_sz = struct.unpack_from("<II", data, dd_off + 8)
+    if not imp_rva or not imp_sz:
+        return []
+    sec_off = opt_off + opt_sz
+    secs = []
+    for i in range(n_sec):
+        off = sec_off + i * 40
+        if off + 40 > len(data):
+            break
+        vsize, va, rsize, rptr = struct.unpack_from("<IIII", data, off + 8)
+        secs.append((va, max(vsize, rsize), rsize, rptr))
+
+    def rva_to_off(rva):
+        for va, span, rsize, rptr in secs:
+            if va <= rva < va + span:
+                delta = rva - va
+                if delta < rsize and rptr + delta < len(data):
+                    return rptr + delta
+        return None
+
+    pos = rva_to_off(imp_rva)
+    if pos is None:
+        return []
+    names = []
+    while pos + 20 <= len(data):
+        ilt, _ts, _fwd, name_rva, iat = struct.unpack_from("<IIIII", data, pos)
+        if not (ilt or name_rva or iat):
+            break
+        noff = rva_to_off(name_rva)
+        if noff is not None:
+            end = data.find(b"\x00", noff)
+            if end > noff:
+                names.append(data[noff:end].decode("ascii", "ignore"))
+        pos += 20
+    return names
+
+
+def _place_mingw_tool_deps(mroot, conv, major, suffix):
+    """Stage clang-<major>.exe (when llvm-mingw's clang.exe is a small wrapper stub) and the transitive
+    DLL closure from AFTERGLOW_MINGW/bin needed by every staged tool in converter/bin."""
+    if suffix.lower() != ".exe":
+        return
+    mbin = os.path.join(mroot, "bin")
+    cbin = os.path.join(conv, "bin")
+    clang_staged = os.path.join(cbin, "clang.exe")
+    clang_real = "clang-%s.exe" % major
+    clang_real_src = os.path.join(mbin, clang_real)
+    # llvm-mingw ships clang.exe/clang++.exe as ~14 KB wrapper stubs that exec clang-<major>.exe;
+    # only stage clang-<major>.exe when clang.exe is actually a small wrapper (< 512 KB).
+    if (os.path.isfile(clang_real_src) and os.path.isfile(clang_staged)
+            and os.path.getsize(clang_staged) < 512 * 1024):
+        place(clang_real_src, os.path.join(cbin, clang_real))
+    avail = {f.lower(): f for f in os.listdir(mbin) if f.lower().endswith(".dll")}
+    staged = set()
+    queue = [os.path.join(cbin, f) for f in sorted(os.listdir(cbin)) if f.lower().endswith(".exe")]
+    while queue:
+        cur = queue.pop(0)
+        for dll in _pe_dll_imports(cur):
+            key = dll.lower()
+            if key in avail and key not in staged:
+                staged.add(key)
+                real_name = avail[key]
+                src = os.path.join(mbin, real_name)
+                dst = os.path.join(cbin, real_name)
+                place(src, dst)
+                queue.append(dst)
+
+
 def place_mingw(conv, a, man):
     """--mingw: llvm-mingw's x86_64 tools, headers and libraries (AFTERGLOW_MINGW), and RX_WIN_SYSROOT's Windows
     libraries (SDL2, FFmpeg, OpenSSL, opus): headers, import/static libraries, and the DLLs that go beside the game.
@@ -445,6 +537,7 @@ def place_mingw(conv, a, man):
                 if any(p.isdigit() for p in v.split("."))]
     major = max(versions, key=lambda v: [int(p) for p in v.split(".") if p.isdigit()])
     man["clang_major"] = major
+    _place_mingw_tool_deps(mroot, conv, major, man["tool_suffix"])
     res = os.path.join(mroot, "lib", "clang", major)
     place_tree(os.path.join(res, "include"), os.path.join(conv, "lib", "clang", major, "include"))
     builtins = "libclang_rt.builtins-x86_64.a"
