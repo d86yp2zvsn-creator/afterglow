@@ -308,7 +308,7 @@ impl OptionsView {
         let mut sliders: Vec<(&'static str, Entity<SliderState>)> = Vec::new();
         let mut selects: Vec<(&'static str, Entity<SelectState<SearchableVec<ChoiceItem>>>, Pixels)> = Vec::new();
         let mut subscriptions = Vec::new();
-        for row in OPTIONS_ROWS.iter() {
+        for row in OPTIONS_ROWS.iter().filter(|r| row_available(r)) {
             let name = row.name;
             if matches!(row.kind, RowKind::Percent | RowKind::Scale) {
                 let state = cx.new(|_| {
@@ -954,7 +954,7 @@ impl OptionsView {
             rows.push(Separator::horizontal().into_any_element());
         }
         for (index, row) in OPTIONS_ROWS.iter().enumerate() {
-            if row.tab != self.model.tab {
+            if row.tab != self.model.tab || !row_available(row) {
                 continue;
             }
             let dim = if self.model.enabled(row) { 1.0 } else { 0.45 };

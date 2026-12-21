@@ -29,7 +29,7 @@ pub const KEYS: &[(&str, i32, i32)] = &[
     ("fx_ca", 0, 1), ("fx_dof", 0, 1), ("fx_motion_blur", 0, 1), ("fps_counter", 0, 1), ("game_speed", 0, 1),
     ("controller_in_background", 0, 1), ("mouse_camera", 0, 1), ("mouse_sensitivity", 10, 500),
     ("invert_mouse_vertical", 0, 1), ("invert_camera_x", 0, 1), ("invert_camera_y", 0, 1),
-    ("layout_preset", 0, 3), ("controller_type", 0, 3), ("kbm_prompts", 0, 1),
+    ("layout_preset", 0, 3), ("controller_type", 0, 3), ("kbm_prompts", 0, 1), ("display_backend", 0, 2),
 ];
 
 /// The game's process names (Linux /proc/<pid>/comm holds at most 15 characters: "afterglow" fits).
@@ -365,6 +365,10 @@ mod tests {
         assert!(ini.set_int("frame_generation", 1).is_err());
         assert!(ini.set_int("fps_limit", 501).is_err());
         assert!(ini.set_int("render_pct", 20).is_err());
+        assert!(ini.set_int("display_backend", 3).is_err());
+        ini.set_int("display_backend", 2).unwrap();
+        assert_eq!(ini.get("display_backend"), Some("2"));
+        ini.remove("display_backend");
         ini.set_int("fps_limit", 75).unwrap();
         assert_eq!(ini.render(), "options_version=6\nfps_limit=75\n");
     }

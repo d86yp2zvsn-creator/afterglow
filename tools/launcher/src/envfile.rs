@@ -154,6 +154,16 @@ mod tests {
     }
 
     #[test]
+    fn sdl_display_names_are_never_passed_through() {
+        assert!(!passed_name("SDL_VIDEODRIVER"));
+        assert!(!passed_name("SDL_VIDEO_DRIVER"));
+        let l = bundle("sdl", "SDL_VIDEODRIVER=wayland\nSDL_VIDEO_DRIVER=x11\n");
+        let lines = env_file_lines(&l);
+        assert_eq!(lines.len(), 2);
+        assert!(!lines[0].ok && !lines[1].ok);
+    }
+
+    #[test]
     fn what_may_be_set() {
         let l = bundle("a", "# a comment\nHOS_CRASH_REPORT=0\nset AG_GAME_LOG=0\nAG_LAUNCHER_NO_CONSOLE=1\nOTHER=1\nnoequals\n  DUSK_X = 2 \nRX_VK_PRECOMPILE=1\n");
         let lines = env_file_lines(&l);

@@ -12,6 +12,49 @@ use crate::layout::{crash_notice, find_layout, redact_for, Layout, HIDDEN_LABELS
 use crate::util::{env, full, is_dir, read_text, show, trim, write_text};
 use crate::ways::{pick_way, standin_dir, Way};
 
+/// The game's display driver on Linux. X11 selects SDL's X11 driver;
+/// under a Wayland desktop that driver runs through XWayland.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayBackend {
+    Auto,
+    Wayland,
+    X11,
+}
+
+impl DisplayBackend {
+    pub fn parse(value: &str) -> Option<Self> {
+        let value = value.trim();
+        if value.eq_ignore_ascii_case("auto") { Some(Self::Auto) }
+        else if value.eq_ignore_ascii_case("wayland") { Some(Self::Wayland) }
+        else if value.eq_ignore_ascii_case("x11") { Some(Self::X11) }
+        else { None }
+    }
+
+    pub fn from_code(value: i32) -> Self {
+        match value {
+            1 => Self::Wayland,
+            n if n >= 2 => Self::X11,
+            _ => Self::Auto,
+        }
+    }
+
+    pub fn code(self) -> i32 {
+        match self { Self::Auto => 0, Self::Wayland => 1, Self::X11 => 2 }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self { Self::Auto => "Auto", Self::Wayland => "Wayland", Self::X11 => "X11" }
+    }
+
+    fn sdl_driver(self) -> Option<&'static str> {
+        match self {
+            Self::Auto => None,
+            Self::Wayland => Some("wayland"),
+            Self::X11 => Some("x11"),
+        }
+    }
+}
+
 /// The online settings a log must not hold (`online::HIDDEN`).
 pub use crate::online::HIDDEN;
 
@@ -27,6 +70,7 @@ pub struct Args {
     pub converter: Option<String>,
     pub march: Option<String>,
     pub jobs: Option<String>,
+    pub display_backend: Option<String>,
     pub game_lib: bool,
     pub check_only: bool,
     pub selftest: bool,
@@ -98,6 +142,7 @@ pub fn parse(args: &[String]) -> Args {
             "--converter" => a.converter = value(args, &mut i, &mut a.bad, &s),
             "--march" => a.march = value(args, &mut i, &mut a.bad, &s),
             "--jobs" => a.jobs = value(args, &mut i, &mut a.bad, &s),
+            "--display-backend" => a.display_backend = value(args, &mut i, &mut a.bad, &s),
             "--game-lib" => a.game_lib = true,
             "--check-only" => a.check_only = true,
             "--selftest" => a.selftest = true,
@@ -134,6 +179,11 @@ pub fn parse(args: &[String]) -> Args {
             a.bad = "--jobs takes a number of jobs".to_string();
         }
     }
+    if let Some(b) = a.display_backend.as_deref() {
+        if DisplayBackend::parse(b).is_none() {
+            a.bad = "--display-backend takes auto, wayland or x11".to_string();
+        }
+    }
     if let Some(s) = a.online_switches.as_deref() {
         if !s.is_empty() && s != "on" && s != "off" {
             a.bad = "--online-switches takes on or off".to_string();
@@ -163,6 +213,7 @@ pub const USAGE_LINES: &[&str] = &[
     "  --play                 start at once, no window",
     "  --console              keep a console window for the launcher's own messages (Windows; the Advanced switch keeps it on)",
     "  --simulate             print what a start would do; nothing is written or started",
+    "  --display-backend auto|wayland|x11   Linux: the game's display driver (auto follows the desktop; X11 runs through XWayland under Wayland)",
     "  --botmatch on|off      set the Bot Match switch and quit",
     "  --build-mod <folder>   write the Bot Match text into <folder> (a check)",
     "  --convert              convert your game without a window (exit code: the converter's); with --play then start it",
@@ -619,16 +670,80 @@ pub fn direct_pending(badge: crate::ui::state::CheckBadge, update: &Result<crate
 
 /// The game's command line: the wrapper (if any), the exe, the image, then the folders quoted.
 pub fn command_line(l: &Layout) -> String {
+    command_line_with(l, None)
+}
+
+/// Like [`command_line`], with an optional command-line display backend overriding the saved ini value.
+pub fn command_line_with(l: &Layout, display_backend: Option<DisplayBackend>) -> String {
     let launch_raw = crate::envfile::setting(l, "AG_LAUNCH_ARGS");
     let (target, args) = launch_target(l);
     let spec = match build_launch_spec(&target, &args, &launch_raw) {
         Ok(s) => s,
         Err(_) => LaunchSpec { program: target, args, envs: Vec::new() },
     };
-    let mut parts: Vec<String> = spec.envs.iter().map(|(k, v)| format!("{k}={}", format_cmd_token(v))).collect();
+    let mut envs = spec.envs;
+    add_display_env(&mut envs, display_backend_for(l, display_backend));
+    let mut parts: Vec<String> = envs.iter().map(|(k, v)| format!("{k}={}", format_cmd_token(v))).collect();
     parts.push(format_cmd_token(&show(&spec.program)));
     parts.extend(spec.args.iter().map(|a| format_cmd_token(a)));
     parts.join(" ")
+}
+
+/// The display backend a start uses: the command line wins, then the saved ini value.
+pub fn display_backend_for(l: &Layout, display_backend: Option<DisplayBackend>) -> DisplayBackend {
+    display_backend.unwrap_or_else(|| saved_display_backend(l))
+}
+
+fn saved_display_backend(l: &Layout) -> DisplayBackend {
+    if l.game.as_os_str().is_empty() {
+        return DisplayBackend::Auto;
+    }
+    let path = crate::ini::read_path(&l.game);
+    let Ok(file) = crate::ini::Ini::load(&path) else { return DisplayBackend::Auto };
+    let mut options = crate::options_model::Options::new();
+    options.load(&file);
+    DisplayBackend::from_code(options.get_i32("display_backend").unwrap_or(0))
+}
+
+/// The exact SDL environment for a backend. Auto leaves the environment alone,
+/// so SDL keeps its own Wayland-then-X11 order.
+fn display_envs(display_backend: DisplayBackend) -> Vec<(String, String)> {
+    if !cfg!(target_os = "linux") {
+        return Vec::new();
+    }
+    let Some(driver) = display_backend.sdl_driver() else { return Vec::new() };
+    vec![
+        ("SDL_VIDEODRIVER".to_string(), driver.to_string()),
+        ("SDL_VIDEO_DRIVER".to_string(), driver.to_string()),
+    ]
+}
+
+fn add_display_env(envs: &mut Vec<(String, String)>, display_backend: DisplayBackend) {
+    for (name, value) in display_envs(display_backend) {
+        envs.retain(|(existing, _)| !existing.eq_ignore_ascii_case(&name));
+        envs.push((name, value));
+    }
+}
+
+pub fn display_backend_arg(a: &Args) -> Option<DisplayBackend> {
+    a.display_backend.as_deref().and_then(DisplayBackend::parse)
+}
+
+fn display_backend_note(display_backend: DisplayBackend) -> String {
+    if !cfg!(target_os = "linux") {
+        return if display_backend == DisplayBackend::Auto {
+            "display backend: Auto".to_string()
+        } else {
+            "display backend: ignored on this platform (Linux only)".to_string()
+        };
+    }
+    let env = display_envs(display_backend);
+    if env.is_empty() {
+        "display backend: Auto (SDL chooses Wayland or X11)".to_string()
+    } else {
+        let vars: Vec<String> = env.iter().map(|(k, v)| format!("{k}={v}")).collect();
+        format!("display backend: {} ({})", display_backend.label(), vars.join(" "))
+    }
 }
 
 /// Everything before the start; simulate = write nothing (the text mod and the switch stay as they are).
@@ -639,6 +754,17 @@ pub fn prepare(l: &Layout, simulate: bool, status: &mut String) -> bool {
 /// Like `prepare`, with the window's online selection overriding saved `AG_ONLINE`:
 /// the choice wins over AG_ONLINE, which wins over the two flags.
 pub fn prepare_with_way(l: &Layout, simulate: bool, status: &mut String, window_choice: Option<&str>) -> bool {
+    prepare_with_display(l, simulate, status, window_choice, None)
+}
+
+/// Like `prepare_with_way`, with a command-line display backend overriding the saved one.
+pub fn prepare_with_display(
+    l: &Layout,
+    simulate: bool,
+    status: &mut String,
+    window_choice: Option<&str>,
+    display_backend: Option<DisplayBackend>,
+) -> bool {
     say(
         l,
         &format!(
@@ -664,6 +790,7 @@ pub fn prepare_with_way(l: &Layout, simulate: bool, status: &mut String, window_
         say(l, &crash_notice(l));
     }
     apply_env_file(l);
+    say(l, &display_backend_note(display_backend_for(l, display_backend)));
     if let Err(problem) = split_launch_args(&crate::envfile::setting(l, "AG_LAUNCH_ARGS")) {
         *status = problem;
         say(l, status);
@@ -819,7 +946,7 @@ pub fn prepare_with_way(l: &Layout, simulate: bool, status: &mut String, window_
             *g = Some(p);
         }
     }
-    say(l, &format!("start: {} (in {})", command_line(l), show(&l.game)));
+    say(l, &format!("start: {} (in {})", command_line_with(l, display_backend), show(&l.game)));
     *status = if on {
         "Bot Match on: Battle Remembrance > Tutorials lists Bot Match (Solo) and (Duo).".to_string()
     } else {
@@ -835,6 +962,16 @@ pub fn start(l: &Layout, status: &mut String) -> bool {
 
 /// Like [`start`], but when `detach_log` is true writes game output straight to the rotated log file so quitting the launcher cannot break a pipe.
 pub fn start_for_play(l: &Layout, status: &mut String, detach_log: bool) -> bool {
+    start_for_play_with(l, status, detach_log, None)
+}
+
+/// Like [`start_for_play`], with a command-line display backend overriding the saved one.
+pub fn start_for_play_with(
+    l: &Layout,
+    status: &mut String,
+    detach_log: bool,
+    display_backend: Option<DisplayBackend>,
+) -> bool {
     let mut relay: Option<Relay> = None;
     let mut detached_log: Option<(PathBuf, std::fs::File)> = None;
     if gamelog::enabled() {
@@ -862,7 +999,7 @@ pub fn start_for_play(l: &Layout, status: &mut String, detach_log: bool) -> bool
     }
     let (target, args) = launch_target(l);
     let launch_raw = crate::envfile::setting(l, "AG_LAUNCH_ARGS");
-    let spec = match build_launch_spec(&target, &args, &launch_raw) {
+    let mut spec = match build_launch_spec(&target, &args, &launch_raw) {
         Ok(s) => s,
         Err(problem) => {
             if let Some(mut r) = relay.take() {
@@ -873,6 +1010,7 @@ pub fn start_for_play(l: &Layout, status: &mut String, detach_log: bool) -> bool
             return false;
         }
     };
+    add_display_env(&mut spec.envs, display_backend_for(l, display_backend));
     let plan = ONLINE.lock().ok().and_then(|g| g.clone()).filter(|p| p.on);
     if let Some(p) = plan {
         let stdio = if detach_log {
@@ -1191,9 +1329,10 @@ pub fn run_args(args: Vec<String>) -> i32 {
     }
     if (a.play || a.simulate) && !a.test_click {
         let mut status = String::new();
-        let mut ok = prepare(&l, a.simulate, &mut status);
+        let display_backend = display_backend_arg(&a);
+        let mut ok = prepare_with_display(&l, a.simulate, &mut status, None, display_backend);
         if ok && a.play {
-            ok = start(&l, &mut status);
+            ok = start_for_play_with(&l, &mut status, false, display_backend);
         }
         if ok {
             say(&l, &status); // (a problem was said where it was found)
@@ -1300,6 +1439,9 @@ mod tests {
         assert_eq!(parse(&args(&["--console"])).console, true);
         assert!(!parse(&args(&[])).console);
         assert_eq!(parse(&args(&["--sync-online"])).sync_online, true);
+        assert_eq!(parse(&args(&["--display-backend", "x11"])).display_backend.as_deref(), Some("x11"));
+        assert_eq!(DisplayBackend::parse("X11"), Some(DisplayBackend::X11));
+        assert_eq!(DisplayBackend::parse("xwayland"), None);
     }
 
     #[test]
@@ -1310,6 +1452,8 @@ mod tests {
         assert_eq!(parse(&args(&["--seconds", "0"])).bad, "--seconds takes a number of seconds");
         assert_eq!(parse(&args(&["--seconds", "x"])).bad, "--seconds takes a number of seconds");
         assert_eq!(parse(&args(&["--test-online", "both"])).bad, "--test-online takes standin or package");
+        assert_eq!(parse(&args(&["--display-backend", "xwayland"])).bad, "--display-backend takes auto, wayland or x11");
+        assert_eq!(parse(&args(&["--display-backend", "glx"])).bad, "--display-backend takes auto, wayland or x11");
         assert_eq!(parse(&args(&["--nope"])).bad, "unknown option --nope");
         assert_eq!(parse(&args(&["--root"])).bad, "missing value after --root");
     }
@@ -1378,6 +1522,7 @@ mod tests {
         for line in [
             "  --play                 start at once, no window",
             "  --simulate             print what a start would do; nothing is written or started",
+            "  --display-backend auto|wayland|x11   Linux: the game's display driver (auto follows the desktop; X11 runs through XWayland under Wayland)",
             "  --botmatch on|off      set the Bot Match switch and quit",
             "  --build-mod <folder>   write the Bot Match text into <folder> (a check)",
             "  --root <bundle>  --game <folder>  --romfs <folder>  --user <folder>   instead of the folders found",
@@ -1522,6 +1667,39 @@ mod tests {
         assert!(!direct_pending(crate::ui::state::CheckBadge::Ready, &up_to_date));
         assert!(direct_pending(crate::ui::state::CheckBadge::NeedsGame, &up_to_date));
         assert!(!direct_pending(crate::ui::state::CheckBadge::Ready, &Err("offline".into())));
+        std::fs::remove_dir_all(&l.root).unwrap();
+    }
+
+    #[test]
+    fn display_backend_reads_the_saved_value_and_cli_wins() {
+        let l = layout("display_backend");
+        std::fs::create_dir_all(&l.config_dir).unwrap();
+        let ini = l.config_dir.join("afterglow_options.ini");
+        std::fs::write(&ini, "display_backend=2\n").unwrap();
+        assert_eq!(display_backend_for(&l, None), DisplayBackend::X11);
+        assert_eq!(display_backend_for(&l, Some(DisplayBackend::Wayland)), DisplayBackend::Wayland);
+        std::fs::write(&ini, "display_backend=9\n").unwrap();
+        assert_eq!(display_backend_for(&l, None), DisplayBackend::X11);
+        std::fs::write(&ini, "display_backend=0\n").unwrap();
+        assert_eq!(display_backend_for(&l, None), DisplayBackend::Auto);
+        #[cfg(target_os = "linux")]
+        {
+            assert_eq!(
+                display_envs(DisplayBackend::Wayland),
+                vec![("SDL_VIDEODRIVER".to_string(), "wayland".to_string()), ("SDL_VIDEO_DRIVER".to_string(), "wayland".to_string())]
+            );
+            let x11 = vec![("SDL_VIDEODRIVER".to_string(), "x11".to_string()), ("SDL_VIDEO_DRIVER".to_string(), "x11".to_string())];
+            assert_eq!(display_envs(DisplayBackend::X11), x11);
+            assert!(display_envs(DisplayBackend::Auto).is_empty());
+            std::fs::write(&l.env_file, "AG_LAUNCH_ARGS=SDL_VIDEODRIVER=wayland SDL_VIDEO_DRIVER=wayland gamemoderun\n").unwrap();
+            let line = command_line_with(&l, Some(DisplayBackend::X11));
+            assert_eq!(line.matches("SDL_VIDEODRIVER=").count(), 1, "{line}");
+            assert!(line.contains("SDL_VIDEODRIVER=\"x11\""), "{line}");
+            assert!(line.contains("SDL_VIDEO_DRIVER=\"x11\""), "{line}");
+            let line = command_line_with(&l, Some(DisplayBackend::Auto));
+            assert_eq!(line.matches("SDL_VIDEODRIVER=").count(), 1, "{line}");
+            assert!(line.contains("SDL_VIDEODRIVER=\"wayland\""), "{line}");
+        }
         std::fs::remove_dir_all(&l.root).unwrap();
     }
 

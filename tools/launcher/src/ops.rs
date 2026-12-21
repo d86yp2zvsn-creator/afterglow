@@ -220,7 +220,9 @@ pub(crate) fn convert_with_events(
     }
     let l = find_layout(a);
     let mut status = String::new();
-    let started = crate::cli::prepare(&l, false, &mut status) && crate::cli::start(&l, &mut status);
+    let display_backend = crate::cli::display_backend_arg(a);
+    let started = crate::cli::prepare_with_display(&l, false, &mut status, None, display_backend)
+        && crate::cli::start_for_play_with(&l, &mut status, false, display_backend);
     if started {
         say(&l, &status);
     }

@@ -1262,6 +1262,7 @@ const SPEED: &[&str] = &["Per frame", "Real time"];
 const PRESET: &[&str] = &["Custom", "Minimum (4GB)", "Low (6GB)", "Balanced (8GB)", "High (12GB)", "Ultra (16GB+)"];
 const WINDOW_MODE: &[&str] = &["Windowed", "Borderless fullscreen", "Exclusive fullscreen"];
 const WINDOW_SIZE: &[&str] = &["1280x720 default", "1920x1080", "2560x1440", "3840x2160"];
+const DISPLAY_BACKEND: &[&str] = &["Auto", "Wayland", "X11"];
 const FRAMEGEN: &[&str] = &["Off", "", "2x", "3x", "4x", "5x", "6x", "7x", "8x"];
 const PRESENT_MODE: &[&str] = &["Auto (mailbox)", "VSync (FIFO)", "Uncapped (immediate)"];
 const UPSCALE: &[&str] = &["Off", "Catmull-Rom", "Lanczos"];
@@ -1271,6 +1272,11 @@ const ROBUST: &[&str] = &["Auto", "Off", "On"];
 const MOUSECAM: &[&str] = &["As the stick", "Native"];
 const PAD_LAYOUT: &[&str] = &["Nintendo (Def)", "Xbox / PC", "Swap Face", "Custom"];
 const PAD_TYPE: &[&str] = &["Auto", "Xbox / PC", "PlayStation", "Switch"];
+
+/// Whether a row is shown on this platform: the display backend selector is Linux-only.
+pub fn row_available(row: &OptionsRow) -> bool {
+    row.key != "display_backend" || cfg!(target_os = "linux")
+}
 
 /// The rows the editor draws as an Off/On switch: the menu's own booleans (only `ONOFF`).
 pub fn is_switch(row: &OptionsRow) -> bool {
@@ -1283,11 +1289,12 @@ pub fn is_dropdown(row: &OptionsRow) -> bool {
 }
 
 /// Every row of the Insert menu, in the menu's own order (vk_menu.cpp's `rows[]`).
-pub const OPTIONS_ROWS: [OptionsRow; 31] = [
+pub const OPTIONS_ROWS: [OptionsRow; 32] = [
     // Graphics
     OptionsRow { tab: OptionsTab::Graphics, name: "Quality preset", key: "quality_preset", kind: RowKind::Choice(PRESET), lo: 0, hi: 5, step: 1, help: "Sets upscaling, sharpness, frame generation, frame pacing, game speed and the VRAM budget, for your GPU tier.", needs: None, default: 0 },
     OptionsRow { tab: OptionsTab::Graphics, name: "Window mode", key: "window_mode", kind: RowKind::Choice(WINDOW_MODE), lo: 0, hi: 2, step: 1, help: "Windowed runs in a movable window. Borderless fills the monitor without borders. Exclusive allows mode changes.", needs: None, default: 0 },
     OptionsRow { tab: OptionsTab::Graphics, name: "Window size", key: "window_size", kind: RowKind::Choice(WINDOW_SIZE), lo: 0, hi: 3, step: 1, help: "The size of the game's window in windowed mode. Applies after a restart.", needs: None, default: 0 },
+    OptionsRow { tab: OptionsTab::Graphics, name: "Display backend", key: "display_backend", kind: RowKind::Choice(DISPLAY_BACKEND), lo: 0, hi: 2, step: 1, help: "Which display system the game uses on Linux. Auto follows the desktop; Wayland forces Wayland; X11 forces X11 (runs through XWayland under Wayland). Applies after a restart.", needs: None, default: 0 },
     OptionsRow { tab: OptionsTab::Graphics, name: "GPU device", key: "gpu_device", kind: RowKind::Gpu, lo: 0, hi: 8, step: 1, help: "Selects which graphics card Vulkan uses. Auto picks the best dedicated GPU. Applies after restart.", needs: None, default: 0 },
     OptionsRow { tab: OptionsTab::Graphics, name: "Frame generation", key: "frame_generation", kind: RowKind::Choice(FRAMEGEN), lo: 0, hi: 8, step: 1, help: "Makes extra frames between the game's own (2x up to 8x), for smoother motion. Adds a little input delay, and fast motion or camera cuts can show artifacts.", needs: None, default: 0 },
     OptionsRow { tab: OptionsTab::Graphics, name: "Frame pacing", key: "frame_pacing", kind: RowKind::Choice(ONOFF), lo: 0, hi: 1, step: 1, help: "Shows each frame at an even interval instead of as soon as it is ready. Less stutter, at up to one frame of delay.", needs: Some("Frame generation"), default: 0 },
@@ -2849,9 +2856,9 @@ mod tests {
 
     #[test]
     fn the_options_table_covers_the_insert_menu() {
-        assert_eq!(OPTIONS_ROWS.len(), 31);
+        assert_eq!(OPTIONS_ROWS.len(), 32);
         let count = |tab: OptionsTab| OPTIONS_ROWS.iter().filter(|r| r.tab == tab).count();
-        assert_eq!(count(OptionsTab::Graphics), 20);
+        assert_eq!(count(OptionsTab::Graphics), 21);
         assert_eq!(count(OptionsTab::Gameplay), 2);
         assert_eq!(count(OptionsTab::Controls), 9);
         assert_eq!(OptionsTab::ALL.len(), 5);
@@ -2945,6 +2952,12 @@ mod tests {
         assert!(o.set("GPU device", 5));
         assert_eq!(o.value("GPU device"), Some(1));
         assert_eq!(o.text(row("GPU device")), "0: RX 6900 XT");
+        assert_eq!(o.text(row("Display backend")), "Auto");
+        assert!(o.set("Display backend", 9));
+        assert_eq!(o.value("Display backend"), Some(2));
+        assert_eq!(o.text(row("Display backend")), "X11");
+        assert_eq!(row_available(row("Display backend")), cfg!(target_os = "linux"));
+        assert!(row_available(row("Resolution")));
         assert_eq!(o.text(row("Resolution")), "Default");
         assert!(!o.set("Controls", 1), "the page row holds no value");
         assert!(!o.bump("Controls", 1));
@@ -2952,13 +2965,13 @@ mod tests {
     }
 
     #[test]
-    fn the_editor_draws_eleven_switches_and_sixteen_dropdowns() {
+    fn the_editor_draws_eleven_switches_and_seventeen_dropdowns() {
         let switches: Vec<&str> = OPTIONS_ROWS.iter().filter(|r| is_switch(r)).map(|r| r.name).collect();
         let dropdowns = OPTIONS_ROWS.iter().filter(|r| is_dropdown(r)).count();
         let sliders = OPTIONS_ROWS.iter().filter(|r| matches!(r.kind, RowKind::Percent | RowKind::Scale)).count();
         let pages = OPTIONS_ROWS.iter().filter(|r| r.kind == RowKind::Page).count();
         assert_eq!(switches.len(), 11, "{switches:?}");
-        assert_eq!(dropdowns, 16);
+        assert_eq!(dropdowns, 17);
         assert_eq!(sliders, 3);
         assert_eq!(pages, 1);
         assert_eq!(switches.len() + dropdowns + sliders + pages, OPTIONS_ROWS.len());

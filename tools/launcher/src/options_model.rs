@@ -83,11 +83,12 @@ impl OptionRow {
     }
 }
 
-/// The 30 value rows plus the Controls page link, in menu order.
-pub static MENU_ROWS: [OptionRow; 31] = [
+/// The 31 value rows plus the Controls page link, in menu order.
+pub static MENU_ROWS: [OptionRow; 32] = [
     OptionRow { id: "quality_preset", tab: Tab::Graphics, label: "Quality preset", ini_key: Some("quality_preset"), kind: RowKind::Enum, default: 0, min: 0, max: 5, step: 1, knob: None },
     OptionRow { id: "window_mode", tab: Tab::Graphics, label: "Window mode", ini_key: Some("window_mode"), kind: RowKind::Enum, default: 0, min: 0, max: 2, step: 1, knob: None },
     OptionRow { id: "window_size", tab: Tab::Graphics, label: "Window size", ini_key: Some("window_size"), kind: RowKind::Enum, default: 0, min: 0, max: 3, step: 1, knob: None },
+    OptionRow { id: "display_backend", tab: Tab::Graphics, label: "Display backend", ini_key: Some("display_backend"), kind: RowKind::Enum, default: 0, min: 0, max: 2, step: 1, knob: None },
     OptionRow { id: "gpu_device", tab: Tab::Graphics, label: "GPU device", ini_key: Some("gpu_device"), kind: RowKind::Int, default: 0, min: 0, max: 8, step: 1, knob: None },
     OptionRow { id: "frame_generation", tab: Tab::Graphics, label: "Frame generation", ini_key: Some("frame_generation"), kind: RowKind::Int, default: 0, min: 0, max: 8, step: 1, knob: None },
     OptionRow { id: "frame_pacing", tab: Tab::Graphics, label: "Frame pacing", ini_key: Some("frame_pacing"), kind: RowKind::Bool, default: 0, min: 0, max: 1, step: 1, knob: None },
@@ -541,19 +542,19 @@ mod tests {
     fn env_on(_: &str) -> bool { true }
 
     #[test]
-    fn row_count_is_31_plus_two_bind_families() {
-        assert_eq!(MENU_ROWS.len(), 31);
-        assert_eq!(MENU_ROWS.iter().filter(|r| r.kind != RowKind::PageLink).count(), 30);
+    fn row_count_is_32_plus_two_bind_families() {
+        assert_eq!(MENU_ROWS.len(), 32);
+        assert_eq!(MENU_ROWS.iter().filter(|r| r.kind != RowKind::PageLink).count(), 31);
         assert_eq!(PAD_BUTTONS.len(), 16);
         assert_eq!(KEY_BUTTONS.len(), 24);
-        assert_eq!(16 + 24 + 31, 71); // 33 UI rows, 71 owned keys including bindings
+        assert_eq!(16 + 24 + 32, 72); // 32 UI rows, 72 owned keys including bindings
     }
 
     #[test]
     fn labels_and_keys_match_the_menu() {
         let expected = [
             ("quality_preset", "Quality preset"), ("window_mode", "Window mode"),
-            ("window_size", "Window size"), ("gpu_device", "GPU device"),
+            ("window_size", "Window size"), ("display_backend", "Display backend"), ("gpu_device", "GPU device"),
             ("frame_generation", "Frame generation"), ("frame_pacing", "Frame pacing"),
             ("present_mode", "Present mode"), ("fps_limit", "FPS limit"),
             ("display_mode", "Resolution"), ("reverb", "Reverb"),
@@ -574,8 +575,8 @@ mod tests {
             assert_eq!(row.label, label);
             assert_eq!(row.ini_key, Some(key));
         }
-        assert_eq!(MENU_ROWS[30].id, "controls_page");
-        assert_eq!(MENU_ROWS[30].ini_key, None);
+        assert_eq!(MENU_ROWS[31].id, "controls_page");
+        assert_eq!(MENU_ROWS[31].ini_key, None);
     }
 
     #[test]
@@ -587,6 +588,20 @@ mod tests {
     }
 
     #[test]
+    fn display_backend_is_clamped_and_saved() {
+        let mut ini = VecIni::parse("display_backend=9\n");
+        let mut o = Options::new();
+        o.load(&ini);
+        assert_eq!(o.get_i32("display_backend"), Some(2));
+        assert!(o.set_i32("display_backend", 1));
+        o.save(&mut ini);
+        assert!(ini.to_ini().contains("display_backend=1\n"), "{}", ini.to_ini());
+        let mut out = VecIni::new();
+        Options::new().save(&mut out);
+        assert!(out.to_ini().contains("display_backend=0\n"), "{}", out.to_ini());
+    }
+
+    #[test]
     fn defaults_match_the_game() {
         let o = Options::new();
         assert_eq!(o.get_i32("quality_preset"), Some(0));
@@ -595,6 +610,7 @@ assert_eq!(o.get_i32("fps_limit"), Some(60));
         assert_eq!(o.get_i32("ultrawide"), Some(-1));
         assert_eq!(o.get_i32("render_pct"), Some(100));
         assert_eq!(o.get_i32("game_speed"), Some(1));
+        assert_eq!(o.get_i32("display_backend"), Some(0));
         assert_eq!(o.pad("a"), Some(1));
         assert_eq!(o.key("a"), Some([69, 0]));
         assert_eq!(o.key("zr"), Some([88, 70]));

@@ -575,8 +575,9 @@ impl LiveBackend {
         thread::spawn(move || {
             backend.refresh();
             let close_after = backend.close_on_play();
+            let display_backend = cli::display_backend_arg(&backend.args);
             let mut status = String::new();
-            let prepared = cli::prepare_with_way(&backend.layout, false, &mut status, way.as_deref());
+            let prepared = cli::prepare_with_display(&backend.layout, false, &mut status, way.as_deref(), display_backend);
             if !status.is_empty() {
                 let _ = tx.send(Event::Log(status));
             }
@@ -585,7 +586,7 @@ impl LiveBackend {
                 return;
             }
             let mut why = String::new();
-            if !cli::start_for_play(&backend.layout, &mut why, close_after) {
+            if !cli::start_for_play_with(&backend.layout, &mut why, close_after, display_backend) {
                 backend.send_done(&tx, false, "The game was not started", why);
                 return;
             }
