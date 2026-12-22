@@ -59,13 +59,13 @@ them) and the same `AFTERGLOW_OBJCACHE` setting as the build.
 
 ### With Nix
 
-`nix build` builds the renderer and packages it with the lifter and scripts. `nix develop` gives a shell with the whole toolchain for the steps above. The packaged `afterglow` command works on your own dump, so no game code enters the Nix store:
+`nix build .#afterglow-git` builds the renderer and packages it with the lifter and scripts. `nix develop` gives a shell with the whole toolchain for the steps above. The packaged `afterglow` command works on your own dump, so no game code enters the Nix store:
 
 ```sh
 export WORK_DIR=~/afterglow GAME_DIR=/path/to/dump   # GAME_DIR holds exefs/ and romfs/
-nix run . -- lift    # step 1
-nix run . -- build   # step 3; step 2 comes prebuilt in the package and is copied next to the game
-nix run . -- run
+nix run .#afterglow-git -- lift    # step 1
+nix run .#afterglow-git -- build   # step 3; step 2 comes prebuilt in the package and is copied next to the game
+nix run .#afterglow-git -- run
 ```
 
 ### On macOS (Apple silicon)
@@ -122,7 +122,11 @@ Online play is optional: the window's **Online package** row takes the folder of
 
 ### With Nix
 
-`nix build .#afterglow` (also `packages.default`) builds the renderer and packages the single Rust binary as `bin/afterglow`, with the runtime sources under `share/afterglow` and the renderer at `lib/afterglow/afterglow_vk.so`. The binary links Wayland, X11, Vulkan, fontconfig and freetype at run time, and the packaged wrapper puts them on `LD_LIBRARY_PATH`. It needs Rust 1.100.0 (`gpui` 0.3.0 uses `trim_prefix_suffix` and `drop_guard`, stable since then), which the flake pins with rust-overlay; `nix develop` has the same toolchain and the mingw linker for the Windows target.
+`nix build .#afterglow-git` builds the renderer and packages the single Rust binary as `bin/afterglow`, with the runtime sources under `share/afterglow` and the renderer at `lib/afterglow/afterglow_vk.so`. The binary links Wayland, X11, Vulkan, fontconfig and freetype at run time, and the packaged wrapper puts them on `LD_LIBRARY_PATH`. It needs Rust 1.100.0 (`gpui` 0.3.0 uses `trim_prefix_suffix` and `drop_guard`, stable since then), which the flake pins with rust-overlay; `nix develop` has the same toolchain and the mingw linker for the Windows target.
+
+`afterglow-prerelease` wraps the newest published pre-release AppImage pinned in `packaging/nix/release-pin.json` (the AppImage carries its own toolchain); `afterglow-stable` wraps the pinned stable release and exists once the pin has a `stable` entry. `afterglow` (also `packages.default`) is `afterglow-stable` when one is pinned, else `afterglow-prerelease`.
+
+Existing `nix profile install .#afterglow` users move from the source build to the AppImage wrapper on `nix profile upgrade afterglow`; install `.#afterglow-git` to keep the source build. All variants share the program name `afterglow`, so two cannot be installed side by side in one `nix profile`. The release page keeps the newest 10 prereleases and never deletes the tag pinned in `packaging/nix/release-pin.json`; refresh the pin to a newer release with `python3 scripts/ci/update_nix_pin.py --channel prerelease`. Only the current pin is protected: an older `flake.lock` that still pins a bumped-past prerelease gets a 404 once that release falls out of the newest 10, and `nix flake update` moves it to the current pin.
 
 A launcher running from the store never checks the release feed: the window says updates are managed by Nix, Settings hides the update rows, and `--check-update` prints that and exits 2.
 

@@ -252,14 +252,16 @@ def _created_key(rel):
     return (dt, int(rel.get("id") or 0))
 
 
-def select_pruned(releases, keep, current_id=None, current_tag=None):
+def select_pruned(releases, keep, current_id=None, current_tag=None, protected_tags=()):
     """Releases to delete, oldest first then the legacy `prerelease` release.
 
     Only prerelease-flagged v*-* releases beyond the newest `keep` are selected (the just-published
     release counts as newest), plus any release tagged `prerelease`; stable releases never are.
+    Releases whose tag is in protected_tags (the release pin) are never selected.
     """
     if keep < 1:
         raise ValueError(f"keep must be at least 1, got {keep}")
+    protected = set(protected_tags or ())
     legacy = []
     prereleases = []
     for rel in releases:
@@ -275,8 +277,59 @@ def select_pruned(releases, keep, current_id=None, current_tag=None):
                 (current_tag is not None and rel.get("tag_name") == current_tag))
 
     ordered = [r for r in prereleases if is_current(r)] + [r for r in prereleases if not is_current(r)]
-    doomed = list(reversed(ordered[keep:]))
+    doomed = [r for r in reversed(ordered[keep:]) if r.get("tag_name") not in protected]
     return doomed + legacy
+
+
+def _parse_pin(text, label):
+    """Tags named by a release-pin JSON document; malformed input raises instead of pruning blindly."""
+    try:
+        pin = json.loads(text)
+    except ValueError as e:
+        raise SystemExit(f"{label} is not valid JSON: {e}")
+    if not isinstance(pin, dict):
+        raise SystemExit(f"{label} must be a JSON object")
+    tags = set()
+    for slot in ("prerelease", "stable"):
+        entry = pin.get(slot)
+        if entry is None and slot == "stable":
+            continue
+        if not isinstance(entry, dict):
+            raise SystemExit(f"{label}: {slot} must be an object or null (got {entry!r})")
+        tag = entry.get("tag")
+        if not isinstance(tag, str) or not tag:
+            raise SystemExit(f"{label}: {slot} has no tag string")
+        tags.add(tag)
+    return tags
+
+
+def _git(repo_dir, *args):
+    r = subprocess.run(["git", "-C", repo_dir, *args], capture_output=True, text=True)
+    return r.returncode, r.stdout
+
+
+def pinned_tags(repo_dir):
+    """Tags named in the release pin in the checkout and on origin/main; retention must never delete one.
+
+    A missing pin file or origin/main is skipped; malformed JSON raises.
+    """
+    tags = set()
+    path = os.path.join(repo_dir, "packaging", "nix", "release-pin.json")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            tags |= _parse_pin(fh.read(), path)
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        raise SystemExit(f"cannot read {path}: {e}")
+    # a tag's flake.lock can pin the older release it was cut from, so protect origin/main's pin too
+    ref = "origin/main:packaging/nix/release-pin.json"
+    if _git(repo_dir, "rev-parse", "--verify", "--quiet", "origin/main")[0] == 0 and \
+            _git(repo_dir, "cat-file", "-e", ref)[0] == 0:
+        rc, out = _git(repo_dir, "show", ref)
+        if rc == 0:
+            tags |= _parse_pin(out, ref)
+    return tags
 
 
 def list_releases(api, per_page=50):
@@ -302,10 +355,10 @@ def delete_tag(api, tag):
     return st != 404
 
 
-def prune(api, keep, current_id=None, current_tag=None):
-    """Delete old prerelease releases and their tags, plus the legacy `prerelease` release and tag."""
+def prune(api, keep, current_id=None, current_tag=None, protected_tags=()):
+    """Delete old prerelease releases and their tags (never pinned ones), plus the legacy `prerelease` release and tag."""
     releases = list_releases(api)
-    doomed = select_pruned(releases, keep, current_id=current_id, current_tag=current_tag)
+    doomed = select_pruned(releases, keep, current_id=current_id, current_tag=current_tag, protected_tags=protected_tags)
     attempted_tags = set()
     for rel in doomed:
         rid = rel.get("id")
@@ -407,7 +460,7 @@ def main():
     api = Api(server, repo, token)
     # creating a release with target_commitish also creates its tag on that commit; existing tags never move
     release_id = publish(api, a.dist, a.tag, a.commit, a.version, prerelease, a.release_body)
-    prune(api, a.keep, current_id=release_id, current_tag=a.tag)
+    prune(api, a.keep, current_id=release_id, current_tag=a.tag, protected_tags=pinned_tags(a.repo_dir))
     manifest = json.load(open(os.path.join(a.dist, "afterglow-manifest.json"), encoding="utf-8"))
     assert set(manifest) == {"version", "channel", "commit", "published", "commit_time", "assets"}
     assert isinstance(manifest["commit_time"], int) and manifest["commit_time"] > 0

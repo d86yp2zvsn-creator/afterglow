@@ -94,7 +94,7 @@ jobs:
           CC: clang
         run: |
           python3 -m unittest \
-            tests.test_gitea_release tests.test_release_gate tests.test_pac tests.test_build_progress \
+            tests.test_gitea_release tests.test_release_gate tests.test_nix_pin tests.test_pac tests.test_build_progress \
             tests.test_make_bundle tests.test_reglocals_diff tests.test_local_server \
             tests.test_live_knobs tests.test_online_door tests.test_seeds \
             tests.test_install_fhs tests.test_appimage_runtime tests.test_release_contents tests.test_source_notice \

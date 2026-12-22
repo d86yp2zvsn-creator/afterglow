@@ -448,6 +448,81 @@ class GiteaReleaseTest(unittest.TestCase):
         doomed = gitea_release.select_pruned(rels, 2)
         self.assertEqual([r["id"] for r in doomed], [9])
 
+    def test_select_pruned_protects_pinned_tag_without_using_a_keep_slot(self):
+        releases, _, pre = self._prerelease_fixture()
+        pinned = {pre[0]["tag_name"]}  # oldest prerelease, id 101
+        doomed = gitea_release.select_pruned(releases, 10, protected_tags=pinned)
+        self.assertEqual([r["id"] for r in doomed], [102, 301])
+        # the pin does not count as one of the kept slots: keep=3 still keeps 110..112
+        doomed = gitea_release.select_pruned(releases, 3, protected_tags=pinned)
+        self.assertEqual([r["id"] for r in doomed], list(range(102, 110)) + [301])
+        self.assertNotIn(101, [r["id"] for r in doomed])
+
+    def test_prune_keeps_pinned_old_release_and_deletes_unpinned_ones(self):
+        releases, tags, pre = self._prerelease_fixture()
+        state = MockState(releases=releases, tags=tags)
+        server, api = self._mock(state)
+        deleted = gitea_release.prune(api, 10, protected_tags={pre[0]["tag_name"]})
+        self.assertEqual(deleted, 2)
+        remaining = {r["id"] for r in state.releases}
+        self.assertEqual(remaining, {r["id"] for r in pre} - {102} | {201, 202})
+        self.assertIn(pre[0]["tag_name"], state.tags)  # pinned release and tag survive
+        self.assertIn(pre[2]["tag_name"], state.tags)
+        self.assertNotIn(pre[1]["tag_name"], state.tags)  # oldest unpinned one is gone
+        delete_paths = [c[1] for c in state.calls if c[0] == "DELETE"]
+        self.assertNotIn("/api/v1/repos/owner/repo/releases/101", delete_paths)
+        self.assertIn("/api/v1/repos/owner/repo/releases/102", delete_paths)
+        self.assertNotIn("/api/v1/repos/owner/repo/tags/" + pre[0]["tag_name"], delete_paths)
+        self.assertIn("/api/v1/repos/owner/repo/tags/" + pre[1]["tag_name"], delete_paths)
+
+    def test_pinned_tags_reads_pin_file_or_refuses_malformed(self):
+        repo = pathlib.Path(self.tmp.name) / "pinrepo"
+        repo.mkdir()
+        self.assertEqual(gitea_release.pinned_tags(str(repo)), set())
+        pin_path = repo / "packaging" / "nix" / "release-pin.json"
+        pin_path.parent.mkdir(parents=True)
+        pin_path.write_text(json.dumps({"prerelease": {"tag": "v0.1.0-abc1234"}, "stable": None}))
+        self.assertEqual(gitea_release.pinned_tags(str(repo)), {"v0.1.0-abc1234"})
+        pin_path.write_text(json.dumps({"prerelease": {"tag": "v0.1.0-abc1234"}, "stable": {"tag": "v0.0.2"}}))
+        self.assertEqual(gitea_release.pinned_tags(str(repo)), {"v0.1.0-abc1234", "v0.0.2"})
+        pin_path.write_text("{not json")
+        with self.assertRaises(SystemExit):
+            gitea_release.pinned_tags(str(repo))
+        pin_path.write_text(json.dumps({"prerelease": "v0.1.0-abc1234", "stable": None}))
+        with self.assertRaises(SystemExit):
+            gitea_release.pinned_tags(str(repo))
+        pin_path.write_text(json.dumps({"prerelease": {"tag": "v0.1.0-abc1234"}, "stable": None}))
+        self.assertEqual(gitea_release.pinned_tags(str(repo)), {"v0.1.0-abc1234"})
+
+    def test_pinned_tags_unions_checkout_and_origin_main(self):
+        repo = pathlib.Path(self.tmp.name) / "gitrepo"
+        repo.mkdir()
+        pin_dir = repo / "packaging" / "nix"
+        pin_dir.mkdir(parents=True)
+        pin = pin_dir / "release-pin.json"
+
+        def git(*args):
+            r = subprocess.run(["git", "-C", str(repo), *args], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+        git("init", "-q")
+        git("config", "user.email", "test@example.invalid")
+        git("config", "user.name", "test")
+        pin.write_text(json.dumps({"prerelease": {"tag": "v0.0.2-bbbbbbb"}, "stable": None}))
+        git("add", ".")
+        git("commit", "-q", "-m", "newer pin")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        # the checkout still carries the older pin while origin/main has the newer one
+        pin.write_text(json.dumps({"prerelease": {"tag": "v0.0.1-aaaaaaa"}, "stable": None}))
+        self.assertEqual(gitea_release.pinned_tags(str(repo)), {"v0.0.1-aaaaaaa", "v0.0.2-bbbbbbb"})
+        # a malformed pin on origin/main raises instead of pruning blindly
+        pin.write_text("{not json")
+        git("add", ".")
+        git("commit", "-q", "-m", "bad pin")
+        git("update-ref", "refs/remotes/origin/main", "HEAD")
+        with self.assertRaises(SystemExit):
+            gitea_release.pinned_tags(str(repo))
+
     def test_prune_deletes_legacy_tag_even_without_a_release(self):
         state = MockState(releases=[self._release(201, "v0.3.6", False, "2025-12-15T00:00:00Z")],
                           tags={"v0.3.6", "prerelease"})

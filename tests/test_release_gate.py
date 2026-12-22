@@ -104,6 +104,10 @@ class GateDecisionTest(unittest.TestCase):
         self.assertFalse(release_gate.is_release_neutral("README.markdown"))
         self.assertFalse(release_gate.is_release_neutral("docs.md/thing"))
         self.assertFalse(release_gate.is_release_neutral("scripts/docs/x.py"))
+        # the Nix release pin is release-neutral, so a pin bump never publishes a new prerelease
+        self.assertTrue(release_gate.is_release_neutral("packaging/nix/release-pin.json"))
+        self.assertFalse(release_gate.is_release_neutral("packaging/nix"))
+        self.assertFalse(release_gate.is_release_neutral("flake.nix"))
 
 
 class BaseVersionTest(unittest.TestCase):

@@ -25,6 +25,7 @@ NEUTRAL_PREFIXES = (
     "packaging/deb/",
     "packaging/fhs/",
     "packaging/common/",
+    "packaging/nix/",
 )
 NEUTRAL_FILES = (".gitea/workflows/ci.yml",)
 

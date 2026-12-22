@@ -153,17 +153,46 @@
       };
       # One package: bin/afterglow is the single Rust binary, share/afterglow the
       # runtime sources and lib/afterglow/afterglow_vk.so the prebuilt renderer.
-      afterglow = pkgs.symlinkJoin {
+      afterglowGit = pkgs.symlinkJoin {
         name = "afterglow-${afterglowBinary.version}";
         paths = [ afterglowAssets afterglowBinary ];
         meta = afterglowBinary.meta;
       };
+      # Published releases are wrapped AppImages; the pin file names the newest prerelease
+      # and, once one exists, the first stable release.
+      pin = builtins.fromJSON (builtins.readFile ./packaging/nix/release-pin.json);
+      wrapRelease = entry: pkgs.appimageTools.wrapType2 {
+        pname = "afterglow";
+        version = entry.version;
+        src = pkgs.fetchurl { url = entry.appimage.url; sha256 = entry.appimage.sha256; };
+        # same host-library list as make_appimage.sh's is_host_lib(): zstd, xz/lzma, libffi, libelf
+        extraPkgs = pkgs: [ pkgs.vulkan-loader pkgs.wayland pkgs.libxkbcommon pkgs.libx11 pkgs.libxcb pkgs.fontconfig pkgs.freetype pkgs.alsa-lib pkgs.zstd pkgs.xz pkgs.libffi pkgs.elfutils ];
+        # buildFHSEnv only makes $out/bin; the desktop entry and icon match the source build.
+        extraInstallCommands = ''
+          install -Dm644 ${./branding/afterglow-sigil.svg} $out/share/icons/hicolor/scalable/apps/afterglow.svg
+          install -Dm644 ${./packaging/common/afterglow.desktop} $out/share/applications/afterglow.desktop
+          # Name the pinned release on stderr; stdout stays the program's own output.
+          mv $out/bin/afterglow $out/bin/.afterglow-wrapped
+          cat > $out/bin/afterglow <<'EOF'
+          #!/bin/sh
+          echo "afterglow: running pinned ${entry.channel} release ${entry.tag} (use .#afterglow-git for a source build)" >&2
+          unset APPIMAGE
+          exec ${placeholder "out"}/bin/.afterglow-wrapped "$@"
+          EOF
+          chmod +x $out/bin/afterglow
+        '';
+        meta = afterglowGit.meta // { sourceProvenance = [ lib.sourceTypes.binaryNativeCode ]; };
+      };
+      afterglowPrerelease = wrapRelease pin.prerelease;
+      defaultPkg = if pin.stable != null then wrapRelease pin.stable else afterglowPrerelease;
     in
     {
       packages.${system} = {
-        afterglow = afterglow;
-        default = afterglow;
-      };
+        afterglow = defaultPkg;
+        afterglow-git = afterglowGit;
+        afterglow-prerelease = afterglowPrerelease;
+        default = defaultPkg;
+      } // lib.optionalAttrs (pin.stable != null) { afterglow-stable = defaultPkg; };
 
       devShells.${system}.default = pkgs.mkShell {
         # rust builds tools/launcher; the rest are the native libraries gpui links against
