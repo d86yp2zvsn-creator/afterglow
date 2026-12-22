@@ -17,8 +17,10 @@
 # FFmpeg/Opus/OpenSSL/SDL2 libraries), portable python3 with lz4 (AG_PYTHON),
 # and the share tree with the prebuilt liba64emit.so. The host supplies glibc,
 # the Vulkan loader/driver, and the desktop libraries the launcher and NVIDIA/
-# Mesa drivers use (libvulkan.so.1, libwayland-client, libxkbcommon, libX11,
-# libxcb, libfontconfig, libfreetype, libasound, libstdc++/libgcc_s).
+# Mesa drivers use (libvulkan.so.1, libwayland-client, libxkbcommon.so*, libX11,
+# libxcb, libfontconfig, libfreetype, libasound, libstdc++/libgcc_s;
+# libxkbcommon-x11.so* and libxcb-xkb.so* are bundled because minimal and
+# Wayland-only systems often lack them).
 set -eu
 
 if [ -z "${APPDIR:-}" ]; then   # run from an extracted AppDir, not an AppImage

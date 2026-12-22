@@ -134,8 +134,10 @@ Host-supplied on purpose (`is_host_lib`, do **not** bundle):
   C++ runtime; a different bundled copy breaks them. (clang's own private
   libstdc++/libgcc_s stay under `usr/lib/llvm-18/lib`, reached only by its own
   RUNPATH.)
-- desktop/WSI shared with the compositor: `libwayland-*`, `libxkbcommon`,
-  `libX11*`, `libxcb*`, `libXau*`, `libXdmcp*`.
+- desktop/WSI shared with the compositor: `libwayland-*`, `libxkbcommon.so*`,
+  `libX11*`, `libxcb*` (except `libxcb-xkb.so*`), `libXau*`, `libXdmcp*`.
+  (`libxkbcommon-x11.so*` and its `libxcb-xkb.so*` dependency are bundled
+  because minimal and Wayland-only systems often lack them.)
 - GPU driver stack (Mesa/NVIDIA dlopen and NEEDED): `libvulkan.so.1`,
   `libdrm*`, `libgbm*`, `libEGL*`, `libGL*`, `libglapi*`, `libLLVM*`, `libelf*`,
   `libudev*`, `libxshmfence*`, `libexpat*`.

@@ -249,10 +249,11 @@ take_optional() {
 # desktop/WSI stack and the GPU driver stack (see README "Libraries: bundled vs host")
 is_host_lib() {
     case "$1" in
+        libxcb-xkb.so*) return 1 ;;
         ld-linux*|linux-vdso*|libc.so*|libm.so*|libmvec.so*|libpthread.so*|libdl.so*|librt.so*| \
         libresolv.so*|libutil.so*|libanl.so*|libnsl.so*|libthread_db.so*|libBrokenLocale.so*| \
         libstdc++.so*|libgcc_s.so*) return 0 ;;
-        libvulkan.so*|libwayland-*|libxkbcommon*|libX11*|libxcb*|libfontconfig*|libfreetype*|libasound*) return 0 ;;
+        libvulkan.so*|libwayland-*|libxkbcommon.so*|libX11*|libxcb*|libfontconfig*|libfreetype*|libasound*) return 0 ;;
         libdrm*|libgbm*|libEGL*|libGL*|libglapi*|libLLVM*|libelf*|libudev*|libxshmfence*| \
         libexpat*|libzstd*|libz.so*|liblzma*|libbz2*|libffi*|libXau*|libXdmcp*) return 0 ;;
     esac

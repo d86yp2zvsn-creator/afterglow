@@ -118,13 +118,18 @@ fn exit_code(status: std::process::ExitStatus) -> i32 {
     status.code().unwrap_or(1)
 }
 
-fn python_script(share: &Path, script: &str, args: &[String]) -> i32 {
+fn python_script(share: &Path, script: &str, args: &[String], extra_env: &[(&str, &str)]) -> i32 {
     let python = match resolve_python(share, "afterglow:") {
         Ok(p) => p,
         Err(e) => { eprintln!("{}", e); return 1; }
     };
     let path = share.join("scripts").join(script);
-    match Command::new(python).arg(&path).args(args).status() {
+    let mut cmd = Command::new(python);
+    cmd.arg(&path).args(args);
+    for (k, v) in extra_env {
+        cmd.env(k, v);
+    }
+    match cmd.status() {
         Ok(status) => exit_code(status),
         Err(e) => {
             eprintln!("afterglow: cannot run {}: {e}", show(&path));
@@ -227,14 +232,20 @@ fn execute(command: Subcommand, args: &[String]) -> i32 {
                 eprintln!("afterglow: cannot find the share tree (set AFTERGLOW_PACKAGED_REPO or AFTERGLOW_REPO)");
                 return 1;
             };
-            python_script(&share, "lift.py", args)
+            python_script(&share, "lift.py", args, &[])
         }
         Subcommand::Build => {
             let Some(share) = find_share() else {
                 eprintln!("afterglow: cannot find the share tree (set AFTERGLOW_PACKAGED_REPO or AFTERGLOW_REPO)");
                 return 1;
             };
-            let code = python_script(&share, "build.py", args);
+            // Match rebuild.rs's push_memcap_default so `afterglow build` does not OOM a 16 GB machine.
+            let memcap: &[(&str, &str)] = if std::env::var_os("AFTERGLOW_JOBS_MEMCAP").is_none() {
+                &[("AFTERGLOW_JOBS_MEMCAP", "1")]
+            } else {
+                &[]
+            };
+            let code = python_script(&share, "build.py", args, memcap);
             if code != 0 { return code; }
             if let Err(e) = install_vk(&share, &work_dir) {
                 eprintln!("{}", e);
