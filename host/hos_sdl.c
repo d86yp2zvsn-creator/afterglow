@@ -277,9 +277,22 @@ void hos_sdl_window_size(void *window, int *width, int *height) {
     else CALL(void (*)(void *, int *, int *), GetWindowSize)(window, width, height);
 }
 #ifdef _WIN32
-/* (windows) the window's HWND for the renderer (SDL3's window property; NULL on SDL2) */
+/* (windows) the window's HWND for the renderer (SDL3's window property, or SDL2's SDL_GetWindowWMInfo) */
 void *hos_sdl_hwnd(void *window) {
-    if (version != 3 || !window) return NULL;
+    if (!window) return NULL;
+    if (version == 2) {
+        HMODULE m = load_one("SDL2.dll");
+        void *get_ver = m ? (void *)GetProcAddress(m, "SDL_GetVersion") : NULL;
+        void *get_wmi = m ? (void *)GetProcAddress(m, "SDL_GetWindowWMInfo") : NULL;
+        if (!get_ver || !get_wmi) return NULL;
+        /* SDL_SysWMinfo: SDL_version (3 bytes) + pad (1 byte) + SDL_SYSWM_TYPE (4 bytes; 1 = WINDOWS) + HWND */
+        struct { uint8_t major, minor, patch, pad; uint32_t subsystem; void *hwnd; uint8_t rest[64]; } info;
+        memset(&info, 0, sizeof(info));
+        ((void (*)(void *))get_ver)(&info);
+        if (!((int (*)(void *, void *))get_wmi)(window, &info) || info.subsystem != 1) return NULL;
+        return info.hwnd;
+    }
+    if (version != 3) return NULL;
     HMODULE m = load_one("SDL3.dll");
     void *props = m ? (void *)GetProcAddress(m, "SDL_GetWindowProperties") : NULL;
     void *get = m ? (void *)GetProcAddress(m, "SDL_GetPointerProperty") : NULL;
@@ -287,10 +300,27 @@ void *hos_sdl_hwnd(void *window) {
     const uint32_t id = ((uint32_t (*)(void *))props)(window);
     return ((void *(*)(uint32_t, const char *, void *))get)(id, "SDL.window.win32.hwnd", NULL);
 }
-/* (windows) fn sees each message SDL takes off this thread's queue before SDL does; 0 from fn: SDL skips it (SDL3) */
+/* (windows) fn sees each message SDL takes off this thread's queue before SDL does; 0 from fn: SDL skips it (SDL3).
+   On SDL2, SDL_WindowsMessageHook is void-returning (cannot drop messages), which is fine for WM_APP / menu keys. */
 static int (*message_fn)(void *user, void *msg);
 static _Bool message_hook(void *user, void *msg) { return message_fn(user, msg) != 0; }
+static void message_hook_sdl2(void *user, void *hwnd, unsigned int message, uint64_t wparam, int64_t lparam) {
+    MSG m;
+    memset(&m, 0, sizeof(m));
+    m.hwnd = (HWND)hwnd;
+    m.message = message;
+    m.wParam = (WPARAM)wparam;
+    m.lParam = (LPARAM)lparam;
+    message_fn(user, &m);
+}
 void hos_sdl_message_hook(int (*fn)(void *user, void *msg), void *user) {
+    if (version == 2) {
+        HMODULE m = load_one("SDL2.dll");
+        void *set = m ? (void *)GetProcAddress(m, "SDL_SetWindowsMessageHook") : NULL;
+        message_fn = fn;
+        if (set) ((void (*)(void (*)(void *, void *, unsigned int, uint64_t, int64_t), void *))set)(message_hook_sdl2, user);
+        return;
+    }
     if (version != 3) return;
     HMODULE m = load_one("SDL3.dll");
     void *set = m ? (void *)GetProcAddress(m, "SDL_SetWindowsMessageHook") : NULL;
