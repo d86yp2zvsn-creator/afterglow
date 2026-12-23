@@ -215,13 +215,13 @@ pub(crate) fn convert_with_events(
     if !ok {
         return if r.code > 0 && r.code < 256 { r.code } else { 1 };
     }
-    if !a.play || a.simulate {
+    if !a.starts_game() {
         return 0;
     }
     let l = find_layout(a);
     let mut status = String::new();
     let display_backend = crate::cli::display_backend_arg(a);
-    let started = crate::cli::prepare_with_display(&l, false, &mut status, None, display_backend)
+    let started = crate::cli::prepare_with_display(&l, false, &mut status, None, display_backend, None)
         && crate::cli::start_for_play_with(&l, &mut status, false, display_backend);
     if started {
         say(&l, &status);

@@ -98,6 +98,13 @@ pub struct Args {
     pub bad: String,
 }
 
+impl Args {
+    /// --play starts the game, unless --simulate says nothing is started.
+    pub fn starts_game(&self) -> bool {
+        self.play && !self.simulate
+    }
+}
+
 fn value(args: &[String], i: &mut usize, bad: &mut String, flag: &str) -> Option<String> {
     if *i + 1 < args.len() {
         *i += 1;
@@ -502,6 +509,46 @@ pub fn set_botmatch(l: &Layout, on: bool) -> bool {
     true
 }
 
+/// --botmatch on|off: writes the switch file and says so; --simulate only says what it would write.
+fn botmatch_arg(l: &Layout, simulate: bool, on: bool) -> bool {
+    let b = if on { "on" } else { "off" };
+    let ok = simulate || set_botmatch(l, on);
+    say(
+        l,
+        &if simulate {
+            format!("Bot Match {} (simulate: {} is not written)", b, show(&l.switch_file))
+        } else if ok {
+            format!("Bot Match {} ({})", b, show(&l.switch_file))
+        } else {
+            format!("could not write {}", show(&l.switch_file))
+        },
+    );
+    ok
+}
+
+/// The requested --botmatch value under --simulate (a real run already wrote the switch file).
+fn simulate_botmatch(a: &Args) -> Option<bool> {
+    if !a.simulate {
+        return None;
+    }
+    match a.botmatch.as_deref() {
+        Some("on") => Some(true),
+        Some("off") => Some(false),
+        _ => None,
+    }
+}
+
+/// The Bot Match state and its line: a requested value (--simulate) wins over the switch file.
+fn botmatch_preview(l: &Layout, requested: Option<bool>) -> (bool, String) {
+    let mut from = None;
+    let on = match requested {
+        Some(on) => on,
+        None => botmatch_on(l, &mut from),
+    };
+    let note = if requested.is_some() { "--botmatch".to_string() } else { switch_note(l, from.as_deref()) };
+    (on, format!("Bot Match: {} ({})", if on { "on" } else { "off" }, note))
+}
+
 /// (the file the log names)
 pub fn switch_note(l: &Layout, from: Option<&Path>) -> String {
     match from {
@@ -760,16 +807,17 @@ pub fn prepare(l: &Layout, simulate: bool, status: &mut String) -> bool {
 /// Like `prepare`, with the window's online selection overriding saved `AG_ONLINE`:
 /// the choice wins over AG_ONLINE, which wins over the two flags.
 pub fn prepare_with_way(l: &Layout, simulate: bool, status: &mut String, window_choice: Option<&str>) -> bool {
-    prepare_with_display(l, simulate, status, window_choice, None)
+    prepare_with_display(l, simulate, status, window_choice, None, None)
 }
 
-/// Like `prepare_with_way`, with a command-line display backend overriding the saved one.
+/// Like `prepare_with_way`, with a display backend and a requested botmatch (Some wins over the switch file).
 pub fn prepare_with_display(
     l: &Layout,
     simulate: bool,
     status: &mut String,
     window_choice: Option<&str>,
     display_backend: Option<DisplayBackend>,
+    botmatch: Option<bool>,
 ) -> bool {
     say(
         l,
@@ -828,9 +876,8 @@ pub fn prepare_with_display(
     if way == Way::Standin && !use_standin(l, status) {
         return false;
     }
-    let mut from: Option<PathBuf> = None;
-    let mut on = botmatch_on(l, &mut from);
-    say(l, &format!("Bot Match: {} ({})", if on { "on" } else { "off" }, switch_note(l, from.as_deref())));
+    let (mut on, botmatch_line) = botmatch_preview(l, botmatch);
+    say(l, &botmatch_line);
     if on && simulate {
         say(l, &format!("would write the Bot Match text into {}", show(&l.mods)));
     } else if on {
@@ -1302,15 +1349,7 @@ pub fn run_args(args: Vec<String>) -> i32 {
     }
     if let Some(b) = a.botmatch.as_deref().filter(|b| !b.is_empty()) {
         if !a.test_click {
-            let ok = set_botmatch(&l, b == "on");
-            say(
-                &l,
-                &if ok {
-                    format!("Bot Match {} ({})", b, show(&l.switch_file))
-                } else {
-                    format!("could not write {}", show(&l.switch_file))
-                },
-            );
+            let ok = botmatch_arg(&l, a.simulate, b == "on");
             if !ok || !(a.play || a.simulate || a.convert) {
                 return if ok { 0 } else { 1 };
             }
@@ -1336,8 +1375,8 @@ pub fn run_args(args: Vec<String>) -> i32 {
     if (a.play || a.simulate) && !a.test_click {
         let mut status = String::new();
         let display_backend = display_backend_arg(&a);
-        let mut ok = prepare_with_display(&l, a.simulate, &mut status, None, display_backend);
-        if ok && a.play {
+        let mut ok = prepare_with_display(&l, a.simulate, &mut status, None, display_backend, simulate_botmatch(&a));
+        if ok && a.starts_game() {
             ok = start_for_play_with(&l, &mut status, false, display_backend);
         }
         if ok {
@@ -1435,6 +1474,7 @@ mod tests {
     fn parse_reads_the_options() {
         let a = parse(&args(&["--play", "--simulate", "--botmatch", "on", "--root", "/b", "--seconds", "2.5"]));
         assert!(a.play && a.simulate && a.bad.is_empty());
+        assert!(!a.starts_game() && parse(&args(&["--play"])).starts_game());
         assert_eq!(a.botmatch.as_deref(), Some("on"));
         assert_eq!(a.root.as_deref(), Some("/b"));
         assert_eq!(a.seconds.as_deref(), Some("2.5"));
@@ -1448,6 +1488,27 @@ mod tests {
         assert_eq!(parse(&args(&["--display-backend", "x11"])).display_backend.as_deref(), Some("x11"));
         assert_eq!(DisplayBackend::parse("X11"), Some(DisplayBackend::X11));
         assert_eq!(DisplayBackend::parse("xwayland"), None);
+    }
+
+    #[test]
+    fn simulate_leaves_the_bot_match_switch_unwritten() {
+        let l = layout("botmatch_simulate");
+        assert!(botmatch_arg(&l, true, true));
+        assert!(!l.switch_file.exists());
+        assert!(botmatch_arg(&l, false, true));
+        assert_eq!(std::fs::read_to_string(&l.switch_file).unwrap(), "on\r\n");
+        let _ = std::fs::remove_dir_all(&l.root);
+    }
+
+    #[test]
+    fn simulate_botmatch_off_previews_off() {
+        let l = layout("botmatch_sim_off");
+        let a = parse(&args(&["--botmatch", "off", "--play", "--simulate"]));
+        let (on, line) = botmatch_preview(&l, simulate_botmatch(&a));
+        assert!(!on);
+        assert_eq!(line, "Bot Match: off (--botmatch)");
+        assert!(!l.switch_file.exists());
+        let _ = std::fs::remove_dir_all(&l.root);
     }
 
     #[test]

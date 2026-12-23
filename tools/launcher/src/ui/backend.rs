@@ -577,7 +577,7 @@ impl LiveBackend {
             let close_after = backend.close_on_play();
             let display_backend = cli::display_backend_arg(&backend.args);
             let mut status = String::new();
-            let prepared = cli::prepare_with_display(&backend.layout, false, &mut status, way.as_deref(), display_backend);
+            let prepared = cli::prepare_with_display(&backend.layout, false, &mut status, way.as_deref(), display_backend, None);
             if !status.is_empty() {
                 let _ = tx.send(Event::Log(status));
             }
