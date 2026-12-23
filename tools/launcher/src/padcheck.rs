@@ -149,8 +149,10 @@ fn now_ns() -> i64 {
     T0.get_or_init(Instant::now).elapsed().as_nanos() as i64
 }
 
+/// # Safety
+/// `line` is null or a valid NUL-terminated string for the duration of the call.
 #[no_mangle]
-pub extern "C" fn ag_pad_log(line: *const c_char) {
+pub unsafe extern "C" fn ag_pad_log(line: *const c_char) {
     if line.is_null() {
         return;
     }
