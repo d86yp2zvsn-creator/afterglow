@@ -1913,6 +1913,26 @@ mod tests {
         (LiveBackend { args, layout: l, ..Default::default() }, dir)
     }
 
+    // A parallel test's fork can still hold a just-written fake game open for write (ETXTBSY).
+    #[cfg(unix)]
+    fn spawn_busy(e: &Event) -> bool {
+        matches!(e, Event::Done { ok: false, detail, .. } if detail.contains("os error 26"))
+    }
+
+    #[cfg(unix)]
+    fn prepare_events(b: &LiveBackend) -> Vec<Event> {
+        for _ in 0..50 {
+            let (tx, rx) = mpsc::channel();
+            b.run_prepare_shaders(tx);
+            let evs: Vec<Event> = rx.try_iter().collect();
+            if !evs.iter().any(spawn_busy) {
+                return evs;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the fake game stayed busy (ETXTBSY)");
+    }
+
     #[cfg(unix)]
     #[test]
     fn prepare_shaders_reports_stage_progress_and_done() {
@@ -1920,9 +1940,7 @@ mod tests {
             "backend-prepare-ok",
             "#!/bin/sh\nprintf '@@stage shaders Preparing shaders\\n'\nprintf '@@progress 0.500\\n'\nprintf '@@done shaders\\n'\nexit 0\n",
         );
-        let (tx, rx) = mpsc::channel();
-        backend.run_prepare_shaders(tx);
-        let evs: Vec<Event> = rx.try_iter().collect();
+        let evs = prepare_events(&backend);
         assert!(
             evs.iter().any(|e| matches!(e, Event::Progress { step: BuildStep::Shaders, done: 500, total: 1000, percent: Some(50), .. })),
             "{evs:?}"
@@ -1939,9 +1957,7 @@ mod tests {
             "backend-prepare-error",
             "#!/bin/sh\nprintf '@@error no usable Vulkan here\\n'\nexit 3\n",
         );
-        let (tx, rx) = mpsc::channel();
-        backend.run_prepare_shaders(tx);
-        let evs: Vec<Event> = rx.try_iter().collect();
+        let evs = prepare_events(&backend);
         assert!(
             evs.iter().any(|e| matches!(e, Event::Done { ok: false, heading, detail } if heading == "Prepare shaders" && detail == "no usable Vulkan here")),
             "{evs:?}"
@@ -1956,14 +1972,27 @@ mod tests {
             "backend-prepare-cancel",
             "#!/bin/sh\nprintf '@@stage shaders Preparing shaders\\n'\nexec sleep 30\n",
         );
-        let (tx, rx) = mpsc::channel();
-        backend.start_prepare_shaders(tx);
-        let mut waited = 0;
-        while backend.active_stop.lock().map(|g| g.is_none()).unwrap_or(true) && waited < 200 {
-            thread::sleep(Duration::from_millis(10));
-            waited += 1;
-        }
-        assert!(waited < 200, "the child was never registered");
+        let mut tries = 0;
+        let rx = loop {
+            let (tx, rx) = mpsc::channel();
+            backend.start_prepare_shaders(tx);
+            let mut waited = 0;
+            let mut evs = Vec::new();
+            while backend.active_stop.lock().map(|g| g.is_none()).unwrap_or(true) && waited < 200 {
+                thread::sleep(Duration::from_millis(10));
+                waited += 1;
+                evs.extend(rx.try_iter());
+                if evs.iter().any(spawn_busy) {
+                    break;
+                }
+            }
+            let busy = evs.iter().any(spawn_busy);
+            if waited < 200 && !busy {
+                break rx;
+            }
+            tries += 1;
+            assert!(tries < 50 && (busy || rx.try_iter().any(|e| spawn_busy(&e))), "the child was never registered");
+        };
         backend.cancel_active();
         assert!(backend.is_cancelled());
         let mut cancelled = false;
@@ -1986,10 +2015,8 @@ mod tests {
         );
         std::fs::write(&backend.layout.env_file, b"AG_GAME_LIB=0\nAG_SH2_PROBE=hello\nHOS_SH2_EMPTY=\n").unwrap();
         std::env::set_var("HOS_SH2_EMPTY", "present");
-        let (tx, rx) = mpsc::channel();
-        backend.run_prepare_shaders(tx);
+        let evs = prepare_events(&backend);
         std::env::remove_var("HOS_SH2_EMPTY");
-        let evs: Vec<Event> = rx.try_iter().collect();
         assert!(
             evs.iter().any(|e| matches!(e, Event::Log(s) if s == "probe AG_SH2_PROBE=hello HOS_SH2_EMPTY=unset HOS_HEADLESS=1")),
             "{evs:?}"
@@ -2012,9 +2039,7 @@ mod tests {
             format!("AG_GAME_LIB=0\nAG_LAUNCH_ARGS={} --anything\n", wrapper.display()),
         )
         .unwrap();
-        let (tx, rx) = mpsc::channel();
-        backend.run_prepare_shaders(tx);
-        let evs: Vec<Event> = rx.try_iter().collect();
+        let evs = prepare_events(&backend);
         assert!(!sentinel.exists(), "the AG_LAUNCH_ARGS wrapper was run");
         assert!(evs.iter().any(|e| matches!(e, Event::Done { ok: true, heading, .. } if heading == "Prepare shaders")), "{evs:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2031,9 +2056,7 @@ mod tests {
         );
         backend.cancel_active();
         assert!(backend.is_cancelled());
-        let (tx, rx) = mpsc::channel();
-        backend.run_prepare_shaders(tx);
-        let evs: Vec<Event> = rx.try_iter().collect();
+        let evs = prepare_events(&backend);
         assert!(!sentinel.exists(), "the child was spawned after cancellation");
         assert!(evs.iter().any(|e| matches!(e, Event::Cancelled { what, .. } if what == "Prepare shaders")), "{evs:?}");
         let _ = std::fs::remove_dir_all(&dir);
@@ -2043,9 +2066,7 @@ mod tests {
     #[test]
     fn prepare_shaders_without_done_marker_is_a_failure() {
         let (backend, dir) = prepare_backend("backend-prepare-nodone", "#!/bin/sh\nexit 0\n");
-        let (tx, rx) = mpsc::channel();
-        backend.run_prepare_shaders(tx);
-        let evs: Vec<Event> = rx.try_iter().collect();
+        let evs = prepare_events(&backend);
         assert!(
             evs.iter().any(|e| matches!(e, Event::Done { ok: false, heading, detail } if heading == "Prepare shaders" && detail == "the game exited without completing shader preparation")),
             "{evs:?}"
@@ -2668,15 +2689,36 @@ GAME_DIR=/repo/dump
 
         assert!(!backend.close_on_play());
         let (tx, rx) = mpsc::channel();
-        backend.start_play(tx, None);
         let mut got_run = false;
-        while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
-            if matches!(ev, Event::Running(true)) {
-                got_run = true;
+        let mut evs = Vec::new();
+        for _ in 0..50 {
+            backend.start_play(tx.clone(), None);
+            let mut busy = false;
+            while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
+                got_run = matches!(ev, Event::Running(true));
+                busy = spawn_busy(&ev);
+                evs.push(ev);
+                if got_run || busy {
+                    break;
+                }
+            }
+            if !busy {
                 break;
             }
+            thread::sleep(Duration::from_millis(10));
         }
-        assert!(got_run);
+        assert!(got_run, "{evs:?}");
+        // (Running comes at spawn: stopping before the script's echo loses the boot line)
+        let log_path = logs_dir.join("afterglow_log.txt");
+        let mut booted = false;
+        for _ in 0..40 {
+            if pid_file.is_file() && std::fs::read_to_string(&log_path).unwrap_or_default().contains("game_boot_line") {
+                booted = true;
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(booted, "no game_boot_line in {}", log_path.display());
         assert!(backend.stop_game());
         let mut saw_end = false;
         while let Ok(ev) = rx.recv_timeout(Duration::from_secs(5)) {
