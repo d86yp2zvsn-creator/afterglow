@@ -216,7 +216,7 @@ class Api:
             if e.code in (401, 403):
                 hint = ("\nHint: the release token needs repository write (contents: write -> code/releases write). "
                         "If the repository/owner caps token permissions or uses Restricted mode, set a repo secret "
-                        "RELEASE_TOKEN to a PAT with repo write; also make sure the job has `permissions: contents: write`.")
+                        "RELEASE_TOKEN to a PAT with repo write, or grant the job token write under Authorized Integrations.")
             raise SystemExit(f"Gitea API {method} {url} -> HTTP {e.code}: {body}{hint}")
         except urllib.error.URLError as e:
             raise SystemExit(f"Gitea API {method} {url} failed: {e}")
