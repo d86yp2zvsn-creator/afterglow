@@ -36,6 +36,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <unistd.h>
+#include <sys/file.h>
 #include <sys/syscall.h>
 #ifdef __APPLE__   /* (macOS: an address hint is kept when the range is free, which the callers check) */
 #define MAP_FIXED_NOREPLACE 0
@@ -570,6 +571,39 @@ static void fatal_error(const char *fmt, ...) {
 #endif
 }
 
+/* <game>/config/afterglow.lock, held exclusively until the process ends (the OS drops it at exit or crash): the launcher's
+   ini::game_running asks it. Never unlinked. Held by another game already: logged, the start goes on. */
+static void game_lock(void) {
+    char path[MAX_PATH + 32];
+    const size_t n = hos_game_sub_prefix_a(path, sizeof path - 16, "config", 1);
+    if (!n) {
+        hos_log("hos: game lock: no path");
+        return;
+    }
+    memcpy(path + n, "afterglow.lock", 15);
+#ifdef _WIN32
+    HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
+                           OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    OVERLAPPED o = {0};   /* (the whole range, as Rust's File::try_lock takes it) */
+    const int opened = h != INVALID_HANDLE_VALUE;
+    int held = opened && LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &o);
+    for (int i = 0; opened && !held && i < 10; i++) {   /* (the launcher's probe holds it for an instant) */
+        Sleep(10);
+        memset(&o, 0, sizeof o);
+        held = LockFileEx(h, LOCKFILE_EXCLUSIVE_LOCK | LOCKFILE_FAIL_IMMEDIATELY, 0, MAXDWORD, MAXDWORD, &o);
+    }
+#else
+    const int fd = open(path, O_RDWR | O_CREAT | O_CLOEXEC, 0644);
+    const int opened = fd >= 0;
+    int held = opened && flock(fd, LOCK_EX | LOCK_NB) == 0;
+    for (int i = 0; opened && !held && i < 10; i++) {   /* (the launcher's probe holds it for an instant) */
+        usleep(10000);
+        held = flock(fd, LOCK_EX | LOCK_NB) == 0;
+    }
+#endif
+    hos_log("hos: game lock %s: %s", path, held ? "held" : opened ? "already held by another game (starting anyway)" : "could not be opened");
+}
+
 static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow.env first) */
 #ifdef _WIN32
     {   // (the whole process, not only the window's thread: the renderer asks the window's size from its own, and on a 4K screen at 150%
@@ -630,6 +664,7 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
                         "       %s --check-online <ip:port> <ca> <ticket file> <pass file>\n", argv[0], argv[0]);
         return 2;
     }
+    game_lock();
     if (getenv("HOS_TRACE")) hos_trace = atoi(getenv("HOS_TRACE"));
     /* (afterglow) the main PLT stubs reach hos_trace_plt only while this is set (a64_lift.py): set before any guest
        code runs, from the same knobs hos_trace_plt reads */

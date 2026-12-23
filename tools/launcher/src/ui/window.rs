@@ -463,7 +463,7 @@ impl LauncherView {
                     cx.notify();
                     return;
                 };
-                if let Some(reason) = self.model.install_blocked_reason() {
+                if let Some(reason) = self.model.install_blocked_reason(&self.backend.layout.game) {
                     let line = format!("update: {}", reason);
                     self.model.log.push(line);
                     self.model.notice =

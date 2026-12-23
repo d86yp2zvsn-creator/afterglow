@@ -278,7 +278,7 @@ impl OptionsView {
                 fps_customs.push(hz);
             }
         }
-        model.running = crate::ini::game_running();
+        model.running = crate::ini::game_running(&game);
         // The launcher's own settings, as the files a start reads have them.
         let setting = |name: &str| crate::envfile::setting(&backend.layout, name);
         let package = {
@@ -714,7 +714,7 @@ impl OptionsView {
                     None => file.remove(k),
                 }
             }
-            if let Err(e) = file.save_guarded(&write_path, crate::ini::game_running()) {
+            if let Err(e) = file.save_guarded(&write_path, crate::ini::game_running(&self.game)) {
                 self.notice = format!("the settings were not written: {e}");
                 cx.notify();
                 return;

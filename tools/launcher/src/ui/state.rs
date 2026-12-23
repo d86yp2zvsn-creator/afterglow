@@ -565,12 +565,11 @@ impl LauncherModel {
 
     /// Why an install must be refused right now, if it must: the game, a build,
     /// a lift, a conversion or a log collection is running.
-    pub fn install_blocked_reason(&self) -> Option<&'static str> {
-        self.install_blocked_for(crate::ini::game_running())
+    pub fn install_blocked_reason(&self, game: &std::path::Path) -> Option<&'static str> {
+        self.install_blocked_for(crate::ini::game_running(game))
     }
 
-    /// Same, with the outside-game probe passed in so callers and tests do not
-    /// re-read the process table between two decisions.
+    /// Same, with the game-lock probe passed in so callers and tests do not probe the lock again.
     pub fn install_blocked_for(&self, external_running: bool) -> Option<&'static str> {
         if self.running || self.game_running || external_running {
             Some("cannot install while the game or a build/lift/convert job is running")
@@ -3406,10 +3405,10 @@ mod tests {
 
         // Install is refused while the game or a job is running.
         m.running = true;
-        assert!(m.install_blocked_reason().is_some());
+        assert!(m.install_blocked_reason(std::path::Path::new("no-game-here")).is_some());
         m.running = false;
         m.game_running = true;
-        assert!(m.install_blocked_reason().is_some());
+        assert!(m.install_blocked_reason(std::path::Path::new("no-game-here")).is_some());
         m.game_running = false;
         assert!(m.install_blocked_for(false).is_none());
 

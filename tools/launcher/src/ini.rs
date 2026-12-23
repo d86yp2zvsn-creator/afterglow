@@ -32,137 +32,14 @@ pub const KEYS: &[(&str, i32, i32)] = &[
     ("layout_preset", 0, 3), ("controller_type", 0, 3), ("kbm_prompts", 0, 1), ("display_backend", 0, 2),
 ];
 
-/// The game's process names (Linux /proc/<pid>/comm holds at most 15 characters: "afterglow" fits).
-pub const GAME_NAMES: &[&str] = &["afterglow"];
+/// The lock the running game holds for its whole life (host/hos_main.c game_lock), beside the options ini.
+pub const LOCK_NAME: &str = "afterglow.lock";
 
-/// Whether a <proc_root>/<pid>/comm names one of names (cut at 15 characters, so a longer name matches by its
-/// start). std only; a missing proc_root finds nothing.
-pub fn game_running_in(proc_root: &Path, names: &[&str]) -> bool {
-    let Ok(rd) = fs::read_dir(proc_root) else { return false };
-    for ent in rd.flatten() {
-        let file_name = ent.file_name();
-        let s = file_name.to_string_lossy();
-        if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
-            continue;
-        }
-        let Ok(comm) = fs::read_to_string(ent.path().join("comm")) else { continue };
-        let comm = comm.trim_end();
-        if names.iter().any(|n| *n == comm || (comm.len() == 15 && n.starts_with(comm))) {
-            return true;
-        }
-    }
-    false
-}
-
-/// Whether a process name names one of names: Windows' szExeFile is "afterglow.exe", case kept as written.
-pub fn exe_named(exe: &str, names: &[&str]) -> bool {
-    let exe = exe.trim_end();
-    let stem = exe
-        .strip_suffix(".exe")
-        .or_else(|| exe.strip_suffix(".EXE"))
-        .or_else(|| exe.strip_suffix(".Exe"))
-        .unwrap_or(exe);
-    names.iter().any(|n| n.eq_ignore_ascii_case(stem))
-}
-
-/// Rule 17: afterglow_options.ini is not written while the game runs (its copy in memory is written at exit).
-/// Linux reads /proc; Windows asks Toolhelp32 for the process list; the other Unixes try /proc and then pgrep.
-pub fn game_running() -> bool {
-    #[cfg(target_os = "linux")]
-    {
-        game_running_in(Path::new("/proc"), GAME_NAMES)
-    }
-    #[cfg(windows)]
-    {
-        windows::game_running(GAME_NAMES)
-    }
-    #[cfg(all(unix, not(target_os = "linux")))]
-    {
-        if Path::new("/proc/self").is_dir() {
-            return game_running_in(Path::new("/proc"), GAME_NAMES); // (a Linux-compatible /proc: FreeBSD's linprocfs)
-        }
-        // (macOS and the BSDs: pgrep -x, and false when there is no pgrep rather than a panic)
-        for n in GAME_NAMES {
-            let ok = std::process::Command::new("pgrep")
-                .arg("-x")
-                .arg(n)
-                .stdout(std::process::Stdio::null())
-                .stderr(std::process::Stdio::null())
-                .status()
-                .map(|s| s.success())
-                .unwrap_or(false);
-            if ok {
-                return true;
-            }
-        }
-        false
-    }
-}
-
-/// (windows) The process list, as CreateToolhelp32Snapshot has it: no winapi crate, the four calls it needs.
-#[cfg(windows)]
-mod windows {
-    use std::ffi::c_void;
-
-    #[repr(C)]
-    struct ProcessEntry32W {
-        dw_size: u32,
-        cnt_usage: u32,
-        th32_process_id: u32,
-        th32_default_heap_id: usize,
-        th32_module_id: u32,
-        cnt_threads: u32,
-        th32_parent_process_id: u32,
-        pc_pri_class_base: i32,
-        dw_flags: u32,
-        sz_exe_file: [u16; 260],
-    }
-
-    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
-
-    extern "system" {
-        fn CreateToolhelp32Snapshot(flags: u32, pid: u32) -> *mut c_void;
-        fn Process32FirstW(snap: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
-        fn Process32NextW(snap: *mut c_void, entry: *mut ProcessEntry32W) -> i32;
-        fn CloseHandle(handle: *mut c_void) -> i32;
-    }
-
-    pub fn game_running(names: &[&str]) -> bool {
-        // SAFETY: no pointers; the snapshot is queried and closed on the same path.
-        let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
-        if snap.is_null() || snap as isize == -1 {
-            return false;
-        }
-        let mut e = ProcessEntry32W {
-            dw_size: std::mem::size_of::<ProcessEntry32W>() as u32,
-            cnt_usage: 0,
-            th32_process_id: 0,
-            th32_default_heap_id: 0,
-            th32_module_id: 0,
-            cnt_threads: 0,
-            th32_parent_process_id: 0,
-            pc_pri_class_base: 0,
-            dw_flags: 0,
-            sz_exe_file: [0; 260],
-        };
-        let mut found = false;
-        // SAFETY: `snap` is a live snapshot and `e` is a writable PROCESSENTRY32W.
-        let mut ok = unsafe { Process32FirstW(snap, &mut e) } != 0;
-        while ok {
-            let n = e.sz_exe_file.iter().position(|&c| c == 0).unwrap_or(e.sz_exe_file.len());
-            let name = String::from_utf16_lossy(&e.sz_exe_file[..n]);
-            if super::exe_named(&name, names) {
-                found = true;
-                break;
-            }
-            e.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
-            // SAFETY: `snap` and `e` are the same live snapshot and entry.
-            ok = unsafe { Process32NextW(snap, &mut e) } != 0;
-        }
-        // SAFETY: `snap` was returned by CreateToolhelp32Snapshot and is closed once.
-        unsafe { CloseHandle(snap) };
-        found
-    }
+/// Rule 17: afterglow_options.ini is not written while a game runs in this game folder, i.e. holds its lock.
+/// No lock file, or a free one: no game. The probe's own lock is dropped with the file at once.
+pub fn game_running(game: &Path) -> bool {
+    let Ok(f) = fs::File::open(write_path(game).with_file_name(LOCK_NAME)) else { return false };
+    matches!(f.try_lock(), Err(fs::TryLockError::WouldBlock))
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -293,13 +170,8 @@ impl Ini {
         out
     }
 
-    /// Writes <path>.tmp, syncs it, then renames it over path (replaces on Windows too). Rule 17: refused while
-    /// the game runs.
-    pub fn save(&mut self, path: &Path) -> io::Result<()> {
-        self.save_guarded(path, game_running())
-    }
-
-    /// save() with the game-running answer given: running refuses and writes nothing.
+    /// Writes <path>.tmp, syncs it, then renames it over path (replaces on Windows too). Rule 17: running (the
+    /// caller's game_running for the game folder) refuses and writes nothing.
     pub fn save_guarded(&mut self, path: &Path, running: bool) -> io::Result<()> {
         if running {
             return Err(io::Error::new(
@@ -388,7 +260,7 @@ mod tests {
         let path = dir.join(FILE_NAME);
         let mut ini = Ini::parse(GAME);
         ini.set_int("sharpness", 30).unwrap();
-        ini.save(&path).unwrap();
+        ini.save_guarded(&path, false).unwrap();
         assert!(!dir.join("afterglow_options.ini.tmp").exists());
         let back = Ini::load(&path).unwrap();
         assert_eq!(back.get_int("sharpness"), Some(30));
@@ -412,41 +284,24 @@ mod tests {
     }
 
     #[test]
-    fn an_exe_name_names_the_game() {
-        // (windows' szExeFile keeps the case the file was written with, and its .exe)
-        assert!(exe_named("afterglow.exe", GAME_NAMES));
-        assert!(exe_named("Afterglow.EXE", GAME_NAMES));
-        assert!(exe_named("afterglow", GAME_NAMES));
-        assert!(!exe_named("afterglow2.exe", GAME_NAMES));
-        assert!(!exe_named("duskbloods_game.exe", GAME_NAMES));
-        assert!(!exe_named("", GAME_NAMES));
-    }
-
-    #[test]
-    fn game_running_in_reads_comm() {
-        let keep = crate::util::TestDir::new("proc"); // (under the target dir, not /tmp)
-        let dir = keep.path().to_path_buf();
-        fs::create_dir_all(dir.join("45")).unwrap();
-        fs::write(dir.join("45/comm"), "bash\n").unwrap();
-        assert!(!game_running_in(&dir, GAME_NAMES));
-        fs::create_dir_all(dir.join("123")).unwrap();
-        fs::write(dir.join("123/comm"), "afterglow\n").unwrap();
-        assert!(game_running_in(&dir, GAME_NAMES));
-        fs::write(dir.join("123/comm"), "afterglow2\n").unwrap();
-        assert!(!game_running_in(&dir, GAME_NAMES));
-        assert!(!game_running_in(&dir.join("missing"), GAME_NAMES));
-        fs::remove_dir_all(&dir).unwrap();
-        // a comm cut at 15 characters still names a longer process
-        let long = ["afterglow_game_longname"];
-        let keep2 = crate::util::TestDir::new("proc_truncated"); // (under the target dir, not /tmp)
-        let dir = keep2.path().to_path_buf();
-        fs::create_dir_all(dir.join("7")).unwrap();
-        fs::write(dir.join("7/comm"), "afterglow_game_\n").unwrap();
-        assert!(game_running_in(&dir, &long));
-        fs::write(dir.join("7/comm"), "afterglow_game\n").unwrap();
-        assert!(!game_running_in(&dir, &long));
-        fs::write(dir.join("7/comm"), "afterglow_game_longname").unwrap();
-        assert!(game_running_in(&dir, &long));
-        fs::remove_dir_all(&dir).unwrap();
+    fn a_held_lock_is_a_running_game() {
+        let keep = crate::util::TestDir::new("game_lock"); // (under the target dir, not /tmp)
+        let game = keep.path().to_path_buf();
+        assert!(!game_running(&game)); // (no lock file: a launcher alone, or no game yet)
+        let lock = write_path(&game).with_file_name(LOCK_NAME);
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        let held = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock).unwrap();
+        assert!(!game_running(&game)); // (the file a finished game left: free)
+        held.lock().unwrap(); // (a second handle, as the game holds it)
+        assert!(game_running(&game));
+        assert!(game_running(&game)); // (the probe released its own try)
+        assert!(!game_running(&game.join("elsewhere"))); // (per folder)
+        held.unlock().unwrap();
+        assert!(!game_running(&game));
+        held.lock().unwrap();
+        drop(held); // (exit or crash: the OS drops it)
+        // (a parallel test's fork holds a copy of the fd, and the lock, until it execs)
+        assert!((0..100).any(|_| !game_running(&game) || { std::thread::sleep(std::time::Duration::from_millis(10)); false }));
+        assert!(lock.is_file()); // (never unlinked)
     }
 }
