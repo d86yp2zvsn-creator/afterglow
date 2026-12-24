@@ -13,6 +13,9 @@ enum { HOS_SDL_AUDIO = 0x10, HOS_SDL_VIDEO = 0x20, HOS_SDL_GAMEPAD = 0x2000, HOS
 int hos_sdl_init(uint32_t subsystems);   /* 1 when started */
 void hos_sdl_hint(const char *name, const char *value);   /* (a hint the loaded SDL does not know is nothing) */
 const char *hos_sdl_error(void);
+const char *hos_sdl_video_driver(void);   /* the video driver SDL opened, or "?" */
+void hos_sdl_quit_video(void);   /* (before the video subsystem starts again, on another driver) */
+void hos_sdl_hint_override(const char *name, const char *value);   /* (beats the environment: SDL_HINT_OVERRIDE) */
 /* the app's name and id, before the window and the sound start: Wayland's app_id and X11's WM_CLASS (what the desktop
    matches the window to its menu entry by, for its icon and name), the name the sound mixer shows */
 void hos_sdl_identity(const char *name, const char *app_id);

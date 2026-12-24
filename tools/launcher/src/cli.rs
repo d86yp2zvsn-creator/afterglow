@@ -283,12 +283,18 @@ enum GameProcess {
     Online(crate::online::Started),
 }
 static GAME: Mutex<Option<GameProcess>> = Mutex::new(None);
-static ACTIVE_GAME: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The running game's pids, and whether Stop asked it to end (its exit code is then not a failure).
+struct ActiveGame {
+    pids: Vec<u32>,
+    stop_requested: bool,
+}
+static ACTIVE_GAME: Mutex<ActiveGame> = Mutex::new(ActiveGame { pids: Vec::new(), stop_requested: false });
 static ACTIVE_GAME_DONE: Condvar = Condvar::new();
 
 fn set_active_game(pids: Vec<u32>) {
     if let Ok(mut g) = ACTIVE_GAME.lock() {
-        *g = pids;
+        g.pids = pids;
+        g.stop_requested = false;
     }
 }
 
@@ -296,7 +302,7 @@ struct ClearActiveGame;
 impl Drop for ClearActiveGame {
     fn drop(&mut self) {
         if let Ok(mut g) = ACTIVE_GAME.lock() {
-            g.clear();
+            g.pids.clear();
             ACTIVE_GAME_DONE.notify_all();
         }
     }
@@ -1244,27 +1250,32 @@ pub fn start_for_play_with(
 }
 
 /// The launcher stays while the game runs (its lines go to the file through the launcher); the end in the launcher's log.
-pub fn wait_game(l: &Layout) {
+/// The exit code, or None when no game ran or Stop ended it.
+pub fn wait_game(l: &Layout) -> Option<u32> {
     let _clear_game = ClearActiveGame;
-    if let Some(mut r) = RELAY.lock().ok().and_then(|mut g| g.take()) {
-        let code = r.finish();
-        say(l, &format!("the game ended, exit code 0x{:08x}", code));
-        return;
-    }
-    let Some(mut game) = GAME.lock().ok().and_then(|mut g| g.take()) else { return };
-    let code = match &mut game {
-        GameProcess::Plain(child) => child.wait().map(|s| s.code().unwrap_or(1) as u32).unwrap_or(1),
-        GameProcess::Online(started) => started.wait().map(|s| s.code().unwrap_or(1) as u32).unwrap_or(1),
+    let code = if let Some(mut r) = RELAY.lock().ok().and_then(|mut g| g.take()) {
+        r.finish()
+    } else {
+        let mut game = GAME.lock().ok().and_then(|mut g| g.take())?;
+        match &mut game {
+            GameProcess::Plain(child) => child.wait().map(|s| s.code().unwrap_or(1) as u32).unwrap_or(1),
+            GameProcess::Online(started) => started.wait().map(|s| s.code().unwrap_or(1) as u32).unwrap_or(1),
+        }
     };
     say(l, &format!("the game ended, exit code 0x{:08x}", code));
+    let stopped = ACTIVE_GAME.lock().map(|g| g.stop_requested).unwrap_or(false);
+    (!stopped).then_some(code)
 }
 
 /// Stops the running game started from this launcher process; false when none is active.
 pub fn stop_game(l: &Layout) -> bool {
-    let pids = ACTIVE_GAME.lock().map(|g| g.clone()).unwrap_or_default();
-    if pids.is_empty() {
-        return false;
-    }
+    let pids = match ACTIVE_GAME.lock() {
+        Ok(mut g) if !g.pids.is_empty() => {
+            g.stop_requested = true;
+            g.pids.clone()
+        }
+        _ => return false,
+    };
     say(l, "stopping the running game");
     #[cfg(unix)]
     {
@@ -1273,7 +1284,7 @@ pub fn stop_game(l: &Layout) -> bool {
         }
         if let Ok(mut guard) = ACTIVE_GAME.lock() {
             let deadline = std::time::Instant::now() + std::time::Duration::from_millis(300);
-            while !guard.is_empty() {
+            while !guard.pids.is_empty() {
                 let rem = deadline.saturating_duration_since(std::time::Instant::now());
                 if rem.is_zero() {
                     break;
@@ -1284,7 +1295,7 @@ pub fn stop_game(l: &Layout) -> bool {
                     Err(_) => return true,
                 };
             }
-            for &pid in guard.iter() {
+            for &pid in guard.pids.iter() {
                 crate::rebuild::signal_group(pid, 9);
             }
         }

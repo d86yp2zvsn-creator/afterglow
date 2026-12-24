@@ -597,8 +597,11 @@ impl LiveBackend {
                 return;
             }
             let _ = tx.send(Event::Running(true));
-            cli::wait_game(&backend.layout);
+            let code = cli::wait_game(&backend.layout);
             let _ = tx.send(Event::Running(false));
+            if let Some(c) = code.filter(|&c| c != 0) {
+                backend.send_done(&tx, false, "The game stopped", format!("exit code {c} (0x{c:08x}). See the log."));
+            }
         });
     }
 
@@ -2749,10 +2752,79 @@ GAME_DIR=/repo/dump
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    // (play tests share cli's GAME and ACTIVE_GAME statics: one at a time)
+    #[cfg(unix)]
+    static PLAY_TEST: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[cfg(unix)]
+    #[test]
+    fn start_play_notices_a_non_zero_exit_but_not_zero_or_stop() {
+        use std::os::unix::fs::PermissionsExt;
+        let _one = PLAY_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = temp_dir("backend-play-exit-notice");
+        let work = dir.join("work");
+        let romfs = dir.join("romfs");
+        let user = work.join("user");
+        for d in [work.join("sa/image"), romfs.clone(), work.join("config"), work.join("logs"), user.clone()] {
+            std::fs::create_dir_all(&d).unwrap();
+        }
+        std::fs::write(work.join("sa/image/image.bin"), b"img").unwrap();
+        std::fs::write(romfs.join("regulation_nt.bin"), b"reg").unwrap();
+        let mock_exe = work.join("afterglow");
+        let mut backend = LiveBackend::default();
+        backend.args.game = Some(work.to_string_lossy().into_owned());
+        backend.args.romfs = Some(romfs.to_string_lossy().into_owned());
+        backend.args.user = Some(user.to_string_lossy().into_owned());
+        // (body, stop it once running) -> the Done failure detail, if any
+        let mut play = |body: &str, stop: bool| -> Option<String> {
+            std::fs::write(&mock_exe, format!("#!/bin/sh\n{body}\n")).unwrap();
+            std::fs::set_permissions(&mock_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            backend.refresh();
+            for _ in 0..50 {
+                let (tx, rx) = mpsc::channel();
+                backend.start_play(tx, None);
+                let (mut ended, mut busy) = (false, false);
+                while let Ok(ev) = rx.recv_timeout(Duration::from_secs(10)) {
+                    match ev {
+                        Event::Running(true) if stop => assert!(backend.stop_game()),
+                        Event::Running(false) => {
+                            ended = true;
+                            break;
+                        }
+                        ref e if spawn_busy(e) => {
+                            busy = true;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                if busy {
+                    thread::sleep(Duration::from_millis(10));
+                    continue;
+                }
+                assert!(ended);
+                return match rx.recv_timeout(Duration::from_secs(1)) {
+                    Ok(Event::Done { ok: false, heading, detail }) => {
+                        assert_eq!(heading, "The game stopped");
+                        Some(detail)
+                    }
+                    _ => None,
+                };
+            }
+            panic!("the fake game stayed busy (ETXTBSY)");
+        };
+        let failed = play("exit 3", false);
+        assert_eq!(failed.as_deref(), Some("exit code 3 (0x00000003). See the log."));
+        assert_eq!(play("exit 0", false), None);
+        assert_eq!(play("trap 'exit 143' TERM\nwhile :; do sleep 1; done", true), None);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[cfg(unix)]
     #[test]
     fn start_play_supports_stop_and_close_on_play() {
         use std::os::unix::fs::PermissionsExt;
+        let _one = PLAY_TEST.lock().unwrap_or_else(|e| e.into_inner());
         let dir = temp_dir("backend-play-stop-close");
         let work = dir.join("work");
         let romfs = dir.join("romfs");

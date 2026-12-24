@@ -576,6 +576,13 @@ static void fatal_error(const char *fmt, ...) {
 #endif
 }
 
+/* display_sdl.c: a forced driver and SDL's own order both failed (Linux, HOS_DISPLAY_FALLBACK=1) */
+void hos_no_window(void) {
+    hos_log_flush();
+    fatal_error("display: no video driver could open a window: the game stops (without HOS_DISPLAY_FALLBACK=1 it runs on without one)\n");
+    ExitProcess(1);   /* (not exit(): at SDL_CreateWindow the game's thread is already running) */
+}
+
 /* <game>/config/afterglow.lock, held exclusively until the process ends (the OS drops it at exit or crash): the launcher's
    ini::game_running asks it. Never unlinked. Taken in main() before log_start, so a second copy refuses before it rotates the log. */
 enum { LOCK_NO_PATH, LOCK_HELD, LOCK_BUSY, LOCK_UNOPENABLE };

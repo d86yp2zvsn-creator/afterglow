@@ -20,6 +20,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <strings.h>
+#endif
 #include <windows.h>
 #include "../../gpu/vk/vk_api.h"
 
@@ -220,6 +223,57 @@ static int win_message(void *user, void *m) {
     return 1;
 }
 #endif
+#if !defined(_WIN32) && !defined(__APPLE__)
+static const char *driver_order(void) {   /* ("" under gamescope, Steam Deck game mode: SDL's own order) */
+    const char *desktop = getenv("XDG_CURRENT_DESKTOP");
+    return desktop && strstr(desktop, "gamescope") ? "" : "wayland,x11";
+}
+static int listed(const char *list, const char *name) {   /* (name is one of list's comma-separated entries) */
+    const size_t n = strlen(name);
+    for (const char *p = list; p; p = strchr(p, ',') ? strchr(p, ',') + 1 : NULL)
+        if (strcspn(p, ",") == n && !strncasecmp(p, name, n)) return 1;
+    return 0;
+}
+/* driver_order() without the forced driver(s): "" (SDL's own order) when none is left */
+static const char *fallback_order(const char *forced) {
+    static char out[64];
+    char buf[64], *save = NULL;
+    snprintf(buf, sizeof buf, "%s", driver_order());
+    out[0] = 0;
+    for (char *d = strtok_r(buf, ",", &save); d; d = strtok_r(NULL, ",", &save))
+        if (!listed(forced, d)) snprintf(out + strlen(out), sizeof out - strlen(out), "%s%s", *out ? "," : "", d);
+    return out;
+}
+static int fallback_on(void) {
+    const char *fb = getenv("HOS_DISPLAY_FALLBACK");
+    return fb && atoi(fb) != 0;
+}
+#endif
+void hos_no_window(void);   /* (hos_main.c: the message, then exit 1) */
+static int tried_fallback;   /* (a forced driver failed and the fallback list was tried: once per run) */
+/* (a forced driver that cannot open, as Wayland in an X11 session: fallback_order() once more; HOS_DISPLAY_FALLBACK=1: on) */
+static int fall_back(const char *what, int video_up) {
+#if !defined(_WIN32) && !defined(__APPLE__)
+    const int three = hos_sdl_load() == 3;
+    const char *forced = getenv(three ? "SDL_VIDEO_DRIVER" : "SDL_VIDEODRIVER");
+    if (!forced) forced = getenv(three ? "SDL_VIDEODRIVER" : "SDL_VIDEO_DRIVER");
+    if (tried_fallback || !forced || !*forced || !fallback_on()) return 0;   /* (empty = SDL's own order: not forced) */
+    tried_fallback = 1;
+    const char *order = fallback_order(forced);
+    hos_log("display: %s failed: %s: %s; falling back to %s", forced, what, hos_sdl_error(),
+            *order ? order : "SDL's own order");
+    if (video_up) hos_sdl_quit_video();
+    /* (hints, not unsetenv: at SDL_CreateWindow the game's thread may be reading the environment) */
+    hos_sdl_hint_override("SDL_VIDEO_DRIVER", order);
+    hos_sdl_hint_override("SDL_VIDEODRIVER", order);
+    if (!hos_sdl_init(HOS_SDL_VIDEO | HOS_SDL_EVENTS)) return 0;
+    hos_log("display: opened %s", hos_sdl_video_driver());
+    return 1;
+#else
+    (void)what, (void)video_up;
+    return 0;
+#endif
+}
 static int sdl_ready;
 int hos_display_owns_sdl(void) { return sdl_ready; }   /* (controllers stay on this thread while it runs SDL) */
 
@@ -238,18 +292,17 @@ int hos_display_init(void) {
        Under gamescope (XDG_CURRENT_DESKTOP names it: Steam Deck game mode) SDL keeps its own order. macOS has neither:
        forced there, SDL_Init failed and the game ran with no window, so SDL picks its own (cocoa).) */
 #if !defined(_WIN32) && !defined(__APPLE__)
-    const char* desktop = getenv("XDG_CURRENT_DESKTOP");
-    const int gamescope = desktop && strstr(desktop, "gamescope");
-    if (!getenv("SDL_VIDEODRIVER") && !getenv("SDL_VIDEO_DRIVER") && !gamescope)
-        hos_sdl_hint(hos_sdl_load() == 3 ? "SDL_VIDEO_DRIVER" : "SDL_VIDEODRIVER", "wayland,x11");
+    if (!getenv("SDL_VIDEODRIVER") && !getenv("SDL_VIDEO_DRIVER") && *driver_order())
+        hos_sdl_hint(hos_sdl_load() == 3 ? "SDL_VIDEO_DRIVER" : "SDL_VIDEODRIVER", driver_order());
 #endif
 #ifdef _WIN32
     /* (SDL3 declares the process's DPI awareness itself at SDL_Init, before hos_main.c's: named here, so HOS_DPI_UNAWARE
        still works) */
     hos_sdl_hint("SDL_WINDOWS_DPI_AWARENESS", getenv("HOS_DPI_UNAWARE") ? "unaware" : "permonitorv2");
 #endif
-    if (!hos_sdl_init(HOS_SDL_VIDEO | HOS_SDL_EVENTS)) {
+    if (!hos_sdl_init(HOS_SDL_VIDEO | HOS_SDL_EVENTS) && !fall_back("SDL_Init", 0)) {
         hos_log("display: SDL_Init: %s: no window", hos_sdl_error());
+        if (tried_fallback) hos_no_window();
         return 0;
     }
     int w, h;
@@ -350,8 +403,15 @@ void hos_display_loop(void) {
     }
     hos_log("display: window %dx%d (%s)", win_w, win_h, size_src);   /* (afterglow) which source chose the size */
     window = hos_sdl_window(HOS_GAME_TITLE, win_w, win_h);
+    if (!window && fall_back("SDL_CreateWindow", 1)) {
+        int dw, dh;   /* (the desktop and its modes as the new driver sees them: the menu reads both) */
+        if (hos_sdl_desktop_size(&dw, &dh)) hos_posix_window[1] = dw, hos_posix_window[2] = dh;
+        mode_cache_n = hos_sdl_display_modes(mode_cache, 64);
+        window = hos_sdl_window(HOS_GAME_TITLE, win_w, win_h);
+    }
     if (!window) {
         hos_log("display: SDL_CreateWindow: %s: no window", hos_sdl_error());
+        if (tried_fallback) hos_no_window();
         rx_start(NULL);
         SetEvent(renderer_up);
         for (;;) Sleep(1000);

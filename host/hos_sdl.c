@@ -14,6 +14,7 @@
 #include <windows.h>
 
 static int version;   /* 3, 2, or 0 none */
+static HMODULE lib;   /* (the one loaded) */
 static struct {
     void *InitSubSystem, *SetHint, *GetError;
     /* window */
@@ -109,6 +110,7 @@ int hos_sdl_load(void) {
         HMODULE m = want && atoi(want) == 2 ? NULL : load_one("SDL3.dll");
         if (m && get_all(m, 1)) version = 3;
         else if ((m = load_one("SDL2.dll")) && get_all(m, 0)) version = 2;
+        if (version) lib = m;
         hos_log(version ? "sdl: SDL%d" : "sdl: no SDL3 or SDL2 found: no window, sound or SDL controllers", version);
         InterlockedExchange(&state, 2);
     }
@@ -116,10 +118,14 @@ int hos_sdl_load(void) {
     return version;
 }
 
+static SRWLOCK subsys_lk = SRWLOCK_INIT;   /* (the display fallback restarts video while audio and pads start theirs) */
 int hos_sdl_init(uint32_t subsystems) {
     if (!hos_sdl_load()) return 0;
-    return version == 3 ? CALL(_Bool (*)(uint32_t), InitSubSystem)(subsystems)
-                        : CALL(int (*)(uint32_t), InitSubSystem)(subsystems) == 0;
+    AcquireSRWLockExclusive(&subsys_lk);
+    const int ok = version == 3 ? CALL(_Bool (*)(uint32_t), InitSubSystem)(subsystems)
+                                : CALL(int (*)(uint32_t), InitSubSystem)(subsystems) == 0;
+    ReleaseSRWLockExclusive(&subsys_lk);
+    return ok;
 }
 void hos_sdl_hint(const char *name, const char *value) {
     if (!hos_sdl_load()) return;
@@ -144,6 +150,24 @@ void hos_sdl_identity(const char *name, const char *app_id) {
 #endif
 }
 const char *hos_sdl_error(void) { return version ? CALL(const char *(*)(void), GetError)() : "no SDL"; }
+static void *sdl_proc(const char *name) { return lib ? (void *)GetProcAddress(lib, name) : NULL; }
+const char *hos_sdl_video_driver(void) {
+    const char *(*get)(void) = (const char *(*)(void))sdl_proc("SDL_GetCurrentVideoDriver");
+    const char *d = get ? get() : NULL;
+    return d ? d : "?";
+}
+void hos_sdl_quit_video(void) {
+    void (*quit)(uint32_t) = (void (*)(uint32_t))sdl_proc("SDL_QuitSubSystem");
+    if (!quit) return;
+    AcquireSRWLockExclusive(&subsys_lk);
+    quit(HOS_SDL_VIDEO);
+    ReleaseSRWLockExclusive(&subsys_lk);
+}
+void hos_sdl_hint_override(const char *name, const char *value) {
+    void *set = sdl_proc("SDL_SetHintWithPriority");   /* (priority 2: SDL_HINT_OVERRIDE, in SDL2 and SDL3) */
+    if (set && version == 3) ((_Bool (*)(const char *, const char *, int))set)(name, value, 2);
+    else if (set) ((int (*)(const char *, const char *, int))set)(name, value, 2);
+}
 
 /* ---- the window ---- */
 enum { WIN_SHOWN2 = 0x4, WIN_RESIZABLE = 0x20, WIN_HIGH_DENSITY = 0x2000, WIN_VULKAN = 0x10000000, CENTRED = 0x2FFF0000 };
@@ -462,8 +486,10 @@ int hos_sdl_wait_event(HosSdlEvent *e, int timeout_ms) {
     return got;
 }
 int hos_sdl_poll_event(HosSdlEvent *e) {
+    if (!TryAcquireSRWLockShared(&subsys_lk)) return 0;   /* (the display fallback is restarting video: no event this time) */
     _Alignas(8) uint8_t raw[128];
     const int got = version == 3 ? CALL(_Bool (*)(void *), PollEvent)(raw) : CALL(int (*)(void *), PollEvent)(raw) != 0;
+    ReleaseSRWLockShared(&subsys_lk);
     if (got) read_event(raw, e);
     return got;
 }
