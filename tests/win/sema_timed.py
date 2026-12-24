@@ -95,18 +95,21 @@ def main():
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode:
             raise SystemExit("build failed:\n" + (r.stderr + r.stdout)[-4000:])
-        for knob in ("1", None, "0", "yes"):
-            e = {k: v for k, v in os.environ.items() if k.upper() != "HOS_SEMA_TIMED"}
+        for knob, fast in (("1", None), (None, None), ("0", None), ("yes", None), ("1", "1")):
+            e = {k: v for k, v in os.environ.items() if k.upper() not in ("HOS_SEMA_TIMED", "HOS_SEM_EVENT_FAST")}
             if knob is not None:
                 e["HOS_SEMA_TIMED"] = knob
+            if fast is not None:
+                e["HOS_SEM_EVENT_FAST"] = fast
             on = knob == "1"
+            tag = "%s%s" % ("(unset)" if knob is None else knob, " + HOS_SEM_EVENT_FAST=1" if fast else "")
             r = subprocess.run([exe, "on" if on else "off"], cwd=out, env=e, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=120,
                                creationflags=subprocess.CREATE_NO_WINDOW)
-            print("== HOS_SEMA_TIMED=%s" % ("(unset)" if knob is None else knob))
+            print("== HOS_SEMA_TIMED=%s" % tag)
             print(r.stdout.rstrip())
-            expect("knob %s: the test exe passed" % knob, r.returncode == 0, "exit %d %s" % (r.returncode, r.stderr[-800:]))
-            expect("knob %s: the %s line is logged" % (knob, "on" if on else "off"),
+            expect("knob %s: the test exe passed" % tag, r.returncode == 0, "exit %d %s" % (r.returncode, r.stderr[-800:]))
+            expect("knob %s: the %s line is logged" % (tag, "on" if on else "off"),
                    r.stdout.count("answer on the host (HOS_SEMA_TIMED=1)") == (1 if on else 0) and
                    r.stdout.count("runs the SDK's body") == (0 if on else 1))
         hook_file_check(args.work)

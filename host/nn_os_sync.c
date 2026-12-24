@@ -1539,18 +1539,18 @@ static int sem_event_fast_on(void) {
     return on;
 }
 static int sem_take(int *p) {
-    int c = __atomic_load_n(p, __ATOMIC_RELAXED);
+    int c = __atomic_load_n(p, __ATOMIC_SEQ_CST);
     while (c > 0) {
-        if (__atomic_compare_exchange_n(p, &c, c - 1, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return 1;
+        if (__atomic_compare_exchange_n(p, &c, c - 1, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return 1;
     }
     return 0;
 }
 static void sem_add(int *p, int max, int n) {
-    int c = __atomic_load_n(p, __ATOMIC_RELAXED);
+    int c = __atomic_load_n(p, __ATOMIC_SEQ_CST);
     for (;;) {
         int want = c + n;
         if (max && want > max) want = max;
-        if (__atomic_compare_exchange_n(p, &c, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED)) return;
+        if (__atomic_compare_exchange_n(p, &c, want, 0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST)) return;
     }
 }
 static void sema_init(uint64_t key, int initial, int max) {
@@ -1561,7 +1561,7 @@ static void sema_init(uint64_t key, int initial, int max) {
 static void sema_acquire(Obj *s) {
     if (sem_event_fast_on()) {
         if (__atomic_load_n(&s->swait, __ATOMIC_RELAXED) == 0 && sem_take(&s->sem)) return;
-        __atomic_add_fetch(&s->swait, 1, __ATOMIC_RELAXED);
+        __atomic_add_fetch(&s->swait, 1, __ATOMIC_SEQ_CST);
     }
     const int found = spin_until_set(s, &s->sem);
     hos_thread_set_wait(hos_self(), "AcquireSemaphore", s->key);
@@ -1575,13 +1575,17 @@ static void sema_acquire(Obj *s) {
     if (sem_event_fast_on()) __atomic_sub_fetch(&s->swait, 1, __ATOMIC_RELAXED);
 }
 static void sema_release(Obj *s, int n) {
-    if (sem_event_fast_on() && !mw_targeted_on() && __atomic_load_n(&s->swait, __ATOMIC_RELAXED) == 0) {
+    /* count first, then swait (both seq_cst): either we see the sleeper or it sees the count */
+    const int fast = sem_event_fast_on() && !mw_targeted_on();
+    if (fast) {
         sem_add(&s->sem, s->sem_max, n);
-        if (n > 0) poke_multiwait();
-        return;
+        if (__atomic_load_n(&s->swait, __ATOMIC_SEQ_CST) == 0) {
+            if (n > 0) poke_multiwait();
+            return;
+        }
     }
     AcquireSRWLockExclusive(&s->lk);
-    sem_add(&s->sem, s->sem_max, n);
+    if (!fast) sem_add(&s->sem, s->sem_max, n);
     if (hos_ws_on()) s->sig_ns = hos_now_ns();
     if (n > 0 && mw_targeted_on()) mw_notify_locked(s, -1);   /* (Horizon: after every count added) */
     ReleaseSRWLockExclusive(&s->lk);
@@ -1637,7 +1641,7 @@ static int sema_timed_acquire(Obj *s, int64_t timeout_ns) {
     const int64_t deadline = wait ? hos_now_ns() + timeout_ns : 0;
     const int found = wait ? spin_until_set(s, &s->sem) : 0;
     if (wait) hos_thread_set_wait(hos_self(), "TimedAcquireSemaphore", s->key);
-    if (wait && sem_event_fast_on()) __atomic_add_fetch(&s->swait, 1, __ATOMIC_RELAXED);
+    if (wait && sem_event_fast_on()) __atomic_add_fetch(&s->swait, 1, __ATOMIC_SEQ_CST);
     AcquireSRWLockExclusive(&s->lk);
     int slept = 0, ok = sem_take(&s->sem);
     while (!ok && wait && wait_until(s, deadline)) slept = 1, ok = sem_take(&s->sem);

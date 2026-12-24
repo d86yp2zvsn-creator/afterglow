@@ -271,17 +271,61 @@ static void sem_fast_checks(void) {
     expect("fast: 1P4C semaphore stress, no lost count", sf_done >= SF_N, "done %ld", (long)sf_done);
 }
 
+/* Pool rounds stressing fast-path release/acquire interleaving so a missed sleeper hangs. */
+#define HP_WORKERS 5
+static volatile LONG hp_rounds, hp_stop, hp_quit;
+static DWORD WINAPI hp_worker(void *p) {
+    const uint64_t own = sema_at(31 + (int)(intptr_t)p);
+    for (;;) {
+        sema_acquire(own);
+        if (hp_quit) return 0;
+        for (volatile int i = 0; i < (hp_rounds * 7 & 255); i++) {}
+        sema_release(sema_at(30), 1);
+    }
+}
+static DWORD WINAPI hp_main(void *p) {
+    (void)p;
+    while (!hp_stop) {
+        for (int i = 0; i < HP_WORKERS; i++) sema_release(sema_at(31 + i), 1);
+        for (volatile int i = 0; i < (hp_rounds * 13 & 1023); i++) {}
+        for (int i = 0; i < HP_WORKERS; i++) sema_acquire(sema_at(30));
+        InterlockedIncrement(&hp_rounds);
+    }
+    hp_quit = 1;
+    for (int i = 0; i < HP_WORKERS; i++) sema_release(sema_at(31 + i), 1);
+    return 0;
+}
+static void sem_rounds_check(void) {
+    HANDLE th[HP_WORKERS + 1];
+    char what[96];
+    for (int i = 0; i <= HP_WORKERS; i++) sema_init(sema_at(30 + i), 0, 1000);
+    for (int i = 0; i < HP_WORKERS; i++) th[i] = CreateThread(NULL, 0, hp_worker, (void *)(intptr_t)i, 0, NULL);
+    th[HP_WORKERS] = CreateThread(NULL, 0, hp_main, NULL, 0, NULL);
+    int stuck = 0;
+    LONG seen = -1;
+    for (int t = 0; t < 3 && !stuck && hp_rounds < 3000000; t++) {
+        Sleep(1000);
+        stuck = hp_rounds == seen;
+        seen = hp_rounds;
+    }
+    hp_stop = 1;
+    snprintf(what, sizeof what, "a pool's rounds never miss a wake-up (%ld rounds)", (long)hp_rounds);
+    expect(what, !stuck && WaitForMultipleObjects(HP_WORKERS + 1, th, TRUE, 5000) != WAIT_TIMEOUT, "no round for 1 s: a sleeper was missed");
+}
+
 int main(int argc, char **argv) {
     setvbuf(stdout, NULL, _IONBF, 0);
     if (argc != 2 || (strcmp(argv[1], "on") && strcmp(argv[1], "off"))) {
         fprintf(stderr, "usage: sema_timed_test on|off  (as HOS_SEMA_TIMED is set)\n");
         return 2;
     }
+    const char *sf = getenv("HOS_SEM_EVENT_FAST");
+    const int fast_on = sf && *sf && strcmp(sf, "0") != 0;
     sem_fast_checks();
+    if (fast_on) sem_rounds_check();
     if (!strcmp(argv[1], "on")) knob_on();
     else knob_off();
-    const char *sf = getenv("HOS_SEM_EVENT_FAST");
-    const long want_logs = 1 + (sf && *sf && strcmp(sf, "0") != 0);
+    const long want_logs = 1 + fast_on;
     expect("one log line per knob", logs == want_logs, "%ld lines (want %ld)", (long)logs, want_logs);
     printf(fails ? "%d FAILED\n" : "ALL PASSED\n", fails);
     return fails != 0;
