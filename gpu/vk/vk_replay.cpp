@@ -4675,8 +4675,7 @@ void log_frame_stats() {
              (pskip - l_pskip) / 120.0, (pwaits - l_pwaits) / 120.0, (pwait_ms - l_pwait_ms) / 120.0,
              shader_translate_ms(), jobs_pending());
         l_pskip = pskip, l_pwaits = pwaits, l_pwait_ms = pwait_ms;
-        static const bool skip_recent_on = getenv("RX_VK_PIPE_SKIP_RECENT") != nullptr;
-        if (skip_recent_on)
+        if (draw_skip_recent_on())
             logf("vk: RX_VK_PIPE_SKIP_RECENT: %lld waits so far for draws into targets last rendered longer ago (left out without it)",
                  (long long)draw_kept_waits());
         {

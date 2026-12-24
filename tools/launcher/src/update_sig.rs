@@ -1,5 +1,5 @@
 //! (afterglow) Ed25519 signature over the exact bytes of `afterglow-manifest.json`, so the sha256 the launcher trusts
-//! does not come from the same Gitea release as the asset it describes.
+//! does not come from the same Forgejo release as the asset it describes.
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use ring::signature::{UnparsedPublicKey, ED25519};

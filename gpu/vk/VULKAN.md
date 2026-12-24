@@ -127,9 +127,12 @@ Designed after totk-pc-recomp's runtime/vk_*.c (MIT) and Eden's renderer_vulkan,
 - **Descriptors**: one set in Eden's order, pushed (`VK_KHR_push_descriptor`) when it fits; storage images, texel
   buffers, custom border colours, min/max samplers. Handles resolve once a recording (`handle_hits`).
 - **Pipelines**: whatever Vulkan 1.3 and `VK_EXT_extended_dynamic_state3` take as dynamic is dynamic; graphics
-  programs are translated and pipelines built on worker threads (`vk_jobs.cpp`). A draw whose program or pipeline
-  is not ready waits for it (`RX_VK_PIPE_SKIP=1` leaves it out instead when its targets hold an earlier frame's
-  picture, TOTK's `TOTK_PIPE_SKIP` rule). The pipeline cache persists (`afterglow_vk_pipelines.bin`).
+  programs are translated and pipelines built on worker threads (`vk_jobs.cpp`). A draw whose program is still
+  translating waits for it (`RX_VK_WAIT_TRANSLATE=0` leaves it out under the same rule). A draw whose pipeline is
+  still building is left out when any of its targets holds an earlier frame's picture and any of them was rendered
+  in the last 2 presents (TOTK's `TOTK_PIPE_SKIP` rule; `RX_VK_PIPE_SKIP_RECENT=<n>` sets the window, `=0` turns the
+  window off, the old rule). It waits when its targets hold no earlier picture or were all idle for longer.
+  `RX_VK_PIPE_SKIP=0` always waits. The pipeline cache persists (`afterglow_vk_pipelines.bin`).
 - **Uniform updates** (`UPDATE_UB`) go to guest memory at the end of their recording; draws after one bind a copy
   of the range with it applied (`ub_overlay`).
 - **The VRAM mirror** (`vk_memory.cpp`, TOTK's): pools bound as buffers get a device-local copy at the next

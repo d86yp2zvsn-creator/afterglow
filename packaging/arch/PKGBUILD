@@ -6,7 +6,7 @@ pkgver=0.3.6
 pkgrel=1
 pkgdesc="Native port of The Duskbloods by static recompilation (bring your own game dump)"
 arch=('x86_64')
-url="https://git.duskbluds.com/extremelysry/afterglow"
+url="https://git.duskbluds.com/Afterglow/afterglow"
 license=('GPL-3.0-or-later')
 depends=(
   'bash'
@@ -20,7 +20,7 @@ depends=(
 )
 makedepends=('rust')
 options=('!lto')
-source=("$pkgname-$pkgver.tar.gz::https://git.duskbluds.com/extremelysry/afterglow/archive/v$pkgver.tar.gz")
+source=("$pkgname-$pkgver.tar.gz::https://git.duskbluds.com/Afterglow/afterglow/archive/v$pkgver.tar.gz")
 sha256sums=('SKIP') # replace with the release tarball sha256 before publishing
 
 prepare() {

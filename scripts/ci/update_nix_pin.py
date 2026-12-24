@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Generate packaging/nix/release-pin.json from a published Gitea release.
+"""Generate packaging/nix/release-pin.json from a published Forgejo release.
 
 Fetches the release, its signed afterglow-manifest.json and the .sha256 asset,
 requires the two SHA-256 values to agree, and stores the AppImage URL plus that
@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 
 DEFAULT_SERVER = "https://git.duskbluds.com"
-DEFAULT_REPOSITORY = "extremelysry/afterglow"
+DEFAULT_REPOSITORY = "Afterglow/afterglow"
 PIN_PATH = os.path.join("packaging", "nix", "release-pin.json")
 SLOTS = ("prerelease", "stable")
 HEX64 = re.compile(r"^[0-9a-f]{64}$")
@@ -198,8 +198,8 @@ def main(argv=None):
     src = p.add_mutually_exclusive_group(required=True)
     src.add_argument("--tag", help="release tag, e.g. v0.0.0-8c1dc34")
     src.add_argument("--channel", choices=SLOTS, help="newest published release on this channel")
-    p.add_argument("--server-url", default=os.environ.get("GITEA_SERVER_URL") or DEFAULT_SERVER)
-    p.add_argument("--repository", default=os.environ.get("GITEA_REPOSITORY") or DEFAULT_REPOSITORY)
+    p.add_argument("--server-url", default=os.environ.get("FORGEJO_SERVER_URL") or DEFAULT_SERVER)
+    p.add_argument("--repository", default=os.environ.get("FORGEJO_REPOSITORY") or DEFAULT_REPOSITORY)
     p.add_argument("--pin-file", default=PIN_PATH)
     p.add_argument("--dry-run", action="store_true", help="print the file instead of writing it")
     p.add_argument("--check", action="store_true", help="exit 1 when the file is out of date")

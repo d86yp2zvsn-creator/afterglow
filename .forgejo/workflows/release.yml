@@ -1,7 +1,7 @@
 name: Release
 
-# Gitea Actions: a push to main publishes the prerelease v<base>-<sha7> when a changed file affects a release
-# asset (docs, tests, *.md, .gitea/workflows/ci.yml and packaging/{arch,fedora,deb,fhs,common} alone skip it),
+# Forgejo Actions: a push to main publishes the prerelease v<base>-<sha7> when a changed file affects a release
+# asset (docs, tests, *.md, .forgejo/workflows/ci.yml and packaging/{arch,fedora,deb,fhs,common} alone skip it),
 # workflow_dispatch publishes the same version, and a pushed vX.Y.Z tag publishes the stable release.
 # Set the repository Actions secret RELEASE_TOKEN to a PAT with write access to code and releases if the automatic token is restricted.
 on:
@@ -152,7 +152,7 @@ jobs:
           test -s "dist/afterglow-${VER}-linux-x86_64.AppImage"
 
       - name: Upload the Linux AppImage
-        uses: actions/upload-artifact@v4
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
         with:
           name: linux-release
           path: dist/afterglow-*-linux-x86_64.AppImage
@@ -287,7 +287,7 @@ jobs:
           if (-not (Test-Path $zip) -or (Get-Item $zip).Length -eq 0) { throw "zip was not created: $zip" }
 
       - name: Upload the Windows zip
-        uses: actions/upload-artifact@v4
+        uses: https://code.forgejo.org/forgejo/upload-artifact@v4
         with:
           name: windows-release
           path: dist/afterglow-*-windows-x86_64.zip
@@ -304,12 +304,12 @@ jobs:
           fetch-depth: 0
           persist-credentials: false
 
-      - uses: actions/download-artifact@v4
+      - uses: https://code.forgejo.org/forgejo/download-artifact@v4
         with:
           name: linux-release
           path: dist
 
-      - uses: actions/download-artifact@v4
+      - uses: https://code.forgejo.org/forgejo/download-artifact@v4
         with:
           name: windows-release
           path: dist
@@ -320,17 +320,17 @@ jobs:
 
       - name: Generate, sign and publish the six release assets and prune old prereleases
         env:
-          GITEA_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          FORGEJO_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
           UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
-          GITEA_SERVER_URL: ${{ github.server_url }}
-          GITEA_REPOSITORY: ${{ github.repository }}
+          FORGEJO_SERVER_URL: ${{ github.server_url }}
+          FORGEJO_REPOSITORY: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.changes.outputs.tag }}
           RELEASE_VERSION: ${{ needs.changes.outputs.version }}
           RELEASE_CHANNEL: ${{ needs.changes.outputs.channel }}
           RELEASE_COMMIT_TIME: ${{ needs.changes.outputs.commit_time }}
           RELEASE_PUBLISHED: ${{ steps.meta.outputs.published }}
         run: |
-          python3 scripts/ci/gitea_release.py \
+          python3 scripts/ci/forgejo_release.py \
             --dist dist \
             --tag "$RELEASE_TAG" \
             --version "$RELEASE_VERSION" \

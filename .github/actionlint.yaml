@@ -1,6 +1,10 @@
-# actionlint -config-file .github/actionlint.yaml .gitea/workflows/*.yml
+# actionlint -config-file .github/actionlint.yaml .forgejo/workflows/*.yml
 self-hosted-runner:
   labels:
     - github-hosted
     - github-hosted-windows
     - github-hosted-macos
+paths:
+  .forgejo/workflows/*.yml:
+    ignore:
+      - 'specifying action "https://[^"]+" in invalid format'

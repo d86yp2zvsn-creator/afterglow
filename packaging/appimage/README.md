@@ -100,7 +100,7 @@ trees are copied with `git ls-files` + `tar` (tracked files only), so a
 gitignored `scripts/.env` and `__pycache__` stay out; a sparse file missing on
 disk is reported. The generated `usr/share/licenses/afterglow/SOURCE` file uses
 `AFTERGLOW_GIT_COMMIT` (else `HEAD`), `AFTERGLOW_SOURCE_URL` (else the git
-remote, then `https://git.duskbluds.com/extremelysry/afterglow`) and
+remote, then `https://git.duskbluds.com/Afterglow/afterglow`) and
 `AFTERGLOW_SOURCE_TAG` (else an exact tag on `HEAD`). The script never touches
 `/nix/store` on a real host root.
 

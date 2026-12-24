@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
-"""Publish the six Afterglow release assets to Gitea's release API.
+"""Publish the six Afterglow release assets to Forgejo's release API.
 
-Gitea does not replace attachments by name, so the old attachments are deleted
+Forgejo does not replace attachments by name, so the old attachments are deleted
 before the new ones are uploaded. afterglow-manifest.json is signed with the
 Ed25519 key in UPDATE_SIGNING_KEY and uploaded as afterglow-manifest.json.sig.
 After publishing, older prerelease releases (v*-*, plus the legacy `prerelease` tag)
@@ -217,9 +217,9 @@ class Api:
                 hint = ("\nHint: the release token needs repository write (contents: write -> code/releases write). "
                         "If the repository/owner caps token permissions or uses Restricted mode, set a repo secret "
                         "RELEASE_TOKEN to a PAT with repo write, or grant the job token write under Authorized Integrations.")
-            raise SystemExit(f"Gitea API {method} {url} -> HTTP {e.code}: {body}{hint}")
+            raise SystemExit(f"Forgejo API {method} {url} -> HTTP {e.code}: {body}{hint}")
         except urllib.error.URLError as e:
-            raise SystemExit(f"Gitea API {method} {url} failed: {e}")
+            raise SystemExit(f"Forgejo API {method} {url} failed: {e}")
 
 
 def multipart_file(path, field="attachment"):
@@ -333,7 +333,7 @@ def pinned_tags(repo_dir):
 
 
 def list_releases(api, per_page=50):
-    """All releases across pages; Gitea clamps the page size, so stop on an empty page."""
+    """All releases across pages; Forgejo clamps the page size, so stop on an empty page."""
     releases = []
     page = 1
     while page <= 200:
@@ -442,12 +442,12 @@ def main():
                    help="unix seconds of the release commit (default: git log -1 --format=%%ct <commit>)")
     p.add_argument("--release-body", default=None)
     a = p.parse_args()
-    token = os.environ.get("GITEA_TOKEN", "")
-    server = os.environ.get("GITEA_SERVER_URL", "").rstrip("/")
-    repo = os.environ.get("GITEA_REPOSITORY", "")
+    token = os.environ.get("FORGEJO_TOKEN", "")
+    server = os.environ.get("FORGEJO_SERVER_URL", "").rstrip("/")
+    repo = os.environ.get("FORGEJO_REPOSITORY", "")
     signing_key = os.environ.get("UPDATE_SIGNING_KEY", "")
     if not token or not server or not repo:
-        raise SystemExit("set GITEA_TOKEN, GITEA_SERVER_URL and GITEA_REPOSITORY")
+        raise SystemExit("set FORGEJO_TOKEN, FORGEJO_SERVER_URL and FORGEJO_REPOSITORY")
     if not signing_key.strip():
         raise SystemExit("set UPDATE_SIGNING_KEY to the Ed25519 private key (PEM) that signs afterglow-manifest.json")
     openssl = require_openssl()

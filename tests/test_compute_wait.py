@@ -116,7 +116,7 @@ class ComputeWaitWiring(unittest.TestCase):
 
     def test_the_graphics_always_wait_is_not_what_this_touches(self):
         # (RX_VK_PIPE_SKIP=0's draw path, whose boot deadlock is why compute needs its own knob)
-        self.assertIn('static const bool always_wait = getenv("RX_VK_PIPE_SKIP") && atoi(getenv("RX_VK_PIPE_SKIP")) == 0;', self.src)
+        self.assertIn('getenv("RX_VK_PIPE_SKIP") && atoi(getenv("RX_VK_PIPE_SKIP")) == 0;', self.src)
 
 
 if __name__ == "__main__":

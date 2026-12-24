@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.join(REPO, "scripts", "ci"))
 import source_notice  # noqa: E402
 
 SHA = "ccfe35d719652a98d6cfdcbc379dd1dadc235aa5"
-URL = "https://git.duskbluds.com/extremelysry/afterglow"
+URL = "https://git.duskbluds.com/Afterglow/afterglow"
 HELPER = os.path.join(REPO, "scripts", "ci", "source_notice.py")
 
 
@@ -31,14 +31,14 @@ class TestSourceNotice(unittest.TestCase):
         self.assertIn(URL + "/archive/" + SHA + ".zip", text)
 
     def test_normalize_repo_url_accepts_scp_remote_and_drops_git(self):
-        self.assertEqual(source_notice.normalize_repo_url("gitea@git.duskbluds.com:extremelysry/afterglow.git"), URL)
-        self.assertEqual(source_notice.normalize_repo_url("ssh://git@git.duskbluds.com/extremelysry/afterglow.git/"), URL)
+        self.assertEqual(source_notice.normalize_repo_url("gitea@git.duskbluds.com:Afterglow/afterglow.git"), URL)
+        self.assertEqual(source_notice.normalize_repo_url("ssh://git@git.duskbluds.com/Afterglow/afterglow.git/"), URL)
         self.assertEqual(source_notice.normalize_repo_url(URL + "/"), URL)
 
     def test_env_inputs_produce_identical_text(self):
         env = {
             "AFTERGLOW_GIT_COMMIT": SHA.upper(),
-            "AFTERGLOW_SOURCE_URL": "git@git.duskbluds.com:extremelysry/afterglow.git",
+            "AFTERGLOW_SOURCE_URL": "git@git.duskbluds.com:Afterglow/afterglow.git",
             "AFTERGLOW_SOURCE_TAG": "v0.3.7",
         }
         text = source_notice.make_text(tempfile.gettempdir(), env=env)

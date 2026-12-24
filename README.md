@@ -9,7 +9,6 @@ Afterglow lets you play *The Duskbloods* natively on your PC. It's not an emulat
 Mostly playable, still a work in progress. The game boots, reaches the title menu and plays in-game. Known problems right now:
 
 - Some walls show stripes that look like hatching.
-- Changing the language while the game runs leaves ghost letters in menu text. Restart the game and it's fine.
 - The settings overlay's font has no Chinese, Japanese, Korean, Greek or Cyrillic letters. Those come from your system font, or show as boxes if you don't have one.
 - The chapel cutscene sometimes crashes, more often when the game runs below 20 fps.
 - Heavy scenes like the chapel don't hold 60 fps yet on mid-range graphics cards.
@@ -24,7 +23,7 @@ Mostly playable, still a work in progress. The game boots, reaches the title men
 
 ## Getting started
 
-1. **Download the latest release** from the [releases page](https://git.duskbluds.com/extremelysry/afterglow/releases):
+1. **Download the latest release** from the [releases page](https://git.duskbluds.com/Afterglow/afterglow/releases):
    - Linux: `afterglow-<version>-linux-x86_64.AppImage`
    - Windows: `afterglow-<version>-windows-x86_64.zip`
 2. **Open the launcher.**
@@ -68,8 +67,8 @@ Every release comes with `afterglow-manifest.json`, which lists the SHA-256 of e
 
 ```sh
 TAG=v0.3.7 VER=0.3.7
-curl -fsSLO https://git.duskbluds.com/extremelysry/afterglow/releases/download/$TAG/afterglow-manifest.json
-curl -fsSLO https://git.duskbluds.com/extremelysry/afterglow/releases/download/$TAG/afterglow-manifest.json.sig
+curl -fsSLO https://git.duskbluds.com/Afterglow/afterglow/releases/download/$TAG/afterglow-manifest.json
+curl -fsSLO https://git.duskbluds.com/Afterglow/afterglow/releases/download/$TAG/afterglow-manifest.json.sig
 cat > afterglow-pub.pem <<'EOF'
 -----BEGIN PUBLIC KEY-----
 MCowBQYDK2VwAyEAtsuwu/ohxMNOr0nMDHkyJnXMB/az034a1A020B60pgY=

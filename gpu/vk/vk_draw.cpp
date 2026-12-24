@@ -6499,6 +6499,17 @@ void lookahead_drop() {
     la_pending.clear(), la_pending_keys.clear();
 }
 
+static bool pipe_always_wait() {   // (RX_VK_PIPE_SKIP=0)
+    static const bool v = getenv("RX_VK_PIPE_SKIP") && atoi(getenv("RX_VK_PIPE_SKIP")) == 0;
+    return v;
+}
+static uint64_t pipe_skip_recent() {   // (RX_VK_PIPE_SKIP_RECENT=<n>, 2 by default, 0 off)
+    static const uint64_t v = getenv("RX_VK_PIPE_SKIP_RECENT") ? std::max(0, atoi(getenv("RX_VK_PIPE_SKIP_RECENT"))) : 2;
+    return v;
+}
+bool draw_skip_recent_on() {
+    return pipe_skip_recent() > 0 && !pipe_always_wait();
+}
 void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     PROF(PROF_DRAW);
     FINE_N(FC_DRAWS, 1);
@@ -6566,20 +6577,23 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     // Not ready (translating, or its pipeline building): left out of the frame when its targets hold an earlier
     // frame's picture already, which shows for a frame without it; waited for otherwise (a pass drawn once, a target
-    // made this frame), as totk-pc-recomp's TOTK_PIPE_SKIP rule. RX_VK_PIPE_WAIT=1: always waited for.
-    // (afterglow: left out by default; RX_VK_PIPE_SKIP=0 waits)
-    static const bool always_wait = getenv("RX_VK_PIPE_SKIP") && atoi(getenv("RX_VK_PIPE_SKIP")) == 0;
-    bool may_skip = !always_wait && targets_persistent(at);
-    // (RX_VK_PIPE_SKIP_RECENT=<n>, off by default: left out only when a target was also rendered in the n presents before;
-    // older ones (a phase's look drawn once at its start, H4) wait for the draw's program and pipeline)
-    static const uint64_t skip_recent = getenv("RX_VK_PIPE_SKIP_RECENT") ? std::max(0, atoi(getenv("RX_VK_PIPE_SKIP_RECENT"))) : 0;
+    // made this frame), as totk-pc-recomp's TOTK_PIPE_SKIP rule. RX_VK_PIPE_SKIP=0: always waited for.
+    bool may_skip = !pipe_always_wait() && targets_persistent(at);
+    // (RX_VK_PIPE_SKIP_RECENT=<n>, 2 by default, 0 off: left out only when a target was also rendered in the n presents
+    // before; older ones (the glyph page reset at a language switch) wait for the draw's pipeline)
+    const uint64_t skip_recent = pipe_skip_recent();
     uint64_t kept_age = 0;
     if (may_skip && skip_recent) {
         const uint64_t age = targets_age(at);
         if (age > skip_recent) may_skip = false, kept_age = age;
     }
+    // A draw whose program is still translating waits, and for its new pipeline too (the first title press left out a glow
+    // into a persistent target, and the copy after it showed a black bar). RX_VK_WAIT_TRANSLATE=0: left out, as before
+    static const bool wait_translate = !getenv("RX_VK_WAIT_TRANSLATE") || atoi(getenv("RX_VK_WAIT_TRANSLATE")) != 0;
+    bool waited_program = false;
     auto wait_for = [&](const std::atomic<bool>& ready, ProfPhase phase) {
-        if (kept_age) {
+        // (counted only where the old rule would have left the draw out: not after a translate wait)
+        if (kept_age && (phase == PROF_WAITPIPE ? !waited_program : !wait_translate)) {
             st_kept_waits++;
             static std::atomic<int> told{0};
             if (told++ < 48) {
@@ -6601,10 +6615,6 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         pipe_wait_note(phase == PROF_WAITPROG ? "program" : "pipeline", cp->key, std::chrono::duration<double, std::milli>(dt).count());
         prof_ns[phase] += std::chrono::duration_cast<std::chrono::nanoseconds>(dt).count();
     };
-    // A draw whose program is still translating waits, and for its new pipeline too (the first title press left out a glow
-    // into a persistent target, and the copy after it showed a black bar). RX_VK_WAIT_TRANSLATE=0: left out, as before
-    static const bool wait_translate = !getenv("RX_VK_WAIT_TRANSLATE") || atoi(getenv("RX_VK_WAIT_TRANSLATE")) != 0;
-    bool waited_program = false;
     if (!cp->ready.load(std::memory_order_acquire)) {
         if (tl_unit) unit_abandon("a program or pipeline not made yet");   // (its submit decides: left out, or waited for)
         if (may_skip && !wait_translate) return void(st_pending_skips++);

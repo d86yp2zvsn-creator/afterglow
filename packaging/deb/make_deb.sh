@@ -62,7 +62,7 @@ Priority: optional
 Architecture: $ARCH
 Maintainer: Afterglow packagers <github.cope930@passmail.com>
 Installed-Size: $installed_size
-Homepage: https://git.duskbluds.com/extremelysry/afterglow
+Homepage: https://git.duskbluds.com/Afterglow/afterglow
 Depends: bash, python3, python3-lz4, clang, lld, llvm, pkg-config, gcc, libgcc-13-dev | libgcc-14-dev, libsdl2-dev, libavcodec-dev, libavutil-dev, libswscale-dev, libswresample-dev, libopus-dev, libssl-dev, libvulkan-dev, spirv-headers, libwayland-dev, libxkbcommon-dev, libxkbcommon-x11-dev, libfontconfig-dev | libfontconfig1-dev, libfreetype-dev | libfreetype6-dev, libxcb1-dev, libx11-dev, libasound2-dev, libsdl2-2.0-0, libvulkan1, libwayland-client0, libxkbcommon0, libxkbcommon-x11-0, libfontconfig1, libfreetype6, libxcb1, libx11-6, libasound2t64 | libasound2, libzstd1, libatomic1
 Description: Native port of The Duskbloods by static recompilation
  Afterglow ships the launcher, Vulkan renderer and runtime build scripts.

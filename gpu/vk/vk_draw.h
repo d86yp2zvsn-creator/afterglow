@@ -84,6 +84,7 @@ void draw_stats3(int64_t* pending_skips, int64_t* waits, double* wait_ms);
 /// RX_VK_UI_EDGE_FILL=2: whether the UI composite is widened this frame (a scene is up: vk_replay's log_frame_stats)
 void ui_edge_set_live(bool live, int64_t draws);
 int64_t draw_kept_waits();   // (RX_VK_PIPE_SKIP_RECENT: waits for draws it kept from being left out, so far)
+bool draw_skip_recent_on();   // (the window is on: RX_VK_PIPE_SKIP_RECENT > 0 and RX_VK_PIPE_SKIP not 0)
 void draw_skip_report(double frames);   // (afterglow) skips by the line that made them
 void pipeline_ahead_report();   // (RX_VK_LOOKAHEAD, RX_VK_PIPE_FAST_FIRST: their counts, when on)
 int64_t draw_desc_reused();

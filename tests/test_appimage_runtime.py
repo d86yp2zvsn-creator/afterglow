@@ -197,7 +197,7 @@ class TestAppImagePlan(unittest.TestCase):
         env = dict(os.environ)
         env.update({
             "AFTERGLOW_GIT_COMMIT": "ccfe35d719652a98d6cfdcbc379dd1dadc235aa5",
-            "AFTERGLOW_SOURCE_URL": "https://git.duskbluds.com/extremelysry/afterglow",
+            "AFTERGLOW_SOURCE_URL": "https://git.duskbluds.com/Afterglow/afterglow",
             "AFTERGLOW_SOURCE_TAG": "v0.3.7",
         })
         r = subprocess.run(

@@ -4,7 +4,7 @@ Release:        1%{?dist}
 Summary:        Native port of The Duskbloods by static recompilation
 
 License:        GPL-3.0-or-later
-URL:            https://git.duskbluds.com/extremelysry/afterglow
+URL:            https://git.duskbluds.com/Afterglow/afterglow
 ExclusiveArch:  x86_64
 
 # Upload both files to the COPR lookaside:

@@ -29,7 +29,7 @@ class GateDecisionTest(unittest.TestCase):
             "README.md", "THIRD_PARTY_NOTICES.md", "AGENTS.md", "docs/cgsb-format.md",
             "scripts/README.md", "third_party/a64-kit/PROVENANCE.md", "packaging/README.md",
             "tests/test_x.py", "tests/win/fixture.c", "tests/data.bin",
-            ".gitea/workflows/ci.yml",
+            ".forgejo/workflows/ci.yml",
             "packaging/arch/PKGBUILD", "packaging/fedora/afterglow.spec", "packaging/deb/control",
             "packaging/fhs/install_fhs.sh", "packaging/common/afterglow.desktop",
         ]
@@ -43,8 +43,8 @@ class GateDecisionTest(unittest.TestCase):
         self.assertEqual(d["channel"], "prerelease")
 
     def test_source_file_releases(self):
-        for path in ("scripts/ci/gitea_release.py", "tools/launcher/src/updater.rs",
-                     "packaging/appimage/make_appimage.sh", ".gitea/workflows/release.yml",
+        for path in ("scripts/ci/forgejo_release.py", "tools/launcher/src/updater.rs",
+                     "packaging/appimage/make_appimage.sh", ".forgejo/workflows/release.yml",
                      "flake.nix", "branding/afterglow-sigil.svg", "third_party/a64-kit/x.c"):
             with self.subTest(path=path):
                 self.assertTrue(self.decide([path])["release"])
@@ -94,9 +94,9 @@ class GateDecisionTest(unittest.TestCase):
                     self.decide(None, ref=bad, sha=SHA, before="")
 
     def test_neutral_paths_are_exact(self):
-        # ".gitea/workflows/ci.yml" is the only neutral workflow; sibling package dirs are not neutral
-        self.assertTrue(release_gate.is_release_neutral(".gitea/workflows/ci.yml"))
-        self.assertFalse(release_gate.is_release_neutral(".gitea/workflows/ci.yml.bak"))
+        # ".forgejo/workflows/ci.yml" is the only neutral workflow; sibling package dirs are not neutral
+        self.assertTrue(release_gate.is_release_neutral(".forgejo/workflows/ci.yml"))
+        self.assertFalse(release_gate.is_release_neutral(".forgejo/workflows/ci.yml.bak"))
         self.assertFalse(release_gate.is_release_neutral("packaging/appimage/make_appimage.sh"))
         self.assertFalse(release_gate.is_release_neutral("packaging/appimage/README.txt"))
         self.assertTrue(release_gate.is_release_neutral("packaging/appimage/README.md"))
@@ -287,7 +287,7 @@ def launcher_build_steps(text):
 class ReleaseWorkflowChannelTest(unittest.TestCase):
     """A pre-release build must start on the pre-release channel: the launcher build steps bake it in."""
 
-    WORKFLOW = ROOT / ".gitea" / "workflows" / "release.yml"
+    WORKFLOW = ROOT / ".forgejo" / "workflows" / "release.yml"
 
     def test_every_launcher_build_step_passes_the_release_channel(self):
         steps = launcher_build_steps(self.WORKFLOW.read_text(encoding="utf-8"))

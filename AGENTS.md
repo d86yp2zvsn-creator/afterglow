@@ -10,8 +10,8 @@ Guide for coding agents working on Afterglow, a native port of *The Duskbloods* 
 - `scripts/`: lift, build and analysis scripts. `scripts/env.py` resolves paths.
 - `tools/launcher/`: the Rust launcher (GPUI window and CLI). It converts a dump in-process, edits `config/afterglow_options.ini`, collects logs, updates itself, and starts the game with `--play`.
 - `tools/bridge/`: the online plugin bridge and its self-checks.
-- `packaging/`: AppImage, Arch, Fedora, Debian and FHS packaging. `.gitea/workflows/`: CI and release.
-- `tests/`: Python unit tests. CI runs the module list in `.gitea/workflows/ci.yml`; `python3 -m unittest tests.test_pac` checks the lifter's PAC lowering.
+- `packaging/`: AppImage, Arch, Fedora, Debian and FHS packaging. `.forgejo/workflows/`: CI and release.
+- `tests/`: Python unit tests. CI runs the module list in `.forgejo/workflows/ci.yml`; `python3 -m unittest tests.test_pac` checks the lifter's PAC lowering.
 
 ## Setup
 

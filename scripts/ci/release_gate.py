@@ -2,7 +2,7 @@
 """Decide whether a release workflow run publishes, and compute its one version string.
 
 A push to main skips the build only when every changed file is release-neutral:
-*.md, docs/**, tests/**, .gitea/workflows/ci.yml or packaging/{arch,fedora,deb,fhs,common}/**.
+*.md, docs/**, tests/**, .forgejo/workflows/ci.yml or packaging/{arch,fedora,deb,fhs,common}/**.
 Stable vX.Y.Z tags, workflow_dispatch, a missing/all-zero `before` and a failed diff always release;
 prerelease vX.Y.Z-<sha7> tags skip because main already published them.
 Prerelease version = <base>-<sha7>; base is the newest stable vX.Y.Z tag with its patch
@@ -27,7 +27,7 @@ NEUTRAL_PREFIXES = (
     "packaging/common/",
     "packaging/nix/",
 )
-NEUTRAL_FILES = (".gitea/workflows/ci.yml",)
+NEUTRAL_FILES = (".forgejo/workflows/ci.yml",)
 
 STABLE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)$")
 PRERELEASE_TAG_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)-[0-9a-f]{7}$")

@@ -1,4 +1,4 @@
-"""Tests for scripts/ci/gitea_release.py using only stdlib and a loopback HTTP mock."""
+"""Tests for scripts/ci/forgejo_release.py using only stdlib and a loopback HTTP mock."""
 import base64
 import hashlib
 import http.server
@@ -15,7 +15,7 @@ import urllib.parse
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "scripts" / "ci"))
-import gitea_release
+import forgejo_release
 
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
 PUBLISHED = "2026-01-02T03:04:05Z"
@@ -130,7 +130,7 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
             }
             st.releases = [r for r in st.releases if r.get("id") != st.release["id"]] + [st.release]
             if data.get("tag_name"):
-                st.tags.add(data["tag_name"])   # Gitea creates the tag from target_commitish
+                st.tags.add(data["tag_name"])   # Forgejo creates the tag from target_commitish
             self._send(201, st.release)
         elif path.endswith("/assets"):
             name = urllib.parse.parse_qs(u.query).get("name", ["?"])[0]
@@ -194,7 +194,7 @@ class MockHandler(http.server.BaseHTTPRequestHandler):
             self._send(204 if len(st.releases) < before else 404)
 
 
-class GiteaReleaseTest(unittest.TestCase):
+class ForgejoReleaseTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix="afterglow-release-test-", dir=str(ROOT))
         self.dist = pathlib.Path(self.tmp.name) / "dist"
@@ -224,7 +224,7 @@ class GiteaReleaseTest(unittest.TestCase):
 
     def _prepare(self, version="0.3.6", channel="stable", commit_time=COMMIT_TIME, key=None):
         self._write_assets(version)
-        return gitea_release.prepare_dist(
+        return forgejo_release.prepare_dist(
             str(self.dist), version, channel, COMMIT, PUBLISHED, channel == "prerelease",
             commit_time, key if key is not None else self._key(),
         )
@@ -234,7 +234,7 @@ class GiteaReleaseTest(unittest.TestCase):
         server.state = state
         self.servers.append(server)
         threading.Thread(target=server.serve_forever, daemon=True).start()
-        return server, gitea_release.Api(f"http://127.0.0.1:{server.server_address[1]}", "owner/repo", "test-token")
+        return server, forgejo_release.Api(f"http://127.0.0.1:{server.server_address[1]}", "owner/repo", "test-token")
 
     def test_prepare_dist_assets_sidecars_and_manifest(self):
         names = self._prepare()
@@ -271,16 +271,16 @@ class GiteaReleaseTest(unittest.TestCase):
         for bad in ("../evil", "bad/version", "", ".hidden"):
             with self.subTest(version=bad):
                 with self.assertRaises(SystemExit):
-                    gitea_release.prepare_dist(str(self.dist), bad, "stable", COMMIT, PUBLISHED, False, COMMIT_TIME, self._key())
+                    forgejo_release.prepare_dist(str(self.dist), bad, "stable", COMMIT, PUBLISHED, False, COMMIT_TIME, self._key())
         with self.assertRaises(SystemExit):
-            gitea_release.prepare_dist(str(self.dist), "0.3.6", "stable", "not-a-sha", PUBLISHED, False, COMMIT_TIME, self._key())
+            forgejo_release.prepare_dist(str(self.dist), "0.3.6", "stable", "not-a-sha", PUBLISHED, False, COMMIT_TIME, self._key())
         with self.assertRaises(SystemExit):
-            gitea_release.prepare_dist(str(self.dist), "0.3.6", "stable", COMMIT, PUBLISHED, False, 0, self._key())
+            forgejo_release.prepare_dist(str(self.dist), "0.3.6", "stable", COMMIT, PUBLISHED, False, 0, self._key())
         with self.assertRaises(SystemExit):
-            gitea_release.prepare_dist(str(self.dist), "0.3.6", "stable", COMMIT, PUBLISHED, False, COMMIT_TIME, "")
+            forgejo_release.prepare_dist(str(self.dist), "0.3.6", "stable", COMMIT, PUBLISHED, False, COMMIT_TIME, "")
         (self.dist / "afterglow-0.3.6-windows-x86_64.zip").unlink()
         with self.assertRaises(SystemExit):
-            gitea_release.prepare_dist(str(self.dist), "0.3.6", "stable", COMMIT, PUBLISHED, False, COMMIT_TIME, self._key())
+            forgejo_release.prepare_dist(str(self.dist), "0.3.6", "stable", COMMIT, PUBLISHED, False, COMMIT_TIME, self._key())
 
     def test_publish_creates_prerelease_with_version_tag_and_name(self):
         state = MockState(release=None)
@@ -288,7 +288,7 @@ class GiteaReleaseTest(unittest.TestCase):
         version = "0.3.6-0123456"
         tag = "v" + version
         names = self._prepare(version, "prerelease")
-        rid = gitea_release.publish(api, str(self.dist), tag, COMMIT, version, True)
+        rid = forgejo_release.publish(api, str(self.dist), tag, COMMIT, version, True)
         self.assertEqual(rid, 7)
         posts = [c for c in state.calls if c[0] == "POST" and c[1].endswith("/releases")]
         self.assertEqual(len(posts), 1)
@@ -313,7 +313,7 @@ class GiteaReleaseTest(unittest.TestCase):
         )
         server, api = self._mock(state)
         names = self._prepare("0.3.6", "stable")
-        gitea_release.publish(api, str(self.dist), "v0.3.6", COMMIT, "0.3.6", False)
+        forgejo_release.publish(api, str(self.dist), "v0.3.6", COMMIT, "0.3.6", False)
         patches = [c for c in state.calls if c[0] == "PATCH"]
         self.assertEqual(len(patches), 1)
         self.assertEqual(patches[0][1], "/api/v1/repos/owner/repo/releases/7")
@@ -355,20 +355,20 @@ class GiteaReleaseTest(unittest.TestCase):
         src = repo / "tools" / "launcher" / "src"
         src.mkdir(parents=True)
         (src / "update_sig.rs").write_text(_update_sig_source(pub))
-        self.assertEqual(gitea_release.built_in_pubkeys(str(repo)), [pub])
+        self.assertEqual(forgejo_release.built_in_pubkeys(str(repo)), [pub])
         openssl = _openssl()
-        self.assertEqual(gitea_release.check_signing_key(openssl, pem, str(repo)), pub)
+        self.assertEqual(forgejo_release.check_signing_key(openssl, pem, str(repo)), pub)
         other_pem = self._key()
         with self.assertRaises(SystemExit) as cm:
-            gitea_release.check_signing_key(openssl, other_pem, str(repo))
+            forgejo_release.check_signing_key(openssl, other_pem, str(repo))
         self.assertIn("does not match any UPDATE_PUBKEYS key", str(cm.exception))
         (src / "update_sig.rs").write_text("pub const UPDATE_PUBKEYS: &[[u8; 32]] = &[];\n")
         with self.assertRaises(SystemExit) as cm:
-            gitea_release.check_signing_key(openssl, pem, str(repo))
+            forgejo_release.check_signing_key(openssl, pem, str(repo))
         self.assertIn("UPDATE_PUBKEYS is empty", str(cm.exception))
 
     def test_repo_update_sig_source_has_a_built_in_key(self):
-        keys = gitea_release.built_in_pubkeys(str(ROOT))
+        keys = forgejo_release.built_in_pubkeys(str(ROOT))
         self.assertTrue(keys, "UPDATE_PUBKEYS must list the release key")
         self.assertTrue(all(len(k) == 32 for k in keys))
 
@@ -379,7 +379,7 @@ class GiteaReleaseTest(unittest.TestCase):
         server, api = self._mock(state)
         self._prepare("0.3.6", "stable")
         with self.assertRaises(SystemExit):
-            gitea_release.publish(api, str(self.dist), "v0.3.6", COMMIT, "0.3.6", False)
+            forgejo_release.publish(api, str(self.dist), "v0.3.6", COMMIT, "0.3.6", False)
 
     @staticmethod
     def _release(rid, tag, prerelease, created_at):
@@ -401,7 +401,7 @@ class GiteaReleaseTest(unittest.TestCase):
         releases, tags, pre = self._prerelease_fixture()
         state = MockState(releases=releases, tags=tags)
         server, api = self._mock(state)
-        deleted = gitea_release.prune(api, 10)
+        deleted = forgejo_release.prune(api, 10)
         self.assertEqual(deleted, 3)
         remaining = {r["id"] for r in state.releases}
         expected_remaining = {r["id"] for r in pre[2:]} | {201, 202}
@@ -429,7 +429,7 @@ class GiteaReleaseTest(unittest.TestCase):
 
     def test_select_pruned_counts_current_release_as_newest(self):
         releases, _, pre = self._prerelease_fixture()
-        doomed = gitea_release.select_pruned(releases, 10, current_id=101, current_tag=pre[0]["tag_name"])
+        doomed = forgejo_release.select_pruned(releases, 10, current_id=101, current_tag=pre[0]["tag_name"])
         doomed_ids = {r["id"] for r in doomed}
         self.assertEqual(doomed_ids, {102, 103, 301})
         self.assertNotIn(101, doomed_ids)
@@ -445,16 +445,16 @@ class GiteaReleaseTest(unittest.TestCase):
             self._release(3, "v0.4.0", True, "2019-01-01T00:00:00Z"),           # no '-' tag: not v*-*
             self._release(4, "nightly-1", True, "2018-01-01T00:00:00Z"),        # not a v tag
         ]
-        doomed = gitea_release.select_pruned(rels, 2)
+        doomed = forgejo_release.select_pruned(rels, 2)
         self.assertEqual([r["id"] for r in doomed], [9])
 
     def test_select_pruned_protects_pinned_tag_without_using_a_keep_slot(self):
         releases, _, pre = self._prerelease_fixture()
         pinned = {pre[0]["tag_name"]}  # oldest prerelease, id 101
-        doomed = gitea_release.select_pruned(releases, 10, protected_tags=pinned)
+        doomed = forgejo_release.select_pruned(releases, 10, protected_tags=pinned)
         self.assertEqual([r["id"] for r in doomed], [102, 301])
         # the pin does not count as one of the kept slots: keep=3 still keeps 110..112
-        doomed = gitea_release.select_pruned(releases, 3, protected_tags=pinned)
+        doomed = forgejo_release.select_pruned(releases, 3, protected_tags=pinned)
         self.assertEqual([r["id"] for r in doomed], list(range(102, 110)) + [301])
         self.assertNotIn(101, [r["id"] for r in doomed])
 
@@ -462,7 +462,7 @@ class GiteaReleaseTest(unittest.TestCase):
         releases, tags, pre = self._prerelease_fixture()
         state = MockState(releases=releases, tags=tags)
         server, api = self._mock(state)
-        deleted = gitea_release.prune(api, 10, protected_tags={pre[0]["tag_name"]})
+        deleted = forgejo_release.prune(api, 10, protected_tags={pre[0]["tag_name"]})
         self.assertEqual(deleted, 2)
         remaining = {r["id"] for r in state.releases}
         self.assertEqual(remaining, {r["id"] for r in pre} - {102} | {201, 202})
@@ -476,23 +476,26 @@ class GiteaReleaseTest(unittest.TestCase):
         self.assertIn("/api/v1/repos/owner/repo/tags/" + pre[1]["tag_name"], delete_paths)
 
     def test_pinned_tags_reads_pin_file_or_refuses_malformed(self):
-        repo = pathlib.Path(self.tmp.name) / "pinrepo"
+        # outside the repo, so git cannot find this checkout's origin/main pin
+        outside = tempfile.TemporaryDirectory(prefix="afterglow-release-test-")
+        self.addCleanup(outside.cleanup)
+        repo = pathlib.Path(outside.name) / "pinrepo"
         repo.mkdir()
-        self.assertEqual(gitea_release.pinned_tags(str(repo)), set())
+        self.assertEqual(forgejo_release.pinned_tags(str(repo)), set())
         pin_path = repo / "packaging" / "nix" / "release-pin.json"
         pin_path.parent.mkdir(parents=True)
         pin_path.write_text(json.dumps({"prerelease": {"tag": "v0.1.0-abc1234"}, "stable": None}))
-        self.assertEqual(gitea_release.pinned_tags(str(repo)), {"v0.1.0-abc1234"})
+        self.assertEqual(forgejo_release.pinned_tags(str(repo)), {"v0.1.0-abc1234"})
         pin_path.write_text(json.dumps({"prerelease": {"tag": "v0.1.0-abc1234"}, "stable": {"tag": "v0.0.2"}}))
-        self.assertEqual(gitea_release.pinned_tags(str(repo)), {"v0.1.0-abc1234", "v0.0.2"})
+        self.assertEqual(forgejo_release.pinned_tags(str(repo)), {"v0.1.0-abc1234", "v0.0.2"})
         pin_path.write_text("{not json")
         with self.assertRaises(SystemExit):
-            gitea_release.pinned_tags(str(repo))
+            forgejo_release.pinned_tags(str(repo))
         pin_path.write_text(json.dumps({"prerelease": "v0.1.0-abc1234", "stable": None}))
         with self.assertRaises(SystemExit):
-            gitea_release.pinned_tags(str(repo))
+            forgejo_release.pinned_tags(str(repo))
         pin_path.write_text(json.dumps({"prerelease": {"tag": "v0.1.0-abc1234"}, "stable": None}))
-        self.assertEqual(gitea_release.pinned_tags(str(repo)), {"v0.1.0-abc1234"})
+        self.assertEqual(forgejo_release.pinned_tags(str(repo)), {"v0.1.0-abc1234"})
 
     def test_pinned_tags_unions_checkout_and_origin_main(self):
         repo = pathlib.Path(self.tmp.name) / "gitrepo"
@@ -514,20 +517,20 @@ class GiteaReleaseTest(unittest.TestCase):
         git("update-ref", "refs/remotes/origin/main", "HEAD")
         # the checkout still carries the older pin while origin/main has the newer one
         pin.write_text(json.dumps({"prerelease": {"tag": "v0.0.1-aaaaaaa"}, "stable": None}))
-        self.assertEqual(gitea_release.pinned_tags(str(repo)), {"v0.0.1-aaaaaaa", "v0.0.2-bbbbbbb"})
+        self.assertEqual(forgejo_release.pinned_tags(str(repo)), {"v0.0.1-aaaaaaa", "v0.0.2-bbbbbbb"})
         # a malformed pin on origin/main raises instead of pruning blindly
         pin.write_text("{not json")
         git("add", ".")
         git("commit", "-q", "-m", "bad pin")
         git("update-ref", "refs/remotes/origin/main", "HEAD")
         with self.assertRaises(SystemExit):
-            gitea_release.pinned_tags(str(repo))
+            forgejo_release.pinned_tags(str(repo))
 
     def test_prune_deletes_legacy_tag_even_without_a_release(self):
         state = MockState(releases=[self._release(201, "v0.3.6", False, "2025-12-15T00:00:00Z")],
                           tags={"v0.3.6", "prerelease"})
         server, api = self._mock(state)
-        self.assertEqual(gitea_release.prune(api, 10), 0)
+        self.assertEqual(forgejo_release.prune(api, 10), 0)
         self.assertEqual(state.tags, {"v0.3.6"})
         deletes = [c for c in state.calls if c[0] == "DELETE"]
         self.assertEqual([c[1] for c in deletes], ["/api/v1/repos/owner/repo/tags/prerelease"])
@@ -542,7 +545,7 @@ class GiteaReleaseTest(unittest.TestCase):
             self._release(4, "prerelease", True, "2020-01-03T00:00:00Z"),
         ], tags={"v0.3.6", "v0.3.7", "v0.3.8-abc1234", "prerelease"})
         server, api = self._mock(state)
-        self.assertEqual(gitea_release.prune(api, 10), 1)
+        self.assertEqual(forgejo_release.prune(api, 10), 1)
         self.assertEqual(sorted(r["id"] for r in state.releases), [1, 2, 3])
         self.assertEqual(state.tags, {"v0.3.6", "v0.3.7", "v0.3.8-abc1234"})
 
@@ -550,7 +553,7 @@ class GiteaReleaseTest(unittest.TestCase):
         rels = [self._release(i, f"v0.3.7-a{i:06d}", True, f"2026-01-01T00:00:{i % 60:02d}Z") for i in range(1, 56)]
         state = MockState(releases=rels)
         server, api = self._mock(state)
-        got = gitea_release.list_releases(api)
+        got = forgejo_release.list_releases(api)
         self.assertEqual(len(got), 55)
         self.assertEqual({r["id"] for r in got}, set(range(1, 56)))
         gets = [c for c in state.calls if c[0] == "GET"]
@@ -562,7 +565,7 @@ class GiteaReleaseTest(unittest.TestCase):
     def test_keep_must_be_positive(self):
         server, api = self._mock(MockState())
         with self.assertRaises(ValueError):
-            gitea_release.prune(api, 0)
+            forgejo_release.prune(api, 0)
 
 
 if __name__ == "__main__":

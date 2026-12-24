@@ -1,4 +1,4 @@
-//! (afterglow) Launcher self-update: the Gitea release feed, version identity, checksum manifest, target
+//! (afterglow) Launcher self-update: the Forgejo release feed, version identity, checksum manifest, target
 //! detection, verified download, and the Linux AppImage / Windows bundle apply primitives.
 //! Off by default: `AG_AUTO_UPDATE=1` only checks at start; `--check-update` asks once and changes nothing.
 use std::collections::BTreeMap;
@@ -10,8 +10,8 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-/// Release feed base: the Gitea releases API of extremelysry/afterglow on git.duskbluds.com.
-pub const FEED_URL: &str = "https://git.duskbluds.com/api/v1/repos/extremelysry/afterglow/releases";
+/// Release feed base: the Forgejo releases API of Afterglow/afterglow on git.duskbluds.com.
+pub const FEED_URL: &str = "https://git.duskbluds.com/api/v1/repos/Afterglow/afterglow/releases";
 /// Per-release checksum manifest asset; CI uploads it with every release, signed as `MANIFEST_SIG`.
 pub const MANIFEST_ASSET: &str = "afterglow-manifest.json";
 /// Ed25519 signature over the exact bytes of `MANIFEST_ASSET`, base64 on one line.
@@ -112,7 +112,7 @@ pub struct Release {
     pub assets: Vec<ReleaseAsset>,
 }
 
-/// Parse the Gitea release list JSON (`GET /api/v1/repos/{owner}/{repo}/releases`).
+/// Parse the Forgejo release list JSON (`GET /api/v1/repos/{owner}/{repo}/releases`).
 pub fn parse_releases(text: &str) -> Result<Vec<Release>, String> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("release feed is not JSON: {}", e))?;
     let arr = v.as_array().ok_or_else(|| "release feed is not a JSON array".to_string())?;

@@ -13,7 +13,7 @@ source, then delegates the `/usr` layout to `packaging/fhs/install_fhs.sh`.
   dlopen preference. `vulkan-memory-allocator` is not in the Arch repos, so the
   tree's `gpu/vk/compat/vma_direct` is installed and exported by the wrapper.
 
-Gitea tag archives unpack to `afterglow/`, so `prepare()`/`build()`/`check()`/
+Forgejo tag archives unpack to `afterglow/`, so `prepare()`/`build()`/`check()`/
 `package()` enter `cd "$pkgname"`; push the `v$pkgver` tag before publishing.
 
 Run `makepkg -s` from this directory after dropping it beside a matching source

@@ -40,6 +40,7 @@ __attribute__((noinline)) static void lifted_b(Ctx *A64_NOESC c) { sink -= (int)
 const uint32_t a64_fn_count = 3;
 const uint32_t a64_fn_addr[3] = {0x80123000, 0x80123450, 0x80124000};
 const A64Fn a64_fn_ptr[3] = {lifted_a, lifted_crash, lifted_b};
+const AfterglowGameApi *afterglow_game_api_ptr;   /* no game library: hos_paths.h falls back to the exe */
 
 static LONG WINAPI end_quietly(EXCEPTION_POINTERS *e) { (void)e; return EXCEPTION_EXECUTE_HANDLER; }
 static int deep(int n) {
