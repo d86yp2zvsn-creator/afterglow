@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define AGVK_API_VERSION 16
+#define AGVK_API_VERSION 17
 
 /* (afterglow) Besides the table below, the DLL looks up by name in the executable's exports (not part of the version):
    int hos_nvn_pool_list(uint64_t *addr, uint64_t *size, uint32_t *flags, int max): the live NVN memory pools with guest
@@ -124,6 +124,8 @@ typedef struct AgVkHost {
     int (*typed_char)(void);
     /* the Insert menu's Check server: hos_online_check (host/nn_online.h). Blocks for seconds */
     int (*online_check)(const char *door, const char *ca, const char *console, const char *pass, char *msg, size_t size);
+    /* the game folder's path as host/hos_paths.h's hos_game_path_a answers it (the game library's, under the loader) */
+    uint32_t (*game_path)(char *buf, uint32_t size);
 } AgVkHost;
 
 /* what the back end gives the executable: the rx_* functions (gpu/render/rx_nvn.h, rx_core) */

@@ -10,6 +10,7 @@
 
 #include "../gpu/vk/vk_api.h"
 #include "nn_online.h"
+#include "hos_paths.h"
 #include "rx_slow.h"   /* HOS_RX_SLOW_CALL_MS: a game thread's long calls into the renderer, logged */
 
 /* the WebGPU renderer (gpu/render, renamed) */
@@ -214,6 +215,8 @@ int hos_vk_take_key_press(int key) {
 int hos_movie_file_active(void);
 static int host_movie_active(void) { return hos_movie_file_active(); }
 
+static uint32_t host_game_path(char *buf, uint32_t size) { return hos_game_path_a(buf, size); }
+
 static const AgVkHost vk_host = {
     AGVK_API_VERSION, host_log, hos_guest_base, hos_guest_size, hos_gpu_ptr, nvn_gpu_guest, nvn_gpu_read,
     nvn_gpu_write, host_collect, host_free_pages, host_mark_written, hos_ticks, hos_now_ns, nvn_tex_layout,
@@ -226,7 +229,7 @@ static const AgVkHost vk_host = {
     hos_posix_window_resize,   /* (M4a) the menu's Window size and Resolution rows (display_sdl.c, both platforms) */
     host_movie_active,   /* (U7) a movie is playing: see hos_movie_file_active (nn_fs.c) */
     hos_pad_family,      /* (U13) the Insert menu's prompts: which pad the player holds (pad_sdl.c) */
-    hos_typed_char, hos_online_check,
+    hos_typed_char, hos_online_check, host_game_path,
 };
 
 static const AgVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */

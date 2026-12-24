@@ -14,9 +14,12 @@
 #undef max
 #include <cstring>
 #include <string>
+#include "vk_api.h"
 
 namespace agvk {
+extern const AgVkHost* host;
 inline DWORD game_module_path(char* buf, DWORD size) {
+    if (host && host->game_path) return host->game_path(buf, size);   // (the host's answer: the game library's folder under the loader)
     DWORD n = GetModuleFileNameA(nullptr, buf, size);
     if (!n || n >= size) return n;
     char* name = buf + n;

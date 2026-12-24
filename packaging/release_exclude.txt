@@ -54,4 +54,5 @@ third_party/a64-kit/tools/survey.py
 #
 # branding generator and the Windows-only .ico (excluded from Linux release trees only)
 branding/generate_sigil.py
+branding/icon_header.py
 branding/afterglow.ico

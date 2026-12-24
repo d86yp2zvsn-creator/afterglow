@@ -356,10 +356,10 @@ void hos_display_loop(void) {
     vk_window.window = window;
 #endif
     hos_posix_window[0] = 1;
-    {   /* the window's icon: afterglow.png beside the game (build.py puts it there), for X11 and the compositors that
-           take one from the window; the others find it through the menu entry */
+    {   /* the window's icon: afterglow.png beside the game if there, else the embedded one (hos_sdl.c), for X11 and the
+           compositors that take one from the window; the others find it through the menu entry */
         char png[MAX_PATH];
-        DWORD n = GetModuleFileNameA(NULL, png, MAX_PATH);
+        DWORD n = GetModuleFileNameA(hos_game_module(), png, MAX_PATH);
         while (n && png[n - 1] != '/' && png[n - 1] != 92) n--;   /* (92: windows' separator) */
         snprintf(png + n, sizeof png - n, "afterglow.png");
         hos_sdl_icon(window, png);

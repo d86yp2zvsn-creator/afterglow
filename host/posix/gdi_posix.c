@@ -13,6 +13,7 @@
 #define STBTT_STATIC
 #include "stb_truetype.h"
 #include "menu_font_serif.h"   /* (M1d) EB Garamond, the menu's serif, as bytes: no file beside the game, no install */
+#include "../hos_paths.h"   /* hos_game_module */
 
 enum { G_DC = 0x47444301, G_BITMAP, G_FONT, G_BRUSH };
 typedef struct { int type; } GObj;
@@ -80,7 +81,7 @@ static void faces_load(void) {
     face_load_mem(&faces[F_SERIF_BOLD], kSerifBold);
     if (!faces[F_SERIF_BOLD].ok) faces[F_SERIF_BOLD] = faces[F_SERIF];
     /* (a font beside the game first: fonts/regular.ttf, fonts/bold.ttf) */
-    GetModuleFileNameA(NULL, path, sizeof path);
+    GetModuleFileNameA(hos_game_module(), path, sizeof path);
     char *slash = strrchr(path, '/');
     if (slash) {
         snprintf(slash + 1, sizeof path - (size_t)(slash + 1 - path), "fonts/regular.ttf");

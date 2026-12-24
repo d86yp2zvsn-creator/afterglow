@@ -4,6 +4,9 @@
 #include "hos.h"
 #include "hos_sdl.h"
 #include "../gpu/vk/vk_api.h"   /* (U13: HOS_PAD_FAMILY_*) */
+#ifndef _WIN32
+#include "afterglow_icon.h"   /* kAgIcon: the window icon when no afterglow.png is beside the game */
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -16,7 +19,7 @@ static struct {
     /* window */
     void *CreateWindow, *SetWindowPosition, *SetWindowFullscreen, *SetRelativeMouseMode, *GetPrimaryDisplay,
         *GetDesktopDisplayMode, *Vulkan_CreateSurface, *PixelSize, *GetKeyboardState, *GetMouseState, *WaitEventTimeout,
-        *PollEvent, *GetWindowSize, *SetWindowSize, *LoadPNG, *SetWindowIcon, *DestroySurface,
+        *PollEvent, *GetWindowSize, *SetWindowSize, *LoadPNG, *SetWindowIcon, *DestroySurface, *SurfaceFrom,
         *StartTextInput, *StopTextInput;
     void *GetDisplayForWindow, *GetClosestMode, *SetWindowFullscreenMode;   /* (SDL3: exclusive fullscreen) */
     /* sound */
@@ -65,6 +68,10 @@ static int get_all(HMODULE m, int three) {
     GET2(PadName, "SDL_GetGamepadName", "SDL_GameControllerName");
     GET2(PadRumble, "SDL_RumbleGamepad", "SDL_GameControllerRumble");
     GET2(PadType, "SDL_GetGamepadType", "SDL_GameControllerGetType");
+    /* (optional: the window icon; a missing one never fails SDL) */
+    *(FARPROC *)&f.SetWindowIcon = GetProcAddress(m, "SDL_SetWindowIcon");
+    *(FARPROC *)&f.DestroySurface = GetProcAddress(m, three ? "SDL_DestroySurface" : "SDL_FreeSurface");
+    *(FARPROC *)&f.SurfaceFrom = GetProcAddress(m, three ? "SDL_CreateSurfaceFrom" : "SDL_CreateRGBSurfaceWithFormatFrom");
     if (three) {
         GET(SetWindowPosition, "SDL_SetWindowPosition");
         GET(GetPrimaryDisplay, "SDL_GetPrimaryDisplay");
@@ -75,8 +82,6 @@ static int get_all(HMODULE m, int three) {
         GET(GetGamepadID, "SDL_GetGamepadID");
         GET(Free, "SDL_free");
         *(FARPROC *)&f.LoadPNG = GetProcAddress(m, "SDL_LoadPNG");   /* (3.4 on: the icon, when there) */
-        *(FARPROC *)&f.SetWindowIcon = GetProcAddress(m, "SDL_SetWindowIcon");
-        *(FARPROC *)&f.DestroySurface = GetProcAddress(m, "SDL_DestroySurface");
         *(FARPROC *)&f.GetDisplayForWindow = GetProcAddress(m, "SDL_GetDisplayForWindow");
         *(FARPROC *)&f.GetClosestMode = GetProcAddress(m, "SDL_GetClosestFullscreenDisplayMode");
         *(FARPROC *)&f.SetWindowFullscreenMode = GetProcAddress(m, "SDL_SetWindowFullscreenMode");
@@ -262,10 +267,22 @@ void hos_sdl_text_input(void *window, int on) {
     else ((void (*)(void))fn)();
 }
 void hos_sdl_icon(void *window, const char *png) {
-    if (version != 3 || !f.LoadPNG || !f.SetWindowIcon || !f.DestroySurface) return;
-    void *icon = CALL(void *(*)(const char *), LoadPNG)(png);
+    if (!version) return;
+    const int can = f.SetWindowIcon && f.DestroySurface;
+    void *icon = can && version == 3 && f.LoadPNG ? CALL(void *(*)(const char *), LoadPNG)(png) : NULL;   /* (the file wins) */
+    const char *from = icon ? "file" : "none";
+#ifndef _WIN32   /* (windows: the window class has the exe's icon) */
+    const uint32_t rgba = 0x16762004u;   /* SDL_PIXELFORMAT_ABGR8888: RGBA bytes on little-endian */
+    if (!icon && can && f.SurfaceFrom) {
+        icon = version == 3
+            ? CALL(void *(*)(int, int, uint32_t, void *, int), SurfaceFrom)(AG_ICON_W, AG_ICON_W, rgba, (void *)kAgIcon, AG_ICON_W * 4)
+            : CALL(void *(*)(void *, int, int, int, int, uint32_t), SurfaceFrom)((void *)kAgIcon, AG_ICON_W, AG_ICON_W, 32, AG_ICON_W * 4, rgba);
+        if (icon) from = "embedded";
+    }
+#endif
+    hos_log("sdl: window icon: %s", from);
     if (!icon) return;
-    CALL(_Bool (*)(void *, void *), SetWindowIcon)(window, icon);
+    CALL(void (*)(void *, void *), SetWindowIcon)(window, icon);   /* (SDL3's bool result unused; SDL2's is void) */
     CALL(void (*)(void *), DestroySurface)(icon);
 }
 uint32_t hos_sdl_mouse_buttons(void) {

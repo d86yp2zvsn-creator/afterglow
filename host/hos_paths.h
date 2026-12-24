@@ -1,7 +1,7 @@
 /* The game folder's path, for the files the game keeps there (image.bin, romfs, saves, settings, caches, logs).
    On Windows the game is bin\afterglow.exe since the launcher came: afterglow.exe in the folder is the launcher (the builder's
    setup in launch mode), the game and its DLLs are in bin\, the game's files stay in the folder. hos_game_path_a/_w answer as
-   GetModuleFileName(NULL, ...) does, but with the folder's path when the exe is in a "bin" folder beside image.bin, so code that
+   GetModuleFileName(<the module holding the game code>, ...) does, but with the folder's path when the exe is in a "bin" folder beside image.bin, so code that
    strips the exe's name and adds a file's finds the folder's file. Modules (DLLs) are still loaded from beside the exe itself. */
 #pragma once
 #include <string.h>
@@ -16,9 +16,32 @@
 #define WIN32_LEAN_AND_MEAN
 #endif
 #include <windows.h>
+#else
+#include <unistd.h>
+#include <windows.h>   /* (linux: host/posix's, for DWORD and GetModuleFileNameA) */
+#endif
 
+#ifdef _WIN32
+extern const struct AfterglowGameApi *afterglow_game_api_ptr;
+#else
+/* weak: the monolithic build's renderer .so has no copy (address 0) */
+extern const struct AfterglowGameApi *afterglow_game_api_ptr __attribute__((weak));
+#endif
+/* The module holding the game code: the game library under the loader (its API table lives there), else the exe (NULL). */
+static inline HMODULE hos_game_module(void) {
+    HMODULE m = NULL;
+#ifndef _WIN32
+    if (!&afterglow_game_api_ptr) return m;
+#endif
+    if (afterglow_game_api_ptr)
+        GetModuleHandleExA(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                           (LPCSTR)afterglow_game_api_ptr, &m);
+    return m;
+}
+
+#ifdef _WIN32
 static inline DWORD hos_game_path_a(char *buf, DWORD size) {
-    DWORD n = GetModuleFileNameA(NULL, buf, size);
+    DWORD n = GetModuleFileNameA(hos_game_module(), buf, size);
     if (!n || n >= size) return n;
     char *name = n ? buf + n : buf;
     while (name > buf && name[-1] != '\\' && name[-1] != '/') name--;
@@ -38,7 +61,7 @@ static inline DWORD hos_game_path_a(char *buf, DWORD size) {
 }
 
 static inline DWORD hos_game_path_w(wchar_t *buf, DWORD size) {
-    DWORD n = GetModuleFileNameW(NULL, buf, size);
+    DWORD n = GetModuleFileNameW(hos_game_module(), buf, size);
     if (!n || n >= size) return n;
     wchar_t *name = buf + n;
     while (name > buf && name[-1] != L'\\' && name[-1] != L'/') name--;
@@ -57,12 +80,10 @@ static inline DWORD hos_game_path_w(wchar_t *buf, DWORD size) {
     return (DWORD)wcslen(buf);
 }
 #else
-#include <unistd.h>
-#include <windows.h>   /* (linux: host/posix's, for DWORD and GetModuleFileNameA) */
 /* (Linux) the same bin/ layout when the folder was built by the packaged builder: afterglow in the folder is the
    launcher script, and the game is bin/afterglow. A development build has no bin/ and this is GetModuleFileName. */
 static inline DWORD hos_game_path_a(char *buf, DWORD size) {
-    DWORD n = GetModuleFileNameA(NULL, buf, size);
+    DWORD n = GetModuleFileNameA(hos_game_module(), buf, size);
     if (!n || n >= size) return n;
     char *name = buf + n;
     while (name > buf && name[-1] != '/') name--;

@@ -9,13 +9,14 @@ pub fn is_play_loader(args: &[String]) -> bool {
 }
 
 /// The game library for a loader start: image-derived game dir, then the layout's library.
-pub fn resolve_game_lib(_program: &Path, _cwd: &Path, args: &[String]) -> Option<PathBuf> {
+pub fn resolve_game_lib(_program: &Path, cwd: &Path, args: &[String]) -> Option<PathBuf> {
     let name = crate::layout::game_lib_name();
     let l = crate::layout::find_layout(&crate::cli::Args::default());
     let mut candidates = Vec::new();
     if let Some(img) = args.first().filter(|a| !a.starts_with('-')) {
         if let Some(game) = Path::new(img).parent().and_then(Path::parent).and_then(Path::parent) {
-            candidates.push(game.join(name));
+            // A bare name makes dlopen search the library path, not cwd.
+            candidates.push(cwd.join(game).join(name));
         }
     }
     candidates.push(l.game_lib());
@@ -141,6 +142,17 @@ mod tests {
         std::fs::write(&lib, b"x").unwrap();
         let args = vec![img.to_string_lossy().into_owned(), "--romfs".into(), "r".into()];
         assert_eq!(resolve_game_lib(Path::new("/nonexistent/afterglow"), d.path(), &args), Some(lib));
+    }
+
+    #[test]
+    fn library_resolution_joins_a_relative_image_to_cwd() {
+        let d = crate::util::TestDir::new("loader_relative");
+        let lib = d.path().join(crate::layout::game_lib_name());
+        std::fs::write(&lib, b"x").unwrap();
+        let args = vec!["sa/image/image.bin".to_string(), "--romfs".into(), "r".into()];
+        let got = resolve_game_lib(Path::new("/nonexistent/afterglow"), d.path(), &args);
+        assert!(got.as_deref().is_some_and(Path::is_absolute), "{got:?}");
+        assert_eq!(got, Some(lib));
     }
 
     #[test]
