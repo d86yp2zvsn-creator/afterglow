@@ -281,6 +281,12 @@ jobs:
         env:
           VER: ${{ needs.changes.outputs.version }}
         run: |
+          foreach ($dir in @("game", "user", "config", "logs")) {
+            $p = Join-Path "win-bundle" $dir
+            if (Test-Path -LiteralPath $p) {
+              throw "win-bundle contains updater-protected path '$dir' (would break Windows self-update)"
+            }
+          }
           New-Item -ItemType Directory -Force -Path dist | Out-Null
           $zip = "dist/afterglow-$($env:VER)-windows-x86_64.zip"
           Compress-Archive -Path "win-bundle/*" -DestinationPath $zip -CompressionLevel Optimal

@@ -24,6 +24,7 @@ pub const ASSET_KEY_WINDOWS: &str = "windows-x86_64";
 /// Windows bundle program entry names; user data folders are never touched.
 pub const WINDOWS_EXE: &str = "afterglow.exe";
 /// Top-level bundle folders an update must never write into.
+/// Keep in sync with `scripts/converter/make_bundle.py` and `.forgejo/workflows/release.yml`.
 pub const PROTECTED_TOP_DIRS: [&str; 4] = ["game", "user", "config", "logs"];
 
 /// Largest a Windows update payload may unpack to.

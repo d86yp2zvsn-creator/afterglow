@@ -765,6 +765,11 @@ def main():
     if a.launcher_from:   # (at the bundle's top: the launcher binary)
         place_launcher(root, os.path.abspath(a.launcher_from))
     launcher = os.path.join(root, "afterglow.exe")
+    # --selftest starts the launcher from the bundle root, which creates game/logs/launcher_log.txt.
+    # Record which updater-protected dirs already existed (so refreshing an existing install never
+    # wipes saves/game data), then strip only what --selftest created.
+    protected_dirs = ("game", "user", "config", "logs")   # tools/launcher/src/updater.rs PROTECTED_TOP_DIRS
+    had_protected = {d for d in protected_dirs if os.path.lexists(os.path.join(root, d))}
     if os.name == "nt" and os.path.isfile(launcher):
         r = selftest_run([launcher, "--selftest"], capture_output=True, text=True)
     else:
@@ -772,6 +777,14 @@ def main():
     print(r.stdout.strip() or r.stderr.strip())
     if r.returncode:
         raise SystemExit("selftest failed")
+    for protected in protected_dirs:
+        if protected in had_protected:
+            continue
+        p = os.path.join(root, protected)
+        if os.path.isdir(p):
+            shutil.rmtree(p)
+        elif os.path.lexists(p):
+            os.remove(p)
     link = os.path.join(scratch, "deps")   # (the junction itself, never what it points to)
     if os.path.islink(link):
         os.remove(link)
