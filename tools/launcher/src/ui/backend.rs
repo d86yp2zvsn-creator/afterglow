@@ -4,7 +4,7 @@
 
 use std::io::{BufRead, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
@@ -1306,12 +1306,17 @@ fn norm_path(p: &Path) -> PathBuf {
 }
 
 fn probe_read_write(dir: &Path) -> Result<(), &'static str> {
+    static NEXT_PROBE: AtomicU64 = AtomicU64::new(0);
     let readable_dir = std::fs::read_dir(dir).is_ok();
-    let probe = dir.join(format!(".ag-rw-check-{}", std::process::id()));
+    let seq = NEXT_PROBE.fetch_add(1, Ordering::Relaxed);
+    let probe = dir.join(format!(".ag-rw-check-{}-{seq}", std::process::id()));
     let mut wrote = false;
     let mut read_back = false;
     if let Ok(mut f) = std::fs::OpenOptions::new().write(true).read(true).create_new(true).open(&probe) {
-        if f.write_all(b"ok").and_then(|_| f.flush()).is_ok() {
+        let ok = f.write_all(b"ok").and_then(|_| f.flush()).is_ok();
+        // Close before removing, or Windows keeps the probe delete-pending.
+        drop(f);
+        if ok {
             wrote = true;
             let mut buf = Vec::new();
             if std::fs::File::open(&probe).and_then(|mut rf| rf.read_to_end(&mut buf)).is_ok() && buf == b"ok" {
@@ -2495,6 +2500,33 @@ GAME_DIR=/repo/dump
         assert!(matches!(check_work_dir(&target, None), FolderCheck::Bad(ref s) if s == "not readable/writable"));
 
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn work_dir_check_handles_concurrent_and_repeated_probes() {
+        let dir = temp_dir("work-concurrent-probes");
+        let target = dir.join("work");
+        std::fs::create_dir_all(&target).unwrap();
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let p = target.clone();
+                thread::spawn(move || {
+                    for _ in 0..25 {
+                        assert!(check_work_dir(&p, None).is_good());
+                    }
+                })
+            })
+            .collect();
+        for h in handles {
+            h.join().unwrap();
+        }
+        let leftovers: Vec<_> = std::fs::read_dir(&target)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert!(leftovers.is_empty(), "leftover probe files: {leftovers:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
