@@ -1353,6 +1353,7 @@ impl AdvKnob {
             "HOS_PHASE_LOD" => v == "86",
             "HOS_PHASE_SOUND" => matches!(v, "82" | "89"),
             "HOS_GX_WORKERS" | "HOS_HAVOK_WORKERS" => matches!(v.parse::<i32>(), Ok(6..=8)),
+            "HOS_RENDER_MAX_H" => v.parse::<i32>().is_ok_and(|n| n > 1080 && n <= 2160),
             "RX_VK_PARALLEL_BUFFERS" => matches!(v.parse::<i32>(), Ok(2..=8)),
             "HOS_FAST_MEMOPS" | "HOS_FAST_TOWLOWER" => v == "1",
             "RX_VK_TEX_WARM" | "RX_VK_TEX_PREDECODE" => v.parse::<i32>().is_ok_and(|n| n > 0),
@@ -1366,8 +1367,9 @@ impl AdvKnob {
     }
 }
 
-pub static ADV_KNOBS: [AdvKnob; 67] = [
+pub static ADV_KNOBS: [AdvKnob; 68] = [
     AdvKnob { key: crate::fast::KEY, name: "Fast mode", on_value: "1", experimental: false, help: "Turns on the speed settings that were tested together, for a higher frame rate. A setting you change yourself keeps your value (an off override stays as KEY=0 in launcher_env.txt). Made for processors with 12 or more threads. Applies at the next start." },
+    AdvKnob { key: "HOS_RENDER_MAX_H", name: "Live 1080p / 1440p / 4K resolution", on_value: "2160", experimental: false, help: "Enables live in-game switching between 1080p, 1440p, and 4K in the Graphics menu without restarting (allocates up to 4K targets at boot, ~512 MB extra memory)." },
     AdvKnob { key: "RX_VK_PRECOMPILE", name: "Precompile shaders", on_value: "1", experimental: false, help: "Builds the noted shader programs and pipelines before the game starts, trading roughly a second at boot to avoid first-run stalls." },
     AdvKnob { key: "AG_CLOSE_ON_PLAY", name: "Close launcher after game launch", on_value: "1", experimental: false, help: "Closes this window once Play starts the game." },
     AdvKnob { key: "AG_LAUNCHER_CONSOLE", name: "Show launcher console", on_value: "1", experimental: false, help: "Opens a console window with the launcher's own messages at start (Windows only)." },
@@ -2721,12 +2723,12 @@ mod tests {
 
     #[test]
     fn the_advanced_tab_switches_cover_preferences_and_experimental() {
-        assert_eq!(ADV_KNOBS.len(), 67);
+        assert_eq!(ADV_KNOBS.len(), 68);
         let prefs: Vec<_> = ADV_KNOBS.iter().filter(|k| !k.experimental).collect();
         let experimental: Vec<_> = ADV_KNOBS.iter().filter(|k| k.experimental).collect();
         assert_eq!(
             prefs.iter().map(|k| k.key).collect::<Vec<_>>(),
-            vec!["AG_FAST", "RX_VK_PRECOMPILE", "AG_CLOSE_ON_PLAY", "AG_LAUNCHER_CONSOLE", "AG_GAME_CONSOLE", "AG_START_DIRECT"]
+            vec!["AG_FAST", "HOS_RENDER_MAX_H", "RX_VK_PRECOMPILE", "AG_CLOSE_ON_PLAY", "AG_LAUNCHER_CONSOLE", "AG_GAME_CONSOLE", "AG_START_DIRECT"]
         );
         assert_eq!(experimental.len(), 61);
         if cfg!(windows) {

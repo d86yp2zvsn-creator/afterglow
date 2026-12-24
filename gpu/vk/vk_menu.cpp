@@ -149,14 +149,6 @@ const char* tx_render_res(int v) {
     static const char* t[] = {"Render scale", "1920x1080", "2560x1440", "3840x2160 (4K)"};
     return (unsigned)v < 4 ? t[v] : t[0];
 }
-int render_max_h() {
-    static const int v = [] {
-        const char* e = getenv("HOS_RENDER_MAX_H");
-        int h = e ? (atoi(e) & ~1) : 0;
-        return (h > 1080 && h <= 2160) ? h : 0;
-    }();
-    return v;
-}
 const char* tx_window_mode(int v) {
     static const char* t[] = {"Windowed", "Borderless fullscreen", "Exclusive fullscreen"};
     return (unsigned)v < 3 ? t[v] : t[0];
@@ -556,6 +548,30 @@ bool opt_on(const char* name) {
     const char* e = getenv(name);
     return e && atoi(e) != 0;
 }
+// Matches host/hos_render_pct.c hos_render_max_h(): explicit HOS_RENDER_MAX_H=<1082..2160>,
+// or auto-enabled to 2160 when the ini already had render_height > 1080 at boot (HOS_RENDER_MAX_H=0 opts out).
+int render_max_h() {
+    static const int v = [] {
+        const char* e = getenv("HOS_RENDER_MAX_H");
+        if (e) {
+            int h = atoi(e) & ~1;
+            return (h > 1080 && h <= 2160) ? h : 0;
+        }
+        int ih = 0;
+        if (FILE* f = fopen(ini_path().c_str(), "r")) {
+            char line[128];
+            while (fgets(line, sizeof line, f))
+                if (!strncmp(line, "render_height=", 14)) ih = atoi(line + 14);
+            fclose(f);
+        }
+        return (ih > 1080 && ih <= 2160) ? 2160 : 0;
+    }();
+    return v;
+}
+bool render_res_disabled() {
+    const char* e = getenv("HOS_RENDER_MAX_H");
+    return e != nullptr && render_max_h() == 0;
+}
 void sync_row_tabs(void) {
     for (Row& r : rows) if (r.value == &opts.fps_limit) r.tab = opt_default_on("HOS_FPS_LIMIT_OPT") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
     for (Row& r : rows) if (r.value == &opts.reverb) r.tab = opt_default_on("HOS_REVERB_OPT") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
@@ -566,10 +582,22 @@ void sync_row_tabs(void) {
     for (Row& r : rows) if (r.value == &opts.fx_vignette || r.value == &opts.fx_ca || r.value == &opts.fx_dof ||
                             r.value == &opts.fx_motion_blur)
         r.tab = opt_default_on("HOS_GPARAM_FX") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
-    // (afterglow) the Render resolution row shows with HOS_RENDER_MAX_H (default 2160), up to that height
+    // (afterglow) the Render resolution row is visible unless HOS_RENDER_MAX_H is explicitly set out of range (e.g. 0).
+    // With targets above 1080p allocated at boot, switching is live; otherwise above 1080p applies after a restart.
     for (Row& r : rows) if (r.value == &opts.render_res) {
-        r.tab = render_max_h() > 1080 ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
-        r.hi = render_max_h() >= 2160 ? 3 : render_max_h() >= 1440 ? 2 : 1;
+        if (render_res_disabled()) {
+            r.tab = (MenuTab)TAB_COUNT;
+        } else {
+            r.tab = TAB_GRAPHICS;
+            const int mh = render_max_h();
+            if (mh > 1080) {
+                r.hi = mh >= 2160 ? 3 : mh >= 1440 ? 2 : 1;
+                r.help = "Internal render resolution (1080p, 1440p, or 4K), or Render scale to use the percentage below. Applies at once.";
+            } else {
+                r.hi = 3;
+                r.help = "Internal render resolution (1080p, 1440p, or 4K). Above 1080p applies after a restart, then switches live.";
+            }
+        }
     }
     // (afterglow) the Resolution row shows unless HOS_DISPLAY_MODES=0, and its range is the modes that exist
     for (Row& r : rows) if (r.value == &opts.display_mode) {
@@ -1938,7 +1966,8 @@ void menu_init() {
                 if (r.value && r.tab < TAB_COUNT && !strcmp(line, ini_key(r))) *r.value = std::min(std::max(atoi(eq + 1), r.lo), r.hi);
             if (!strcmp(line, "render_height")) {   /* (a height, not the row's index) */
                 const int h = atoi(eq + 1);
-                const int max_hi = render_max_h() >= 2160 ? 3 : render_max_h() >= 1440 ? 2 : 1;
+                const int mh = render_max_h();
+                const int max_hi = mh > 1080 ? (mh >= 2160 ? 3 : mh >= 1440 ? 2 : 1) : 3;
                 opts.render_res = std::min(h == 2160 ? 3 : h == 1440 ? 2 : h == 1080 ? 1 : 0, max_hi);
             }
             if (!strcmp(line, "fps_limit")) opts.fps_limit = atoi(eq + 1);
