@@ -95,7 +95,7 @@ jobs:
             tests.test_make_bundle tests.test_reglocals_diff tests.test_local_server \
             tests.test_live_knobs tests.test_online_door tests.test_seeds \
             tests.test_install_fhs tests.test_appimage_runtime tests.test_release_contents tests.test_source_notice \
-            tests.test_pe_manifest_check tests.test_build_lib tests.test_mark_coalesce
+            tests.test_pe_manifest_check tests.test_build_lib tests.test_mark_coalesce tests.test_fastfp
           python3 tests/plugin_test/plugin_log_check.py --selftest
           python3 tools/bridge/host_run_check.py --selftest
 

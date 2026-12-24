@@ -62,6 +62,11 @@ AG_LIFT_VMOVE=1         NEON data moves write the register once (lifter/vmove.py
 AG_LIFT_MARKCOALESCE=1  (lifter/mark_coalesce.py) coalesces multiple marked offset stores through the same base register
                         within a straight-line basic block into unmarked _sp_o stores plus one A64_MARK covering the
                         combined span (up to 4096 bytes, preserving exact a64_dirty and a64_dirty_sum coverage).
+AG_LIFT_FASTFP=1        (lifter/fastfp.py) eligible vector/FP-heavy functions run with all live GPRs and vector registers
+                        in a local Ctx copy (promoted to host GPR/XMM registers) and lower soft-float helpers and scalarized
+                        NEON idioms to single SSE/FMA instructions under host FTZ/DAZ. Generated NaN sign is Arm-exact, but
+                        FPSR exception flags and two-NaN payload priority are not kept; non-default FPCR rounding modes and
+                        non-FMA hosts fall back to the exact lifted body. Integer N sets min FP ops.
 (The main PLT stubs' trace guard is a64_lift.py's own, always on: dusk-win-h6 7906190.)
 
 The ABI assumptions the default lift already makes stay: NZCV is not passed across calls and returns (the dead-flag
@@ -73,6 +78,7 @@ import re
 
 import a64_lift
 import a64emit
+import fastfp
 import mark_coalesce
 import vmove
 
@@ -206,7 +212,8 @@ def summary():
         (", vint on" if _on("AG_LIFT_VINT") else "") + (", vfma on" if _on("AG_LIFT_VFMA") else "") + \
         (", vdiv on" if _on("AG_LIFT_VFDIV") else "") + (", vsimd2 on" if _on("AG_LIFT_VSIMD2") else "") + \
         (", vsimd3 on" if _on("AG_LIFT_VSIMD3") else "") + (", vmove on" if vmove.on() else "") + \
-        (", mark coalesce on" if mark_coalesce.on() else "")
+        (", mark coalesce on" if mark_coalesce.on() else "") + \
+        (", fastfp %d" % fastfp.threshold() if fastfp.threshold() else "")
 
 
 _reg_writes = {}
@@ -232,6 +239,8 @@ _hle_used = set()
 _fold_on = False    # (AG_LIFT_ADDRFOLD, set by install)
 _vmove_on = False   # (AG_LIFT_VMOVE, set by install)
 _mcoal_on = False   # (AG_LIFT_MARKCOALESCE, set by install)
+_fastfp_min = 0     # (AG_LIFT_FASTFP, set by install)
+_ffp_ok = False     # (AG_LIFT_FASTFP, per-function compiler-made gate set in emit_function)
 stats = collections.Counter()
 
 
@@ -266,6 +275,7 @@ def localize_regs(text, local, dirty):
         m_fn = FUNC_ADDR.search(text[:text.find(") {\n") + 1])
         if m_fn is None or int(m_fn.group(1), 16) not in SPLICED:
             text = mark_coalesce.coalesce(text, stats)
+    raw_for_ffp = text if (_fastfp_min and _ffp_ok) else None
     if flags:
         text = a64_lift.FLAG_REF.sub(r"f\1_", text)
         stats["flag_locals"] += 1
@@ -284,7 +294,8 @@ def localize_regs(text, local, dirty):
         text = a64_lift.SYNC_MARK.sub(lambda m: fstore() if m.group(1) == "A" else tail_flags(int(m.group(2)))
                                       if m.group(1) == "T" else fload() if m.group(1) == "L" else "", text)
         head, rest = _split_head(text)
-        return head + fdecl + "\n" + rest
+        out = head + fdecl + "\n" + rest
+        return fastfp.rewrite(raw_for_ffp, out, _fastfp_min, stats)[0] if raw_for_ffp is not None else out
     uses = collections.Counter(int(n) for n in a64_lift.REG_REF.findall(text))
     top = sorted((n for n in uses if n != 31), key=lambda n: (-uses[n], n))[:a64_lift.local_regs()]
     regs = sorted(top + ([31] if 31 in uses else []))
@@ -326,7 +337,8 @@ def localize_regs(text, local, dirty):
     text = a64_lift.SYNC_MARK.sub(expand, text)
     head, rest = _split_head(text)
     decl = ("\n    uint64_t " + ", ".join("x%d_ = c->x[%d]" % (n, n) for n in regs) + ";") if regs else ""
-    return head + decl + fdecl + "\n" + rest
+    out = head + decl + fdecl + "\n" + rest
+    return fastfp.rewrite(raw_for_ffp, out, _fastfp_min, stats)[0] if raw_for_ffp is not None else out
 
 
 # ---- flag liveness through tail calls (AG_LIFT_DEADFLAGS) ----------------------------------------------------------
@@ -848,7 +860,7 @@ _installed = False
 
 def install():
     """patches a64-kit's lifter and rtgen.py for the knobs that are set; nothing when none is"""
-    global _installed, _fold_on, _keep, _vmove_on, _mcoal_on
+    global _installed, _fold_on, _keep, _vmove_on, _mcoal_on, _fastfp_min, _ffp_ok
     if _installed:
         return
     _installed = True
@@ -860,6 +872,7 @@ def install():
     fold = _fold_on = addrfold()
     vm = _vmove_on = vmove.on()
     mc = _mcoal_on = mark_coalesce.on()
+    ffp = _fastfp_min = fastfp.threshold()
     if os.environ.get("AG_LIFT_PLTGUARD"):
         print("codegen: AG_LIFT_PLTGUARD is gone (ignored): the PLT trace guard is a64_lift.py's, dusk-win-h6 7906190")
     if disp and disp != "hash":
@@ -875,18 +888,19 @@ def install():
     blr = blr_all()
     if blr and not k:
         raise SystemExit("AG_LIFT_REGLOCALS_BLR=all changes the register locals' reload: it needs AG_LIFT_REGLOCALS")
-    if not (k or fl or dfl or disp or hle or cabi or fold or mk or vm or mc):
+    if not (k or fl or dfl or disp or hle or cabi or fold or mk or vm or mc or ffp):
         return
     if fl:
         a64_lift.local_flags = lambda: True
     if k:
         a64_lift.local_regs = lambda: k
         a64_lift.reg_writes = reg_writes
-    if k or fl or dfl or hle or fold or mk or vm or mc:
+    if k or fl or dfl or hle or fold or mk or vm or mc or ffp:
         a64_lift.localize_regs = localize_regs
     base_emit = a64_lift.Lifter.emit_function
 
     def emit_function(self, e, texts):
+        global _ffp_ok
         if dfl and getattr(self, "_ag_flag_live", None) is None:
             self._ag_flag_live = entry_summaries(self, texts)
         if cabi and getattr(self, "_ag_callabi", None) is None:
@@ -896,6 +910,7 @@ def install():
         _narrow.clear()
         _hle.clear()
         _hle_used.clear()
+        _ffp_ok = bool(ffp and e not in self.no_local and e in self.funcs and e not in self.plt)
         if hle:
             _hle.update(_lifter_hle(self))
         if k and e not in self.no_local and e in self.funcs and e not in self.plt:
@@ -918,7 +933,7 @@ def install():
         if _hle_used:
             refs.update(_hle_used)
         return text, refs
-    if k or dfl or hle:
+    if k or dfl or hle or ffp:
         a64_lift.Lifter.emit_function = emit_function
     if cabi:
         a64_lift.Lifter.dirty_regs = dirty_regs
@@ -945,6 +960,8 @@ def install():
     if fold:
         import rtgen
         rtgen.SUBST["a64.h"].append((rtgen.POLL_DECL, rtgen.POLL_DECL + FOLD_C))
+    if ffp:
+        fastfp.install()
     if hle or cabi:
         base_notes = a64_lift.Lifter._write_table
 
@@ -968,11 +985,11 @@ _lifter = None   # (prepare's lifter: chunks.write hands parallel_emit a wrapped
 
 
 def prepare(L):
-    """after discovery: which functions may keep registers in locals (AG_LIFT_REGLOCALS)"""
+    """after discovery: which functions may keep registers in locals (AG_LIFT_REGLOCALS / AG_LIFT_FASTFP)"""
     global _lifter
     _lifter = L
     L._ag_eh = set(getattr(L.img, "eh_starts", None) or ())
-    if not reglocals():
+    if not (reglocals() or fastfp.threshold()):
         return
     after = set(getattr(L, "after", {}) or ())
     for e, (body, _) in L.funcs.items():
