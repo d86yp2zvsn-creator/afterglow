@@ -65,6 +65,29 @@ static int pct_read(void) {
     return v;
 }
 
+/* HOS_RENDER_MAX_H=<h> (1082..2160; default 0 off): allocates targets up to h for live render_height changes. */
+int hos_render_max_h(void) {
+    static int v = -1;
+    if (v < 0) {
+        const char *e = getenv("HOS_RENDER_MAX_H");
+        v = e ? (atoi(e) & ~1) : 0;
+        if (v <= 1080 || v > 2160) v = 0;
+    }
+    return v;
+}
+static int render_h_read(void) {
+    if (!hos_render_max_h()) return 0;
+    const char *e = getenv("HOS_RENDER_H");
+    int v = e ? atoi(e) : hos_ini_option("render_height", 0);
+    if (v < 1080) return 0;
+    return v > hos_render_max_h() ? hos_render_max_h() : v & ~1;
+}
+static volatile int render_h = -1;     /* -1: not read yet; 0: render_pct's size */
+static int render_h_value(void) {
+    if (render_h < 0) render_h = render_h_read();
+    return render_h;
+}
+
 int hos_render_pct_value(void) {
     int v = hos_render_pct;
     if (v < 0) { v = pct_read(); hos_render_pct = v; }
@@ -75,7 +98,7 @@ int hos_render_pct_value(void) {
  * change flips it (the game recomputes only on a difference), and the last value is kept while nothing is pending. */
 extern volatile int hos_oe_scale_flip;   /* (M4b) nn_applet.c: the Handheld profile row has just changed */
 int hos_render_pct_enum(int rs) {
-    if (hos_render_pct_value() == 0) {
+    if (hos_render_pct_value() == 0 && !hos_render_max_h()) {
         /* knob off: the guest's own enum, untouched -- unless the Handheld profile row has just changed: that needs the
            same flip to make the game recompute its render size for the new mode (nn_applet.c handheld_poll). */
         if (!hos_oe_scale_flip) return rs;
@@ -143,12 +166,15 @@ void hos_render_pct_poll(void) {
     if (now - last_ms < 250) return;
     last_ms = now;
     uw_centre_on();          /* (U2-5) echo the HOS_UW_CENTRE state at boot, not only at the first marker */
-    const int v = pct_read();
-    if (v == hos_render_pct_value()) return;
+    const int v = pct_read(), prev_v = hos_render_pct_value();
+    const int rh = render_h_read(), prev_rh = render_h_value();
+    if (v == prev_v && rh == prev_rh) return;
+    if (rh != prev_rh) hos_log("render: height %d (live; 0: the percentage)", rh);
+    if (v != prev_v) hos_log("render: percentage %d%% (live)", v);
     hos_render_pct = v;
+    render_h = rh;
     scale_pending = 1;
     hos_oe_post_notification(300);
-    hos_log("render: percentage %d%% (live)", v);
 }
 
 /* The enum factor is already in w/h (code_016.c:49385-49417): undo it, so the size is the full one. */
@@ -170,8 +196,9 @@ ENTRY_HOOK(0x841552c0) {
         }
     }
     const int pw = picture_w_value();
+    const int rh = render_h_value();
     const int en = hos_oe_scale_enum;
-    if (!pct && !pw) {                            /* off: the guest runs untouched */
+    if (!pct && !pw && !rh) {                     /* off: the guest runs untouched */
         applied_pct = 0, applied_w = applied_h = applied_f = 0;
         /* (M4b) but for the enum: the Handheld profile row's change flips it, and the size the game then asks for has
            that factor in it. Give the renderer the full size, exactly as the percentage path below does. */
@@ -182,7 +209,9 @@ ENTRY_HOOK(0x841552c0) {
     /* The enum factor is already in w/h (code_016.c:49385-49417): undo it, so the percentage is of the full size. */
     enum_undo(&w, &h, en);
     uint64_t nw = w, nh = h;
-    if (pct) {
+    if (rh) {                                     /* (an exact height: 1440 is no whole percentage of 1080) */
+        nh = (uint64_t)rh, nw = (w * nh / h) & ~7ull;
+    } else if (pct) {
         nw = w * (uint64_t)pct / 100u, nh = h * (uint64_t)pct / 100u;
         nw &= ~1ull, nh &= ~1ull;
         if (nw < RENDER_W_MIN) nw = RENDER_W_MIN;
@@ -210,8 +239,8 @@ ENTRY_HOOK(0x841552c0) {
 /* (U3b) HOS_PICTURE_W widens the window target descriptor at f_848fe074. */
 ENTRY_HOOK(0x848fe074) {
     static uint32_t asked_w, asked_h;
-    const int pw = picture_w_value();
-    if (!pw || !c->x[1]) return 0;
+    const int pw = picture_w_value(), max_h = hos_render_max_h();
+    if ((!pw && !max_h) || !c->x[1]) return 0;
     const uint64_t desc = c->x[1];
     const uint32_t w = G32(desc), h = G32(desc + 4);
     if (!w || !h) return 0;
@@ -219,7 +248,8 @@ ENTRY_HOOK(0x848fe074) {
     int pct = hos_render_pct_value();
     if (pct && pct < 100) pct = 100;
     if (pct) { nh = (h * (uint64_t)pct / 100u) & ~1ull; if (nh < RENDER_H_MIN) nh = RENDER_H_MIN; }
-    uint64_t nw = ((nh * (uint64_t)pw + 540u) / 1080u + 4u) & ~7ull;
+    if (max_h && nh < (uint64_t)max_h) nh = (uint64_t)max_h;   /* (room for every height the menu offers) */
+    uint64_t nw = pw ? ((nh * (uint64_t)pw + 540u) / 1080u + 4u) & ~7ull : (w * nh / h) & ~7ull;
     if (nw > 8192) nw = 8192;
     G32(desc) = (uint32_t)nw, G32(desc + 4) = (uint32_t)nh;
     if (w != asked_w || h != asked_h) {
@@ -260,10 +290,24 @@ ENTRY_HOOK(0x841501e0) {
     const int mode = uw_keep_rsw();
     /* (POP18) =2: the picture band (index 0) gets the picture width, every other band keeps the game's own. */
     if (!sw && mode == 2 && c->x[22] && G32(c->x[22] + 328) == 0) sw = ultrawide_width();
-    if (!sw || !c->x[22]) return 0;
+    const int max_h = hos_render_max_h();
+    if ((!sw && !max_h) || !c->x[22]) return 0;
     const uint64_t r = c->x[22];
-    const uint32_t w = G32(r + 288), h = G32(r + 292);
-    if (!w || !h || w == (uint32_t)sw) return 0;
+    const uint32_t w = G32(r + 288);
+    uint32_t h = G32(r + 292);
+    if (!w || !h) return 0;
+    if ((uint32_t)max_h > h) {
+        const uint32_t nh = (uint32_t)max_h;
+        if (!sw) sw = (int)((uint64_t)w * nh / h & ~7ull);
+        else sw = (int)((uint64_t)sw * nh / h + 4u & ~7ull);
+        static uint32_t last_h;
+        if (last_h != nh) {
+            last_h = nh;
+            hos_log("render size: %ux%u -> %dx%u (HOS_RENDER_MAX_H, band #%u)", w, h, sw, nh, G32(r + 328));
+        }
+        G32(r + 292) = h = nh;
+    }
+    if (!sw || w == (uint32_t)sw) return 0;
     G32(r + 288) = (uint32_t)sw;
     static uint32_t last;
     if (last != (uint32_t)sw) {

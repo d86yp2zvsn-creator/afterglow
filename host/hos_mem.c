@@ -47,8 +47,9 @@ void hos_mem_init(uint64_t image_end) {
     hos_log("memory: %llu MB for the game (window %llu MB)", (unsigned long long)(hos_total_memory >> 20),
             (unsigned long long)(HOS_SPACE_END >> 20));
 #else
-    /* Switch 2 total non-system memory: 0x2acf00000 (10,959 MB) */
-    hos_total_memory = (mb ? (strtoull(mb, NULL, 0) << 20) : 0x2acf00000ULL);
+    /* Switch 2 memory: 0x2acf00000 (10,959 MB); opt-in HOS_RENDER_MAX_H adds +512 MiB unless HOS_MEMORY_MB is set. */
+    const uint64_t auto_extra = hos_render_max_h() > 1080 ? (512ULL << 20) : 0ULL;
+    hos_total_memory = (mb ? (strtoull(mb, NULL, 0) << 20) : (0x2acf00000ULL + auto_extra));
 #endif
 }
 
@@ -225,9 +226,58 @@ HLE(_ZN2nn2os17SetMemoryHeapSizeEm) {
 }
 
 /* nn::os::AllocateMemoryBlock(unsigned long*, unsigned long) -> Result: 2 MB-aligned blocks from the heap */
+/* HOS_GPU_ARENA_EXTRA_MB=<n>: grows GFX_GraphicsPrivate by n MiB for targets >1080p (off by default). */
+static uint64_t gpu_arena_extra_bytes(void) {
+    static int inited = 0;
+    static uint64_t extra = 0;
+    if (!inited) {
+        inited = 1;
+        const char *e = getenv("HOS_GPU_ARENA_EXTRA_MB");
+        long long mb = (e && *e) ? strtoll(e, NULL, 0) : (hos_render_max_h() > 1080 ? 512 : 0);
+        if (mb > 0 && mb <= 8192) {
+            uint64_t aligned = ((uint64_t)(mb + 1) & ~1ULL) << 20;
+            if (hos_total_memory >= 0x2acf00000ULL + aligned) {
+                extra = aligned;
+                hos_log("mem: HOS_GPU_ARENA_EXTRA_MB=%lld -> +%llu MiB (total %llu MiB)",
+                        mb, (unsigned long long)(extra >> 20), (unsigned long long)(hos_total_memory >> 20));
+            } else {
+                hos_log("mem: HOS_GPU_ARENA_EXTRA_MB=%lld refused: need HOS_MEMORY_MB >= %llu (have %llu)",
+                        mb, (unsigned long long)(10959ULL + (aligned >> 20)), (unsigned long long)(hos_total_memory >> 20));
+            }
+        }
+    }
+    return extra;
+}
+
 HLE(_ZN2nn2os19AllocateMemoryBlockEPmm) {
     uint64_t out = ARG(0), size = (ARG(1) + 0x1FFFFF) & ~0x1FFFFFULL;
     HOS_TRACE_CALL("AllocateMemoryBlock");
+    {
+        uint64_t extra = gpu_arena_extra_bytes();
+        if (extra) {
+            if (c->x[30] == 0x81d7ad14ULL) {
+                uint64_t tbl = G64(0x859eb018ULL);
+                uint64_t gfx_priv = G64(0x85a63900ULL);
+                uint64_t gfx_mod = G64(0x85a639c0ULL);
+                if (tbl == 0x85a63340ULL && gfx_priv == 0x15ae00000ULL && gfx_mod == 0xd4800000ULL &&
+                    c->x[19] == ARG(1) && size > extra) {
+                    G64(0x85a63900ULL) = 0x15ae00000ULL + extra;
+                    HOS_WRITTEN(GP(0x85a63900ULL), 8);
+                    size -= extra;
+                    c->x[19] = size;
+                    hos_log("mem: HOS_GPU_ARENA_EXTRA_MB: GFX_GraphicsPrivate 0x15ae00000 -> %#llx, root block shrunk to %#llx",
+                            (unsigned long long)(0x15ae00000ULL + extra), (unsigned long long)size);
+                } else {
+                    hos_log("mem: HOS_GPU_ARENA_EXTRA_MB skipped at root (tbl=%#llx priv=%#llx mod=%#llx x19=%#llx arg1=%#llx)",
+                            (unsigned long long)tbl, (unsigned long long)gfx_priv, (unsigned long long)gfx_mod,
+                            (unsigned long long)c->x[19], (unsigned long long)ARG(1));
+                }
+            } else if (c->x[30] == 0x81d7aeacULL) {
+                hos_log("mem: HOS_GPU_ARENA_EXTRA_MB: arena block %#llx (%s)",
+                        (unsigned long long)size, size > 0x15ae00000ULL ? "grown" : "unchanged");
+            }
+        }
+    }
     LOCK();
     uint64_t a = HOS_HEAP_BASE + hos_heap_used;
     int ok = hos_heap_used + size <= hos_heap_size;

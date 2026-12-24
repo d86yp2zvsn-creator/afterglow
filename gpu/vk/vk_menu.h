@@ -9,6 +9,7 @@ namespace agvk {
 struct Options {
     int framegen = 0;     // made frames: 0 off, or 2, 3, 4 times the game's frames
     int pace = 0;         // frames shown on an even line (vk_framegen.cpp)
+    int render_res = 0;   // 0=Render scale, 1=1080p, 2=1440p, 3=2160p (4K); ini keeps render_height
     int render_pct = 100; // (E23c) the internal resolution as a percentage of the game's own size: 25..100, 100 full
     int upscale = 0;      // to the window: 0 off (the plain copy to the window), 1 Catmull-Rom, 2 Lanczos
     int sharpness = 0;    // 0 to 100

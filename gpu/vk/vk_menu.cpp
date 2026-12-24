@@ -132,6 +132,20 @@ const char* tx_percent(int v) {
     snprintf(b, sizeof b, "%d%%", v);
     return b;
 }
+// (afterglow) the Render resolution row: the ini keeps the height (render_height), which host/hos_render_pct.c reads
+constexpr int kRenderHeights[4] = {0, 1080, 1440, 2160};
+const char* tx_render_res(int v) {
+    static const char* t[] = {"Render scale", "1920x1080", "2560x1440", "3840x2160 (4K)"};
+    return (unsigned)v < 4 ? t[v] : t[0];
+}
+int render_max_h() {
+    static const int v = [] {
+        const char* e = getenv("HOS_RENDER_MAX_H");
+        int h = e ? (atoi(e) & ~1) : 0;
+        return (h > 1080 && h <= 2160) ? h : 0;
+    }();
+    return v;
+}
 const char* tx_window_mode(int v) {
     static const char* t[] = {"Windowed", "Borderless fullscreen", "Exclusive fullscreen"};
     return (unsigned)v < 3 ? t[v] : t[0];
@@ -300,6 +314,9 @@ Row rows[] = {
      "The display mode the game runs in, from the display's own list. Applies after a restart."},
     {TAB_GRAPHICS, "Reverb", &opts.reverb, 0, 1, 1, tx_onoff,
      "The audio's reverb. Off leaves the dry signal only, for headphones or a quiet room. Applies at once."},
+    {TAB_GRAPHICS, "Render resolution", &opts.render_res, 0, 3, 1, tx_render_res,
+     "Internal render resolution (1080p, 1440p, or 4K), or Render scale to use the percentage below. Applies at once.",
+     "render_height"},
     {TAB_GRAPHICS, "Render scale", &opts.render_pct, 25, 100, 5, tx_percent,
      "The internal resolution the game renders at, as a percentage of the game's own size. Applies at once."},
     {TAB_GRAPHICS, "Upscaling", &opts.upscale, 0, 2, 1, tx_upscale,
@@ -529,6 +546,11 @@ void sync_row_tabs(void) {
     for (Row& r : rows) if (r.value == &opts.fx_vignette || r.value == &opts.fx_ca || r.value == &opts.fx_dof ||
                             r.value == &opts.fx_motion_blur)
         r.tab = opt_default_on("HOS_GPARAM_FX") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
+    // (afterglow) the Render resolution row shows with HOS_RENDER_MAX_H (default 2160), up to that height
+    for (Row& r : rows) if (r.value == &opts.render_res) {
+        r.tab = render_max_h() > 1080 ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
+        r.hi = render_max_h() >= 2160 ? 3 : render_max_h() >= 1440 ? 2 : 1;
+    }
     // (afterglow) the Resolution row shows unless HOS_DISPLAY_MODES=0, and its range is the modes that exist
     for (Row& r : rows) if (r.value == &opts.display_mode) {
         r.tab = opt_default_on("HOS_DISPLAY_MODES") ? TAB_GRAPHICS : (MenuTab)TAB_COUNT;
@@ -591,6 +613,8 @@ void save() {
                                                       so a menu save never invents one (index 0 is the largest) */
                 const int n = display_mode_count(), i = std::min(std::max(opts.display_mode, 0), n > 0 ? n - 1 : 0);
                 if (n > 0 && disp_mode_known && opt_default_on("HOS_DISPLAY_MODES")) fprintf(f, "display_mode=%dx%d\n", disp_modes[i][0], disp_modes[i][1]);
+            } else if (r.value == &opts.render_res) {
+                fprintf(f, "render_height=%d\n", kRenderHeights[std::min(std::max(opts.render_res, 0), 3)]);
             } else if (r.value == &online_on) {
                 if (online_on) fputs("online=real\n", f);
             } else if (r.value) fprintf(f, "%s=%d\n", ini_key(r), *r.value);
@@ -1751,6 +1775,11 @@ void menu_init() {
             *eq = 0;
             for (Row& r : rows)
                 if (r.value && r.tab < TAB_COUNT && !strcmp(line, ini_key(r))) *r.value = std::min(std::max(atoi(eq + 1), r.lo), r.hi);
+            if (!strcmp(line, "render_height")) {   /* (a height, not the row's index) */
+                const int h = atoi(eq + 1);
+                const int max_hi = render_max_h() >= 2160 ? 3 : render_max_h() >= 1440 ? 2 : 1;
+                opts.render_res = std::min(h == 2160 ? 3 : h == 1440 ? 2 : h == 1080 ? 1 : 0, max_hi);
+            }
             if (!strcmp(line, "fps_limit")) opts.fps_limit = atoi(eq + 1);
             if (!strcmp(line, "options_version")) v2 = true, ini_ver = atoi(eq + 1);
             pct_seen |= !strcmp(line, "render_pct");
