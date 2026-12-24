@@ -304,8 +304,13 @@ impl OptionsView {
         let update_channel = crate::updater::channel(&backend.layout);
         model.adopt_update_channel(update_channel);
         model.adopt_nix_managed(crate::updater::nix_managed_now());
+        let fast = crate::fast::settings(&backend.layout);
         for knob in ADV_KNOBS.iter() {
-            model.adopt_knob(knob.key, knob.is_active(&setting(knob.key)));
+            let on = match fast.iter().find(|(k, _)| *k == knob.key) {
+                Some((_, v)) => knob.is_active(v),
+                None => knob.is_active(&setting(knob.key)),
+            };
+            model.adopt_knob(knob.key, on);
         }
 
         let mut sliders: Vec<(&'static str, Entity<SliderState>)> = Vec::new();

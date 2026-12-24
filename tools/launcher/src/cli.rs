@@ -843,6 +843,10 @@ pub fn prepare_with_display(
     if l.crash.is_some() {
         say(l, &crash_notice(l));
     }
+    let fast = crate::fast::apply(l);
+    if fast > 0 {
+        say(l, &format!("Fast mode is on: {fast} speed settings"));
+    }
     apply_env_file(l);
     say(l, &display_backend_note(display_backend_for(l, display_backend)));
     if let Err(problem) = split_launch_args(&crate::envfile::setting(l, "AG_LAUNCH_ARGS")) {

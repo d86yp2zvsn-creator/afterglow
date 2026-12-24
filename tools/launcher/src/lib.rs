@@ -11,6 +11,7 @@ pub mod convert;
 pub mod converter;
 pub mod duskbluds;
 pub mod envfile;
+pub mod fast;
 pub mod gamelog;
 pub mod ini;
 pub mod layout;

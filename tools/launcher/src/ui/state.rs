@@ -1366,7 +1366,8 @@ impl AdvKnob {
     }
 }
 
-pub static ADV_KNOBS: [AdvKnob; 66] = [
+pub static ADV_KNOBS: [AdvKnob; 67] = [
+    AdvKnob { key: crate::fast::KEY, name: "Fast mode", on_value: "1", experimental: false, help: "Turns on the speed settings that were tested together, for a higher frame rate. A setting you change yourself keeps your value (an off override stays as KEY=0 in launcher_env.txt). Made for processors with 12 or more threads. Applies at the next start." },
     AdvKnob { key: "RX_VK_PRECOMPILE", name: "Precompile shaders", on_value: "1", experimental: false, help: "Builds the noted shader programs and pipelines before the game starts, trading roughly a second at boot to avoid first-run stalls." },
     AdvKnob { key: "AG_CLOSE_ON_PLAY", name: "Close launcher after game launch", on_value: "1", experimental: false, help: "Closes this window once Play starts the game." },
     AdvKnob { key: "AG_LAUNCHER_CONSOLE", name: "Show launcher console", on_value: "1", experimental: false, help: "Opens a console window with the launcher's own messages at start (Windows only)." },
@@ -2720,12 +2721,12 @@ mod tests {
 
     #[test]
     fn the_advanced_tab_switches_cover_preferences_and_experimental() {
-        assert_eq!(ADV_KNOBS.len(), 66);
+        assert_eq!(ADV_KNOBS.len(), 67);
         let prefs: Vec<_> = ADV_KNOBS.iter().filter(|k| !k.experimental).collect();
         let experimental: Vec<_> = ADV_KNOBS.iter().filter(|k| k.experimental).collect();
         assert_eq!(
             prefs.iter().map(|k| k.key).collect::<Vec<_>>(),
-            vec!["RX_VK_PRECOMPILE", "AG_CLOSE_ON_PLAY", "AG_LAUNCHER_CONSOLE", "AG_GAME_CONSOLE", "AG_START_DIRECT"]
+            vec!["AG_FAST", "RX_VK_PRECOMPILE", "AG_CLOSE_ON_PLAY", "AG_LAUNCHER_CONSOLE", "AG_GAME_CONSOLE", "AG_START_DIRECT"]
         );
         assert_eq!(experimental.len(), 61);
         if cfg!(windows) {

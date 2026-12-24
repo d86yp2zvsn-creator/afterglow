@@ -55,6 +55,11 @@ MINGW_LINK_LIBS = ["-lSDL2", "-lavcodec", "-lswscale", "-lswresample", "-lavutil
 MINGW_SYS_LIBS = ["-lws2_32", "-lwinmm", "-lole32", "-lavrt", "-lbcrypt", "-lpsapi", "-ldwmapi", "-lshlwapi",
                   "-lgdi32", "-luser32", "-lkernel32", "-ladvapi32", "-lshell32",
                   "-lsynchronization"]   # (WaitOnAddress / WakeByAddressSingle, host/hos_kwait.h)
+# --fast: lift-time knobs (lifter/codegen.py) for a faster game. The manifest carries them to the player's own lift.
+FAST_LIFT = {"AG_LIFT_VMOVE": "1", "AG_LIFT_REGLOCALS": "1", "AG_LIFT_FLAGLOCALS": "1", "AG_LIFT_DEADFLAGS": "1",
+             "AG_LIFT_DISPATCH": "hash", "AG_LIFT_HLEDIRECT": "1", "AG_LIFT_ADDRFOLD": "1", "AG_LIFT_BITOPS": "1",
+             "AG_LIFT_FPX_SLOW": "1", "AG_LIFT_ORDERED_LOADS": "1", "AG_LIFT_VINT": "1", "AG_LIFT_VFMA": "1",
+             "AG_LIFT_VFDIV": "1", "AG_LIFT_DIRTYSUM": "1"}
 SELFTEST_TIMEOUT = 300   # (seconds; a hung selftest must fail the bundle, not hold CI)
 
 
@@ -605,7 +610,16 @@ def main():
     p.add_argument("--lz4-src", default=os.environ.get("AG_LZ4_SRC"),
                    help="lz4 source folder (its lib\\lz4.c builds the bundle's lz4.dll; default: AG_LZ4_SRC)")
     p.add_argument("--jobs", type=int, default=2)
+    p.add_argument("--fast", action="store_true", help="the player's lift uses the faster knobs (FAST_LIFT)")
+    p.add_argument("--kernels", metavar="DIR",
+                   help="a native-kernel pack (its prepare.py makes the sources from the player's own lift); needs --fast")
     a = p.parse_args()
+    if a.kernels and not (a.fast and os.path.isfile(os.path.join(a.kernels, "prepare.py"))):
+        p.error("--kernels needs --fast and a folder with prepare.py")
+    for k in FAST_LIFT:   # (the runtime headers the host is compiled against are made with the same knobs as the lift)
+        os.environ.pop(k, None)
+    if a.fast:
+        os.environ.update(FAST_LIFT)
     if a.mingw:
         if a.sysroot_msvc:
             p.error("--sysroot-msvc is for the MSVC bundle; --mingw links with the library files in RX_WIN_SYSROOT")
@@ -637,7 +651,12 @@ def main():
     chunk = next(c for c in cmds if c[c.index("-c") + 1].endswith("code_000.c"))
     genh = next(c for c in cmds if c[c.index("-c") + 1].endswith("a64_rt.c"))
     sysroot = os.environ.get("RX_WIN_SYSROOT", "") if a.mingw else None
+    hostc = next(c for c in cmds if c[c.index("-c") + 1].endswith("hos_patches.c"))
     man["flags"] = {"chunk": flags_of(chunk, gen, sysroot), "gen": flags_of(genh, gen, sysroot)}
+    if a.kernels:   # (compiled on the player's PC as host files are here)
+        man["flags"]["kernels"] = [f.replace(REPO, "{src}").replace(scratch, "{out}")
+                                   for f in flags_of(hostc, gen, sysroot)] + \
+                                  ["-march=x86-64-v3", "-ffp-contract=off"]
     pre_obj = os.path.join(conv, "prebuilt", "obj")
     os.makedirs(pre_obj, exist_ok=True)
     host = []
@@ -719,6 +738,15 @@ def main():
     lifter_files = (files_under("lifter", os.path.join("third_party", "a64-kit"), "host") +
                     [os.path.join(REPO, "scripts", f) for f in ("lift.py", "env.py", "overload_check.py")])
     man["lift_sig"] = sha_files(lifter_files)
+    kernels = os.path.join(conv, "kernels")
+    if os.path.isdir(kernels):
+        shutil.rmtree(kernels)
+    if a.fast:
+        man["lift_env"] = FAST_LIFT
+        man["lift_sig"] += "+" + ",".join("%s=%s" % x for x in sorted(FAST_LIFT.items()))
+    if a.kernels:
+        place_tree(os.path.abspath(a.kernels), kernels, keep=lambda r: not r.startswith(".git"), link=False)
+        man["kernels_sig"] = sha_files(sorted(os.path.join(d, f) for d, _, fs in os.walk(kernels) for f in fs))
 
     # 5. (prototype only) the MSVC C runtime and Windows SDK libraries of this PC, for the static link
     man.setdefault("sysroot_libpaths", [])

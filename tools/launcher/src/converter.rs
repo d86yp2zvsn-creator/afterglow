@@ -751,6 +751,44 @@ fn child_env(cmd: &mut Command, bundle: &Bundle) {
     cmd.env("PYTHONIOENCODING", "utf-8");
 }
 
+/// The lift knobs of a `--fast` bundle (manifest `lift_env`), for the lift alone.
+fn lift_env(cmd: &mut Command, bundle: &Bundle) {
+    if let Some(Value::Object(m)) = bundle.manifest.get("lift_env") {
+        for (k, v) in m {
+            if let (true, Some(v)) = (k.starts_with("AG_LIFT_"), v.as_str()) { cmd.env(k, v); }
+        }
+    }
+}
+
+/// The bundle's native-kernel pack: its prepare.py makes the sources from this lift. None: the bundle has none.
+fn prepare_kernels(bundle: &Bundle, out: &Path, st: &mut State, say: &mut Emitter) -> Result<Option<PathBuf>, Fail> {
+    let script = bundle.dir.join("kernels").join("prepare.py");
+    if !is_file(&script) { return Ok(None); }
+    let dst = out.join("sa").join("build").join("kernels");
+    let sig = json!({"kernels": bundle.manifest.get("kernels_sig"), "lift": st.get("lift")});
+    if st.get("kernels") == Some(&sig) && is_dir(&dst) { return Ok(Some(dst)); }
+    st.remove("kernels");
+    save_state(out, st).map_err(Fail::failed)?;
+    say.say("Kernels: making the faster versions of the game's busiest functions ...");
+    let python = resolve_python(&bundle.dir, "Kernels:").map_err(Fail::failed)?;
+    let mut cmd = Command::new(&python);
+    cmd.args([show(&script), show(&out.join("sa").join("gen")), show(&dst)]);
+    child_env(&mut cmd, bundle);
+    let mut last = String::new();
+    let mut on_line = |line: &str| {
+        if line.starts_with("kernels:") { say.say(line); }
+        last = line.to_string();
+    };
+    match run_streaming(cmd, &mut on_line) {
+        Ok((0, _, _)) => {}
+        Ok(_) => return Err(Fail::failed(format!("Kernels: {last}"))),
+        Err(e) => return Err(Fail::failed(format!("Kernels: {e}"))),
+    }
+    st.set("kernels", sig);
+    save_state(out, st).map_err(Fail::failed)?;
+    Ok(Some(dst))
+}
+
 fn spawn_line_readers(child: &mut Child, tx: mpsc::Sender<String>) {
     use std::sync::Arc;
     use std::sync::Mutex;
@@ -850,6 +888,7 @@ pub(crate) fn lift(bundle: &Bundle, dump: &Dump, out: &Path, st: &mut State, say
     cmd.args([show(&lift_py), "--exefs".to_string(), show(&dump.exefs), "--work".to_string(), show(out),
               "--host".to_string(), show(&src.join("host"))]);
     child_env(&mut cmd, bundle);
+    lift_env(&mut cmd, bundle);
     let mut peak_ws = 0u64;
     let mut peak_commit = 0u64;
     let mut on_line = |line: &str| say.say(line);
@@ -1166,7 +1205,15 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
 
     let host_dir = bundle.dir.join("src").join("host");
     let win_any = cfg!(windows) || bundle.is_mingw();
-    let entry_hooks = collect_entry_hooks(&host_dir, win_any).map_err(Fail::failed)?;
+    let mut entry_hooks = collect_entry_hooks(&host_dir, win_any).map_err(Fail::failed)?;
+    let kernels = prepare_kernels(bundle, out, st, say)?;
+    if let Some(dir) = &kernels {
+        for (addr, loc) in collect_entry_hooks(dir, win_any).map_err(Fail::failed)? {
+            if let Some(prev) = entry_hooks.insert(addr, loc.clone()) {
+                return Err(Fail::failed(format!("ENTRY_HOOK(0x{addr:08x}): defined twice, {prev} and {loc}")));
+            }
+        }
+    }
     let hook_dir = out.join("sa").join("build").join("gen_hooked");
     let hooked = splice_entry_hooks(&gen, &hook_dir, &entry_hooks, say).map_err(Fail::failed)?;
 
@@ -1223,6 +1270,19 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
         let posix = h.join("posix");
         if !cfg!(windows) && !bundle.is_mingw() && is_dir(&posix) { eflags.push(format!("-I{}", show(&posix))); }
         specs.push(("afterglow_game_entry.c".to_string(), entry, "afterglow_game_entry.o".to_string(), eflags));
+    }
+
+    if let Some(dir) = &kernels {
+        let mut flags: Vec<String> = bundle.flags("kernels").iter()
+            .map(|f| f.replace("{src}", &show(&bundle.dir.join("src"))).replace("{out}", &show(out))).collect();
+        flags.push(format!("-I{}", show(dir)));
+        let mut files: Vec<PathBuf> = fs::read_dir(dir).map_err(|e| Fail::failed(format!("cannot read {}: {e}", show(dir))))?
+            .flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "c")).collect();
+        files.sort();
+        for p in files {
+            let stem = p.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+            specs.push((format!("{stem}.c"), p, format!("kernel_{stem}.o"), flags.clone()));
+        }
     }
 
     let mut all_jobs: Vec<Job> = Vec::new();

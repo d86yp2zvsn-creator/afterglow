@@ -1280,7 +1280,8 @@ ENTRY_HOOK(0x8430de14) {
     if (dt_on == 1 && dt_pending && dt_early() == 2) return dt_bones_stored(c);
     return 0;
 }
-ENTRY_HOOK(0x841b2540) {
+int (*hos_k3_bones)(Ctx *), (*hos_k3_location)(Ctx *);   /* (a kernel pack sets them: native bodies behind the gates) */
+static int gate_841b2540(Ctx *c) {
     if (dk_cur >= 0) {                              /* (dt14) this thread's location update was let through under the draw */
         const int e = dk_cur;
         if ((c->x[30] == 0x81bc61d8 || c->x[30] == 0x81bc6274) && dt_pending && c->x[0] == dk_key[e] + 0xc0) {
@@ -1336,7 +1337,8 @@ ENTRY_HOOK(0x8488c128) { return dt_fx_dtor(c, 2); }
 ENTRY_HOOK(0x8488c700) { return dt_fx_dtor(c, 3); }
 ENTRY_HOOK(0x8488ff34) { return dt_fx_dtor(c, 4); }
 ENTRY_HOOK(0x8489109c) { return dt_fx_dtor(c, 5); }
-ENTRY_HOOK(0x81bc5fa0) {                            /* (resets the model bounds the draw reads, then the bones) */
+ENTRY_HOOK(0x841b2540) { return gate_841b2540(c) || (hos_k3_bones && hos_k3_bones(c)); }
+static int gate_81bc5fa0(Ctx *c) {                    /* (resets the model bounds the draw reads, then the bones) */
     dk_cur = -1;
     if (dt_on != 1 || !dt_pending || !dk_mode()) return dt_bone_gate(c, 22);
     if (dk_draw_side(c)) return 0;
@@ -1358,6 +1360,7 @@ ENTRY_HOOK(0x81bc5fa0) {                            /* (resets the model bounds 
     __atomic_fetch_add(&dk_held, 1, __ATOMIC_RELAXED);
     return dt_req_gate(c, 22);
 }
+ENTRY_HOOK(0x81bc5fa0) { return gate_81bc5fa0(c) || (hos_k3_location && hos_k3_location(c)); }
 /* the flow's exit steps 0x19 / 0x1a run before its "in play" byte is cleared: the draw is finished first */
 ENTRY_HOOK(0x8182f6d0) { return dt_req_gate(c, 21); }
 ENTRY_HOOK(0x8182f7a0) { return dt_req_gate(c, 21); }

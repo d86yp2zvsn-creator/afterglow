@@ -629,8 +629,9 @@ impl LiveBackend {
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::piped())
             .stderr(std::process::Stdio::piped());
-        // launcher_env.txt goes to the child, not to this process: the game reads
-        // afterglow_env.txt, so a prepare must not depend on the launcher having applied it.
+        // Apply/clear Fast mode knobs in this process before the env-file loop wins on top,
+        // so turning Fast off after an earlier Play does not leave stale knobs in the child.
+        crate::fast::apply(l);
         for e in crate::envfile::env_file_lines(l) {
             if e.name.is_empty() || !e.ok {
                 continue;
@@ -829,11 +830,19 @@ impl LiveBackend {
         match adv_knob(key) {
             Some(knob) if on => crate::envfile::remember(&self.layout, knob.key, knob.on_value),
             Some(knob) => {
-                let ok = crate::envfile::forget(&self.layout, knob.key);
-                if ok {
-                    std::env::remove_var(knob.key);
+                if crate::fast::active(&self.layout) && crate::fast::includes(knob.key) {
+                    let ok = crate::envfile::remember(&self.layout, knob.key, "0");
+                    if ok {
+                        std::env::set_var(knob.key, "0");
+                    }
+                    ok
+                } else {
+                    let ok = crate::envfile::forget(&self.layout, knob.key);
+                    if ok {
+                        std::env::remove_var(knob.key);
+                    }
+                    ok
                 }
-                ok
             }
             None => false,
         }
@@ -2994,6 +3003,23 @@ GAME_DIR=/repo/dump
         assert_eq!(backend.check().0, CheckBadge::Ready);
         assert_eq!(backend.quick_badge(), CheckBadge::Ready);
         assert!(backend.can_play_existing());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_knob_off_under_fast_mode_writes_zero() {
+        let dir = std::env::temp_dir().join(format!("ag-fast-knob-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("user")).unwrap();
+        let mut args = Args::default();
+        args.root = Some(dir.to_string_lossy().into_owned());
+        let backend = LiveBackend::new(args);
+        assert!(backend.set_knob(crate::fast::KEY, true));
+        assert!(crate::fast::active(&backend.layout));
+        assert!(backend.set_knob("RX_VK_PRECOMPILE", false));
+        assert_eq!(crate::envfile::setting(&backend.layout, "RX_VK_PRECOMPILE"), "0");
+        assert!(backend.set_knob(crate::fast::KEY, false));
+        std::env::remove_var("RX_VK_PRECOMPILE");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
