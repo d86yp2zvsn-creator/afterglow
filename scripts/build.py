@@ -803,7 +803,7 @@ def main():
     win_mingw = win and not win_msvc
     win_any = win_msvc or win_mingw
     import overload_check
-    if not overload_check.check(args.host, args.work):
+    if not overload_check.check(args.host, args.work, hooks=not args.runtime_only):
         print("Build stopped: fix the overload check above", file=sys.stderr)
         sys.exit(1)
     args.chunk_opt = args.chunk_opt.upper()

@@ -5,6 +5,8 @@ rebuild through their depfiles and the game relinks, so --check reports "version
 instead of stamping the header. Every other write on the path (obj dirs, spliced chunk copies, win deps) is
 skipped too.
 """
+import contextlib
+import io
 import json
 import os
 import shutil
@@ -17,6 +19,7 @@ from unittest import mock
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
 import build  # noqa: E402
+import overload_check  # noqa: E402
 
 
 def snapshot(root):
@@ -80,6 +83,9 @@ class TestCheckWritesNothing(unittest.TestCase):
         os.makedirs(self.host)
         with open(os.path.join(self.gen, "code_000.c"), "w") as f:
             f.write(CHUNK)
+        os.makedirs(os.path.join(self.work, "sa", "image"))               # (overload_check needs the lift's hooks)
+        with open(os.path.join(self.work, "sa", "image", "image.json"), "w") as f:
+            f.write('{"hooks": []}')
         with open(os.path.join(self.host, "hos_main.c"), "w") as f:
             f.write(HOST)
         with open(os.path.join(self.host, "main_plt_syms.h"), "w") as f:   # (overload_check reads it)
@@ -213,6 +219,9 @@ class TestSplicedCopiesCountAsCompile(unittest.TestCase):
         for name, text in SPLICED_CHUNKS.items():
             with open(os.path.join(self.gen, name), "w") as f:
                 f.write(text)
+        os.makedirs(os.path.join(self.work, "sa", "image"))               # (overload_check needs the lift's hooks)
+        with open(os.path.join(self.work, "sa", "image", "image.json"), "w") as f:
+            f.write('{"hooks": []}')
         with open(os.path.join(self.host, "hos_main.c"), "w") as f:
             f.write(HOST)
         with open(os.path.join(self.host, "main_plt_syms.h"), "w") as f:
@@ -269,6 +278,79 @@ class TestSplicedCopiesCountAsCompile(unittest.TestCase):
         self.assertEqual(snapshot(self.work), before)
         self.assertEqual(stale["compile"], fresh + 1)
         self.assertTrue(stale["relink"])
+
+
+SYM = "_ZN2nn6socket6SysctlEPiiPvPmS1_m"
+
+
+class TestLiftedHooksNeedImage(unittest.TestCase):
+    """overload_check.check() on a temp work dir and host, with a demangler that echoes its input."""
+
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self._tmp.cleanup)
+        self.root = self._tmp.name
+        self.work = os.path.join(self.root, "work")
+        self.host = os.path.join(self.root, "host")
+        os.makedirs(os.path.join(self.host, "posix"))
+        with open(os.path.join(self.host, "main_plt_syms.h"), "w") as f:
+            f.write('    "%s",\n' % SYM)
+        with open(os.path.join(self.host, "nn_socket.c"), "w") as f:
+            f.write("HLE(%s) { }\n" % SYM)
+        bindir = os.path.join(self.root, "bin")
+        os.makedirs(bindir)
+        demangler = os.path.join(bindir, "llvm-cxxfilt")
+        with open(demangler, "w") as f:
+            f.write("#!/bin/sh\ncat\n")
+        os.chmod(demangler, 0o755)
+        patcher = mock.patch.dict(os.environ, {"PATH": bindir + os.pathsep + os.environ.get("PATH", "")})
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def _check(self):
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out):
+            ok = overload_check.check(self.host, self.work)
+        return ok, out.getvalue()
+
+    def test_gen_without_image_json_fails(self):
+        gen = os.path.join(self.work, "sa", "gen")
+        os.makedirs(gen)
+        with open(os.path.join(gen, "code_000.c"), "w") as f:
+            f.write(CHUNK)
+        ok, out = self._check()
+        self.assertFalse(ok)
+        self.assertIn(gen + " has no sa/image/image.json", out)
+
+    def test_no_lift_skips_the_hook_check(self):
+        ok, out = self._check()
+        self.assertTrue(ok)
+        self.assertIn("the lifted hooks were not checked", out)
+
+    def test_image_json_without_the_hle_is_unwired(self):
+        os.makedirs(os.path.join(self.work, "sa", "image"))
+        with open(os.path.join(self.work, "sa", "image", "image.json"), "w") as f:
+            f.write('{"hooks": []}')
+        ok, out = self._check()
+        self.assertFalse(ok)
+        self.assertIn("UNWIRED  %s  [%s]" % (SYM, SYM), out)
+
+
+@unittest.skipUnless(shutil.which("clang") and shutil.which("clang++"), "clang needed for the lifter runtime")
+class TestRuntimeOnlyDryRun(unittest.TestCase):
+    """make_bundle's runtime gen has an empty code_000.c and no image.json: its dry run must still pass the check."""
+
+    def test_runtime_gen_dry_run_passes(self):
+        sys.path.insert(0, os.path.join(ROOT, "scripts", "converter"))
+        import make_bundle
+        with tempfile.TemporaryDirectory() as tmp:
+            make_bundle.runtime_gen(tmp)
+            env = {k: v for k, v in os.environ.items() if not k.startswith(("AFTERGLOW_", "BUILD_CHUNK_OPT"))}
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "build.py"), "--dry-run",
+                                "--runtime-only", "--work", tmp], capture_output=True, text=True, env=env, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr[-4000:])
+        self.assertIn("--runtime-only: no game chunks, the lifted hooks were not checked", r.stdout)
 
 
 if __name__ == "__main__":

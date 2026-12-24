@@ -86,7 +86,7 @@ def lifted_hooks(work):
     return {h["sym"] for h in json.load(open(path))["hooks"]}
 
 
-def check(host=os.path.join(REPO, "host"), work=WORK):
+def check(host=os.path.join(REPO, "host"), work=WORK, hooks=True):
     syms = plt_symbols(host)
     hles = host_hles(host)
     dm = demangle(syms)
@@ -109,6 +109,14 @@ def check(host=os.path.join(REPO, "host"), work=WORK):
             print(f"    HLE      {dm[v]}  [{v}]")
         for v in lack:
             print(f"    MISSING  {dm[v]}  [{v}]")
+    if not hooks:
+        print("  (--runtime-only: no game chunks, the lifted hooks were not checked)")
+        return not missing
+    gen = os.path.join(work, "sa", "gen")
+    if hooked is None and os.path.isdir(gen) and any(f.startswith("code_") and f.endswith(".c") for f in os.listdir(gen)):
+        print(f"Lifted hooks: {gen} has no sa/image/image.json beside it: cannot tell which host HLEs the lift "
+              f"wired. Stage the image.json from the same lift (or run scripts/lift.py)")
+        return False
     if hooked is None:
         print("  (no sa/image/image.json: the lifted hooks were not checked)")
     else:
