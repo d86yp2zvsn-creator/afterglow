@@ -59,6 +59,9 @@ AG_LIFT_VMOVE=1         NEON data moves write the register once (lifter/vmove.py
                         unaligned 16-byte move (two 8-byte halves before), EXT/DUP/INS/ZIP/UZP/TRN/REV/TBL/bitwise as one
                         shuffle or op (byte arrays before), FMUL .2S as one SSE multiply, and no zero-then-narrow-write of a
                         result. The halves cost a failed store forward at the next 16-byte use. x86-64 hosts only.
+AG_LIFT_MARKCOALESCE=1  (lifter/mark_coalesce.py) coalesces multiple marked offset stores through the same base register
+                        within a straight-line basic block into unmarked _sp_o stores plus one A64_MARK covering the
+                        combined span (up to 4096 bytes, preserving exact a64_dirty and a64_dirty_sum coverage).
 (The main PLT stubs' trace guard is a64_lift.py's own, always on: dusk-win-h6 7906190.)
 
 The ABI assumptions the default lift already makes stay: NZCV is not passed across calls and returns (the dead-flag
@@ -70,6 +73,7 @@ import re
 
 import a64_lift
 import a64emit
+import mark_coalesce
 import vmove
 
 DEFAULT_K = 6
@@ -201,7 +205,8 @@ def summary():
         (", ordered loads on" if _on("AG_LIFT_ORDERED_LOADS") else "") + \
         (", vint on" if _on("AG_LIFT_VINT") else "") + (", vfma on" if _on("AG_LIFT_VFMA") else "") + \
         (", vdiv on" if _on("AG_LIFT_VFDIV") else "") + (", vsimd2 on" if _on("AG_LIFT_VSIMD2") else "") + \
-        (", vsimd3 on" if _on("AG_LIFT_VSIMD3") else "") + (", vmove on" if vmove.on() else "")
+        (", vsimd3 on" if _on("AG_LIFT_VSIMD3") else "") + (", vmove on" if vmove.on() else "") + \
+        (", mark coalesce on" if mark_coalesce.on() else "")
 
 
 _reg_writes = {}
@@ -226,6 +231,7 @@ _hle = {}         # (AG_LIFT_HLEDIRECT) the lifter's hle_map(), and the HLE name
 _hle_used = set()
 _fold_on = False    # (AG_LIFT_ADDRFOLD, set by install)
 _vmove_on = False   # (AG_LIFT_VMOVE, set by install)
+_mcoal_on = False   # (AG_LIFT_MARKCOALESCE, set by install)
 stats = collections.Counter()
 
 
@@ -256,6 +262,10 @@ def localize_regs(text, local, dirty):
         text = unmark(text)
     if _vmove_on:
         text = vmove.q_moves(text)
+    if _mcoal_on:
+        m_fn = FUNC_ADDR.search(text[:text.find(") {\n") + 1])
+        if m_fn is None or int(m_fn.group(1), 16) not in SPLICED:
+            text = mark_coalesce.coalesce(text, stats)
     if flags:
         text = a64_lift.FLAG_REF.sub(r"f\1_", text)
         stats["flag_locals"] += 1
@@ -838,7 +848,7 @@ _installed = False
 
 def install():
     """patches a64-kit's lifter and rtgen.py for the knobs that are set; nothing when none is"""
-    global _installed, _fold_on, _keep, _vmove_on
+    global _installed, _fold_on, _keep, _vmove_on, _mcoal_on
     if _installed:
         return
     _installed = True
@@ -849,6 +859,7 @@ def install():
     k, fl, dfl, disp, hle, cabi = reglocals(), flaglocals(), deadflags(), dispatch(), hledirect(), callabi()
     fold = _fold_on = addrfold()
     vm = _vmove_on = vmove.on()
+    mc = _mcoal_on = mark_coalesce.on()
     if os.environ.get("AG_LIFT_PLTGUARD"):
         print("codegen: AG_LIFT_PLTGUARD is gone (ignored): the PLT trace guard is a64_lift.py's, dusk-win-h6 7906190")
     if disp and disp != "hash":
@@ -864,14 +875,14 @@ def install():
     blr = blr_all()
     if blr and not k:
         raise SystemExit("AG_LIFT_REGLOCALS_BLR=all changes the register locals' reload: it needs AG_LIFT_REGLOCALS")
-    if not (k or fl or dfl or disp or hle or cabi or fold or mk or vm):
+    if not (k or fl or dfl or disp or hle or cabi or fold or mk or vm or mc):
         return
     if fl:
         a64_lift.local_flags = lambda: True
     if k:
         a64_lift.local_regs = lambda: k
         a64_lift.reg_writes = reg_writes
-    if k or fl or dfl or hle or fold or mk or vm:
+    if k or fl or dfl or hle or fold or mk or vm or mc:
         a64_lift.localize_regs = localize_regs
     base_emit = a64_lift.Lifter.emit_function
 
