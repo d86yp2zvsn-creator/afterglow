@@ -862,6 +862,8 @@ fn checkin_reads_the_server_from_play_beta_and_refuses_a_missing_one() {
         sk.lines,
         vec!["online package: no beta\\beta_signin.ps1 in it: the files of its last sign-in are used".to_string()]
     );
+    // (without a pass there is nothing to check in with: the launcher's own check-in is left out too)
+    let _ = fs::remove_file(ub.join("pass.txt"));
     let (lines, problem) = online::checkin(&o, &no_env);
     assert!(problem.is_none());
     assert_eq!(lines, sk.lines);
@@ -919,6 +921,7 @@ fn full_plan(d: &Path) -> online::Plan {
         fd_port: 18443,
         relay_port: 27030,
         noself: true,
+        features: Vec::new(),
         off_pc: false,
         lines: Vec::new(),
         problem: String::new(),
@@ -951,6 +954,8 @@ fn game_env_sets_the_cpp_order_and_hides_every_value_in_a_crash_report() {
         ("EDEN_APPDATA_ROAMING".into(), p.appdata.display().to_string()),
         ("AG_PLUGIN_SWITCHES".into(), "A; B".into()),
         ("EDEN_NX2_DUSK_VOICE".into(), "0".into()),
+        ("HOS_SEMA_TIMED".into(), "1".into()),
+        ("RX_VK_LOOKAHEAD".into(), "1".into()),
         ("HOS_CRASH_HIDE".into(), format!("BEFORE,{}", online::HIDDEN)),
     ];
     assert_eq!(v, want);
@@ -982,10 +987,20 @@ fn game_env_sets_the_cpp_order_and_hides_every_value_in_a_crash_report() {
     assert!(!m.contains_key("EDEN_NX2_DUSK_PEER_NOSELF"));
     assert_eq!(m["EDEN_NX2_BIND_IP"], "127.0.0.1");
     assert_eq!(m["HOS_CRASH_HIDE"], online::HIDDEN);
+    // the package's own voice and ranked play reach the game, unless the launcher's settings name them
+    let mut p4 = full_plan(&d);
+    p4.features = vec![("EDEN_NX2_DUSK_VOICE".into(), "1".into()), ("EDEN_NX2_DUSK_RANKED".into(), "1".into())];
+    let v4 = online::game_env(&p4, 40000, 40001, &env_of(&[("EDEN_NX2_DUSK_RANKED", "0")]));
+    let voice: Vec<&str> = v4.iter().filter(|(k, _)| k == "EDEN_NX2_DUSK_VOICE").map(|(_, v)| v.as_str()).collect();
+    assert_eq!(voice, ["1"]);
+    assert!(!v4.iter().any(|(k, _)| k == "EDEN_NX2_DUSK_RANKED"));
     // the launcher's voice setting is kept beside switches
     let p3 = full_plan(&d);
     let v3 = online::game_env(&p3, 40000, 40001, &env_of(&[("EDEN_NX2_DUSK_VOICE", "1")]));
     assert!(!v3.iter().any(|(k, _)| k == "EDEN_NX2_DUSK_VOICE"));
+    // and so is a player's own choice about the look-ahead
+    let v5 = online::game_env(&p3, 40000, 40001, &env_of(&[("RX_VK_LOOKAHEAD", "0")]));
+    assert!(!v5.iter().any(|(k, _)| k == "RX_VK_LOOKAHEAD"));
 }
 
 #[test]
@@ -1100,7 +1115,7 @@ fn bridge_args_and_the_pid_line_match_the_cpp_text() {
 }
 
 #[test]
-fn the_windows_only_choreography_has_a_clear_unix_stub() {
+fn a_tester_packages_powershell_sign_in_is_refused_on_unix() {
     if !cfg!(unix) {
         return;
     }
@@ -1112,7 +1127,24 @@ fn the_windows_only_choreography_has_a_clear_unix_stub() {
     assert!(lines.iter().any(|l| l.contains("the sign-in has no window")), "{lines:?}");
     let p = problem.expect("unix stub");
     assert!(p.contains("Windows only"), "{p}");
-    let p = full_plan(&d);
-    let err = online::start_game(&p, &d.join("game.exe"), &[], &d, &no_env, None, false).unwrap_err();
-    assert_eq!(err, "Online: ag_bridge and the game run on Windows only.");
+}
+
+#[test]
+fn our_own_folder_asks_for_a_sign_in_first() {
+    let d = tmp("online_own_folder");
+    let mut o = package(&d);
+    o.plugin = o.package.join("dusk_plugin.dll");
+    fs::remove_file(o.package.join("user").join("beta").join("pass.txt")).unwrap();
+    let (_, problem) = online::checkin(&o, &no_env);
+    assert!(problem.is_some_and(|p| p.contains("sign in first")));
+}
+
+#[test]
+fn only_voice_and_ranked_are_taken_from_the_packages_list() {
+    let d = tmp("online_features");
+    let o = package(&d);
+    let list = "# note\r\nEDEN_NX2_DUSK_VOICE=1\r\nEDEN_NX2_PLUGIN=x\r\nEDEN_NX2_DUSK_RANKED=1\r\nPATH=x\r\n";
+    fs::write(o.package.join("beta").join("launch_env.txt"), list).unwrap();
+    let names: Vec<String> = online::plan(&o, &no_env).features.into_iter().map(|(k, _)| k).collect();
+    assert_eq!(names, ["EDEN_NX2_DUSK_VOICE", "EDEN_NX2_DUSK_RANKED"]);
 }

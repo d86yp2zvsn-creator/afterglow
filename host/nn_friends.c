@@ -16,3 +16,25 @@ HLE(_ZN2nn7friends36GetFriendInvitationNotificationEventEv) {
 
 /* TryPopFriendInvitationNotificationInfo(Uid*, u64*, void*, size) -> bool: none pending */
 HLE(_ZN2nn7friends38TryPopFriendInvitationNotificationInfoEPNS_7account3UidEPmPvm) { RET(0); }
+
+/* GetPlayHistoryRegistrationKey(PlayHistoryRegistrationKey*, const Uid&, bool) -> Result:
+   zeroed 64-byte key, ResultSuccess (matches Lichii IFriendService stub). */
+HLE(_ZN2nn7friends29GetPlayHistoryRegistrationKeyEPNS0_26PlayHistoryRegistrationKeyERKNS_7account3UidEb) {
+    if (ARG(0)) memset(GP(ARG(0)), 0, 0x40);
+    RET(0);
+}
+
+/* AddPlayHistory(const Uid&, const PlayHistoryRegistrationKey&, const InAppScreenName&, const InAppScreenName&) -> Result */
+HLE(_ZN2nn7friends14AddPlayHistoryERKNS_7account3UidERKNS0_26PlayHistoryRegistrationKeyERKNS0_15InAppScreenNameESA_) {
+    RET(0);
+}
+
+/* ShowUserDetailInfo(...) -> Result */
+HLE(_ZN2nn7friends18ShowUserDetailInfoERKNS_7account3UidERKNS1_23NetworkServiceAccountIdERKNS0_15InAppScreenNameESA_) {
+    RET(0);
+}
+
+/* StartFriendInvitation(...) -> Result */
+HLE(_ZN2nn7friends21StartFriendInvitationERKNS_7account3UidEiRKNS0_35FriendInvitationGameModeDescriptionEPKvm) {
+    RET(0);
+}

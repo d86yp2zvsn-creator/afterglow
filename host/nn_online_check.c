@@ -1,4 +1,4 @@
-/* Is the server of these settings reachable, trusted and a Duskbloods one? The launcher asks with --check-online
+/* Is the server of these settings reachable, trusted and one for this game? The launcher asks with --check-online
    (hos_main.c), the Insert menu through AgVkHost (rx_backend.c). The game's own connection is not touched. */
 #include "hos.h"
 #include "nn_online.h"
@@ -118,7 +118,7 @@ static SSL *door_open(SSL_CTX *ctx, const uint8_t ip[4], uint16_t port, const ch
     else if (why == SSL_ERROR_SYSCALL || why == SSL_ERROR_ZERO_RETURN || ERR_GET_REASON(e) == SSL_R_UNEXPECTED_EOF_WHILE_READING)
         fail(o, ticket[0] ? "The server closed the connection: the ticket was refused or has expired."
                           : "The server closed the connection: it may need a ticket.");
-    else fail(o, "Something answers there, but not as a Duskbloods server%s.", ticket[0] ? " that takes tickets" : "");
+    else fail(o, "Something answers there, but not as a server for this game%s.", ticket[0] ? " that takes tickets" : "");
     SSL_free(ssl);
     return NULL;
 }
@@ -165,7 +165,7 @@ static int ask_redirect(SSL *ssl, Out o) {
     if (status == 503) return fail(o, "The server is down for maintenance (HTTP 503).");
     const char *b = strstr(got, "\r\n\r\n");
     if (status != 200 || !b || !is_redirect(b))
-        return fail(o, "The server answers, but not as a Duskbloods server (HTTP %d).", status);
+        return fail(o, "The server answers, but not as a server for this game (HTTP %d).", status);
     return 1;
 }
 
@@ -223,7 +223,7 @@ int hos_online_check(const char *door, const char *ca, const char *console, cons
             if (ssl) SSL_get0_alpn_selected(ssl, &alpn, &alpn_len);
             ok = alpn_len == 2 && !memcmp(alpn, "h2", 2);
             door_close(ssl, s);
-            if (ok) snprintf(msg, size, "Connected: a Duskbloods server%s.", ticket[0] ? ", and it did not refuse the ticket" : " (no ticket sent)");
+            if (ok) snprintf(msg, size, "Connected: a server for this game%s.", ticket[0] ? ", and it did not refuse the ticket" : " (no ticket sent)");
             else fail(o, "The server signs players in, but its matchmaking does not answer.");
         }
     }

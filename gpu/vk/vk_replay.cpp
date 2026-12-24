@@ -4498,6 +4498,7 @@ bool offscreen_init() {
     ci.usage = VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
     if (!create_image(ci, off_image, off_alloc)) return false;
     ci.extent = {kShotW, kShotH, 1};
+    ci.usage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;   // (RX_VK_SHOT_OVERLAY: a plugin's pictures are blended in)
     if (!create_image(ci, shot_image, shot_image_alloc)) return false;
     for (int i = 0; i < 2; i++)
         if (!create_buffer_cached((uint64_t)kShotW * kShotH * 4, VK_BUFFER_USAGE_TRANSFER_DST_BIT, shot_bufs[i],
@@ -4974,7 +4975,7 @@ void do_present(const nvn_tex* t, const int crop[4]) {
                 if (shot_overlay) {
                     static bool said;   // (M1b: which order each destination gets, once, for the report)
                     if (!said) said = true, logf("vk: the shot's overlay image is VK_FORMAT_R8G8B8A8_UNORM: the menu's bytes as R,G,B,A");
-                    menu_record(r.cmd, shot_image, (int)(presents % 3), kShotW, kShotH, true);
+                    menu_record(r.cmd, shot_image, (int)(presents % 3), kShotW, kShotH, VK_FORMAT_R8G8B8A8_UNORM, true);
                 }
                 image_barrier(r.cmd, shot_image, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
                 const VkBufferImageCopy c{0, 0, 0, {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1}, {0, 0, 0}, {kShotW, kShotH, 1}};
@@ -5516,7 +5517,7 @@ void present_image(VkImage src, uint32_t sw, uint32_t sh, const int crop[4], VkI
         const bool dst_rgba = swap_format_rgba(dev.swap_format);
         if (!said) said = true, logf("vk: the swapchain's image is %s: the menu's bytes as %s", swap_format_name(dev.swap_format),
                                      dst_rgba ? "R,G,B,A" : "B,G,R,A");
-        menu_record(f.cmd, dst, log_slot, dev.swap_extent.width, dev.swap_extent.height, dst_rgba);
+        menu_record(f.cmd, dst, log_slot, dev.swap_extent.width, dev.swap_extent.height, dev.swap_format, false);
     }
     image_barrier(f.cmd, dst, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
     vkEndCommandBuffer(f.cmd);

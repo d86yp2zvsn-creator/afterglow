@@ -72,6 +72,8 @@ pub struct Plan {
     pub fd_port: u16,
     pub relay_port: u16,
     pub noself: bool,
+    /// Voice chat and ranked play, as the package's `beta\launch_env.txt` has them.
+    pub features: Vec<(String, String)>,
     pub off_pc: bool,
     /// The lines to log (names and sources only, never a value).
     pub lines: Vec<String>,
@@ -451,6 +453,12 @@ pub fn plan(o: &Options, env: &dyn Fn(&str) -> Option<String>) -> Plan {
             }
         }
     }
+    p.features = lines_in(&beta.join("launch_env.txt"))
+        .iter()
+        .filter_map(|l| l.trim().split_once('='))
+        .filter(|(k, v)| FEATURES.contains(k) && matches!(*v, "0" | "1"))
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
     p.noself = line_of(&beta.join("peer_noself.txt")).map(|t| t == "1").unwrap_or(false);
     // this port's NPLN identity: from the pass, unless the launcher's settings name one (HOS_NPLN_CODE: a test)
     let mut ident_src = "from the launcher's settings (HOS_NPLN_CODE)";
@@ -785,14 +793,39 @@ pub fn signin_plan(o: &Options, env: &dyn Fn(&str) -> Option<String>) -> Result<
 }
 
 /// `checkin`: the package's own sign-in, as `PLAY-BETA.cmd` runs it before every start, waited for; then `plan` must be
-/// called again (it rewrites `user\beta\{frontdoor,console,relay}.txt`). `Ok(lines)`, or the lines so far and the problem.
+/// called again (it rewrites `user\beta\{frontdoor,console,relay}.txt`). Without `beta\beta_signin.ps1` (the port's own
+/// `<game>/online`) the launcher does it itself (duskbluds.rs). `Ok(lines)`, or the lines so far and the problem.
 pub fn checkin(o: &Options, env: &dyn Fn(&str) -> Option<String>) -> (Vec<String>, Option<String>) {
     let s = match signin_plan(o, env) {
         Ok(s) => s,
         Err(p) => return (Vec::new(), Some(p)),
     };
     if s.skip {
-        return (s.lines, None);
+        let signed_in = line_of(&o.package.join("user").join("beta").join("pass.txt")).is_some_and(|p| !p.is_empty());
+        let own = o.plugin.parent() == Some(o.package.as_path());
+        if own && !signed_in {
+            return (s.lines, Some("Online: sign in first (Settings, Online), or turn Play online off there.".to_string()));
+        }
+        if !signed_in || !own {
+            return (s.lines, None);
+        }
+        let mut lines = Vec::new();
+        // (our own folder is kept at the newest release; when that fails, the server says whether what is here may play)
+        if own {
+            match crate::duskbluds::update(&o.package) {
+                Ok((version, changed)) => {
+                    lines.push(format!("multiplayer: version {version}{}", if changed { " installed" } else { ", the newest" }))
+                }
+                Err(e) => lines.push(e),
+            }
+        }
+        return match crate::duskbluds::check_in(&o.package, o.real, &mut lines) {
+            Ok(ci) => {
+                lines.push(format!("online: signed in as {} ({}h)", ci.name, ci.hours));
+                (lines, None)
+            }
+            Err(e) => (lines, Some(format!("Online: {e}"))),
+        };
     }
     spawn_signin(&s)
 }
@@ -868,6 +901,9 @@ fn spawn_signin(s: &Signin) -> (Vec<String>, Option<String>) {
     (lines, None)
 }
 
+/// The launcher's own program is the bridge when `<game>/online` has none.
+pub const BRIDGE_FLAG: &str = "--ag-bridge";
+
 /// `ag_bridge`'s command line: its own loopback ports, its output on stdout, the addresses hidden, its own log.
 pub fn bridge_args(log: &Path) -> Vec<String> {
     vec![
@@ -902,6 +938,9 @@ pub fn bridge_vars(p: &Plan) -> Vec<(String, String)> {
 /// What the bridge must not inherit (its own environment has the two addresses instead).
 pub const BRIDGE_DROP: [&str; 4] =
     ["EDEN_NX2_DUSK_TOKEN", "EDEN_NX2_DUSK_CONSOLE", "HOS_NPLN_SECRET", "AG_LAUNCHER_NO_CONSOLE"];
+
+/// The settings of a package's `launch_env.txt` the port takes over; the rest is for the emulator's own logs.
+const FEATURES: [&str; 2] = ["EDEN_NX2_DUSK_VOICE", "EDEN_NX2_DUSK_RANKED"];
 
 /// What the game must not inherit (`GAME_DROP` there): the bridge's addresses and this launcher's own switches.
 pub const GAME_DROP: [&str; 8] = [
@@ -954,13 +993,22 @@ pub fn game_env(p: &Plan, tcp: u16, udp: u16, env: &dyn Fn(&str) -> Option<Strin
         v.push(("AG_PLUGIN_NET".to_string(), "1".to_string()));
     }
     v.push(("EDEN_APPDATA_ROAMING".to_string(), p.appdata.display().to_string()));
+    let unset = |k: &str| env(k).map(|v| v.is_empty()).unwrap_or(true);
+    v.extend(p.features.iter().filter(|(k, _)| unset(k)).cloned());
     if !p.switches.is_empty() {
         v.push(("AG_PLUGIN_SWITCHES".to_string(), p.switches.clone()));
-        // a channel's VOICE=1 would open the microphone through the port's untested voice engine: off unless the
-        // launcher's settings name it (the variable wins over the file in hos_plugin.c)
-        if env("EDEN_NX2_DUSK_VOICE").map(|v| v.is_empty()).unwrap_or(true) {
+        // a channel's own VOICE=1 does not open the microphone: only the package's list or the launcher's settings do
+        // (the variable wins over the file in hos_plugin.c)
+        if unset("EDEN_NX2_DUSK_VOICE") && !p.features.iter().any(|(k, _)| k == "EDEN_NX2_DUSK_VOICE") {
             v.push(("EDEN_NX2_DUSK_VOICE".to_string(), "0".to_string()));
         }
+    }
+    if env("HOS_SEMA_TIMED").map(|v| v.is_empty()).unwrap_or(true) {
+        v.push(("HOS_SEMA_TIMED".to_string(), "1".to_string()));
+    }
+    // a new player's first round builds its pipelines one at a time: over 10 s without an answer, and the others drop them
+    if unset("RX_VK_LOOKAHEAD") {
+        v.push(("RX_VK_LOOKAHEAD".to_string(), "1".to_string()));
     }
     // every value the launcher set is hidden from a crash report, after whatever was there already
     let before = env("HOS_CRASH_HIDE").unwrap_or_default();
@@ -1084,25 +1132,10 @@ impl Started {
     }
 }
 
-/// The unsupported arm: `ag_bridge` and the game are Windows processes, started with `CreateProcessW`.
-#[cfg(unix)]
-pub fn start_game(
-    _p: &Plan,
-    _game: &Path,
-    _args: &[String],
-    _cwd: &Path,
-    _env: &dyn Fn(&str) -> Option<String>,
-    _stdio: Option<(&std::fs::File, &std::fs::File)>,
-    _hide_console: bool,
-) -> Result<Started, String> {
-    Err("Online: ag_bridge and the game run on Windows only.".to_string())
-}
-
 /// `start_game`: `ag_bridge` first (its own environment: the two server addresses; its ready line read from its stdout with
 /// a 10 s limit), then the game with `game_env`, then the game's process id written to the bridge's stdin. On a failure
 /// nothing is left running. `stdio` is the launcher's game log (`std_in`, `std_out`): when given, the game inherits
 /// those handles only, its stderr going with its stdout; when `None`, none.
-#[cfg(windows)]
 pub fn start_game(
     p: &Plan,
     game: &Path,
@@ -1113,6 +1146,9 @@ pub fn start_game(
     hide_console: bool,
 ) -> Result<Started, String> {
     use std::io::{Read, Write};
+    #[cfg(unix)]
+    use std::os::unix::process::CommandExt;
+    #[cfg(windows)]
     use std::os::windows::process::CommandExt;
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -1127,18 +1163,24 @@ pub fn start_game(
         .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
         .collect();
     let mut b = Command::new(&p.bridge);
+    if p.bridge.file_stem() != Some("ag_bridge".as_ref()) {
+        b.arg(BRIDGE_FLAG);
+    }
     b.args(bridge_args(&p.bridge_log))
         .current_dir(p.bridge.parent().unwrap_or(Path::new(".")))
         .env_clear()
         .envs(bridge_env(p, &parent))
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW);
+        .stderr(Stdio::null());
+    #[cfg(windows)]
+    b.creation_flags(CREATE_NO_WINDOW);
+    #[cfg(unix)]
+    b.process_group(0);
     let mut bridge = match b.spawn() {
         Ok(c) => c,
         Err(e) => {
-            return Err(format!("Online: ag_bridge could not be started (Windows error {}).", e.raw_os_error().unwrap_or(0)))
+            return Err(format!("Online: ag_bridge could not be started ({}).", os_error(&e)))
         }
     };
     let bridge_pid = bridge.id();
@@ -1211,8 +1253,14 @@ pub fn start_game(
         .current_dir(cwd)
         .env_clear()
         .envs(merged_env(&gset, &GAME_DROP, &parent))
-        .envs(spec.envs)
-        .creation_flags(game_console_flags(env, hide_console).0);
+        .envs(spec.envs);
+    #[cfg(windows)]
+    g.creation_flags(game_console_flags(env, hide_console).0);
+    #[cfg(unix)]
+    {
+        let _ = hide_console;
+        g.process_group(0);
+    }
     if let Some((std_in, std_out)) = stdio {
         let files = (|| -> std::io::Result<(std::fs::File, std::fs::File, std::fs::File)> {
             Ok((std_in.try_clone()?, std_out.try_clone()?, std_out.try_clone()?))
@@ -1223,7 +1271,7 @@ pub fn start_game(
             }
             Err(e) => {
                 stop_bridge(&mut bridge, bridge_in.take());
-                return Err(format!("The game could not be started (Windows error {}).", e.raw_os_error().unwrap_or(0)));
+                return Err(format!("The game could not be started ({}).", os_error(&e)));
             }
         }
     }
@@ -1231,7 +1279,7 @@ pub fn start_game(
         Ok(c) => c,
         Err(e) => {
             stop_bridge(&mut bridge, bridge_in.take());
-            return Err(format!("The game could not be started (Windows error {}).", e.raw_os_error().unwrap_or(0)));
+            return Err(format!("The game could not be started ({}).", os_error(&e)));
         }
     };
     drop(rx);
@@ -1250,9 +1298,29 @@ pub fn start_game(
     Ok(Started { bridge: Some(bridge), game: child, bridge_pid, game_pid, lines })
 }
 
+fn os_error(e: &std::io::Error) -> String {
+    format!("{} {}", if cfg!(windows) { "Windows error" } else { "error" }, e.raw_os_error().unwrap_or(0))
+}
+
+/// `--ag-bridge <args>`: this program as ag_bridge (tools/bridge/ag_bridge.c). Some(exit code) when argv asks for it.
+pub fn bridge_dispatch(args: &[String]) -> Option<i32> {
+    extern "C" {
+        fn ag_bridge_main(argc: std::ffi::c_int, argv: *mut *mut std::ffi::c_char) -> std::ffi::c_int;
+    }
+    if args.first().map(String::as_str) != Some(BRIDGE_FLAG) {
+        return None;
+    }
+    let text = |s: &str| std::ffi::CString::new(s).unwrap_or_default().into_raw();
+    let mut argv = vec![text("ag_bridge")];
+    argv.extend(args[1..].iter().map(|a| text(a)));
+    let argc = argv.len() as std::ffi::c_int;
+    argv.push(std::ptr::null_mut());
+    // SAFETY: argv holds argc NUL-terminated strings and a null; they live until the process ends.
+    Some(unsafe { ag_bridge_main(argc, argv.as_mut_ptr()) })
+}
+
 /// The bridge's environment as `env_block` needs it: the launcher's own (`parent`), minus `BRIDGE_DROP`, plus
 /// `bridge_vars`. Also drops `AG_LAUNCHER_NO_CONSOLE` so child processes never inherit it.
-#[cfg(windows)]
 fn bridge_env(p: &Plan, parent: &[(String, String)]) -> Vec<(String, String)> {
     merged_env(&bridge_vars(p), &BRIDGE_DROP, parent)
 }

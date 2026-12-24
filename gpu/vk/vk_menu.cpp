@@ -28,6 +28,7 @@
 #include "vk_paths.h"
 #include "vk_menu.h"
 #include "vk_menu_hit.h"
+#include "vk_plugin_ui.h"
 #include "vk_work.h"   // (after the others: counts the commands that do GPU work, for full_barrier)
 #ifdef _WIN32
 // (W10) the embedded serif as bytes: GDI has no face by that name until it is registered (the posix shim loads the same
@@ -89,20 +90,30 @@ enum MenuTab {
     TAB_GAMEPLAY = 1,
     TAB_CONTROLS = 2,
     TAB_ONLINE = 3,
-    TAB_COUNT = 4
+    TAB_PLUGIN = 4,   // (a plugin's settings pages, vk_plugin_ui.h: shown while one that has them is installed)
+    TAB_COUNT = 5
 };
 
 struct Row {
-    MenuTab tab;
-    const char* name;
+    MenuTab tab = TAB_COUNT;   // (TAB_COUNT: hidden)
+    const char* name = "";
     int* value;
     int lo, hi, step;
     const char* (*text)(int v);
-    const char* help;   // (shown under the list while the row is selected)
+    const char* help = "";   // (shown under the list while the row is selected)
     const char* key;    // (afterglow: the ini's key, when it is not the name: the fx_ rows, host/gparam_fx_cache.c)
     const int* needs = nullptr;   // (M3b) the value this row cannot act without: 0 draws it dimmed and its keys do nothing
     char* typed = nullptr;        // a typed text of kTypedMax bytes instead of a value (the Online tab)
     bool check = false;           // the Check server row: Enter asks the host
+    const struct PlugRow* plug = nullptr;   // a plugin's setting (TAB_PLUGIN): it keeps the value, not the ini
+};
+/// A plugin's setting as the menu keeps it: the texts in the bytes this file draws
+struct PlugRow {
+    uint32_t kind = 0, flags = 0, id = 0;   // (kind 0: the way back to the page before)
+    int value = 0;
+    std::string name, text, help, url;
+    std::vector<std::string> choices;
+    bool operator==(const PlugRow&) const = default;
 };
 /// The Online tab's settings, as the ini has them (host/nn_online.h reads them at the game's start)
 constexpr size_t kTypedMax = 512;   // (the host's own limit for one)
@@ -110,7 +121,7 @@ int online_on = 0;
 char online_door[kTypedMax], online_ca[kTypedMax], online_ticket[kTypedMax], online_pass[kTypedMax];
 /// (M3b) a row that cannot act yet (Frame pacing with Frame generation off). Its value is kept: it acts again when the
 /// row it needs is on. The help line says what it needs, so a second wired row needs its own reason here.
-bool row_off(const Row& r) { return r.needs && !*r.needs; }
+bool row_off(const Row& r) { return r.plug ? (r.plug->flags & PLUGIN_MENU_DISABLED) != 0 : r.needs && !*r.needs; }
 const char* tx_framegen(int v) {
     static const char* t[] = {"Off", "", "2x", "3x", "4x", "5x", "6x", "7x", "8x"};
     return t[v];
@@ -290,7 +301,8 @@ const char* tx_display_mode(int v) {
     return b;
 }
 void display_mode_from_ini(void);   /* (afterglow) defined below, ini_path() is there */
-Row rows[] = {
+constexpr int kPlugRows = PLUGIN_MENU_MAX_ITEMS + 1;
+Row rows[48 + kPlugRows] = {   // (the last kPlugRows are the plugin's: plug_load)
     // Graphics (15 rows show: Resolution and the fx_ rows stay off unless their knob is set)
     {TAB_GRAPHICS, "Quality preset", &opts.preset, 0, 5, 1, tx_preset,
      "Sets upscaling, sharpness, frame generation, frame pacing, game speed and the VRAM budget, for your GPU tier."},
@@ -389,15 +401,23 @@ Row rows[] = {
      "The path of the file with your pass, which makes your player identity. Applies after a restart.", "online_pass", nullptr,
      online_pass},
     {TAB_ONLINE, "Check server", nullptr, 0, 0, 0, nullptr,
-     "Connects once with the settings above, and says whether a Duskbloods server answers and takes them.", nullptr, nullptr, nullptr,
+     "Connects once with the settings above, and says whether a server for this game answers and takes them.", nullptr, nullptr, nullptr,
      true},
 };
-constexpr int kRows = sizeof rows / sizeof rows[0];
+constexpr int kRows = sizeof rows / sizeof rows[0], kPlugFirst = kRows - kPlugRows;
 constexpr int kMenuWidth = menu_hit::kWidth;   // (at a scale of 1: 720 lines)
 
 int cur_tab = TAB_GRAPHICS;
 int tab_selected[TAB_COUNT] = {};
 
+bool plug_tab = false;   // (a plugin with settings pages is there)
+std::string plug_title;  // (its own name for them: the tab's)
+/// The tabs shown: a plugin's comes last
+int tabs_shown() { return plug_tab ? TAB_COUNT : TAB_PLUGIN; }
+const char* tab_title(int t) {
+    static const char* const own[TAB_PLUGIN] = {"GRAPHICS", "GAMEPLAY", "CONTROLS", "ONLINE"};
+    return t < TAB_PLUGIN ? own[t] : plug_title.c_str();
+}
 int tab_row_count(int t) {
     int c = 0;
     for (int i = 0; i < kRows; i++) if (rows[i].tab == (MenuTab)t) c++;
@@ -439,7 +459,7 @@ int drag_row = -1;
 bool mouse_read = false;   // (the menu has read the mouse since it opened)
 // (the options page's record of each shown row's value's left edge: the menu's width, none)
 int list_value_l[24];
-bool is_slider(const Row& r) { return r.value == &opts.sharpness || r.value == &opts.mouse_sens; }
+bool is_slider(const Row& r) { return r.plug ? r.plug->kind == PLUGIN_MENU_SLIDER : r.value == &opts.sharpness || r.value == &opts.mouse_sens; }
 std::string ini_path() { return ini_read_path(); }
 const char* ini_key(const Row& r) {
     if (r.key) return r.key;   // (afterglow) a row whose key is not its name: the fx_ ones keep the host's names
@@ -583,7 +603,7 @@ bool save_owns(const char* key) {
     if (can_bind() && (!strncmp(key, "pad_", 4) || !strncmp(key, "key_", 4))) return true;
     if (!strcmp(key, "display_mode")) return display_mode_count() > 0 && disp_mode_known && opt_default_on("HOS_DISPLAY_MODES");
     for (const Row& r : rows)
-        if ((r.value || r.typed) && r.tab < TAB_COUNT && r.value != &opts.display_mode && !strcmp(key, ini_key(r))) return true;
+        if ((r.value || r.typed) && !r.plug && r.tab < TAB_COUNT && r.value != &opts.display_mode && !strcmp(key, ini_key(r))) return true;
     return false;
 }
 void save() {
@@ -607,7 +627,7 @@ void save() {
     const std::string path = ini_write_path(), tmp = path + ".tmp";
     if (FILE* f = fopen((options_atomic() ? tmp : path).c_str(), "w")) {
         for (const Row& r : rows) {
-            if (r.tab >= TAB_COUNT && r.value != &opts.fps_limit) continue;   // hidden rows stay out of the ini except migrated fps_limit
+            if (r.plug || (r.tab >= TAB_COUNT && r.value != &opts.fps_limit)) continue;   // hidden rows stay out of the ini except migrated fps_limit
             if (r.value == &opts.ultrawide && *r.value < 0) continue;   /* Auto writes no key: an absent ultrawide= is Auto */
             if (r.value == &opts.display_mode) {   /* (afterglow) the host parses WxH; written only for a known mode,
                                                       so a menu save never invents one (index 0 is the largest) */
@@ -644,7 +664,7 @@ void save() {
 /// The Online tab's rows from the ini: at the start and at each opening (the launcher writes them too)
 void online_from_ini() {
     online_on = 0;
-    for (const Row& r : rows) if (r.typed) r.typed[0] = 0;
+    for (const Row& r : rows) if (r.typed && !r.plug) r.typed[0] = 0;
     FILE* f = fopen(ini_path().c_str(), "r");
     if (!f) return;
     char line[1024];
@@ -656,7 +676,7 @@ void online_from_ini() {
         if (!eq) continue;
         *eq = 0;
         if (!strcmp(line, "online")) online_on = !strcmp(eq + 1, "real");
-        for (const Row& r : rows) if (r.typed && !strcmp(line, r.key)) snprintf(r.typed, kTypedMax, "%s", eq + 1);
+        for (const Row& r : rows) if (r.typed && !r.plug && !strcmp(line, r.key)) snprintf(r.typed, kTypedMax, "%s", eq + 1);
     }
     fclose(f);
 }
@@ -697,16 +717,146 @@ const char* check_text() {
 /// A row whose values are numbers (a percentage, a scale): its arrows stop at the ends, as the wheel does. A row whose
 /// values are a list (a mode, a rate, a preset) goes round, as a list does.
 bool is_number(const Row& r) {
+    if (r.plug) return is_slider(r);
     return r.value == &opts.sharpness || r.value == &opts.render_pct || r.value == &opts.mouse_sens;
 }
 // (afterglow) a row that stops at its ends instead of going round: a number, and the Resolution row, whose hi is the
 // count of the display's modes (sync_row_tabs): Right at the last mode leaves it there, as Left at the first does
 bool stops_at_ends(const Row& r) { return is_number(r) || r.value == &opts.display_mode; }
 
+// ---- a plugin's settings pages: read from the plugin when the menu opens, after a change, and twice a second (what they
+// show can change on its own); a change goes to the plugin at once, which keeps it ----
+PlugRow plug_rows[kPlugRows];
+int plug_values[kPlugRows];
+char plug_typed[kPlugRows][kTypedMax];
+uint32_t plug_page = 0, plug_parent = 0;
+int plug_came_from[8] = {};   // (the row each page was left on)
+std::string plug_heading;     // (a page's own title; "" on the first page)
+int plug_generation = 0;      // (the rows changed: their help is measured again)
+/// UTF-8 as the bytes TextOutA takes
+std::string plug_bytes(const char* t) {
+    if (!t) return "";
+#ifdef _WIN32
+    wchar_t w[512];
+    const int n = MultiByteToWideChar(CP_UTF8, 0, t, -1, w, 512);
+    char a[1024];
+    if (n > 0 && WideCharToMultiByte(CP_ACP, 0, w, n, a, sizeof a, nullptr, nullptr) > 0) return a;
+#endif
+    return t;
+}
+/// The plugin's page as rows; true when what is shown changed
+bool plug_load() {
+    PluginMenuPage p;
+    if (!plugin_menu_page(plug_page, p) && !(plug_page && plugin_menu_page(plug_page = 0, p))) {
+        const bool was = plug_tab;
+        plug_tab = false;
+        for (int i = 0; i < kPlugRows; i++) rows[kPlugFirst + i] = Row{};
+        if (cur_tab == TAB_PLUGIN) cur_tab = TAB_GRAPHICS;
+        return was;
+    }
+    bool changed = !plug_tab;
+    plug_tab = true, plug_parent = p.parent;
+    const std::string title = plug_bytes(p.title);
+    if (!plug_page) {
+        std::string t = title;
+        for (char& c : t) c = (char)toupper((unsigned char)c);
+        changed |= t != plug_title;
+        plug_title = t, plug_heading.clear();
+    } else {
+        changed |= title != plug_heading, plug_heading = title;
+    }
+    int n = 0;
+    auto put = [&](PlugRow r, const PluginMenuItem* i) {
+        Row row{};
+        row.tab = TAB_PLUGIN;
+        if (i && (r.kind == PLUGIN_MENU_CHOICE || r.kind == PLUGIN_MENU_SLIDER)) {
+            plug_values[n] = i->value;
+            row.value = &plug_values[n], row.lo = i->lo, row.hi = i->hi, row.step = std::max(i->step, 1);
+        } else if (r.kind == PLUGIN_MENU_TEXT) {
+            snprintf(plug_typed[n], kTypedMax, "%s", i->text ? i->text : "");
+            row.typed = plug_typed[n], row.key = "";
+        }
+        if (!(plug_rows[n] == r) || rows[kPlugFirst + n].tab != TAB_PLUGIN) changed = true, plug_rows[n] = std::move(r);
+        row.name = plug_rows[n].name.c_str(), row.help = plug_rows[n].help.c_str(), row.plug = &plug_rows[n];
+        rows[kPlugFirst + n++] = row;
+    };
+    for (uint32_t k = 0; k < p.count && n < kPlugRows - 1; k++) {
+        const PluginMenuItem& i = p.items[k];
+        if (i.kind == PLUGIN_MENU_SIGNIN) continue;   // (a launcher's)
+        PlugRow r;
+        r.kind = i.kind, r.flags = i.flags, r.id = i.id, r.value = i.value;
+        r.name = plug_bytes(i.name), r.text = plug_bytes(i.text), r.help = plug_bytes(i.help), r.url = i.url ? i.url : "";
+        if (i.kind == PLUGIN_MENU_CHOICE && i.choices)
+            for (int c = 0; c <= i.hi - i.lo && c < 256; c++) r.choices.push_back(plug_bytes(i.choices[c]));
+        put(std::move(r), &i);
+    }
+    if (plug_page) {
+        PlugRow back;
+        back.value = (int)plug_parent, back.name = "Back", back.help = "Back to the page before, as Esc.";
+        put(std::move(back), nullptr);
+    }
+    if (n == 0) {
+        const bool was = plug_tab;
+        plug_tab = false;
+        for (int i = 0; i < kPlugRows; i++) rows[kPlugFirst + i] = Row{};
+        if (cur_tab == TAB_PLUGIN) cur_tab = TAB_GRAPHICS;
+        return was;
+    }
+    for (int i = n; i < kPlugRows; i++) {
+        if (rows[kPlugFirst + i].tab == TAB_PLUGIN) changed = true;
+        rows[kPlugFirst + i] = Row{};
+    }
+    int& sel = tab_selected[TAB_PLUGIN];
+    sel = std::min(std::max(sel, 0), std::max(n - 1, 0));
+    if (changed) plug_generation++;
+    return changed;
+}
+void plug_open(uint32_t to) {
+    plug_came_from[plug_page & 7] = tab_selected[TAB_PLUGIN];
+    const bool back = to == plug_parent && plug_page;
+    plug_page = to;
+    tab_selected[TAB_PLUGIN] = back ? plug_came_from[to & 7] : 0;
+    plug_load();
+    logf("menu: page %s", plug_page ? plug_heading.c_str() : plug_title.c_str());
+}
+/// Enter, or a click, on a plugin's row that is no value
+void plug_press(const Row& r) {
+    const PlugRow p = *r.plug;
+    if (p.flags & PLUGIN_MENU_DISABLED) return;
+    if (p.kind == PLUGIN_MENU_PAGE || !p.kind) plug_open((uint32_t)p.value);
+    else if (p.kind == PLUGIN_MENU_LINK) plugin_menu_open_link(p.url.c_str());
+    else if (p.kind == PLUGIN_MENU_ACTION) {
+        logf("menu: %s", p.name.c_str());
+        plugin_menu_change(p.id, 1, nullptr), plug_load();
+    }
+}
+/// What a row's value reads as
+std::string row_text(const Row& r) {
+    if (r.plug) {
+        if (r.plug->kind == PLUGIN_MENU_CHOICE) {
+            const size_t i = (size_t)(*r.value - r.lo);
+            return i < r.plug->choices.size() ? r.plug->choices[i] : r.plug->text;
+        }
+        if (r.typed) return r.typed[0] ? r.typed : "Not set";
+        if (!r.plug->kind) return "<";
+        return r.plug->text.empty() && r.plug->kind != PLUGIN_MENU_INFO ? ">" : r.plug->text;
+    }
+    return r.value ? r.text(*r.value) : r.check ? check_text() : r.typed && !r.typed[0] ? "Not set" : r.typed ? r.typed : ">";   // (">": a page)
+}
+
 /// A row's new value v, as the arrows set it (dir: 1 up, -1 down, for the rows that skip or wrap), saved unless !keep
 /// (a slider's drag: saved once it is let go)
 void set_row(Row& r, int v, int dir, bool keep = true) {
     if (row_off(r)) return;   /* (M3b) a row whose need is off changes nothing, by any input */
+    if (r.plug) {
+        const int nv = menu_hit::step_value(v, r.lo, r.hi, is_slider(r));
+        if (!r.value || nv == *r.value) return;
+        *r.value = nv;
+        plugin_menu_change(r.plug->id, nv, nullptr);
+        plug_load();
+        logf("menu: set %s: %s", r.name, row_text(r).c_str());
+        return;
+    }
     const int before = r.value ? *r.value : 0;   // (M4b: the row's value as it was, for the log line at the end)
     if (r.value == &opts.display_mode) r.hi = std::max(display_mode_count() - 1, 0);   /* (the mode list can arrive late) */
     if (r.value == &opts.framegen && v == 1) v = dir > 0 ? 2 : 0;   // (off, 2x ... 8x)
@@ -930,6 +1080,11 @@ void edit_end(bool keep) {
     const size_t a = edit_text.find_first_not_of(' '), b = edit_text.find_last_not_of(' ');
     const std::string t = a == std::string::npos ? "" : edit_text.substr(a, b - a + 1);
     if (!keep || t == r.typed) return;
+    if (r.plug) {
+        plugin_menu_change(r.plug->id, 0, t.c_str());
+        plug_load();
+        return;
+    }
     snprintf(r.typed, kTypedMax, "%s", t.c_str());
     check_forget();
     logf("menu: set %s", r.key);   // (not its text: a path names the player's folders)
@@ -1296,7 +1451,7 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
     vgrad(dc, 0, 0, (int)w, band, kTitleTop, kTitleBottom);
     fill(dc, 0, band - 2 * s, (int)w, 2 * s, kRuleWarm);
     SetTextColor(dc, kTextWarm);
-    const char* heading = page == 1 ? "Controls" : "Afterglow";
+    const char* heading = page == 1 ? "Controls" : cur_tab == TAB_PLUGIN && !plug_heading.empty() ? plug_heading.c_str() : "Afterglow";
     SetTextCharacterExtra(dc, 2 * s);
     TextOutA(dc, 16 * s, 10 * s, heading, (int)strlen(heading));
     {   // (which build, beside the title, so a report can say it without opening the log; the release alone when the whole
@@ -1379,15 +1534,18 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
     HFONT small_font = font(12 * s, FW_SEMIBOLD);
     SelectObject(dc, small_font);
     SetTextColor(dc, hover_tab == TAB_COUNT ? kTextWarm : kTextMuted);   // (lighter under the cursor: a click goes there)
-    TextOutA(dc, 16 * s, tab_y + 8 * s, "[Q / LB]", 8);
-    const char* rb_hint = "[E / RB]";
+    const int tabs = tabs_shown();
+    const char* lb_hint = tabs > TAB_PLUGIN ? "Q" : "[Q / LB]";
+    TextOutA(dc, 16 * s, tab_y + 8 * s, lb_hint, (int)strlen(lb_hint));
+    const char* rb_hint = tabs > TAB_PLUGIN ? "E" : "[E / RB]";
     SIZE rbsz{};
     GetTextExtentPoint32A(dc, rb_hint, (int)strlen(rb_hint), &rbsz);
     SetTextColor(dc, hover_tab == TAB_COUNT + 1 ? kTextWarm : kTextMuted);
     TextOutA(dc, (int)w - 16 * s - rbsz.cx, tab_y + 8 * s, rb_hint, (int)strlen(rb_hint));
-    const char* const tab_titles[TAB_COUNT] = {"GRAPHICS", "GAMEPLAY", "CONTROLS", "ONLINE"};
-    const int center_start = menu_hit::kTabSide * s;
-    const int tab_slot_w = menu_hit::tab_slot_w(s, (int)w, TAB_COUNT);
+    const char* tab_titles[TAB_COUNT];
+    for (int t = 0; t < tabs; t++) tab_titles[t] = tab_title(t);
+    const int center_start = menu_hit::tab_side(tabs) * s;
+    const int tab_slot_w = menu_hit::tab_slot_w(s, (int)w, tabs);
     // (M1c: the labels must not run together: the widest keeps tab_gap px of its slot to itself. The tracking comes down
     // from 2 to 0 until it does, then the font from 16 px to 11)
     const int tab_gap = 10;
@@ -1400,7 +1558,7 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
         tab_font = f, tab_track = track * s;
         SetTextCharacterExtra(dc, tab_track);
         tab_widest = 0;
-        for (int t = 0; t < TAB_COUNT; t++) {
+        for (int t = 0; t < tabs; t++) {
             SIZE z{};
             GetTextExtentPoint32A(dc, tab_titles[t], (int)strlen(tab_titles[t]), &z);
             tab_widest = std::max(tab_widest, (int)z.cx);
@@ -1415,7 +1573,7 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
                  tab_slot_w - tab_widest, tab_px * s, tab_track);
         said = s;
     }
-    for (int t = 0; t < TAB_COUNT; t++) {
+    for (int t = 0; t < tabs; t++) {
         const bool active = (t == cur_tab);
         int slot_x = center_start + t * tab_slot_w;
         SIZE tsz{};
@@ -1505,8 +1663,7 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
         const int y = top + k * rh;
         const bool sel = i == tab_selected[cur_tab];
         const bool is_fps = r.value == &opts.fps_limit;
-        const std::string label = r.value ? r.text(*r.value) : r.check ? check_text() : r.typed && !r.typed[0] ? "Not set"
-                                : r.typed ? r.typed : ">";   // (">": a page)
+        const std::string label = row_text(r);
         const bool arrows = r.value && sel && !row_off(r) && !is_fps;   // (a dimmed row does not offer the arrows it cannot use)
         SelectObject(dc, body);         // (M1d: the slider's fit test below is the sans's, as it was before the serif)
         SetTextCharacterExtra(dc, s);   // (M1b: the game's face is tracked out a little; the values stay plain, so that the
@@ -1589,12 +1746,14 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
     SelectObject(dc, help);
     SetTextColor(dc, kHelpText);
     const Row& shown_row = rows[tab_row_to_global(cur_tab, tab_selected[cur_tab])];
-    wrap_help(dc, row_off(shown_row) ? "Needs Frame generation" : row_help(shown_row), (int)w - 32 * s, 16 * s, help_top + 4 * s, true);
+    wrap_help(dc, row_off(shown_row) && !shown_row.plug ? "Needs Frame generation" : row_help(shown_row), (int)w - 32 * s, 16 * s, help_top + 4 * s, true);
     SelectObject(dc, body);
     // (the hints, bottom right as the game's own: the pad's ringed buttons after a pad press, the keys' names otherwise)
     // (M1b) Select+Start and Esc close the menu; both lines must fit the panel at the narrowest window, 1280x720.
     static const Hint pad_hints[] = {{"A", "Change"}, {"LB/RB", "Tabs"}, {"B", "Close"}, {"Select+Start", "Close"}};
     static const Hint key_hints[] = {{"Arrows", "Change"}, {"Q/E", "Tabs"}, {"Esc/Ins/F1/Home", "Close"}};
+    static const Hint back_pad[] = {{"A", "Change"}, {"LB/RB", "Tabs"}, {"B", "Back"}};
+    static const Hint back_key[] = {{"Arrows", "Change"}, {"Q/E", "Tabs"}, {"Esc", "Back"}};
     static const Hint edit_hints[] = {{"Enter", "Keep"}, {"Delete", "Empty"}, {"Esc", "Cancel"}};
     const int hint_y = help_top + 4 * s + help_px + 10 * s, hint_right = (int)w - 16 * s;
     {   // (for a report: both lines' spans, whichever is drawn, against the panel's margins)
@@ -1607,6 +1766,7 @@ void paint_menu(HDC dc, uint32_t w, uint32_t h, int s) {
         logged_at = s;
     }
     if (edit_row) hint_line(dc, hint_right, hint_y, edit_hints, 3, s);
+    else if (cur_tab == TAB_PLUGIN && plug_page) hint_line(dc, hint_right, hint_y, last_pad ? back_pad : back_key, 3, s);
     else hint_line(dc, hint_right, hint_y, last_pad ? pad_hints : key_hints, last_pad ? 4 : 3, s);
     if (fps_drop && cur_tab == TAB_GRAPHICS && fps_popup_y >= 0) {
         const std::vector<int> list = fps_menu_list();
@@ -1691,8 +1851,9 @@ void redraw_menu(int s, int win_h) {
         gdi_draw(menu_bmp, 600u * s, (uint32_t)((64 + (kControls + 1) * 24 + 52) * s), paint_menu, s);
         return;
     }
-    static int measured_at = 0;
-    if (measured_at != s) help_px = measure_help(s), measured_at = s;
+    static int measured_at = 0, measured_plug = 0;
+    if (measured_at != s) help_px = measure_help(s), measured_at = s, measured_plug = plug_generation;
+    if (measured_plug != plug_generation) help_px = std::max(help_px, measure_help(s)), measured_plug = plug_generation;   // (never shorter: the menu keeps its height)
     menu_win_h = win_h;
     // (the rows of the tallest tab, shrunk or scrolled to fit the window: vk_menu_hit.h)
     menu_fit = menu_hit::fit_rows(s, win_h, help_px, max_tab_rows(), 0);
@@ -1722,8 +1883,8 @@ struct Upload {
     void* map = nullptr;
     uint64_t size = 0, version = 0;
 };
-// (M1b) the destination's byte order, then the menu's and the counter's, then a frame in flight's each: one staging
-// buffer per order, as one frame can record both copies and the second memcpy would rewrite bytes the first still reads.
+// (M1b) the destination's byte order, then the menu's and the counter's, then a frame in flight's each: one staging buffer
+// per order.
 Upload ups[2][2][3];
 
 void copy_over(VkCommandBuffer cmd, VkImage dst, Bitmap& b, Upload& u, int x, int y, uint32_t w, uint32_t h, bool dst_rgba) {
@@ -1849,7 +2010,7 @@ void menu_set_gpu_count(int count) {
     gpu_device_at_start = opts.gpu_device;
 }
 
-bool menu_is_open() { return open_now.load(std::memory_order_relaxed); }
+bool menu_is_open() { return open_now.load(std::memory_order_relaxed) || plugin_overlay_takes_input(); }
 
 void menu_note_frame(bool game_frame) {
     shown_frames.fetch_add(1, std::memory_order_relaxed);
@@ -2049,7 +2210,7 @@ void menu_tick() {
         page = 0, listening = 0;
         // (the layout row shows the controls as they are: host/nn_hid.c keeps them, the ini's pad_ lines, and a saved
         // layout is not applied over them at start)
-        if (open_now.load()) opts.pad_layout = detect_pad_layout(), online_from_ini(), check_forget();
+        if (open_now.load()) opts.pad_layout = detect_pad_layout(), online_from_ini(), check_forget(), plug_page = 0, plug_load();
         logf("menu: %s (%s)", open_now.load() ? "opened" : "closed", chord_now ? "pad MINUS+PLUS" : pad(HOS_PAD_GUIDE) ? "pad HOME" : "key");
     }
     if (open_now.load() && press[15] && !edit_row) press[5] = true;   // (Home closes, as the hint line says: it never opens the menu)
@@ -2126,6 +2287,11 @@ void menu_tick() {
         if (changed) redraw_menu(scale, win_h);
     } else if (open_now.load()) {
         if (std::lock_guard lk(check_mu); check_new) check_new = false, changed = true;
+        {   // (a plugin's page, as it is now)
+            static int64_t plug_next = 0;
+            if (const int64_t t = prof_now(); t >= plug_next && !edit_row && drag_row < 0)
+                plug_next = t + 500000000LL, changed |= plug_load();
+        }
         if (edit_row && mouse && (ptr.pressed & HOS_MOUSE_LEFT)) edit_end(true), changed = true;   // (and the click does what it does)
         if (edit_row) {   // (every key is the text's)
             const std::string chars = mine ? typed_chars() : "";
@@ -2175,7 +2341,7 @@ void menu_tick() {
         if (mouse && !swallow_fps) {   // (the mouse: see the top of this file)
             const int count = tab_row_count(cur_tab);
             const ShownRows sr = rows_now();
-            const menu_hit::Hit hit = menu_hit::options(mx, my, scale, mw, mh, TAB_COUNT,
+            const menu_hit::Hit hit = menu_hit::options(mx, my, scale, mw, mh, tabs_shown(),
                                                        menu_hit::Rows{menu_fit.row_h, sr.shown, sr.first}, row_value_l, row_slider);
             const int ht = hit.part == menu_hit::kTab ? hit.index : hit.part == menu_hit::kTabPrev ? TAB_COUNT
                          : hit.part == menu_hit::kTabNext ? TAB_COUNT + 1 : -1;
@@ -2273,40 +2439,45 @@ void menu_tick() {
                 fps_replace = false, changed = true;
             }
         }
+        if (press[5] && !press[15] && cur_tab == TAB_PLUGIN && plug_page) plug_open(plug_parent), press[5] = false, changed = true;
         if (press[5]) {   // (Esc, and Home through press[5]: the log names the key that closed it)
             fps_commit_buf(true), fps_drop = false;
             open_now = false;
             logf("menu: closed (%s)", pad(HOS_PAD_EAST) ? "pad B" : press[15] ? "home" : "esc");
         }
         // (the tabs: LB and RB, Q and E, or Tab)
-        static const char* const kTabNames[TAB_COUNT] = {"GRAPHICS", "GAMEPLAY", "CONTROLS", "ONLINE"};
         if (tab_left || tab_right || press[1] || press[2]) fps_commit_buf(true), fps_drop = false;
-        if (tab_left) cur_tab = (cur_tab + TAB_COUNT - 1) % TAB_COUNT, changed = true;
-        else if (tab_right) cur_tab = (cur_tab + 1) % TAB_COUNT, changed = true;
-        if (tab_left || tab_right) logf("menu: tab %s (row %d/%d)", kTabNames[cur_tab], tab_selected[cur_tab] + 1, tab_row_count(cur_tab));
+        if (tab_left) cur_tab = (cur_tab + tabs_shown() - 1) % tabs_shown(), changed = true;
+        else if (tab_right) cur_tab = (cur_tab + 1) % tabs_shown(), changed = true;
+        if (tab_left || tab_right) logf("menu: tab %s (row %d/%d)", tab_title(cur_tab), tab_selected[cur_tab] + 1, tab_row_count(cur_tab));
         const int tab_count = tab_row_count(cur_tab);
         int& selected = tab_selected[cur_tab];
-        if (press[1]) selected = (selected + tab_count - 1) % tab_count, changed = true;
-        if (press[2]) selected = (selected + 1) % tab_count, changed = true;
+        if (tab_count > 0) {
+            if (press[1]) selected = (selected + tab_count - 1) % tab_count, changed = true;
+            if (press[2]) selected = (selected + 1) % tab_count, changed = true;
+        }
         if ((press[1] || press[2]) && tab_count)   // (M4b: the row the arrows land on, by name)
             logf("vk: menu: row %d of %d: %s", selected + 1, tab_count, rows[tab_row_to_global(cur_tab, selected)].name);
-        Row& r = rows[tab_row_to_global(cur_tab, selected)];
-        if (press[1] || press[2]) logf("menu: row %s", r.name);
-        if (press[7] && r.typed) edit_begin(r), changed = true;
-        else if (press[7] && r.check) check_start(), changed = true;
-        else if (press[7] && !r.value && can_bind()) page = 1, csel = 0, ccol = 0, changed = true;
-        if (press[7] && r.value == &opts.fps_limit && !row_off(r)) {
-            fps_open_drop();
-            changed = true;
-            press[7] = false;
-        }
-        if ((press[3] || press[4] || press[7]) && r.value) {   // (Enter, or the bottom face button, as Right)
-            if (press[7]) press[4] = true;
-            /* (M4a) a pick is a mode the user wants kept, and set_row's save() must not read the ini back over it:
-               set that before set_row, not after, or the first pick is the one save() still reverts */
-            if (r.value == &opts.display_mode) disp_mode_known = true;
-            set_row(r, *r.value + (press[4] ? r.step : -r.step), press[4] ? 1 : -1);   /* (M7: set_row logs the pick) */
-            changed = true;
+        if (tab_count > 0) {
+            Row& r = rows[tab_row_to_global(cur_tab, selected)];
+            if (press[1] || press[2]) logf("menu: row %s", r.name);
+            if (press[7] && r.plug && !r.value && !(r.typed && !row_off(r))) plug_press(r), press[7] = press[3] = press[4] = false, changed = true;
+            else if (press[7] && r.typed) edit_begin(r), changed = true;
+            else if (press[7] && r.check) check_start(), changed = true;
+            else if (press[7] && !r.value && !r.plug && can_bind()) page = 1, csel = 0, ccol = 0, changed = true;
+            if (press[7] && r.value == &opts.fps_limit && !row_off(r)) {
+                fps_open_drop();
+                changed = true;
+                press[7] = false;
+            }
+            if ((press[3] || press[4] || press[7]) && r.value) {   // (Enter, or the bottom face button, as Right)
+                if (press[7]) press[4] = true;
+                /* (M4a) a pick is a mode the user wants kept, and set_row's save() must not read the ini back over it:
+                   set that before set_row, not after, or the first pick is the one save() still reverts */
+                if (r.value == &opts.display_mode) disp_mode_known = true;
+                set_row(r, *r.value + (press[4] ? r.step : -r.step), press[4] ? 1 : -1);   /* (M7: set_row logs the pick) */
+                changed = true;
+            }
         }
         const int64_t now = prof_now();
         if (changed) {   // (a new row or value: its name from the start, after a rest)
@@ -2328,9 +2499,11 @@ void menu_tick() {
             fps_drop = false, fps_drop_rect.valid = false;
             hover_tab = -1, drag_row = -1, mouse_read = false;
         }
-        if (now_open != told && app_window()) {
-            told = now_open;
-            PostMessageA(app_window(), WM_APP + 8, (WPARAM)now_open, 0);
+        plugin_overlay_tick(mine, now_open);
+        const bool free = now_open || plugin_overlay_takes_input();   // (a plugin's text box needs the cursor too)
+        if (free != told && app_window()) {
+            told = free;
+            PostMessageA(app_window(), WM_APP + 8, (WPARAM)free, 0);
         }
     }
     if (opts.show_fps) {
@@ -2347,7 +2520,9 @@ void menu_tick() {
     }
 }
 
-void menu_record(VkCommandBuffer cmd, VkImage dst, int slot, uint32_t w, uint32_t h, bool dst_rgba) {
+void menu_record(VkCommandBuffer cmd, VkImage dst, int slot, uint32_t w, uint32_t h, VkFormat format, bool shot) {
+    const bool dst_rgba = swap_format_rgba(format);
+    plugin_overlay_record(cmd, dst, format, slot, w, h, shot);
     if (opts.show_fps) {
         // The game image was just blitted (or cleared) into dst. Its write must
         // finish before the FPS pixels overwrite it; command order alone does

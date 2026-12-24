@@ -17,6 +17,7 @@
 #include "vk_internal.h"
 #include "gpu_choice.h"
 #include "vk_menu.h"
+#include "vk_plugin_ui.h"
 #include "vk_present_rules.h"
 
 namespace vkx {
@@ -622,6 +623,7 @@ bool create_swapchain(uint32_t width, uint32_t height) {
     // The renderer copies into swapchain images. Readback is optional and only available on surfaces that allow it.
     if (caps.supportedUsageFlags & VK_IMAGE_USAGE_TRANSFER_SRC_BIT)
         ci.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+    if (plugin_overlay_possible()) ci.imageUsage |= VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT;   // (a plugin's pictures are blended in)
     ci.preTransform = caps.currentTransform;
     ci.compositeAlpha = VK_COMPOSITE_ALPHA_OPAQUE_BIT_KHR;
     if (!(caps.supportedCompositeAlpha & ci.compositeAlpha)) {

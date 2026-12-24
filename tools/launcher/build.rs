@@ -385,7 +385,15 @@ fn main() {
     c_debug_opt(&mut pads);
     pads.compile("ag_pad");
 
+    // The online start's bridge (`--ag-bridge`), so that no second program has to be shipped.
+    let bridge_c = repo.join("tools").join("bridge").join("ag_bridge.c");
+    let mut bridge = cc::Build::new();
+    bridge.define("main", "ag_bridge_main").file(&bridge_c);
+    c_debug_opt(&mut bridge);
+    bridge.compile("ag_bridge");
+    println!("cargo:rerun-if-changed={}", bridge_c.display());
     if windows {
+        println!("cargo:rustc-link-lib=dylib=ws2_32");
         windows_resources(&here, &repo);
     }
 

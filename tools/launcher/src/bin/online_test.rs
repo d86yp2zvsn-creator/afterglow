@@ -6,6 +6,8 @@
 //!       {"code12": .., "secret32": .., "nsa16": .., "stable": .., "distinct": ..} for the two passes (first lines of the files)
 //!   online_package_test plan  --package P --plugin X --bridge Y --user U [--real] [--client v<n>] [--switches-off]
 //!                             [--roaming <folder instead of this user's roaming AppData>]
+//!   online_package_test signin --package <game>/online --cmd <player name>
+//!       the Online tab's sign-in as a guest (duskbluds::sign_in): installs the multiplayer, signs in, checks in.
 //!   online_package_test start --package P --plugin X --bridge Y --user U [--real] --exe <program> --cwd <dir> --cmd "<line>"
 //!       (start) the package's sign-in first (online::checkin, no window), plan's lines ("line: ..."), then (start)
 //!       ag_bridge + the program (never the game), its process id ("game pid N"), its exit code when it ends
@@ -176,7 +178,6 @@ fn split_cmdline(cmd: &str) -> Vec<String> {
 
 #[cfg(not(windows))]
 fn split_cmdline(cmd: &str) -> Vec<String> {
-    // (the Windows test path; start_game() is the unsupported stub on other targets)
     let mut v: Vec<String> = cmd.split_whitespace().map(|s| s.to_string()).collect();
     if !v.is_empty() {
         v.remove(0);
@@ -244,7 +245,9 @@ fn pipe_and_nul() -> Option<(std::fs::File, std::fs::File, std::fs::File)> {
 
 #[cfg(not(windows))]
 fn pipe_and_nul() -> Option<(std::fs::File, std::fs::File, std::fs::File)> {
-    None
+    use std::os::fd::OwnedFd;
+    let (rd, wr) = std::io::pipe().ok()?;
+    Some((OwnedFd::from(rd).into(), std::fs::File::open("/dev/null").ok()?, OwnedFd::from(wr).into()))
 }
 
 fn run(argv: &[std::ffi::OsString]) -> i32 {
@@ -302,6 +305,17 @@ fn run(argv: &[std::ffi::OsString]) -> i32 {
         o.roaming = roaming_dir();
     }
     let mut lines: Vec<String> = Vec::new();
+    if mode == "signin" {
+        let done = afterglow_launcher::duskbluds::sign_in(&o.package, "", &cmd, &mut lines);
+        for s in &lines {
+            out(&format!("line: {s}"));
+        }
+        out(&match &done {
+            Ok(_) => format!("signed in, version {}", afterglow_launcher::duskbluds::installed(&o.package).unwrap_or_default()),
+            Err(e) => format!("problem: {e}"),
+        });
+        return done.is_err() as i32;
+    }
     if mode == "start" {
         let (l, problem) = online::checkin(&o, env);
         lines.extend(l);

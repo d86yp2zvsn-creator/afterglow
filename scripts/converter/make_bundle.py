@@ -36,7 +36,7 @@ import env  # noqa: E402
 import source_notice  # noqa: E402
 sys.path.insert(0, str(env.REPO / "third_party" / "a64-kit" / "tools"))
 import toolchain  # noqa: E402
-GEN_GAME = ["a64_table.c", "a64_hooks.c", "a64_stubs.c", "hos_image.c", "nvn2_exports.c"]   # (made from the game)
+GEN_GAME = ["a64_table.c", "a64_hooks.c", "a64_stubs.c", "hos_image.c", "nvn2_exports.c", "a64_plugin.c"]   # (made from the game)
 GEN_RUNTIME = {"a64.h", "a64_rt.c", "a64_suyu.h", "a64_suyu.c", "a64_fpx.h"}   # (made from the lifter alone)
 LAUNCHER_FILES = ("afterglow.exe",)   # (build_launcher.cmd's %WORK_DIR%\launcher)
 BELOW_NORMAL, NO_WINDOW = (0x4000, 0x08000000) if os.name == "nt" else (0, 0)

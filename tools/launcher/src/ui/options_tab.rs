@@ -204,9 +204,9 @@ pub struct OptionsView {
     pub model: OptionsModel,
     /// The launcher's own files, written on Save: the switch file, and
     /// user/launcher_env.txt's online and Advanced settings.
-    backend: LiveBackend,
+    pub(super) backend: LiveBackend,
     /// The window's event line: a save sends `OptionsSaved` down it.
-    tx: Sender<Event>,
+    pub(super) tx: Sender<Event>,
     game: PathBuf,
     /// user/launcher_env.txt: where launcher-side settings (`AG_ONLINE_PACKAGE`,
     /// the Advanced switches) live.
@@ -224,6 +224,8 @@ pub struct OptionsView {
     check: Option<Result<String, String>>,
     /// The check that runs; dropping it drops its answer.
     check_task: Option<Task<()>>,
+    /// The Online tab's multiplayer part.
+    pub(super) home: super::online_tab::Home,
     /// The Advanced tab's release channel dropdown (`AG_UPDATE_CHANNEL`).
     channel_select: Entity<SelectState<SearchableVec<ChoiceItem>>>,
     controls_page: bool,
@@ -412,6 +414,7 @@ impl OptionsView {
                 }
             },
         ));
+        let home = super::online_tab::Home::new(&backend.layout, window, cx);
         let mut view = OptionsView {
             model,
             backend,
@@ -426,6 +429,7 @@ impl OptionsView {
             door_input,
             check: None,
             check_task: None,
+            home,
             channel_select,
             controls_page: false,
             rows_scroll: ScrollHandle::default(),
@@ -434,6 +438,7 @@ impl OptionsView {
             notice: String::new(),
         };
         view.sync_controls(window, cx, true);
+        view.load_page(0, None, window, cx);
         view
     }
 
@@ -554,7 +559,7 @@ impl OptionsView {
 
     /// Push the model's values into every control: a preset cascades into the
     /// rows it sets, and a manual Graphics change makes the preset Custom again.
-    fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>, rewrite_fps_text: bool) {
+    pub(super) fn sync_controls(&mut self, window: &mut Window, cx: &mut Context<Self>, rewrite_fps_text: bool) {
         for (name, state, _) in &self.selects {
             let want = OPTIONS_ROWS
                 .iter()
@@ -968,7 +973,7 @@ impl OptionsView {
 
     /// One settings row: its name and help on the left, its control on the right.
     /// `dim` greys a row whose control cannot be used yet.
-    fn setting_row(
+    pub(super) fn setting_row(
         &self,
         cx: &Context<Self>,
         id: &str,
@@ -999,7 +1004,7 @@ impl OptionsView {
     }
 
     /// A heading inside a tab, with the line under it that says what the group is.
-    fn heading(&self, cx: &Context<Self>, title: &str, note: String) -> AnyElement {
+    pub(super) fn heading(&self, cx: &Context<Self>, title: &str, note: String) -> AnyElement {
         let muted = cx.theme().muted_foreground;
         v_flex()
             .w_full()
@@ -1126,9 +1131,12 @@ impl OptionsView {
     /// The Online tab: Bot Match's switch, the package the game signs in with,
     /// and whether a start uses it. Saved with the rest: on Save, not at once.
     fn online_rows(&mut self, cx: &mut Context<Self>) -> AnyElement {
-        let muted = cx.theme().muted_foreground;
         let running = self.model.running;
         let mut rows: Vec<AnyElement> = Vec::new();
+        self.home_rows(&mut rows, cx);
+        if self.home.on_a_page() {
+            return v_flex().w_full().min_w(px(0.)).children(rows).into_any_element();
+        }
 
         let bot_match = Switch::new(ElementId::Name("switch-bot-match".into()))
             .checked(self.model.bot_match())
@@ -1148,7 +1156,17 @@ impl OptionsView {
             bot_match.into_any_element(),
         ));
         rows.push(Separator::horizontal().into_any_element());
+        self.other_ways_row(&mut rows, cx);
+        if self.home.other_ways {
+            self.other_ways_rows(&mut rows, cx);
+        }
+        v_flex().w_full().min_w(px(0.)).children(rows).into_any_element()
+    }
 
+    /// The ways online besides our multiplayer: a tester package, the server built in, and a server of one's own.
+    fn other_ways_rows(&mut self, rows: &mut Vec<AnyElement>, cx: &mut Context<Self>) {
+        let muted = cx.theme().muted_foreground;
+        let running = self.model.running;
         let package = self.model.online_package().cloned();
         let mut picker = gpui_component::h_flex().gap_2().items_center();
         picker = picker.child(div().text_xs().text_color(muted).child(match &package {
@@ -1227,8 +1245,7 @@ impl OptionsView {
             local_srv.into_any_element(),
         ));
         rows.push(Separator::horizontal().into_any_element());
-        self.direct_rows(cx, &mut rows);
-        v_flex().w_full().min_w(px(0.)).children(rows).into_any_element()
+        self.direct_rows(cx, rows);
     }
 
     /// Direct online: the server the game signs in to by itself, its files, and the check of them.
@@ -1296,7 +1313,7 @@ impl OptionsView {
             _ if busy => (Some(Tag::info().child("Checking...")), "Connecting to the server.".to_string()),
             Some(Ok(msg)) => (Some(Tag::success().child("Connected")), msg.clone()),
             Some(Err(msg)) => (Some(Tag::danger().child("Failed")), msg.clone()),
-            None => (None, "Connects once with the settings above, saved or not, and says whether a Duskbloods server answers and takes them.".to_string()),
+            None => (None, "Connects once with the settings above, saved or not, and says whether a server for this game answers and takes them.".to_string()),
         };
         let check = gpui_component::h_flex().gap_2().items_center().children(tag).child(
             Button::new("check-server")
@@ -1517,11 +1534,7 @@ impl Render for OptionsView {
                         TabBar::new("options-tabs")
                             .w_full()
                             .selected_index(self.model.tab.index())
-                            .child(Tab::new().label(OptionsTab::Graphics.title()))
-                            .child(Tab::new().label(OptionsTab::Gameplay.title()))
-                            .child(Tab::new().label(OptionsTab::Controls.title()))
-                            .child(Tab::new().label(OptionsTab::Online.title()))
-                            .child(Tab::new().label(OptionsTab::Advanced.title()))
+                            .children(OptionsTab::ALL.iter().map(|t| Tab::new().label(t.title())))
                             .on_click(cx.listener(|this, index: &usize, _window, cx| {
                                 this.controls_page = false;
                                 this.rows_scroll.set_offset(point(px(0.), px(0.)));

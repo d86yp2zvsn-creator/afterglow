@@ -1225,5 +1225,96 @@ HLE(nnsocketEventFdRead) { hle_eventfdread_impl(c); check_guest_errno(c); }
 HLE(nnsocketEventFdWrite) { hle_eventfdwrite_impl(c); check_guest_errno(c); }
 HLE(nnsocketGetLastErrno) { log_lasterrno("nnsocketGetLastErrno", last_errno); HLE_RETURN((uint64_t)last_errno); }
 HLE(nnsocketSetLastErrno) { last_errno = (int)ARG(0); HLE_RETURN(0); }
+/* FreeBSD routing-socket interface list for sysctl {CTL_NET(4), PF_ROUTE(17), 0, 0, NET_RT_IFLIST(3)/IFLISTL(5), 0}:
+   libwebrtc (nn.npln.Socket) enumerates interfaces every 2 s via nn::socket::detail::Sysctl and drops ICE/QUIC if
+   the console's own interface is missing. */
+static size_t build_sysctl_iflist(uint8_t *out, size_t cap) {
+    uint32_t ip_be = htonl(INADDR_LOOPBACK);
+    if (hos_plugin_socket_on()) {
+        uint8_t ip4[4] = {127, 0, 0, 1};
+        uint16_t port = 0;
+        hos_plugin_socket(LICHII_SOCKET_OWN_ADDRESS, 0, 0, ip4, &port, NULL, NULL);
+        memcpy(&ip_be, ip4, 4);
+    }
+    const uint32_t ip = ntohl(ip_be);
+    const uint32_t mask = 0xFFFFFF00u;
+    const size_t HEADER = 24, IF_DATA = 152, HDR_LEN = HEADER + IF_DATA;
+    const size_t len1 = HDR_LEN + 56, len2 = HDR_LEN + 48, total = len1 + len2;
+    if (!out || cap < total) return total;
+    memset(out, 0, total);
+    /* helper to fill if_msghdrl / ifa_msghdrl header */
+    for (int k = 0; k < 2; k++) {
+        uint8_t *h = out + (k == 0 ? 0 : len1);
+        const uint16_t msglen = (uint16_t)(k == 0 ? len1 : len2);
+        const uint8_t type = k == 0 ? 0x0e : 0x0c; /* RTM_IFINFO / RTM_NEWADDR */
+        const uint32_t addrs = k == 0 ? 0x10u : (0x4u | 0x20u | 0x80u); /* RTA_IFP / RTA_NETMASK|RTA_IFA|RTA_BRD */
+        const uint32_t flags = k == 0 ? (0x1u | 0x2u | 0x40u | 0x8000u) : 0u; /* IFF_UP|BROADCAST|RUNNING|MULTICAST */
+        const uint16_t idx = 1, hlen = (uint16_t)HDR_LEN, doff = (uint16_t)HEADER, dlen = (uint16_t)IF_DATA;
+        const uint32_t mtu = 1500;
+        memcpy(h + 0, &msglen, 2);
+        h[2] = 5; /* RTM_VERSION */
+        h[3] = type;
+        memcpy(h + 4, &addrs, 4);
+        memcpy(h + 8, &flags, 4);
+        memcpy(h + 12, &idx, 2);
+        memcpy(h + 16, &hlen, 2);
+        memcpy(h + 18, &doff, 2);
+        uint8_t *d = h + HEADER;
+        d[0] = 6;  /* IFT_ETHER */
+        d[2] = 6;  /* ifi_addrlen */
+        d[3] = 14; /* ifi_hdrlen */
+        d[4] = 2;  /* LINK_STATE_UP */
+        memcpy(d + 6, &dlen, 2);
+        memcpy(d + 8, &mtu, 4);
+    }
+    /* RTM_IFINFO + sockaddr_dl "eth0" */
+    uint8_t *p1 = out + HDR_LEN;
+    p1[0] = 54; p1[1] = 18; /* sdl_len, AF_LINK */
+    uint16_t idx1 = 1; memcpy(p1 + 2, &idx1, 2);
+    p1[4] = 6; p1[5] = 4; p1[6] = 6;
+    memcpy(p1 + 8, "eth0", 4);
+    p1[12] = 0x02; p1[13] = 0x00;
+    p1[14] = (uint8_t)(ip >> 24); p1[15] = (uint8_t)(ip >> 16);
+    p1[16] = (uint8_t)(ip >> 8);  p1[17] = (uint8_t)ip;
+    /* RTM_NEWADDR + sockaddr_in netmask, address, broadcast */
+    uint8_t *p2 = out + len1 + HDR_LEN;
+    const uint32_t vals[3] = {mask, ip, (ip & mask) | ~mask};
+    for (int i = 0; i < 3; i++) {
+        uint8_t *sa = p2 + 16 * i;
+        sa[0] = 16; sa[1] = 2; /* sin_len, AF_INET */
+        uint32_t be = htonl(vals[i]);
+        memcpy(sa + 4, &be, 4);
+    }
+    return total;
+}
+
+static void hle_sysctl_impl(Ctx *c) {
+    uint64_t name_p = ARG(0), namelen = ARG(1), oldp = ARG(2), oldlenp = ARG(3);
+    uint32_t mib[8] = {0};
+    size_t n = namelen < 8 ? (size_t)namelen : 8;
+    if (name_p) {
+        for (size_t i = 0; i < n; i++) mib[i] = G32(name_p + i * 4);
+    }
+    size_t old_size = (oldp && oldlenp) ? (size_t)G64(oldlenp) : 0;
+    int ret = 0;
+    if (n >= 6 && mib[0] == 4 && mib[1] == 17 && (mib[4] == 3 || mib[4] == 5)) {
+        uint8_t buf[512];
+        size_t need = build_sysctl_iflist(buf, sizeof buf);
+        if (oldlenp) G64(oldlenp) = (uint64_t)need;
+        if (oldp) {
+            if (old_size < need) { set_err(ENOMEM); ret = -1; }
+            else memcpy(GP(oldp), buf, need);
+        }
+        static int logged;
+        if (logged++ < 4) hos_log("net: Sysctl interface list: %zu bytes (buffer %zu)", need, old_size);
+    } else {
+        if (oldlenp) G64(oldlenp) = 0;
+    }
+    HLE_RETURN((uint64_t)ret);
+}
+
+HLE(_ZN2nn6socket6detail6SysctlEPimPvPmS3_m) { hle_sysctl_impl(c); }
+HLE(nnsocketSysctl) { hle_sysctl_impl(c); check_guest_errno(c); }
+
 /* nn::socket::Fcntl(int, int, long long): the same command set as the enum overload */
 HLE(_ZN2nn6socket5FcntlEiiz) { hle_fcntl_impl(c); }

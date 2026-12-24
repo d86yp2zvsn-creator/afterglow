@@ -782,6 +782,23 @@ impl LiveBackend {
         ok
     }
 
+    /// A player who plays online gets the newest multiplayer when the launcher opens (and again before every start).
+    pub fn update_multiplayer(&self, tx: &Sender<Event>) {
+        let dir = crate::duskbluds::folder(&self.layout);
+        let plays = self.layout.online.as_ref().is_some_and(|o| o.package == dir)
+            && crate::envfile::setting(&self.layout, "AG_ONLINE") == "package"
+            && dir.join("user").join("beta").join("pass.txt").is_file();
+        if !plays {
+            return;
+        }
+        let (this, tx) = (self.clone(), tx.clone());
+        std::thread::spawn(move || match crate::duskbluds::update(&dir) {
+            Ok((version, true)) => this.emit_log(&tx, format!("Duskbluds multiplayer: version {version} installed.")),
+            Ok(_) => {}
+            Err(e) => this.emit_log(&tx, e),
+        });
+    }
+
     /// Forget the picked package (both settings): the next start is offline.
     pub fn clear_online_package(&mut self) -> bool {
         let a = crate::envfile::forget(&self.layout, "AG_ONLINE_PACKAGE");

@@ -68,6 +68,9 @@ pub struct SyncConfig {
     pub dest_dir: PathBuf,
     /// Network timeout per request.
     pub timeout: Duration,
+    /// What `/checkin` says of this copy: its client and version, and the SHA-256 of its plugin (empty: left out).
+    pub launcher: String,
+    pub plugin: String,
 }
 
 impl Default for SyncConfig {
@@ -81,6 +84,8 @@ impl Default for SyncConfig {
             pubkey: String::new(),
             dest_dir: PathBuf::new(),
             timeout: Duration::from_secs(30),
+            launcher: String::new(),
+            plugin: String::new(),
         }
     }
 }
@@ -102,6 +107,15 @@ pub struct ChannelManifest {
     pub signature: String,
 }
 
+/// One relay offered by `POST /checkin`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelayEntry {
+    pub name: String,
+    pub address: String,
+    pub port: u16,
+    pub server_id: String,
+}
+
 /// Parsed response from `POST /checkin`.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CheckinInfo {
@@ -110,6 +124,27 @@ pub struct CheckinInfo {
     pub hours: u64,
     /// The channels this pass may read; `None` when the server does not list them.
     pub channels: Option<Vec<String>>,
+    /// Relays offered by the server (in preference order).
+    pub relays: Vec<RelayEntry>,
+    /// The version the server wants before it lets this copy play; empty = none.
+    pub update_required: String,
+}
+
+/// Result of `POST /redeem` (first-time invite code redemption).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RedeemResult {
+    pub ok: bool,
+    pub need_name: bool,
+    pub pass: String,
+    pub name: String,
+    pub error: String,
+}
+
+/// Result of a combined sign-in + optional channel sync.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SigninSyncOutcome {
+    pub checkin: CheckinInfo,
+    pub sync: Option<SyncReport>,
 }
 
 /// Summary of a completed `sync_channel` run (safe to log: contains no secrets).
@@ -487,11 +522,32 @@ pub fn parse_checkin_json(text: &str) -> Result<CheckinInfo, String> {
                 .ok_or_else(|| "checkin 'channels' is not an array of strings".to_string())?,
         ),
     };
+    let relays = obj
+        .get("relays")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|item| {
+                    let o = item.as_object()?;
+                    let address = o.get("address").and_then(|s| s.as_str())?.trim().to_string();
+                    let port = o.get("port").and_then(|n| n.as_u64()).and_then(|p| u16::try_from(p).ok())?;
+                    if address.is_empty() || port == 0 {
+                        return None;
+                    }
+                    let name = o.get("name").and_then(|s| s.as_str()).unwrap_or("").trim().to_string();
+                    let server_id = o.get("server_id").and_then(|s| s.as_str()).unwrap_or("").trim().to_string();
+                    Some(RelayEntry { name, address, port, server_id })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
     Ok(CheckinInfo {
         name,
         console,
         hours,
         channels,
+        relays,
+        update_required: obj.get("update_required").and_then(|s| s.as_str()).map(clip).unwrap_or("").to_string(),
     })
 }
 
@@ -527,6 +583,22 @@ impl Resolver for FixedResolver {
         }
         Ok(out)
     }
+}
+
+/// Whether the front door answers `GET /hello` within `cfg.timeout`.
+pub(crate) fn answers(cfg: &SyncConfig) -> bool {
+    let Ok(ep) = build_endpoint(cfg) else { return false };
+    let mut req = ep.agent.get(format!("{}/hello", ep.base_url));
+    if let Some(h) = ep.host_header.as_deref() {
+        req = req.header("Host", h);
+    }
+    req.call().is_ok_and(|r| r.status().as_u16() == 200)
+}
+
+/// `POST /relaypick`: which relay this PC takes and what it measured (for the server's own overview).
+pub(crate) fn report_relay(cfg: &SyncConfig, pings: serde_json::Value, picked: Option<&str>) -> Result<(), String> {
+    let ep = build_endpoint(cfg)?;
+    post_json(&ep, "/relaypick", &serde_json::json!({ "pass": cfg.pass, "pings": pings, "picked": picked })).map(|_| ())
 }
 
 fn load_ca_certs(path: &Path) -> Result<Vec<Certificate<'static>>, String> {
@@ -705,7 +777,7 @@ fn post_json_text(ep: &Endpoint, path: &str, body: &serde_json::Value) -> Result
 
 /// A temporary file beside its destination, deleted on drop unless it was moved into place.
 #[derive(Debug)]
-struct TempFile(PathBuf);
+pub(crate) struct TempFile(pub(crate) PathBuf);
 
 impl Drop for TempFile {
     fn drop(&mut self) {
@@ -801,7 +873,7 @@ fn replace_file(tmp: &Path, dest: &Path) -> Result<(), String> {
 }
 
 /// Swap every staged file into place and delete `removals`; if one step fails, the finished steps are undone.
-fn apply_changes(staged: &[(TempFile, PathBuf)], removals: &[PathBuf]) -> Result<(), String> {
+pub(crate) fn apply_changes(staged: &[(TempFile, PathBuf)], removals: &[PathBuf]) -> Result<(), String> {
     let mut backups: Vec<(&Path, Option<TempFile>)> = Vec::new();
     for dest in staged.iter().map(|(_, dest)| dest).chain(removals) {
         let backup = if dest.is_file() {
@@ -847,7 +919,7 @@ fn apply_changes(staged: &[(TempFile, PathBuf)], removals: &[PathBuf]) -> Result
     Err(why)
 }
 
-fn file_matches(path: &Path, expected_size: u64, expected_sha256: &str) -> bool {
+pub(crate) fn file_matches(path: &Path, expected_size: u64, expected_sha256: &str) -> bool {
     let Ok(meta) = fs::metadata(path) else { return false };
     if !meta.is_file() || meta.len() != expected_size {
         return false;
@@ -870,6 +942,304 @@ fn file_matches(path: &Path, expected_size: u64, expected_sha256: &str) -> bool 
 /// `POST /checkin`.
 fn checkin(ep: &Endpoint, pass: &str) -> Result<CheckinInfo, String> {
     parse_checkin_json(&post_json_text(ep, "/checkin", &serde_json::json!({ "pass": pass }))?)
+}
+
+/// `POST /checkin` with an optional lobby tag and release label, and what this copy is.
+fn checkin_with_lobby(ep: &Endpoint, cfg: &SyncConfig, lobby: &str, release: &str) -> Result<CheckinInfo, String> {
+    let mut body = serde_json::json!({ "pass": cfg.pass.trim() });
+    for (key, value) in [("launcher", &cfg.launcher), ("plugin", &cfg.plugin)] {
+        if !value.is_empty() {
+            body[key] = serde_json::Value::String(value.clone());
+        }
+    }
+    if !lobby.trim().is_empty() {
+        body["lobby"] = serde_json::Value::String(lobby.trim().to_string());
+    }
+    if !release.trim().is_empty() {
+        body["release"] = serde_json::Value::String(release.trim().to_string());
+    }
+    parse_checkin_json(&post_json_text(ep, "/checkin", &body)?)
+}
+
+/// `POST /guest` for open-beta / guest sign-in (optional username; server assigns `guest-<hex>` if blank).
+pub fn guest_signin(cfg: &SyncConfig, username: &str) -> Result<RedeemResult, String> {
+    let ep = build_endpoint(cfg)?;
+    let mut body = serde_json::json!({});
+    let uname = username.trim();
+    if !uname.is_empty() {
+        body["username"] = serde_json::Value::String(uname.to_string());
+    }
+    let url = format!("{}/guest", ep.base_url);
+    let mut req = ep.agent.post(&url).header("Content-Type", "application/json");
+    if let Some(h) = ep.host_header.as_deref() {
+        req = req.header("Host", h);
+    }
+    let mut resp = req
+        .send(body.to_string().as_bytes())
+        .map_err(|e| format!("POST /guest: {}", e))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("POST /guest read body: {}", e))?;
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let obj = v.as_object();
+    let need_name = (status == 400 || status == 409)
+        && obj.and_then(|o| o.get("need")).and_then(|s| s.as_str()) == Some("username");
+    if need_name {
+        let err = obj
+            .and_then(|o| o.get("error"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("choose a username (1-24 lowercase letters, digits, _ or -)")
+            .to_string();
+        return Ok(RedeemResult {
+            ok: false,
+            need_name: true,
+            pass: String::new(),
+            name: String::new(),
+            error: err,
+        });
+    }
+    if status != 200 || obj.and_then(|o| o.get("ok")).and_then(|b| b.as_bool()) != Some(true) {
+        let err = obj
+            .and_then(|o| o.get("error"))
+            .and_then(|s| s.as_str())
+            .map(clip)
+            .unwrap_or_else(|| clip(&text));
+        return Err(if err.is_empty() {
+            format!("POST /guest returned HTTP {}", status)
+        } else {
+            err.to_string()
+        });
+    }
+    let pass = obj
+        .and_then(|o| o.get("pass"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let name = obj
+        .and_then(|o| o.get("name"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if pass.is_empty() {
+        return Err("server accepted guest sign-in but returned no pass".to_string());
+    }
+    Ok(RedeemResult {
+        ok: true,
+        need_name: false,
+        pass,
+        name,
+        error: String::new(),
+    })
+}
+
+/// `POST /redeem` to turn a one-time invite code into a personal pass.
+pub fn redeem_invite(cfg: &SyncConfig, code: &str, username: &str) -> Result<RedeemResult, String> {
+    let code = code.trim();
+    if code.is_empty() {
+        return Err("invite code is empty".to_string());
+    }
+    let ep = build_endpoint(cfg)?;
+    let mut body = serde_json::json!({ "code": code });
+    let uname = username.trim();
+    if !uname.is_empty() {
+        body["username"] = serde_json::Value::String(uname.to_string());
+    }
+    let url = format!("{}/redeem", ep.base_url);
+    let mut req = ep.agent.post(&url).header("Content-Type", "application/json");
+    if let Some(h) = ep.host_header.as_deref() {
+        req = req.header("Host", h);
+    }
+    let mut resp = req
+        .send(body.to_string().as_bytes())
+        .map_err(|e| format!("POST /redeem: {}", e))?;
+    let status = resp.status().as_u16();
+    let text = resp
+        .body_mut()
+        .read_to_string()
+        .map_err(|e| format!("POST /redeem read body: {}", e))?;
+    let v: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
+    let obj = v.as_object();
+    let need_name = (status == 400 || status == 409)
+        && obj.and_then(|o| o.get("need")).and_then(|s| s.as_str()) == Some("username");
+    if need_name {
+        let err = obj
+            .and_then(|o| o.get("error"))
+            .and_then(|s| s.as_str())
+            .unwrap_or("choose a username (1-24 lowercase letters, digits, _ or -)")
+            .to_string();
+        return Ok(RedeemResult {
+            ok: false,
+            need_name: true,
+            pass: String::new(),
+            name: String::new(),
+            error: err,
+        });
+    }
+    if status != 200 || obj.and_then(|o| o.get("ok")).and_then(|b| b.as_bool()) != Some(true) {
+        let err = obj
+            .and_then(|o| o.get("error"))
+            .and_then(|s| s.as_str())
+            .map(clip)
+            .unwrap_or_else(|| clip(&text));
+        return Err(if err.is_empty() {
+            format!("POST /redeem returned HTTP {}", status)
+        } else {
+            err.to_string()
+        });
+    }
+    let pass = obj
+        .and_then(|o| o.get("pass"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let name = obj
+        .and_then(|o| o.get("name"))
+        .and_then(|s| s.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    if pass.is_empty() {
+        return Err("server accepted invite code but returned no pass".to_string());
+    }
+    Ok(RedeemResult {
+        ok: true,
+        need_name: false,
+        pass,
+        name,
+        error: String::new(),
+    })
+}
+
+/// `user/beta/pass.txt`, readable by this user only where the file system knows that.
+pub(crate) fn write_pass(dest_dir: &Path, pass: &str) -> Result<(), String> {
+    let ub = dest_dir.join("user").join("beta");
+    let mut o = fs::OpenOptions::new();
+    o.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut o, 0o600);
+    fs::create_dir_all(&ub)
+        .and_then(|_| o.open(ub.join("pass.txt")))
+        .and_then(|mut f| f.write_all(format!("{}\n", pass.trim()).as_bytes()))
+        .map_err(|e| format!("could not write pass.txt: {}", e))
+}
+
+/// Write `user/beta/{pass,name,frontdoor,console,relay,channels}.txt` under `dest_dir` after a good `/checkin`,
+/// matching the exact layout `online::plan()` expects (zero PowerShell scripts).
+fn write_user_beta_files(dest_dir: &Path, server_addr: &ServerAddr, pass: &str, ci: &CheckinInfo) -> Result<(), String> {
+    let ub = dest_dir.join("user").join("beta");
+    fs::create_dir_all(&ub).map_err(|e| format!("could not create {}: {}", ub.display(), e))?;
+    write_pass(dest_dir, pass)?;
+    if !ci.name.is_empty() {
+        fs::write(ub.join("name.txt"), format!("{}\n", ci.name.trim()))
+            .map_err(|e| format!("could not write name.txt: {}", e))?;
+    }
+    fs::write(ub.join("frontdoor.txt"), format!("{} {}\n", server_addr.host, server_addr.port))
+        .map_err(|e| format!("could not write frontdoor.txt: {}", e))?;
+    let cf = ub.join("console.txt");
+    if crate::online::hex32(ci.console.trim()) {
+        fs::write(&cf, format!("{}\n", ci.console.trim()))
+            .map_err(|e| format!("could not write console.txt: {}", e))?;
+    } else if cf.is_file() {
+        let _ = fs::remove_file(&cf);
+    }
+    let chf = ub.join("channels.txt");
+    if let Some(channels) = ci.channels.as_ref().filter(|c| !c.is_empty()) {
+        fs::write(&chf, format!("{}\n", channels.join("\n")))
+            .map_err(|e| format!("could not write channels.txt: {}", e))?;
+    }
+    if let Some(best) = ci.relays.first() {
+        let line = if best.server_id.is_empty() {
+            format!("{} {}\n", best.address, best.port)
+        } else {
+            format!("{} {} {}\n", best.address, best.port, best.server_id)
+        };
+        fs::write(ub.join("relay.txt"), line).map_err(|e| format!("could not write relay.txt: {}", e))?;
+    }
+    Ok(())
+}
+
+/// Native Rust check-in (`POST /checkin`) that refreshes `user/beta/{frontdoor,console,name,relay,channels}.txt`
+/// inside `cfg.dest_dir` without calling `beta_signin.ps1`.
+pub fn checkin_and_save(cfg: &SyncConfig, lobby: &str) -> Result<CheckinInfo, String> {
+    let pass = cfg.pass.trim();
+    if pass.is_empty() {
+        return Err("online pass is empty".to_string());
+    }
+    if cfg.dest_dir.as_os_str().is_empty() {
+        return Err("online destination folder is empty".to_string());
+    }
+    let srv = parse_server(&cfg.server)?;
+    let ep = build_endpoint(cfg)?;
+    let release = crate::online::line_of(&cfg.dest_dir.join("beta").join("release.txt")).unwrap_or_default();
+    let ci = match checkin_with_lobby(&ep, cfg, lobby, &release) {
+        Err(e) if e.contains(" returned HTTP 403") => {
+            let pass_file = cfg.dest_dir.join("user").join("beta").join("pass.txt");
+            let refused = cfg.dest_dir.join("user").join("beta").join("pass.txt.refused");
+            let _ = fs::rename(&pass_file, &refused);
+            return Err("The saved sign-in is no longer accepted. Sign in again on the Online tab.".to_string());
+        }
+        other => other?,
+    };
+    write_user_beta_files(&cfg.dest_dir, &srv, pass, &ci)?;
+    Ok(ci)
+}
+
+/// Full native sign-in + optional RSA-2048 signed channel sync:
+/// - If `secret_input` is empty and `cfg.pass` is empty, calls `POST /guest` (open-beta sign-in with optional username).
+/// - If `is_invite_code` is true, redeems `secret_input` via `POST /redeem`.
+/// - Runs `POST /checkin` and writes `<dest_dir>/user/beta/*.txt`.
+/// - If `sync_files` is true and `cfg.pubkey` is non-empty, syncs the signed channel into `cfg.dest_dir`.
+pub fn signin_and_sync(
+    cfg: &SyncConfig,
+    secret_input: &str,
+    username: &str,
+    is_invite_code: bool,
+    sync_files: bool,
+) -> Result<SigninSyncOutcome, String> {
+    let mut cfg = cfg.clone();
+    if !secret_input.trim().is_empty() {
+        if is_invite_code {
+            let rr = redeem_invite(&cfg, secret_input, username)?;
+            if rr.need_name {
+                return Err(rr.error);
+            }
+            cfg.pass = rr.pass;
+        } else {
+            cfg.pass = secret_input.trim().to_string();
+        }
+    } else if cfg.pass.trim().is_empty() {
+        let rr = guest_signin(&cfg, username)?;
+        if rr.need_name {
+            return Err(rr.error);
+        }
+        cfg.pass = rr.pass;
+    }
+    let ci = checkin_and_save(&cfg, "")?;
+    let sync = if sync_files && !cfg.pubkey.trim().is_empty() {
+        let has_channel = ci
+            .channels
+            .as_ref()
+            .map(|c| c.iter().any(|x| x == cfg.channel.as_str()))
+            .unwrap_or(true);
+        if has_channel {
+            match sync_channel(&cfg) {
+                Ok(rep) => Some(rep),
+                // Version-exempt dev/testing IPs return HTTP 409 "keeping local files": keep local files and succeed.
+                Err(e) if e.contains("keeping local files") || e.contains("version-exempt") => None,
+                Err(e) => return Err(e),
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    Ok(SigninSyncOutcome { checkin: ci, sync })
 }
 
 /// `POST /update/manifest` (the signature is not verified here).

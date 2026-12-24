@@ -49,10 +49,12 @@ Ultrawide monitors are picked up automatically. If the HUD or menus look wrong, 
 
 The game runs offline by default. Afterglow starts a small built-in server on your own PC, so the title screen's online checks pass without connecting anywhere.
 
-Testers have two ways online:
+**Duskbluds multiplayer** (Windows and Linux): open **Settings**, then the **Online** tab, pick a name and press **Sign in**. This downloads the multiplayer plugin, with its lobbies, text chat and voice chat, and signs you in to the Duskbluds server. You play with everyone there, on the emulator or on Afterglow. From then on each start fetches a new version by itself when there is one; the server only lets the newest one play. Until you sign in, nothing is downloaded and the game stays offline, and **Play online** on the same tab turns it off again.
 
-- **An online package** (Windows only): if you were given one, choose its folder in the launcher's **Online package** row.
-- **Your own server details:** the **Online** tab, in the launcher's Settings or the in-game overlay, takes a server address, its certificate, a ticket file and a pass file. **Check server** tests the connection before you start. See [the options page](docs/OPTIONS.md#running) for the details.
+There are two other ways online, under **Other ways online** on that tab:
+
+- **An online package** (Windows only): if you were given one, choose its folder in the **Online package** row.
+- **Your own server details:** here or in the in-game overlay's **Online** tab. It takes a server address, its certificate, a ticket file and a pass file. **Check server** tests the connection before you start. See [the options page](docs/OPTIONS.md#running) for the details.
 
 ## Something went wrong?
 

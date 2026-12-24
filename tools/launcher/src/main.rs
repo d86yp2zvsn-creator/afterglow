@@ -15,6 +15,12 @@ use afterglow_launcher::ui::window::{LauncherView, COLLAPSED_H, WINDOW_W};
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = afterglow_launcher::online::bridge_dispatch(&args) {
+        std::process::exit(code);
+    }
+    if let Some(code) = afterglow_launcher::plugin_menu::dispatch(&args) {
+        std::process::exit(code);
+    }
     if let Some(code) = afterglow_launcher::subcmd::dispatch(&args) {
         std::process::exit(code);
     }

@@ -5,6 +5,9 @@
    the wrappers below: a bind to 0.0.0.0 / :: goes to 127.0.0.1 / ::1, any other non-loopback bind, connect or send is
    refused (WSAEADDRNOTAVAIL / WSAENETUNREACH) and a name lookup other than localhost or a numeric address fails, each
    with a log line. Imports are matched by the function's address, so imports by ordinal (ws2_32.lib's) are found too. */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE 1   /* (linux: sendmmsg) */
+#endif
 #include "hos_plugin.h"
 #ifdef _WIN32
 #include <winsock2.h>
@@ -265,6 +268,215 @@ int hos_plugin_guard(void *plugin_module, char *where, size_t where_n) {
     }
     hos_plugin_guard_snapshot();   /* (a second call looks only at modules loaded since) */
     return total;
+}
+#elif defined(__linux__)
+/* (linux) The same with the plugin's own table of outside functions (its GOT): the socket calls of glibc it holds are
+   replaced after dlopen. Libraries it loads later (the sound server's client) are the system's and are left alone. */
+#include <arpa/inet.h>
+#include <errno.h>
+#include <limits.h>
+#include <link.h>
+#include <netdb.h>
+#include <netinet/in.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <strings.h>
+#include <sys/mman.h>
+#include <sys/socket.h>
+#include <unistd.h>
+
+void hos_log(const char *fmt, ...);
+
+enum { SA_LOOP, SA_ANY, SA_OTHER };
+static int sa_kind(const struct sockaddr *sa, socklen_t len) {
+    if (!sa || len < (socklen_t)sizeof sa->sa_family) return SA_LOOP;
+    if (sa->sa_family == AF_INET && len >= (socklen_t)sizeof(struct sockaddr_in)) {
+        const uint32_t a = ntohl(((const struct sockaddr_in *)sa)->sin_addr.s_addr);
+        return a == 0 ? SA_ANY : (a >> 24) == 127 ? SA_LOOP : SA_OTHER;
+    }
+    if (sa->sa_family == AF_INET6 && len >= (socklen_t)sizeof(struct sockaddr_in6)) {
+        const struct in6_addr *a = &((const struct sockaddr_in6 *)sa)->sin6_addr;
+        if (IN6_IS_ADDR_UNSPECIFIED(a)) return SA_ANY;
+        return IN6_IS_ADDR_LOOPBACK(a) || (IN6_IS_ADDR_V4MAPPED(a) && a->s6_addr[12] == 127) ? SA_LOOP : SA_OTHER;
+    }
+    return sa->sa_family == AF_INET || sa->sa_family == AF_INET6 ? SA_OTHER : SA_LOOP;   /* (local sockets) */
+}
+
+static int s_notes;
+static int may_note(void) { return __atomic_fetch_add(&s_notes, 1, __ATOMIC_RELAXED) < 64; }
+static int refuse(const char *what, const struct sockaddr *sa, int err) {
+    if (may_note()) {
+        char ip[64] = "?";
+        const int six = sa->sa_family == AF_INET6;
+        inet_ntop(sa->sa_family, six ? (const void *)&((const struct sockaddr_in6 *)sa)->sin6_addr
+                                     : (const void *)&((const struct sockaddr_in *)sa)->sin_addr, ip, sizeof ip);
+        hos_log("Plugin guard: %s [%s]:%u refused: not loopback (AG_PLUGIN_REAL_NET=1 is the owner's knob)", what, ip,
+                ntohs(((const struct sockaddr_in *)sa)->sin_port));   /* (the port is at the same place in both) */
+    }
+    errno = err;
+    return -1;
+}
+
+static int g_bind(int s, const struct sockaddr *sa, socklen_t len) {
+    const int k = sa_kind(sa, len);
+    if (k == SA_OTHER) return refuse("bind", sa, EADDRNOTAVAIL);
+    if (k == SA_LOOP) return bind(s, sa, len);
+    struct sockaddr_storage to;
+    memcpy(&to, sa, len < sizeof to ? len : sizeof to);
+    if (sa->sa_family == AF_INET) {
+        ((struct sockaddr_in *)&to)->sin_addr.s_addr = hos_loopback_ip();   /* (127.0.0.1, or HOS_LOOPBACK_IP) */
+    } else {
+        int v6only = 1;
+        socklen_t n = sizeof v6only;
+        getsockopt(s, IPPROTO_IPV6, IPV6_V6ONLY, &v6only, &n);
+        struct in6_addr *a = &((struct sockaddr_in6 *)&to)->sin6_addr;
+        memset(a, 0, sizeof *a);
+        if (v6only) a->s6_addr[15] = 1;   /* ::1 */
+        else a->s6_addr[10] = a->s6_addr[11] = 0xff, a->s6_addr[12] = 127, a->s6_addr[15] = 1;   /* ::ffff:127.0.0.1 */
+    }
+    if (may_note()) hos_log("Plugin guard: bind to any address, port %u -> loopback", ntohs(((const struct sockaddr_in *)sa)->sin_port));
+    return bind(s, (const struct sockaddr *)&to, len);
+}
+static int g_connect(int s, const struct sockaddr *sa, socklen_t len) {
+    return sa_kind(sa, len) != SA_LOOP ? refuse("connect to", sa, ENETUNREACH) : connect(s, sa, len);
+}
+static ssize_t g_sendto(int s, const void *b, size_t n, int fl, const struct sockaddr *to, socklen_t len) {
+    return sa_kind(to, len) != SA_LOOP ? refuse("sendto", to, ENETUNREACH) : sendto(s, b, n, fl, to, len);
+}
+static ssize_t g_sendmsg(int s, const struct msghdr *m, int fl) {
+    if (m && sa_kind(m->msg_name, m->msg_namelen) != SA_LOOP) return refuse("sendmsg to", m->msg_name, ENETUNREACH);
+    return sendmsg(s, m, fl);
+}
+static int g_sendmmsg(int s, struct mmsghdr *v, unsigned n, int fl) {
+    for (unsigned i = 0; v && i < n; i++)
+        if (sa_kind(v[i].msg_hdr.msg_name, v[i].msg_hdr.msg_namelen) != SA_LOOP)
+            return refuse("sendmmsg to", v[i].msg_hdr.msg_name, ENETUNREACH);
+    return sendmmsg(s, v, n, fl);
+}
+/* a name the lookup may resolve without asking a DNS server: none (passive), localhost, a numeric address */
+static int name_ok(const char *what, const char *node) {
+    unsigned char a[16];
+    if (!node || !*node || !strcasecmp(node, "localhost") || inet_pton(AF_INET, node, a) == 1 || inet_pton(AF_INET6, node, a) == 1) return 1;
+    if (may_note())
+        hos_log("Plugin guard: %s \"%.80s\" refused: only localhost or numeric addresses (AG_PLUGIN_REAL_NET=1 is the "
+                "owner's knob)", what, node);
+    return 0;
+}
+static int g_getaddrinfo(const char *node, const char *svc, const struct addrinfo *hints, struct addrinfo **res) {
+    return name_ok("getaddrinfo", node) ? getaddrinfo(node, svc, hints, res) : EAI_NONAME;
+}
+static struct hostent *g_gethostbyname(const char *node) {
+    if (name_ok("gethostbyname", node)) return gethostbyname(node);
+    h_errno = HOST_NOT_FOUND;
+    return NULL;
+}
+
+static const struct { const char *name; void *wrap; } s_wraps[] = {
+    {"bind", (void *)g_bind}, {"connect", (void *)g_connect}, {"sendto", (void *)g_sendto}, {"sendmsg", (void *)g_sendmsg},
+    {"sendmmsg", (void *)g_sendmmsg}, {"getaddrinfo", (void *)g_getaddrinfo}, {"gethostbyname", (void *)g_gethostbyname},
+};
+
+#define MAXOBJ 1024
+static ElfW(Addr) s_before[MAXOBJ];
+static size_t s_nbefore;
+static char s_plug_dir[1024];
+
+static int snap_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size, (void)data;
+    if (s_nbefore < MAXOBJ) s_before[s_nbefore++] = info->dlpi_addr;
+    return 0;
+}
+
+void hos_plugin_guard_snapshot(void) {
+    s_nbefore = 0;
+    dl_iterate_phdr(snap_cb, NULL);
+}
+
+static int patch_dyn(ElfW(Addr) base, const ElfW(Dyn) *dyn, const char *path, char *where, size_t where_n) {
+    const ElfW(Sym) *syms = NULL;
+    const char *names = NULL;
+    const ElfW(Rela) *tab[2] = {0};
+    size_t size[2] = {0};
+    for (const ElfW(Dyn) *d = dyn; d && d->d_tag != DT_NULL; d++) {
+        if (d->d_tag == DT_SYMTAB) syms = (const ElfW(Sym) *)d->d_un.d_ptr;
+        else if (d->d_tag == DT_STRTAB) names = (const char *)d->d_un.d_ptr;
+        else if (d->d_tag == DT_RELA) tab[0] = (const ElfW(Rela) *)d->d_un.d_ptr;
+        else if (d->d_tag == DT_RELASZ) size[0] = d->d_un.d_val;
+        else if (d->d_tag == DT_JMPREL) tab[1] = (const ElfW(Rela) *)d->d_un.d_ptr;
+        else if (d->d_tag == DT_PLTRELSZ) size[1] = d->d_un.d_val;
+    }
+    if (!syms || !names) return -1;
+    const uintptr_t page = (uintptr_t)sysconf(_SC_PAGESIZE);
+    int total = 0;
+    for (int t = 0; t < 2; t++)
+        for (size_t i = 0; tab[t] && i < size[t] / sizeof(ElfW(Rela)); i++) {
+            const ElfW(Rela) *r = &tab[t][i];
+            const size_t k = ELF64_R_SYM(r->r_info);
+            if (!k) continue;
+            const char *name = names + syms[k].st_name;
+            for (size_t w = 0; w < sizeof s_wraps / sizeof s_wraps[0]; w++) {
+                if (strcmp(name, s_wraps[w].name)) continue;
+                void **slot = (void **)(base + r->r_offset);
+                if (mprotect((void *)((uintptr_t)slot & ~(page - 1)), page, PROT_READ | PROT_WRITE)) {
+                    hos_log("Plugin guard: %s could not be replaced: %s", name, strerror(errno));
+                    return -1;
+                }
+                *slot = s_wraps[w].wrap;
+                total++;
+            }
+        }
+    if (total > 0 && where_n) {
+        const char *leaf = strrchr(path ? path : "", '/');
+        const size_t used = strlen(where);
+        if (used + 2 < where_n)
+            snprintf(where + used, where_n - used, "%s%s %d", used ? ", " : "", leaf ? leaf + 1 : (path ? path : "?"), total);
+    }
+    return total;
+}
+
+struct WalkCtx { ElfW(Addr) skip; char *where; size_t where_n; int total; int err; };
+static int walk_cb(struct dl_phdr_info *info, size_t size, void *data) {
+    (void)size;
+    struct WalkCtx *c = (struct WalkCtx *)data;
+    if (!info->dlpi_name || !*info->dlpi_name || info->dlpi_addr == c->skip) return 0;
+    for (size_t i = 0; i < s_nbefore; i++) if (s_before[i] == info->dlpi_addr) return 0;
+    const size_t dlen = strlen(s_plug_dir);
+    char rbuf[PATH_MAX];
+    const char *cand = realpath(info->dlpi_name, rbuf) ? rbuf : info->dlpi_name;
+    if (!dlen || strncmp(cand, s_plug_dir, dlen) != 0) return 0;
+    for (int i = 0; i < info->dlpi_phnum; i++) {
+        if (info->dlpi_phdr[i].p_type != PT_DYNAMIC) continue;
+        const int n = patch_dyn(info->dlpi_addr, (const ElfW(Dyn) *)(info->dlpi_addr + info->dlpi_phdr[i].p_vaddr),
+                                info->dlpi_name, c->where, c->where_n);
+        if (n < 0) c->err = 1;
+        else c->total += n;
+        break;
+    }
+    return 0;
+}
+
+int hos_plugin_guard(void *plugin_module, char *where, size_t where_n) {
+    if (where_n) where[0] = 0;
+    struct WalkCtx ctx = {0, where, where_n, 0, 0};
+    if (plugin_module) {
+        const struct link_map *lm = (const struct link_map *)plugin_module;
+        ctx.skip = lm->l_addr;
+        char rbuf[PATH_MAX];
+        const char *full = (lm->l_name && realpath(lm->l_name, rbuf)) ? rbuf : lm->l_name;
+        const char *slash = full ? strrchr(full, '/') : NULL;
+        if (slash && (size_t)(slash - full + 1) < sizeof s_plug_dir) {
+            memcpy(s_plug_dir, full, (size_t)(slash - full + 1));
+            s_plug_dir[slash - full + 1] = 0;
+        }
+        const int n = patch_dyn(lm->l_addr, lm->l_ld, lm->l_name, where, where_n);
+        if (n < 0) return -1;
+        ctx.total += n;
+    }
+    if (s_plug_dir[0]) dl_iterate_phdr(walk_cb, &ctx);
+    hos_plugin_guard_snapshot();
+    return ctx.err ? -1 : ctx.total;
 }
 #else
 void hos_plugin_guard_snapshot(void) {}

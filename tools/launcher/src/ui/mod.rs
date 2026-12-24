@@ -3,6 +3,7 @@
 
 pub mod backend;
 pub mod gpus;
+pub mod online_tab;
 pub mod options_tab;
 pub mod pads;
 pub mod state;

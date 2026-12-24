@@ -54,9 +54,9 @@ void menu_tick();             // (each frame shown: the keys, while the game's w
 bool menu_is_open();
 void menu_option_set(int id, int value);   // (from the game's side: 7 the mouse's sensitivity, the - and = keys)
 void menu_note_frame(bool game_frame);   // (the frame rates the FPS counter shows)
-/// Over the window's image (TRANSFER_DST_OPTIMAL), w x h: the menu and the FPS counter. slot: the frame in flight, 0 to 2.
-/// dst_rgba: the image takes R,G,B,A bytes (a VK_FORMAT_R8G8B8A8 one) rather than the bitmap's own B,G,R,A.
-void menu_record(VkCommandBuffer cmd, VkImage dst, int slot, uint32_t w, uint32_t h, bool dst_rgba);
+/// Over the window's image (TRANSFER_DST_OPTIMAL), w x h: the plugin overlay, the menu and the FPS counter.
+/// slot: the frame in flight, 0 to 2. format: dst's Vulkan format (byte order comes from swap_format_rgba). shot: true for the test screenshot path.
+void menu_record(VkCommandBuffer cmd, VkImage dst, int slot, uint32_t w, uint32_t h, VkFormat format, bool shot);
 /// (M1b) A swapchain format's name, and whether an image in it takes R,G,B,A bytes: the menu's bitmaps are drawn in the
 /// DIB's own B,G,R,A and swapped per destination, so the colours come out right on a B8G8R8A8 surface and on an R8G8B8A8.
 const char* swap_format_name(VkFormat f);

@@ -126,6 +126,10 @@ impl LauncherView {
             }
         }
         view.start_check();
+        view.backend.update_multiplayer(&events_tx);
+        if std::env::var_os("AFTERGLOW_TEST_SETTINGS").is_some() {
+            view.open_options(cx);
+        }
         if !had_update && crate::updater::auto_check_enabled(&view.backend.layout) {
             view.start_update_check();
         }
@@ -615,6 +619,9 @@ impl LauncherView {
                 let tx = self.events_tx.clone();
                 move |window, cx| {
                     let view = cx.new(|cx| OptionsView::new(window, cx, backend.clone(), tx.clone()));
+                    if let Ok(what) = std::env::var("AFTERGLOW_TEST_SETTINGS") {
+                        view.update(cx, |view, cx| view.test_open(&what, window, cx));
+                    }
                     cx.new(|cx| gpui_component::Root::new(view, window, cx))
                 }
             },

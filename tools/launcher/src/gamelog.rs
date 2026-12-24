@@ -141,8 +141,8 @@ impl Relay {
         }
     }
 
-    /// (windows) the game log's two child handles (NUL for stdin, the pipe's write end for stdout and stderr) for
-    /// online::start_game. Unix: none (the online start is Windows only).
+    /// The game log's two child handles (the null device for stdin, the pipe's write end for stdout and stderr) for
+    /// online::start_game.
     #[cfg(not(unix))]
     pub fn child_files(&self) -> Option<(File, File)> {
         Some((self.child_in.as_ref()?.try_clone().ok()?, self.child_out.as_ref()?.try_clone().ok()?))
@@ -150,7 +150,8 @@ impl Relay {
 
     #[cfg(unix)]
     pub fn child_files(&self) -> Option<(File, File)> {
-        None
+        let out = OwnedFd::from(self.child_end.as_ref()?.try_clone().ok()?);
+        Some((File::open("/dev/null").ok()?, File::from(out)))
     }
 
     /// Another process to wait for with the game (online: ag_bridge).

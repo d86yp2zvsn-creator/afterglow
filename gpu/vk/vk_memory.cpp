@@ -449,9 +449,9 @@ bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
     return true;
 }
 
-// (RX_VK_MIRROR_TABLE=1: the page table points at a mirrored pool's mirror, not at its guest memory)
+// (RX_VK_MIRROR_TABLE=1: page table points at a mirrored pool's mirror instead of stale guest memory; off by default)
 bool mirror_table_on() {
-    static const bool on = getenv("RX_VK_MIRROR_TABLE") && atoi(getenv("RX_VK_MIRROR_TABLE")) != 0;
+    static const bool on = [] { const char* e = getenv("RX_VK_MIRROR_TABLE"); return e && atoi(e) != 0; }();
     return on;
 }
 VkDeviceAddress pool_table_address(const Pool& p) {

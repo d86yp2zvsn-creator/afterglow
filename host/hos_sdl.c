@@ -20,7 +20,7 @@ static struct {
     void *CreateWindow, *SetWindowPosition, *SetWindowFullscreen, *SetRelativeMouseMode, *GetPrimaryDisplay,
         *GetDesktopDisplayMode, *Vulkan_CreateSurface, *PixelSize, *GetKeyboardState, *GetMouseState, *WaitEventTimeout,
         *PollEvent, *GetWindowSize, *SetWindowSize, *LoadPNG, *SetWindowIcon, *DestroySurface, *SurfaceFrom,
-        *StartTextInput, *StopTextInput;
+        *StartTextInput, *StopTextInput, *CreateSystemCursor, *SetCursor, *GetClipboardText, *DisplayScale;
     void *GetDisplayForWindow, *GetClosestMode, *SetWindowFullscreenMode;   /* (SDL3: exclusive fullscreen) */
     /* sound */
     void *OpenAudioDevice, *PauseAudioDevice, *OpenAudioDeviceStream, *ResumeAudioStreamDevice, *PutAudioStreamData;
@@ -59,6 +59,10 @@ static int get_all(HMODULE m, int three) {
     GET(PollEvent, "SDL_PollEvent");
     GET(StartTextInput, "SDL_StartTextInput");
     GET(StopTextInput, "SDL_StopTextInput");
+    GET(CreateSystemCursor, "SDL_CreateSystemCursor");
+    GET(SetCursor, "SDL_SetCursor");
+    GET(GetClipboardText, "SDL_GetClipboardText");
+    GET(Free, "SDL_free");
     GET2(PadOpen, "SDL_OpenGamepad", "SDL_GameControllerOpen");
     GET2(PadClose, "SDL_CloseGamepad", "SDL_GameControllerClose");
     GET2(PadConnected, "SDL_GamepadConnected", "SDL_GameControllerGetAttached");
@@ -80,7 +84,7 @@ static int get_all(HMODULE m, int three) {
         GET(PutAudioStreamData, "SDL_PutAudioStreamData");
         GET(GetGamepads, "SDL_GetGamepads");
         GET(GetGamepadID, "SDL_GetGamepadID");
-        GET(Free, "SDL_free");
+        *(FARPROC *)&f.DisplayScale = GetProcAddress(m, "SDL_GetWindowDisplayScale");
         *(FARPROC *)&f.LoadPNG = GetProcAddress(m, "SDL_LoadPNG");   /* (3.4 on: the icon, when there) */
         *(FARPROC *)&f.GetDisplayForWindow = GetProcAddress(m, "SDL_GetDisplayForWindow");
         *(FARPROC *)&f.GetClosestMode = GetProcAddress(m, "SDL_GetClosestFullscreenDisplayMode");
@@ -265,6 +269,22 @@ void hos_sdl_text_input(void *window, int on) {
     void *fn = on ? f.StartTextInput : f.StopTextInput;
     if (version == 3) ((_Bool (*)(void *))fn)(window);
     else ((void (*)(void))fn)();
+}
+void hos_sdl_cursor(int shape) {
+    static const int ids[6] = {0, 9, 5, 6, 7, 8};   /* (SDL2's and SDL3's numbers for these are the same) */
+    static void *made[6];
+    if (shape < 0 || shape > 5) shape = 0;
+    if (!made[shape]) made[shape] = CALL(void *(*)(int), CreateSystemCursor)(ids[shape]);
+    if (made[shape]) CALL(void (*)(void *), SetCursor)(made[shape]);
+}
+void hos_sdl_clipboard(char *out, size_t n) {
+    char *t = CALL(char *(*)(void), GetClipboardText)();
+    snprintf(out, n, "%s", t ? t : "");
+    if (t) CALL(void (*)(void *), Free)(t);
+}
+float hos_sdl_display_scale(void *window) {
+    const float s = version == 3 && f.DisplayScale ? CALL(float (*)(void *), DisplayScale)(window) : 1.0f;
+    return s > 0.0f ? s : 1.0f;
 }
 void hos_sdl_icon(void *window, const char *png) {
     if (!version) return;

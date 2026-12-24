@@ -1067,15 +1067,11 @@ pub fn start_for_play_with(
     let plan = ONLINE.lock().ok().and_then(|g| g.clone()).filter(|p| p.on);
     if let Some(p) = plan {
         let stdio = if detach_log {
-            #[cfg(windows)]
-            {
-                detached_log.as_ref().and_then(|(_, out)| {
-                    let nul = std::fs::OpenOptions::new().read(true).write(true).open("NUL").ok()?;
-                    Some((nul, out.try_clone().ok()?))
-                })
-            }
-            #[cfg(not(windows))]
-            { None }
+            detached_log.as_ref().and_then(|(_, out)| {
+                let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
+                let null = std::fs::OpenOptions::new().read(true).write(true).open(null).ok()?;
+                Some((null, out.try_clone().ok()?))
+            })
         } else {
             relay.as_ref().and_then(|r| r.child_files())
         };

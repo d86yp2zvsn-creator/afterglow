@@ -4,6 +4,7 @@
    way (SDL3.dll and SDL2.dll; on Linux libSDL3.so.0 and libSDL2-2.0.so.0). HOS_SDL_VERSION=2 takes SDL2 even with an
    SDL3 there. */
 #pragma once
+#include <stddef.h>
 #include <stdint.h>
 
 int hos_sdl_load(void);   /* 3 or 2, the SDL loaded (the first call loads it); 0 when there is none */
@@ -24,6 +25,9 @@ int hos_sdl_desktop_size(int *width, int *height);
 int hos_sdl_vulkan_surface(void *window, void *instance, void *surface_out);   /* (VkInstance, VkSurfaceKHR *): 1 if made */
 void hos_sdl_pixel_size(void *window, int *width, int *height);
 void hos_sdl_text_input(void *window, int on);   /* typed text as HOS_SDL_EV_TEXT events */
+void hos_sdl_cursor(int shape);   /* 0 arrow, 1 move, 2 to 5 the sizing ones: \ / - | */
+void hos_sdl_clipboard(char *out, size_t n);   /* its text, UTF-8, cut to fit */
+float hos_sdl_display_scale(void *window);   /* the desktop's scaling, 1 = 96 dpi (SDL2: always 1) */
 const uint8_t *hos_sdl_keys(int *count);   /* the keyboard by scancode (USB HID usage), 1 a key down */
 uint32_t hos_sdl_mouse_buttons(void);   /* 1 left, 2 middle, 4 right */
 void hos_sdl_window_size(void *window, int *width, int *height);   /* (in the units of the mouse's position, not pixels) */

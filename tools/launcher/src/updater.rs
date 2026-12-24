@@ -389,13 +389,13 @@ pub(crate) fn ensure_crypto_provider() {
     });
 }
 
-fn http_agent(timeout: Option<Duration>) -> ureq::Agent {
+pub(crate) fn http_agent(timeout: Option<Duration>) -> ureq::Agent {
     ensure_crypto_provider();
     let config = ureq::Agent::config_builder().timeout_global(timeout).build();
     ureq::Agent::new_with_config(config)
 }
 
-fn http_get_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
+pub(crate) fn http_get_text(agent: &ureq::Agent, url: &str) -> Result<String, String> {
     let mut resp = agent.get(url).call().map_err(|e| format!("GET {}: {}", url, e))?;
     resp.body_mut()
         .read_to_string()

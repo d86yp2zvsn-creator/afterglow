@@ -1184,7 +1184,7 @@ pub enum OptionsTab {
     Graphics,
     Gameplay,
     Controls,
-    /// The online package a start signs in with, and Bot Match.
+    /// The Duskbluds multiplayer, Bot Match, and the other ways online.
     Online,
     /// The start's environment switches (`launcher_env.txt`).
     Advanced,
@@ -2042,6 +2042,14 @@ impl OptionsModel {
     pub fn adopt_launcher(&mut self, bot_match: bool, package: Option<PathBuf>, online_use: bool) {
         self.bot_match = bot_match;
         self.saved_bot_match = bot_match;
+        self.online_package = package.clone();
+        self.saved_online_package = package;
+        self.online_use = online_use;
+        self.saved_online_use = online_use;
+    }
+
+    /// The package and its use were written at once (the Online tab): they are not unsaved.
+    pub fn adopt_online(&mut self, package: Option<PathBuf>, online_use: bool) {
         self.online_package = package.clone();
         self.saved_online_package = package;
         self.online_use = online_use;

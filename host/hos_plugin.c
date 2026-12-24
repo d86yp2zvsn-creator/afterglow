@@ -222,7 +222,7 @@ static void guard(void *lib, const char *when) {
     const int n = hos_plugin_guard(lib, where, sizeof where);
     if (n < 0) { if (lib) hos_log("Plugin: the plugin's own sockets are NOT kept on loopback: no import guard on this platform"); }
     else if (n > 0 || lib) hos_log("Plugin: the plugin's own sockets are kept on loopback %s: %d import(s) wrapped (%s)", when, n,
-                                   n ? where : "it imports no WS2_32 socket call");
+                                   n ? where : "it imports no socket call");
 }
 
 static int load(const char *path) {
@@ -261,6 +261,7 @@ static int load(const char *path) {
     hos_log("Plugin: loaded %s %s from %s (ABI %u.%u, emulator ABI %u.%u; hooks: %s)", s_plugin.name ? s_plugin.name : "?",
             s_plugin.version ? s_plugin.version : "?", path, p->abi_major, p->abi_minor, LICHII_PLUGIN_ABI_MAJOR,
             LICHII_PLUGIN_ABI_MINOR, hooks[0] ? hooks : "none");
+    if (s_plugin.shutdown) atexit(s_plugin.shutdown);
     return 1;   /* (the library stays mapped, as in Lichii) */
 }
 

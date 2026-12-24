@@ -219,7 +219,7 @@ class TestOnlineDoor(unittest.TestCase):
                 ("ticket", dict(reply=SIGN_IN, ticket=TICKET), dict(ticket=good), (True, "did not refuse the ticket")),
                 ("refused ticket", dict(reply=SIGN_IN, ticket=TICKET), dict(ticket=bad), (False, "ticket was refused")),
                 ("other CA", dict(reply=SIGN_IN), dict(ca=other), (False, "does not match the CA file")),
-                ("web server", dict(reply=http(200, b"<html>")), {}, (False, "not as a Duskbloods server (HTTP 200)")),
+                ("web server", dict(reply=http(200, b"<html>")), {}, (False, "not as a server for this game (HTTP 200)")),
                 ("404", dict(reply=http(404)), {}, (False, "(HTTP 404)")),
                 ("maintenance", dict(reply=http(503)), {}, (False, "down for maintenance")),
                 ("no answer", dict(reply=b"hello"), {}, (False, "did not answer the game's sign-in")),

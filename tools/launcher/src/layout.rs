@@ -36,7 +36,7 @@ pub fn vk_name() -> &'static str {
     }
 }
 
-fn plugin_name() -> &'static str {
+pub fn plugin_name() -> &'static str {
     if cfg!(windows) {
         "dusk_plugin.dll"
     } else if cfg!(target_os = "macos") {
@@ -295,9 +295,12 @@ pub fn find_layout(a: &crate::cli::Args) -> Layout {
             package: full(p),
             user: l.user.clone(),
             logs: Some(l.logs_dir.clone()),
-            real: a.online_real,
+            real: a.online_real || crate::envfile::setting(&l, "AG_ONLINE_REAL").trim() == "1",
             plugin: a.online_plugin.as_deref().map(full).unwrap_or_else(|| l.game.join("online").join(plugin_name())),
-            bridge: a.online_bridge.as_deref().map(full).unwrap_or_else(|| l.game.join("online").join(bridge_name())),
+            bridge: a.online_bridge.as_deref().map(full).unwrap_or_else(|| {
+                let own = l.game.join("online").join(bridge_name());
+                if own.is_file() { own } else { std::env::current_exe().unwrap_or(own) }
+            }),
             client: a.online_client.clone().unwrap_or_default(),
             switches: a.online_switches.as_deref() != Some("off"),
         });

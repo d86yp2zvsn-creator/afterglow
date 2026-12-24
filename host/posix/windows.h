@@ -541,6 +541,7 @@ SHORT GetKeyState(int vk);
 #define SM_CXSCREEN 0
 #define SM_CYSCREEN 1
 int GetSystemMetrics(int index);
+UINT GetDpiForWindow(HWND w);
 HWND GetForegroundWindow(void);
 #define GWL_STYLE (-16)
 #define GWL_EXSTYLE (-20)

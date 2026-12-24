@@ -39,7 +39,7 @@ void hos_sdl_pads_start_early(void);   /* (IN104) host/pad_sdl.c: start them wit
 
 volatile LONG64 hos_present_count;   /* (nvn_native.c: the game's presents) */
 __attribute__((visibility("default"))) volatile uint8_t hos_posix_keys[256];
-__attribute__((visibility("default"))) volatile int hos_posix_window[4];   /* focused, screen width, screen height, fullscreen */
+__attribute__((visibility("default"))) volatile int hos_posix_window[5];   /* focused, screen width, screen height, fullscreen, dpi */
 
 static volatile LONG mouse_dx, mouse_dy, mouse_captured;
 int hos_mouse_take(int32_t *dx, int32_t *dy) {
@@ -164,6 +164,8 @@ static volatile int start_asked;
 static volatile int fullscreen_asked = -1;   /* (the Insert menu's row, from the renderer's thread: applied on this one) */
 static volatile int menu_asked = -1;         /* (the Insert menu opened or closed, likewise) */
 
+static volatile int cursor_asked = -1;       /* (the cursor's shape over a plugin's overlay) */
+static int text_on;                          /* (typed text is wanted: the last text_asked) */
 static volatile int text_asked = -1;         /* (a text row of the Insert menu is being typed in, or no longer) */
 static char typed[256];                      /* (its text: this thread writes at typed_in, the renderer's reads at typed_out) */
 static unsigned typed_in, typed_out;
@@ -181,12 +183,14 @@ int hos_typed_char(void) {
 }
 
 /* PostMessageA to the window (host/posix/win32_posix.c): WM_APP + 7, the Insert menu's Fullscreen row, WM_APP + 8 the
-   menu opened or closed (host/display.c's), WM_APP + 9 a text row typed in or no longer */
+   menu opened or closed (host/display.c's), WM_APP + 9 a text row typed in or no longer, WM_APP + 10 the cursor's shape
+   (PLUGIN_OVERLAY_CURSOR_*, gpu/vk/plugin_overlay.h) */
 __attribute__((visibility("default"))) void hos_posix_post_message(uint32_t msg, uintptr_t wp, intptr_t lp) {
     (void)lp;
     if (msg == WM_APP + 7) __atomic_store_n(&fullscreen_asked, (int)wp, __ATOMIC_RELEASE);
     if (msg == WM_APP + 8) __atomic_store_n(&menu_asked, wp ? 1 : 0, __ATOMIC_RELEASE);
     if (msg == WM_APP + 9) __atomic_store_n(&text_asked, wp ? 1 : 0, __ATOMIC_RELEASE);
+    if (msg == WM_APP + 10) __atomic_store_n(&cursor_asked, (int)wp, __ATOMIC_RELEASE);
 }
 /* the menu opened: the mouse let go (its capture kept for later); closed: the capture back, if the window still has the focus */
 static int captured_before_menu;
@@ -204,11 +208,11 @@ static void menu_mouse(int open) {
 }
 #ifdef _WIN32
 void hos_vk_note_key_press(unsigned key);   /* host/rx_backend.c: the Insert menu's key presses */
-/* (windows) what host/display.c's window procedure did: the renderer's WM_APP + 7 to + 9, and each key press for the menu */
+/* (windows) what host/display.c's window procedure did: the renderer's WM_APP + 7 to + 10, and each key press for the menu */
 static int win_message(void *user, void *m) {
     const MSG *msg = (const MSG *)m;
     (void)user;
-    if (msg->message >= WM_APP + 7 && msg->message <= WM_APP + 9) {
+    if (msg->message >= WM_APP + 7 && msg->message <= WM_APP + 10) {
         hos_posix_post_message(msg->message, msg->wParam, msg->lParam);
         return 0;
     }
@@ -356,6 +360,7 @@ void hos_display_loop(void) {
     vk_window.window = window;
 #endif
     hos_posix_window[0] = 1;
+    hos_posix_window[4] = (int)(hos_sdl_display_scale(window) * 96.0f + 0.5f);
     {   /* the window's icon: afterglow.png beside the game if there, else the embedded one (hos_sdl.c), for X11 and the
            compositors that take one from the window; the others find it through the menu entry */
         char png[MAX_PATH];
@@ -389,6 +394,7 @@ void hos_display_loop(void) {
                         hos_sdl_pixel_size(window, &w, &h);
                         rx_resize(w, h);
                     }
+                    hos_posix_window[4] = (int)(hos_sdl_display_scale(window) * 96.0f + 0.5f);
                     break;
                 case HOS_SDL_EV_FOCUS_GAINED:
                     hos_posix_window[0] = 1;
@@ -409,6 +415,13 @@ void hos_display_loop(void) {
                     const int scancode = e.scancode, mod = e.mod;
                     if (e.scancode == 41) mouse_capture(0);   /* Esc */
                     if (!e.repeat && (scancode == 68 || (scancode == 40 && (mod & 0x300)))) set_fullscreen(fullscreen ? 0 : 1);   /* F11, Alt+Enter */
+#ifndef _WIN32   /* (on Windows a plugin reads the clipboard itself) */
+                    if (text_on && scancode == 25 && (mod & 0xC0)) {   /* Ctrl+V: the clipboard's text as if typed */
+                        char paste[sizeof typed];
+                        hos_sdl_clipboard(paste, sizeof paste);
+                        typed_add(paste);
+                    }
+#endif
                     break;
                 }
                 case HOS_SDL_EV_TEXT:
@@ -446,7 +459,9 @@ void hos_display_loop(void) {
         const int menu = __atomic_exchange_n(&menu_asked, -1, __ATOMIC_ACQ_REL);
         if (menu >= 0) menu_mouse(menu);
         const int text = __atomic_exchange_n(&text_asked, -1, __ATOMIC_ACQ_REL);
-        if (text >= 0) hos_sdl_text_input(window, text);
+        if (text >= 0) hos_sdl_text_input(window, text), text_on = text;
+        const int cursor = __atomic_exchange_n(&cursor_asked, -1, __ATOMIC_ACQ_REL);
+        if (cursor >= 0) hos_sdl_cursor(cursor);
         keys_update();
     }
 }

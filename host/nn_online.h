@@ -20,7 +20,7 @@ int hos_online_parse_door(const char *s, uint8_t ip[4], uint16_t *port);
 int hos_online_door_allowed(const uint8_t ip[4]);
 int hos_online_ticket(const char *path, char out[33]);
 int hos_online_pass_ok(const char *path);
-/* Connects once with these settings ("" = not set) and says in msg what came of it: 1 = a Duskbloods server that takes
+/* Connects once with these settings ("" = not set) and says in msg what came of it: 1 = a server for this game that takes
    them. Blocks for seconds: call it on a thread of its own. */
 int hos_online_check(const char *door, const char *ca, const char *console, const char *pass, char *msg, size_t size);
 #endif
