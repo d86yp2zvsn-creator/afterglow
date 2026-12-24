@@ -579,10 +579,12 @@ impl LiveBackend {
             let mut status = String::new();
             let prepared = cli::prepare_with_display(&backend.layout, false, &mut status, way.as_deref(), display_backend, None);
             if !status.is_empty() {
-                let _ = tx.send(Event::Log(status));
+                let _ = tx.send(Event::Log(status.clone()));
             }
             if !prepared {
-                backend.send_done(&tx, false, "The game was not started", "prepare failed; see the log".to_string());
+                // (every failing arm leaves its one problem in status; the first line keeps the window's text short)
+                let why = status.lines().next().map(str::trim).filter(|w| !w.is_empty()).unwrap_or("prepare failed; see the log");
+                backend.send_done(&tx, false, "The game was not started", why.to_string());
                 return;
             }
             let mut why = String::new();
@@ -1908,6 +1910,10 @@ mod tests {
             parse_prepare_line("@@error no usable Vulkan here: the game prepares its shaders at its first start"),
             Some(PrepareLine::Error("no usable Vulkan here: the game prepares its shaders at its first start".into()))
         );
+        assert_eq!(
+            parse_prepare_line("@@error Afterglow is already running from this game folder"),
+            Some(PrepareLine::Error("Afterglow is already running from this game folder".into()))
+        );
         assert_eq!(parse_prepare_line("@@progress nope"), None);
         assert_eq!(parse_prepare_line("@@done something-else"), None);
         assert_eq!(parse_prepare_line("vk: prepared 3 programs"), None);
@@ -2489,6 +2495,35 @@ GAME_DIR=/repo/dump
         assert!(matches!(check_work_dir(&target, None), FolderCheck::Bad(ref s) if s == "not readable/writable"));
 
         std::fs::set_permissions(&target, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn play_on_a_busy_folder_shows_the_refusal() {
+        let dir = temp_dir("play_busy_folder");
+        let work = dir.join("work");
+        let romfs = dir.join("dump").join("romfs");
+        std::fs::create_dir_all(work.join("sa").join("image")).unwrap();
+        std::fs::create_dir_all(work.join("config")).unwrap();
+        std::fs::create_dir_all(romfs.join("msg")).unwrap();
+        std::fs::write(work.join("sa").join("image").join("image.bin"), b"img").unwrap();
+        std::fs::write(work.join(crate::layout::con_name()), b"exe").unwrap();
+        let lock = work.join("config").join(crate::ini::LOCK_NAME);
+        let held = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock).unwrap();
+        held.try_lock().unwrap(); // (a second handle, as the running game holds it)
+        let backend = LiveBackend::new(Args {
+            game: Some(work.to_string_lossy().into_owned()),
+            romfs: Some(romfs.to_string_lossy().into_owned()),
+            ..Default::default()
+        });
+        let (tx, rx) = mpsc::channel();
+        backend.start_play(tx, None);
+        let done = rx.iter().find(|e| matches!(e, Event::Done { .. }));
+        assert!(
+            matches!(&done, Some(Event::Done { ok: false, detail, .. }) if detail == "Afterglow is already running from this game folder"),
+            "{done:?}"
+        );
+        drop(held);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

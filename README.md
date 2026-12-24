@@ -59,6 +59,7 @@ There are two other ways online, under **Other ways online** on that tab:
 ## Something went wrong?
 
 - **The launcher refuses your game folder:** make sure you picked the unpacked folder (the one with `base` inside) and that it's the network test version. The message says what it found.
+- **"Afterglow is already running from this game folder":** another copy of the game is still open on this folder, maybe hidden or stuck. Close it (or end `afterglow` in Task Manager / your system monitor), then press **Play** again.
 - **Not enough disk space:** the launcher says how much it needs and where. Free some space, or choose another drive for the **Native game** folder.
 - **Crashes or graphics bugs:** in the launcher, click **Collect my logs**. That creates `logs/afterglow-logs.zip` in the game folder with your PC's personal details removed. Nothing is uploaded. Attach it to a bug report along with your CPU, graphics card and driver version.
 

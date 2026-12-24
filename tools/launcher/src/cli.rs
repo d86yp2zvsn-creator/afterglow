@@ -810,6 +810,16 @@ pub fn prepare_with_way(l: &Layout, simulate: bool, status: &mut String, window_
     prepare_with_display(l, simulate, status, window_choice, None, None)
 }
 
+/// A game holds this folder's lock: no start, so its log, Bot Match text and bridge stay as they are.
+fn refuse_busy_folder(l: &Layout, status: &mut String) -> bool {
+    if !crate::ini::game_running(&l.game) {
+        return false;
+    }
+    *status = "Afterglow is already running from this game folder".to_string();
+    say(l, status);
+    true
+}
+
 /// Like `prepare_with_way`, with a display backend and a requested botmatch (Some wins over the switch file).
 pub fn prepare_with_display(
     l: &Layout,
@@ -827,6 +837,9 @@ pub fn prepare_with_display(
             if simulate { " (simulate: nothing is written or started)" } else { "" }
         ),
     );
+    if refuse_busy_folder(l, status) {
+        return false;
+    }
     if no_console() {
         say(l, "AG_LAUNCHER_NO_CONSOLE=1: the sign-in and the game start without a console window");
     } else if game_no_console() {
@@ -1029,6 +1042,9 @@ pub fn start_for_play_with(
     detach_log: bool,
     display_backend: Option<DisplayBackend>,
 ) -> bool {
+    if refuse_busy_folder(l, status) {
+        return false;
+    }
     let mut relay: Option<Relay> = None;
     let mut detached_log: Option<(PathBuf, std::fs::File)> = None;
     if gamelog::enabled() {
@@ -1641,6 +1657,28 @@ mod tests {
         l.switch_file = l.user.join("beta").join("botmatch.txt");
         l.switch_old = vec![l.user.join("botmatch.txt")];
         l
+    }
+
+    #[test]
+    fn a_second_start_on_a_busy_folder_refuses() {
+        let l = layout("second_copy");
+        let lock = crate::ini::write_path(&l.game).with_file_name(crate::ini::LOCK_NAME);
+        std::fs::create_dir_all(&l.logs_dir).unwrap();
+        std::fs::create_dir_all(&l.config_dir).unwrap();
+        std::fs::write(l.logs_dir.join("afterglow_log.txt"), "the running game's log").unwrap();
+        let held = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock).unwrap();
+        held.try_lock().unwrap(); // (a second handle, as the running game holds it)
+        let mut status = String::new();
+        assert!(!prepare_with_display(&l, false, &mut status, None, None, None));
+        assert_eq!(status, "Afterglow is already running from this game folder");
+        status.clear();
+        assert!(!start_for_play_with(&l, &mut status, false, None));
+        assert_eq!(status, "Afterglow is already running from this game folder");
+        assert_eq!(std::fs::read_to_string(l.logs_dir.join("afterglow_log.txt")).unwrap(), "the running game's log");
+        assert!(!l.logs_dir.join("afterglow_log.1.txt").exists()); // (not rotated)
+        assert!(std::fs::read_to_string(&l.log_file).unwrap().contains("already running from this game folder"));
+        drop(held);
+        std::fs::remove_dir_all(&l.root).unwrap();
     }
 
     #[test]

@@ -542,6 +542,13 @@ static void log_start(void) {
     }
     hos_log("afterglow %s", AFTERGLOW_VERSION);   /* (the log's first line: which build a report comes from) */
 }
+#ifdef _WIN32
+static void win_message_box(const char *msg) {
+    wchar_t wmsg[3072], wtitle[] = L"Afterglow";
+    if (MultiByteToWideChar(CP_UTF8, 0, msg, -1, wmsg, (int)(sizeof wmsg / sizeof wmsg[0])))
+        MessageBoxW(NULL, wmsg, wtitle, MB_OK | MB_ICONERROR);
+}
+#endif
 /* Print a fatal start-up line as before; on Windows with no console, also show it in a message box. */
 static void fatal_error(const char *fmt, ...) {
     char line[2048];
@@ -564,22 +571,19 @@ static void fatal_error(const char *fmt, ...) {
         }
         char msg[3072];
         snprintf(msg, sizeof msg, "%s\n\nThe log is at %s", line, path);
-        wchar_t wmsg[3072], wtitle[] = L"Afterglow";
-        if (MultiByteToWideChar(CP_UTF8, 0, msg, -1, wmsg, (int)(sizeof wmsg / sizeof wmsg[0])))
-            MessageBoxW(NULL, wmsg, wtitle, MB_OK | MB_ICONERROR);
+        win_message_box(msg);
     }
 #endif
 }
 
 /* <game>/config/afterglow.lock, held exclusively until the process ends (the OS drops it at exit or crash): the launcher's
-   ini::game_running asks it. Never unlinked. Held by another game already: logged, the start goes on. */
-static void game_lock(void) {
-    char path[MAX_PATH + 32];
-    const size_t n = hos_game_sub_prefix_a(path, sizeof path - 16, "config", 1);
-    if (!n) {
-        hos_log("hos: game lock: no path");
-        return;
-    }
+   ini::game_running asks it. Never unlinked. Taken in main() before log_start, so a second copy refuses before it rotates the log. */
+enum { LOCK_NO_PATH, LOCK_HELD, LOCK_BUSY, LOCK_UNOPENABLE };
+static char game_lock_path[MAX_PATH + 32];
+static int game_lock(void) {
+    char *path = game_lock_path;
+    const size_t n = hos_game_sub_prefix_a(path, MAX_PATH + 16, "config", 1);
+    if (!n) return LOCK_NO_PATH;
     memcpy(path + n, "afterglow.lock", 15);
 #ifdef _WIN32
     HANDLE h = CreateFileA(path, GENERIC_READ | GENERIC_WRITE, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE, NULL,
@@ -601,7 +605,7 @@ static void game_lock(void) {
         held = flock(fd, LOCK_EX | LOCK_NB) == 0;
     }
 #endif
-    hos_log("hos: game lock %s: %s", path, held ? "held" : opened ? "already held by another game (starting anyway)" : "could not be opened");
+    return held ? LOCK_HELD : opened ? LOCK_BUSY : LOCK_UNOPENABLE;
 }
 
 static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow.env first) */
@@ -664,7 +668,6 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
                         "       %s --check-online <ip:port> <ca> <ticket file> <pass file>\n", argv[0], argv[0]);
         return 2;
     }
-    game_lock();
     if (getenv("HOS_TRACE")) hos_trace = atoi(getenv("HOS_TRACE"));
     /* (afterglow) the main PLT stubs reach hos_trace_plt only while this is set (a64_lift.py): set before any guest
        code runs, from the same knobs hos_trace_plt reads */
@@ -983,7 +986,20 @@ int main(int argc, char **argv) {
         printf("%s %s\n", ok ? "@@done" : "@@error", msg);
         return ok ? 0 : 3;
     }
+    const int lock = game_lock();
+    if (lock == LOCK_BUSY) {   /* (no hos_log yet: log_start would rotate the running game's log away) */
+        const char *why = "Afterglow is already running from this game folder";
+        fprintf(stderr, "%s (%s is held)\n", why, game_lock_path);
+        for (int i = 1; i < argc; i++)
+            if (!strcmp(argv[i], "--prepare-shaders")) printf("@@error %s\n", why), fflush(stdout);
+#ifdef _WIN32
+        if (!win_console_attached && !win_stdio_redirected) win_message_box(why);
+#endif
+        return 4;
+    }
     log_start();   /* (after afterglow.env: HOS_LOG_SYNC there decides how the first line is written) */
+    if (lock == LOCK_NO_PATH) hos_log("hos: game lock: no path");
+    else hos_log("hos: game lock %s: %s", game_lock_path, lock == LOCK_HELD ? "held" : "could not be opened (starting anyway)");
     hos_crash_init(AFTERGLOW_VERSION);   /* (HOS_CRASH_REPORT=1: host/win/crash.c) */
     game_argc = argc, game_argv = argv;
     const int window = hos_display_init();

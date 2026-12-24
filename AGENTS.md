@@ -46,6 +46,7 @@ $WORK_DIR/afterglow $WORK_DIR/sa/image/image.bin --romfs $GAME_DIR/romfs --user 
 - The game never exits on its own. Run it in the background with a time budget (about 5 minutes), never in the foreground, and never stream its stdout into your context. Kill it when the budget runs out.
 - `HOS_AUDIO=0` runs without sound. Headless runs work under `gamescope --backend headless --expose-wayland -W 1920 -H 1080 --`.
 - One game per GPU at a time, and do not build on a machine while a run there is being measured.
+- A second game on the same work dir exits with code 4 (the first one holds `config/afterglow.lock`); use another work dir for a parallel run.
 - Renderer screenshots are `RX_VK_SHOT_W`x`RX_VK_SHOT_H` (default 1280x720) whatever the window size; check the `vk: swapchain` log line for the real size.
 
 ## Debugging
