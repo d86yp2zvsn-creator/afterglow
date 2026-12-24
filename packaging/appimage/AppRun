@@ -50,6 +50,26 @@ export VMA_DIR="$APPDIR/usr/lib/llvm-18/sysroot/usr/vma"
 export VULKAN_LOADER_DIR="$APPDIR/usr/lib/llvm-18/sysroot/usr/vulkan-loader"
 export PYTHONDONTWRITEBYTECODE=1
 
+# Fast-lift and chunk-codegen defaults matching scripts/converter/make_bundle.py --fast
+# (user-provided environment overrides always win).
+export AG_LIFT_VMOVE="${AG_LIFT_VMOVE-1}"
+export AG_LIFT_REGLOCALS="${AG_LIFT_REGLOCALS-1}"
+export AG_LIFT_FLAGLOCALS="${AG_LIFT_FLAGLOCALS-1}"
+export AG_LIFT_DEADFLAGS="${AG_LIFT_DEADFLAGS-1}"
+export AG_LIFT_DISPATCH="${AG_LIFT_DISPATCH-hash}"
+export AG_LIFT_HLEDIRECT="${AG_LIFT_HLEDIRECT-1}"
+export AG_LIFT_ADDRFOLD="${AG_LIFT_ADDRFOLD-1}"
+export AG_LIFT_BITOPS="${AG_LIFT_BITOPS-1}"
+export AG_LIFT_FPX_SLOW="${AG_LIFT_FPX_SLOW-1}"
+export AG_LIFT_ORDERED_LOADS="${AG_LIFT_ORDERED_LOADS-1}"
+export AG_LIFT_VINT="${AG_LIFT_VINT-1}"
+export AG_LIFT_VFMA="${AG_LIFT_VFMA-1}"
+export AG_LIFT_VFDIV="${AG_LIFT_VFDIV-1}"
+export AG_LIFT_DIRTYSUM="${AG_LIFT_DIRTYSUM-1}"
+export AG_LIFT_BLR_IC="${AG_LIFT_BLR_IC-1}"
+export AFTERGLOW_FUNC_SECTIONS="${AFTERGLOW_FUNC_SECTIONS-1}"
+export AFTERGLOW_CHUNK_CAPTURE="${AFTERGLOW_CHUNK_CAPTURE-1000}"
+
 
 if [ ! -x "$APPDIR/usr/bin/afterglow" ]; then
     echo "afterglow: usr/bin/afterglow is missing from the AppImage" >&2

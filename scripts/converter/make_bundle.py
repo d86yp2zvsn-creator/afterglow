@@ -55,11 +55,14 @@ MINGW_LINK_LIBS = ["-lSDL2", "-lavcodec", "-lswscale", "-lswresample", "-lavutil
 MINGW_SYS_LIBS = ["-lws2_32", "-lwinmm", "-lole32", "-lavrt", "-lbcrypt", "-lpsapi", "-ldwmapi", "-lshlwapi",
                   "-lgdi32", "-luser32", "-lkernel32", "-ladvapi32", "-lshell32",
                   "-lsynchronization"]   # (WaitOnAddress / WakeByAddressSingle, host/hos_kwait.h)
-# --fast: lift-time knobs (lifter/codegen.py) for a faster game. The manifest carries them to the player's own lift.
+# --fast: lift-time knobs (lifter/codegen.py) and chunk codegen knobs (scripts/build.py) for a faster game.
+# The manifest carries FAST_LIFT to the player's own lift and FAST_BUILD into the chunk compile flags; host
+# objects stay baseline x86-64 so the bundle still boots on x86-64-v2 CPUs (keep AppRun in sync).
 FAST_LIFT = {"AG_LIFT_VMOVE": "1", "AG_LIFT_REGLOCALS": "1", "AG_LIFT_FLAGLOCALS": "1", "AG_LIFT_DEADFLAGS": "1",
              "AG_LIFT_DISPATCH": "hash", "AG_LIFT_HLEDIRECT": "1", "AG_LIFT_ADDRFOLD": "1", "AG_LIFT_BITOPS": "1",
              "AG_LIFT_FPX_SLOW": "1", "AG_LIFT_ORDERED_LOADS": "1", "AG_LIFT_VINT": "1", "AG_LIFT_VFMA": "1",
              "AG_LIFT_VFDIV": "1", "AG_LIFT_DIRTYSUM": "1"}
+FAST_BUILD = {"AG_LIFT_BLR_IC": "1", "AFTERGLOW_FUNC_SECTIONS": "1", "AFTERGLOW_CHUNK_CAPTURE": "1000"}
 SELFTEST_TIMEOUT = 300   # (seconds; a hung selftest must fail the bundle, not hold CI)
 
 
@@ -616,10 +619,11 @@ def main():
     a = p.parse_args()
     if a.kernels and not (a.fast and os.path.isfile(os.path.join(a.kernels, "prepare.py"))):
         p.error("--kernels needs --fast and a folder with prepare.py")
-    for k in FAST_LIFT:   # (the runtime headers the host is compiled against are made with the same knobs as the lift)
+    for k in (*FAST_LIFT, *FAST_BUILD):   # (the runtime headers and dry-run flags match --fast, never ambient env)
         os.environ.pop(k, None)
     if a.fast:
         os.environ.update(FAST_LIFT)
+        os.environ.update(FAST_BUILD)
     if a.mingw:
         if a.sysroot_msvc:
             p.error("--sysroot-msvc is for the MSVC bundle; --mingw links with the library files in RX_WIN_SYSROOT")

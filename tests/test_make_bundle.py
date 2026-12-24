@@ -893,5 +893,19 @@ class TestPeImportsAndMingwToolDeps(unittest.TestCase):
             self.assertEqual(sorted(os.listdir(os.path.join(conv_lin, "bin"))), ["clang"])
 
 
+class TestFastReleaseKnobs(unittest.TestCase):
+    def test_release_workflow_passes_fast_to_make_bundle(self):
+        wf = read(os.path.join(REPO, ".forgejo", "workflows", "release.yml")).decode("utf-8")
+        lines = [l.strip() for l in wf.splitlines() if "make_bundle.py" in l]
+        self.assertEqual(len(lines), 1)
+        self.assertIn("--fast", lines[0])
+
+    def test_fast_build_stays_v2_safe_and_matches_apprun(self):
+        self.assertNotIn("AFTERGLOW_HOST_V3", make_bundle.FAST_BUILD)
+        apprun = read(os.path.join(REPO, "packaging", "appimage", "AppRun")).decode("utf-8")
+        for k, v in (*make_bundle.FAST_LIFT.items(), *make_bundle.FAST_BUILD.items()):
+            self.assertIn(f'export {k}="${{{k}-{v}}}"', apprun)
+
+
 if __name__ == "__main__":
     unittest.main()

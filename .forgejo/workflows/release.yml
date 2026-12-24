@@ -267,7 +267,7 @@ jobs:
           AFTERGLOW_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
           AFTERGLOW_SOURCE_TAG: ${{ needs.changes.outputs.tag }}
         run: |
-          python scripts/converter/make_bundle.py --out win-bundle --runtime-from work --launcher-from work/launcher --mingw --jobs 2
+          python scripts/converter/make_bundle.py --out win-bundle --runtime-from work --launcher-from work/launcher --mingw --jobs 2 --fast
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           foreach ($tool in @("clang.exe", "clang++.exe", "ld.lld.exe", "llvm-cxxfilt.exe", "llvm-windres.exe")) {
             python scripts/ci/win_start_check.py --clean-path --arg --version "win-bundle/converter/bin/$tool"
