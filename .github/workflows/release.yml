@@ -80,7 +80,7 @@ jobs:
             libc6-dev libgcc-13-dev libstdc++-13-dev linux-libc-dev binutils \
             pkg-config libvulkan-dev spirv-headers \
             libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
-            libopus-dev libssl-dev libsdl2-dev squashfs-tools unzip curl \
+            libopus-dev libssl-dev libsdl2-dev libzstd-dev squashfs-tools unzip curl \
             patchelf file \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
             libfreetype-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
@@ -221,6 +221,8 @@ jobs:
           WIN_VMA_SHA256: ${{ vars.WIN_VMA_SHA256 }}
           WIN_LZ4_SRC_URL: ${{ vars.WIN_LZ4_SRC_URL }}
           WIN_LZ4_SRC_SHA256: ${{ vars.WIN_LZ4_SRC_SHA256 }}
+          WIN_ZSTD_SRC_URL: ${{ vars.WIN_ZSTD_SRC_URL }}
+          WIN_ZSTD_SRC_SHA256: ${{ vars.WIN_ZSTD_SRC_SHA256 }}
         run: ./scripts/ci/windows_mingw_setup.ps1
 
       - name: Build the Windows launcher
@@ -272,6 +274,11 @@ jobs:
         run: |
           python scripts/converter/make_bundle.py --out win-bundle --runtime-from work --launcher-from work/launcher --mingw --jobs 2 --fast
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zstdLib = "win-bundle/converter/sysroot/lib/libzstd.a"
+          if (-not (Test-Path -LiteralPath $zstdLib)) { throw "converter bundle is missing $zstdLib" }
+          $manifest = Get-Content -Raw -LiteralPath "win-bundle/converter/manifest.json" | ConvertFrom-Json
+          if ($manifest.link_libs -notcontains "-lzstd") { throw "win-bundle converter manifest.json link_libs has no -lzstd" }
+          if (-not (Test-Path -LiteralPath "win-bundle/converter/prebuilt/obj_v3")) { throw "win-bundle missing prebuilt/obj_v3" }
           foreach ($tool in @("clang.exe", "clang++.exe", "ld.lld.exe", "llvm-cxxfilt.exe", "llvm-windres.exe", "llvm-profdata.exe")) {
             python scripts/ci/win_start_check.py --clean-path --arg --version "win-bundle/converter/bin/$tool"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -327,16 +334,51 @@ jobs:
           name: windows-release
           path: dist
 
-      - name: Checksum and publish GitHub Release
+      - name: Stamp the publish time
+        id: meta
+        run: echo "published=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Generate and sign the update manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          RELEASE_VERSION: ${{ needs.changes.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.changes.outputs.channel }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          RELEASE_COMMIT_TIME: ${{ needs.changes.outputs.commit_time }}
+          RELEASE_PUBLISHED: ${{ steps.meta.outputs.published }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, os.path.join("scripts", "ci"))
+          import forgejo_release as fr
+
+          key = os.environ.get("UPDATE_SIGNING_KEY", "")
+          if not key.strip():
+              raise SystemExit("set the UPDATE_SIGNING_KEY repository secret")
+          openssl = fr.require_openssl()
+          fr.check_signing_key(openssl, key, os.getcwd())
+          channel = os.environ["RELEASE_CHANNEL"]
+          fr.prepare_dist(
+              os.path.join(os.getcwd(), "dist"),
+              os.environ["RELEASE_VERSION"],
+              channel,
+              os.environ["RELEASE_COMMIT"],
+              os.environ["RELEASE_PUBLISHED"],
+              channel == "prerelease",
+              int(os.environ["RELEASE_COMMIT_TIME"]),
+              key,
+          )
+          PY
+
+      - name: Publish GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
           RELEASE_TAG: ${{ needs.changes.outputs.tag }}
           RELEASE_VERSION: ${{ needs.changes.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.changes.outputs.channel }}
         run: |
           cd dist
-          for f in afterglow-*-linux-x86_64.AppImage afterglow-*-windows-x86_64.zip; do
-            sha256sum "$f" > "${f}.sha256"
-          done
           ls -la
           cat <<'EOF' > /tmp/release_notes.md
           Preview release built from `Afterglow/afterglow` `main` (`a952967`) plus open PRs:
@@ -344,17 +386,70 @@ jobs:
           - **PR #106**: Consistent `-ffp-contract=off` on FMA-capable builds
           - **PR #107**: Clean-room on-PC local PGO tuning (Windows & Linux)
           - **PR #108**: Parallel C chunk emission on Windows (~4x faster emit / ~3.1x faster total lift) + live lift progress & ETA
+          - **PR #109**: `x86-64-v3` host objects (`prebuilt/obj_v3`) in Windows fast bundles, pre-AVX2 `--march v2` fix, and Linux AppRun v3 auto-enable
+          - **PR #110**: Static `HOS_HAVE_ZSTD` in Windows & Linux release bundles (fixes Bot Match / Battle Remembrance menus)
+          - **PR #111**: 4K GPU arena headroom (+2 GB demand-committed), auto-enabled C8 safety guard, and viewport-aware 1440p/4K UI scaling (eliminates Hub crashes, pitch-black Hub lighting, and 1440p UI squish)
+          - **GitHub Releases self-update**: Launcher checks and self-updates directly from GitHub Releases with signed manifests (while keeping `dusk-plugin` updates on Gitea)
 
           ### Windows quick start
           1. Download `afterglow-*-windows-x86_64.zip` and extract to a clean folder.
           2. Run `afterglow.exe`, pick your game dump folder, and click **Convert my game**.
-          3. Optional: after playing, open **Settings -> Advanced -> Tuning** to record and apply a local PGO profile.
+          3. Future GitHub preview releases will appear under **Check for updates** in the launcher.
           EOF
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" ./* --clobber
           else
-            gh release create "$RELEASE_TAG" ./* \
-              --title "Afterglow ${RELEASE_VERSION} (PRs #100, #106, #107, #108)" \
-              --notes-file /tmp/release_notes.md \
-              --prerelease
+            if [ "$RELEASE_CHANNEL" = "prerelease" ]; then
+              gh release create "$RELEASE_TAG" ./* \
+                --target "$GITHUB_SHA" \
+                --title "Afterglow ${RELEASE_VERSION}" \
+                --notes-file /tmp/release_notes.md \
+                --prerelease
+            else
+              gh release create "$RELEASE_TAG" ./* \
+                --target "$GITHUB_SHA" \
+                --title "Afterglow ${RELEASE_VERSION}" \
+                --notes-file /tmp/release_notes.md
+            fi
           fi
+
+      - name: Prune old GitHub prereleases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_TAG: ${{ needs.changes.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          sys.path.insert(0, os.path.join("scripts", "ci"))
+          import forgejo_release as fr
+
+          repo = os.environ["GH_REPO"]
+          def gh(*args):
+              r = subprocess.run(["gh", *args], capture_output=True, text=True)
+              if r.returncode:
+                  raise SystemExit(f"gh {' '.join(args)}: {r.stderr.strip() or r.stdout.strip()}")
+              return r.stdout
+
+          releases, page = [], 1
+          while True:
+              batch = json.loads(gh("api", f"repos/{repo}/releases?per_page=100&page={page}"))
+              if not isinstance(batch, list) or not batch:
+                  break
+              releases.extend(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          doomed = fr.select_pruned(
+              releases, 10,
+              current_tag=os.environ["CURRENT_TAG"],
+              protected_tags=fr.pinned_tags("."),
+          )
+          for rel in doomed:
+              tag = rel.get("tag_name")
+              if tag:
+                  gh("release", "delete", tag, "--cleanup-tag", "--yes")
+                  print(f"pruned {tag}")
+          print(f"retention: kept newest 10 prereleases, deleted {len(doomed)}")
+          PY
