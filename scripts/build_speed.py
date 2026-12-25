@@ -239,8 +239,8 @@ class Speed:
                         ([] if self.march == "none" else ["-march=" + self.march])
             else:
                 flags = flags + ["-march=x86-64-v3"]
-            if not self.nofma and not MAC:   # (the chunks' -mfma -ffp-contract=off; A64_FPX_FMA3=0 drops both)
-                flags = flags + ["-mfma", "-ffp-contract=off"]
+            if not MAC:   # (x86-64-v3 enables FMA; keep -ffp-contract=off even when A64_FPX_FMA3=0 drops -mfma)
+                flags = flags + (["-mfma"] if not self.nofma else []) + ["-ffp-contract=off"]
         else:
             flags = list(flags)
         return flags + (["-DRECOMP_FPX_PROBE_STATS"] if self.fpx_probe else []) + \

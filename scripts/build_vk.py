@@ -354,9 +354,7 @@ def main():
         print(f"VK PGO: OPTIMIZED ({pgo_use})")
     vk_arch = os.environ.get("AFTERGLOW_VK_ARCH") or ""
     if vk_arch:
-        cxx_flags.append(f"-march={vk_arch}")
-        if "-ffp-contract=off" not in cxx_flags:
-            cxx_flags.append("-ffp-contract=off")
+        cxx_flags.extend([f"-march={vk_arch}", "-ffp-contract=off"])
         print(f"VK ARCH: -march={vk_arch}")
     print("afterglow " + version_flag(args.repo).split('"')[1])
 

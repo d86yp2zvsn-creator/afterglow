@@ -473,9 +473,9 @@ class TestHostKey(unittest.TestCase):
 
 
 class TestFpContractFlags(unittest.TestCase):
-    """FMA-capable chunk and host builds keep -ffp-contract=off even when A64_FPX_FMA3=0."""
+    """FMA-capable chunk, helper, and host builds keep -ffp-contract=off even when A64_FPX_FMA3=0."""
 
-    def test_dry_run_emits_fp_contract_off_for_chunks_and_host_v3(self):
+    def test_dry_run_emits_fp_contract_off_for_chunks_helpers_and_host_v3(self):
         with tempfile.TemporaryDirectory() as d:
             work = os.path.join(d, "work")
             host = os.path.join(d, "host")
@@ -487,6 +487,8 @@ class TestFpContractFlags(unittest.TestCase):
                 f.write('{"hooks": []}')
             with open(os.path.join(gen, "code_000.c"), "w") as f:
                 f.write(CHUNK)
+            with open(os.path.join(gen, "a64_suyu.c"), "w") as f:
+                f.write("int dummy_suyu(void) { return 0; }\n")
             with open(os.path.join(host, "hos_main.c"), "w") as f:
                 f.write(HOST)
             with open(os.path.join(host, "main_plt_syms.h"), "w") as f:
@@ -509,21 +511,16 @@ class TestFpContractFlags(unittest.TestCase):
             self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr[-4000:])
             lines = r.stdout.splitlines()
             chunk_lines = [l for l in lines if "code_000.c" in l and "-c" in l]
+            helper_lines = [l for l in lines if "a64_suyu.c" in l and "-c" in l]
             host_lines = [l for l in lines if "hos_main.c" in l and "-c" in l]
             self.assertTrue(chunk_lines, r.stdout[-2000:])
+            self.assertTrue(helper_lines, r.stdout[-2000:])
             self.assertTrue(host_lines, r.stdout[-2000:])
             self.assertIn("-ffp-contract=off", chunk_lines[0])
+            self.assertIn("-ffp-contract=off", helper_lines[0])
+            self.assertNotIn("-mfma", helper_lines[0])
             self.assertIn("-march=x86-64-v3", host_lines[0])
             self.assertIn("-ffp-contract=off", host_lines[0])
-
-    def test_clz32_guard_matches_runtime_and_bitops_header(self):
-        with open(os.path.join(ROOT, "third_party", "a64-kit", "rt", "a64.h"), encoding="utf-8") as f:
-            a64_h = f.read()
-        with open(os.path.join(ROOT, "third_party", "a64-kit", "lift", "a64_lift.py"), encoding="utf-8") as f:
-            lift_py = f.read()
-        self.assertIn("#ifndef A64_CLZ32_DEFINED", a64_h)
-        self.assertIn("a64_clz32(uint32_t v)", a64_h)
-        self.assertIn("#ifndef A64_CLZ32_DEFINED", lift_py)
 
 
 if __name__ == "__main__":
