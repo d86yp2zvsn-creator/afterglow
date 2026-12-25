@@ -1,4 +1,4 @@
-//! (afterglow) Launcher self-update: the Forgejo release feed, version identity, checksum manifest, target
+//! (afterglow) Launcher self-update: the GitHub preview release feed, version identity, checksum manifest, target
 //! detection, verified download, and the Linux AppImage / Windows bundle apply primitives.
 //! Off by default: `AG_AUTO_UPDATE=1` only checks at start; `--check-update` asks once and changes nothing.
 use std::collections::BTreeMap;
@@ -10,8 +10,10 @@ use std::time::Duration;
 
 use sha2::{Digest, Sha256};
 
-/// Release feed base: the Forgejo releases API of Afterglow/afterglow on git.duskbluds.com.
-pub const FEED_URL: &str = "https://git.duskbluds.com/api/v1/repos/Afterglow/afterglow/releases";
+/// Release feed base: the GitHub releases API of the GitHub preview repository.
+pub const FEED_URL: &str = "https://api.github.com/repos/d86yp2zvsn-creator/afterglow/releases";
+/// User-Agent for feed, manifest and asset requests; GitHub's REST API requires one.
+pub const FEED_USER_AGENT: &str = concat!("afterglow-launcher/", env!("CARGO_PKG_VERSION"));
 /// Per-release checksum manifest asset; CI uploads it with every release, signed as `MANIFEST_SIG`.
 pub const MANIFEST_ASSET: &str = "afterglow-manifest.json";
 /// Ed25519 signature over the exact bytes of `MANIFEST_ASSET`, base64 on one line.
@@ -113,7 +115,7 @@ pub struct Release {
     pub assets: Vec<ReleaseAsset>,
 }
 
-/// Parse the Forgejo release list JSON (`GET /api/v1/repos/{owner}/{repo}/releases`).
+/// Parse the release list JSON (`GET /repos/{owner}/{repo}/releases` or Forgejo `/api/v1/repos/.../releases`).
 pub fn parse_releases(text: &str) -> Result<Vec<Release>, String> {
     let v: serde_json::Value = serde_json::from_str(text).map_err(|e| format!("release feed is not JSON: {}", e))?;
     let arr = v.as_array().ok_or_else(|| "release feed is not a JSON array".to_string())?;
@@ -372,11 +374,9 @@ pub enum CheckOutcome {
 
 fn feed_list_url(feed_base: &str) -> String {
     let base = feed_base.trim().trim_end_matches('/');
-    if base.contains('?') {
-        format!("{}&limit=50", base)
-    } else {
-        format!("{}?limit=50", base)
-    }
+    let sep = if base.contains('?') { '&' } else { '?' };
+    // GitHub reads per_page; Forgejo (AG_UPDATE_URL override) reads limit; each ignores the other.
+    format!("{base}{sep}per_page=50&limit=50")
 }
 
 pub(crate) fn ensure_crypto_provider() {
@@ -392,7 +392,10 @@ pub(crate) fn ensure_crypto_provider() {
 
 pub(crate) fn http_agent(timeout: Option<Duration>) -> ureq::Agent {
     ensure_crypto_provider();
-    let config = ureq::Agent::config_builder().timeout_global(timeout).build();
+    let config = ureq::Agent::config_builder()
+        .timeout_global(timeout)
+        .user_agent(FEED_USER_AGENT)
+        .build();
     ureq::Agent::new_with_config(config)
 }
 
@@ -1470,7 +1473,7 @@ mod tests {
         spawn_server(
             listener,
             vec![
-                ("/releases?limit=50".into(), rel_json.into_bytes()),
+                ("/releases?per_page=50&limit=50".into(), rel_json.into_bytes()),
                 ("/m".into(), manifest.into_bytes()),
                 ("/m.sig".into(), sig.into_bytes()),
             ],
@@ -1854,7 +1857,7 @@ mod tests {
         spawn_server(
             listener,
             vec![
-                ("/releases?limit=50".into(), rel_json.as_bytes().to_vec()),
+                ("/releases?per_page=50&limit=50".into(), rel_json.as_bytes().to_vec()),
                 ("/manifest".into(), manifest.as_bytes().to_vec()),
                 ("/manifest.sig".into(), sig.as_bytes().to_vec()),
             ],
@@ -1880,7 +1883,7 @@ mod tests {
         ensure_crypto_provider();
         ensure_crypto_provider();
         // a second check must not panic (AlreadySet ignored)
-        let port = serve(vec![("/releases?limit=50".into(), b"[]".to_vec())], 1);
+        let port = serve(vec![("/releases?per_page=50&limit=50".into(), b"[]".to_vec())], 1);
         let base = format!("http://127.0.0.1:{}/releases", port);
         let out = check(&base, Channel::Stable).unwrap();
         assert!(matches!(out, CheckOutcome::UpToDate { .. }));
