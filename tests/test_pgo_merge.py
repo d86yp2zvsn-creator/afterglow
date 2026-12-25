@@ -236,7 +236,7 @@ class TestRealTools(unittest.TestCase):
                 "#endif\n"
                 "    return r;\n"
                 "}\n"
-                "static void on_exit(void) { write_once(); __llvm_profile_set_filename("
+                "static void flush_on_exit(void) { write_once(); __llvm_profile_set_filename("
                 + ('"NUL"' if os.name == "nt" else '"/dev/null"')
                 + "); }\n"
                 "__attribute__((noinline)) int hot(int n) { int s = 0; for (int i = 0; i < n; i++) s += i; return s; }\n"
@@ -244,7 +244,7 @@ class TestRealTools(unittest.TestCase):
                 "    snprintf(fin, sizeof fin, \"%s\", __llvm_profile_get_filename());\n"
                 "    snprintf(tmp, sizeof tmp, \"%s.part\", fin);\n"
                 "    __llvm_profile_set_filename(tmp);\n"
-                "    atexit(on_exit);\n"
+                "    atexit(flush_on_exit);\n"
                 "    volatile int x = hot(100);\n"
                 "    if (write_once() != 0) return 2;\n"
                 "    x += hot(200);\n"
