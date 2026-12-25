@@ -36,7 +36,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             build-essential clang lld llvm pkg-config python3 python3-lz4 \
             libsdl2-dev libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
-            libopus-dev libssl-dev libvulkan-dev spirv-headers \
+            libopus-dev libssl-dev libzstd-dev libvulkan-dev spirv-headers \
             libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
             libfreetype-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
             libxcb-xfixes0-dev libxcb-xkb-dev libxcb-xinput-dev libxcb-randr0-dev \
@@ -118,10 +118,10 @@ jobs:
           python3 -c 'import os, sys; sys.path[:0] = [os.path.abspath("scripts"), os.path.abspath("scripts/converter")]; import make_bundle; make_bundle.runtime_gen(os.path.abspath("ci-work"))'
           printf '#define AFTERGLOW_VERSION "ci"\n' > "$WORK/sa/build/afterglow_version.h"
           GEN="$WORK/sa/gen"
-          read -r -a CFLAGS_ARR <<< "$(pkg-config --cflags sdl2 libavcodec libswscale libswresample libavutil opus openssl)"
+          read -r -a CFLAGS_ARR <<< "$(pkg-config --cflags sdl2 libavcodec libswscale libswresample libavutil opus openssl libzstd)"
           for f in host/*.c host/posix/*.c; do
             clang -fsyntax-only -O2 -g0 -I"$GEN" -Ihost -I"$WORK/sa/build" -Ihost/posix \
-              -Ithird_party/stb -D_GNU_SOURCE "${CFLAGS_ARR[@]}" "$f"
+              -Ithird_party/stb -D_GNU_SOURCE -DHOS_HAVE_ZSTD "${CFLAGS_ARR[@]}" "$f"
           done
           clang -fsyntax-only -O2 -g0 -DAFTERGLOW_PGO_GEN -I"$GEN" -Ihost -Ihost/posix -D_GNU_SOURCE host/posix/prof.c
           for f in host/*.cpp; do
@@ -186,6 +186,8 @@ jobs:
           WIN_VMA_SHA256: ${{ vars.WIN_VMA_SHA256 }}
           WIN_LZ4_SRC_URL: ${{ vars.WIN_LZ4_SRC_URL }}
           WIN_LZ4_SRC_SHA256: ${{ vars.WIN_LZ4_SRC_SHA256 }}
+          WIN_ZSTD_SRC_URL: ${{ vars.WIN_ZSTD_SRC_URL }}
+          WIN_ZSTD_SRC_SHA256: ${{ vars.WIN_ZSTD_SRC_SHA256 }}
           WIN_MINGW_TESTS: ${{ vars.WIN_MINGW_TESTS }}
         run: ./scripts/ci/windows_mingw_setup.ps1
 
@@ -232,6 +234,10 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/converter/make_bundle.py --out win-bundle --runtime-from work --launcher-from work/launcher --mingw --jobs 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zstdLib = "win-bundle/converter/sysroot/lib/libzstd.a"
+          if (-not (Test-Path -LiteralPath $zstdLib)) { throw "converter bundle is missing $zstdLib" }
+          $manifest = Get-Content -Raw -LiteralPath "win-bundle/converter/manifest.json" | ConvertFrom-Json
+          if ($manifest.link_libs -notcontains "-lzstd") { throw "win-bundle converter manifest.json link_libs has no -lzstd" }
           foreach ($tool in @("clang.exe", "clang++.exe", "ld.lld.exe", "llvm-cxxfilt.exe", "llvm-windres.exe", "llvm-profdata.exe")) {
             python scripts/ci/win_start_check.py --clean-path --arg --version "win-bundle/converter/bin/$tool"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
@@ -293,7 +299,7 @@ jobs:
 
       - name: Homebrew dependencies
         run: |
-          brew install molten-vk vulkan-loader vulkan-headers spirv-headers sdl3 ffmpeg opus openssl pkgconf
+          brew install molten-vk vulkan-loader vulkan-headers spirv-headers sdl3 ffmpeg opus openssl pkgconf zstd
           python3 -m pip install --user lz4
 
       - name: Set up Rust 1.100.0
@@ -320,10 +326,10 @@ jobs:
             fi
           done
           PC="$(command -v pkg-config || command -v pkgconf)"
-          read -r -a CFLAGS_ARR <<< "$("$PC" --cflags libavcodec libswscale libswresample libavutil opus openssl)"
+          read -r -a CFLAGS_ARR <<< "$("$PC" --cflags libavcodec libswscale libswresample libavutil opus openssl libzstd)"
           for f in host/*.c host/posix/*.c; do
             clang -fsyntax-only -O2 -g0 -I"$GEN" -Ihost -I"$WORK/sa/build" -Ihost/posix \
-              -Ithird_party/stb -D_GNU_SOURCE -D_DARWIN_C_SOURCE "${CFLAGS_ARR[@]}" "$f"
+              -Ithird_party/stb -D_GNU_SOURCE -D_DARWIN_C_SOURCE -DHOS_HAVE_ZSTD "${CFLAGS_ARR[@]}" "$f"
           done
           clang -fsyntax-only -O2 -g0 -DAFTERGLOW_PGO_GEN -I"$GEN" -Ihost -Ihost/posix -D_GNU_SOURCE -D_DARWIN_C_SOURCE host/posix/prof.c
           for f in host/*.cpp; do

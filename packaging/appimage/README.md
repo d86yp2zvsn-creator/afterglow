@@ -79,7 +79,7 @@ sudo apt-get install -y clang-18 lld-18 llvm-18 libclang-common-18-dev libclang-
   libc6-dev libgcc-13-dev libstdc++-13-dev linux-libc-dev binutils \
   pkg-config libvulkan-dev spirv-headers \
   libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
-  libopus-dev libssl-dev libsdl2-dev squashfs-tools unzip curl patchelf file
+  libopus-dev libssl-dev libsdl2-dev libzstd-dev squashfs-tools unzip curl patchelf file
 # noble's libvulkan-dev is 1.3.275, too old for gpu/vk/vk_main.cpp:276-281
 # (VK_PIPELINE_ROBUSTNESS_BUFFER_BEHAVIOR_*_2 needs VK_HEADER_VERSION >= 400).
 # Install Vulkan-Headers >= 1.4 (here 1.4.363) before building afterglow_vk.so,
@@ -144,7 +144,8 @@ Host-supplied on purpose (`is_host_lib`, do **not** bundle):
   `libudev*`, `libxshmfence*`, `libexpat*`.
 - generic runtime libs present on every desktop: `libzstd*`, `libz.so*`,
   `liblzma*`, `libbz2*`, `libffi*`, `libfontconfig*`, `libfreetype*`,
-  `libasound*`.
+  `libasound*`. (`libzstd.so`/`libzstd.a` still go into the sysroot for
+  `-lzstd` at lift time, but `libzstd.so.1` is not bundled under `usr/lib`.)
 
 `is_host_lib` was checked against the noble `mesa-vulkan-drivers` 24.0.5 ICDs
 (libvulkan_{intel,intel_hasvk,lvp,radeon,virtio}.so) and the bundle's runtime

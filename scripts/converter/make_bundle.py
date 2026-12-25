@@ -3,7 +3,7 @@
 
   scripts\\converter\\make_bundle.cmd --out <bundle folder> --deps <work dir>\\deps --runtime-from <folder>
                                      [--launcher-from <work dir>\\launcher] [--mingw]
-                                     [--lz4-src <lz4 source folder>]
+                                     [--lz4-src <lz4 source folder>] [--zstd-src <zstd source folder>]
 
 Reads no game file: the host objects are compiled here against the lifter's game-independent runtime headers
 (rtgen / a64_rtgen output), with build.py's own flags (taken from `build.py --dry-run --runtime-only`). --runtime-from
@@ -281,22 +281,29 @@ def parse_dry_run(lines):
 
 
 def flags_of(cmd, gen, sysroot=None):
-    """a compile command's flags with the bundle's placeholders: {gen}, and {sysroot} for the Windows libraries"""
+    """a compile command's flags with the bundle's placeholders: {gen}, {sysroot} for the Windows libraries and
+    {zstd} for the zstd source tree"""
     i = cmd.index("-MD")
     sysroot_abs = os.path.normpath(os.path.abspath(sysroot)) if sysroot else None
+    zstd_src = os.environ.get("AG_ZSTD_SRC", "")
+    zstd_abs = os.path.normpath(os.path.abspath(zstd_src)) if zstd_src else None
     out = []
     for t in cmd[1:i]:
         if t == "-I" + gen:
             t = "-I{gen}"
-        elif sysroot_abs and t.startswith("-I"):
+        elif t.startswith("-I") and (sysroot_abs or zstd_abs):
             path = os.path.normpath(os.path.abspath(t[2:]))
-            try:
-                inside = os.path.commonpath([sysroot_abs, path]) == sysroot_abs
-            except ValueError:   # (another drive on Windows)
-                inside = False
-            if inside:
-                rel = os.path.relpath(path, sysroot_abs)
-                t = "-I{sysroot}" + ("" if rel == "." else "/" + rel.replace(os.sep, "/"))
+            for root_abs, name in ((sysroot_abs, "sysroot"), (zstd_abs, "zstd")):
+                if not root_abs:
+                    continue
+                try:
+                    inside = os.path.commonpath([root_abs, path]) == root_abs
+                except ValueError:   # (another drive on Windows)
+                    inside = False
+                if inside:
+                    rel = os.path.relpath(path, root_abs)
+                    t = "-I{%s}" % name + ("" if rel == "." else "/" + rel.replace(os.sep, "/"))
+                    break
         out.append(t)
     return out
 
@@ -319,6 +326,27 @@ def lz4_source(arg=None):
         raise SystemExit("--lz4-src is not set to lz4's source folder (its lib\\lz4.c is missing): pass "
                          "--lz4-src <lz4 folder> or set AG_LZ4_SRC (got %r)" % (root or None))
     return path
+
+
+def zstd_source(arg):
+    """Validate an explicit --zstd-src folder (missing lib/zstd.h or lib/{common,compress,decompress} fails fast)."""
+    src = os.path.join(arg, "lib")
+    if (not os.path.isfile(os.path.join(src, "zstd.h")) or
+            not all(os.path.isdir(os.path.join(src, d)) for d in ("common", "compress", "decompress"))):
+        raise SystemExit("--zstd-src is not a zstd source folder (missing lib/zstd.h or "
+                         "lib/{common,compress,decompress}): got %r" % (arg,))
+    return arg
+
+
+def cleanup_scratch(scratch, is_mingw=False):
+    """Remove the temporary _make folder without following an MSVC deps junction."""
+    link = os.path.join(scratch, "deps")   # (the junction itself, never what it points to)
+    if not is_mingw:
+        if os.path.islink(link):
+            os.remove(link)
+        elif os.path.isdir(link):
+            os.rmdir(link)
+    shutil.rmtree(scratch, ignore_errors=True)
 
 
 def runtime_dlls(bin_dir, libs):
@@ -635,6 +663,39 @@ def place_mingw(conv, a, man):
     lic_dir = os.path.join(sysroot, "share", "licenses")
     if os.path.isdir(lic_dir):
         place_tree(lic_dir, os.path.join(conv, "sysroot", "licenses"), link=False)
+    # static zstd for host/dusk_fullmap.c: built from AG_ZSTD_SRC here, or the sysroot's own static libzstd.a.
+    # (-lzstd is not in MINGW_LINK_LIBS: runtime_dlls only stages the DLLs the link names, and zstd is static;
+    #  drop any staged libzstd.dll.a so lld never links dynamically against an unstaged libzstd.dll)
+    import build
+    scratch = os.path.join(os.path.dirname(os.path.abspath(conv)), "_make")
+    os.makedirs(scratch, exist_ok=True)
+    zstd_src = getattr(a, "zstd_src", None) or os.environ.get("AG_ZSTD_SRC", "")
+    zstd = None
+    if zstd_src:
+        old_zstd = os.environ.get("AG_ZSTD_SRC")
+        os.environ["AG_ZSTD_SRC"] = zstd_src
+        try:
+            zstd = build.mingw_zstd(scratch, [mingw_tool(mroot, "clang"), "--target=x86_64-w64-mingw32",
+                                              "-D_CRT_SECURE_NO_WARNINGS", "-mcx16"], make=True)
+        finally:
+            if old_zstd is None:
+                os.environ.pop("AG_ZSTD_SRC", None)
+            else:
+                os.environ["AG_ZSTD_SRC"] = old_zstd
+    zstd_lib = os.path.join(conv, "sysroot", "lib", "libzstd.a")
+    zstd_imp = os.path.join(conv, "sysroot", "lib", "libzstd.dll.a")
+    if os.path.isfile(zstd_imp):
+        os.remove(zstd_imp)
+    if zstd:
+        _cflags, built = zstd
+        place(built, zstd_lib, link=False)
+        lic = os.path.join(zstd_src, "LICENSE")
+        if os.path.isfile(lic):
+            place(lic, os.path.join(conv, "sysroot", "licenses", "zstd-LICENSE.txt"), link=False)
+        man["link_libs"].append("-lzstd")
+        print("mingw: libzstd.a from zstd source %s" % zstd_src)
+    elif os.path.isfile(zstd_lib):
+        man["link_libs"].append("-lzstd")
     runtime = ["afterglow_vk.dll"]
     bin_dir = os.path.join(sysroot, "bin")
     launcher_dlls = runtime_dlls(bin_dir, MINGW_LINK_LIBS)
@@ -671,6 +732,9 @@ def main():
                         "target and the MSVC / SDK libraries")
     p.add_argument("--lz4-src", default=os.environ.get("AG_LZ4_SRC"),
                    help="lz4 source folder (its lib\\lz4.c builds the bundle's lz4.dll; default: AG_LZ4_SRC)")
+    p.add_argument("--zstd-src", default=None,
+                   help="zstd source folder (its lib\\zstd.h enables HOS_HAVE_ZSTD in the host and builds the "
+                        "--mingw bundle's libzstd.a; default: AG_ZSTD_SRC)")
     p.add_argument("--jobs", type=int, default=2)
     p.add_argument("--fast", action="store_true", help="the player's lift uses the faster knobs (FAST_LIFT)")
     p.add_argument("--kernels", metavar="DIR",
@@ -683,6 +747,8 @@ def main():
     if a.fast:
         os.environ.update(FAST_LIFT)
         os.environ.update(FAST_BUILD)
+    if a.zstd_src:
+        os.environ["AG_ZSTD_SRC"] = zstd_source(a.zstd_src)
     if a.mingw:
         if a.sysroot_msvc:
             p.error("--sysroot-msvc is for the MSVC bundle; --mingw links with the library files in RX_WIN_SYSROOT")
@@ -716,8 +782,10 @@ def main():
     sysroot = os.environ.get("RX_WIN_SYSROOT", "") if a.mingw else None
     hostc = next(c for c in cmds if c[c.index("-c") + 1].endswith("hos_patches.c"))
     man["flags"] = {"chunk": flags_of(chunk, gen, sysroot), "gen": flags_of(genh, gen, sysroot)}
-    def on_pc(cmd):   # (a host file's flags, for one compiled on the player's PC as host files are here)
-        return [f.replace(REPO, "{src}").replace(scratch, "{out}") for f in flags_of(cmd, gen, sysroot)]
+    def on_pc(cmd):   # (a host file's flags, for one compiled on the player's PC; neither kernels nor prof.c include zstd.h)
+        return [f.replace(REPO, "{src}").replace(scratch, "{out}")
+                for f in flags_of(cmd, gen, sysroot)
+                if f != "-DHOS_HAVE_ZSTD" and not f.startswith("-I{zstd}")]
     if a.kernels:
         man["flags"]["kernels"] = on_pc(hostc) + ["-march=x86-64-v3", "-ffp-contract=off"]
     if a.mingw:   # (the tuning's recording build compiles this one file again, with the profile writer in it)
@@ -870,12 +938,7 @@ def main():
             shutil.rmtree(p)
         elif os.path.lexists(p):
             os.remove(p)
-    link = os.path.join(scratch, "deps")   # (the junction itself, never what it points to)
-    if os.path.islink(link):
-        os.remove(link)
-    elif os.path.isdir(link):
-        os.rmdir(link)
-    shutil.rmtree(scratch, ignore_errors=True)
+    cleanup_scratch(scratch, a.mingw)
     print("bundle: %s (version %s)" % (root, man["version"]))
 
 

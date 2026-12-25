@@ -14,6 +14,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import types
 import unittest
 import zipfile
@@ -24,6 +25,8 @@ sys.path.insert(0, os.path.join(REPO, "scripts", "converter"))
 sys.path.insert(0, os.path.join(REPO, "third_party", "a64-kit", "tools"))
 import make_bundle  # noqa: E402
 import toolchain  # noqa: E402
+sys.path.insert(0, os.path.join(REPO, "scripts"))
+import build  # noqa: E402
 sys.path.insert(0, os.path.join(REPO, "scripts", "ci"))
 import source_notice  # noqa: E402
 
@@ -244,6 +247,17 @@ class TestMingwPieces(unittest.TestCase):
                          ["--target=x86_64-w64-mingw32", "-mcx16", "-O2", "-I{gen}", "-I" + sysroot + "/include",
                           "-I" + sysroot + "/include/SDL2", "-march=x86-64-v3"])
 
+    def test_flags_of_zstd_source_placeholder(self):
+        gen, zstd = "/w/sa/gen", "/w/zstd/zstd-1.5.7"
+        cmd = ["/w/mingw/bin/clang", "-I" + gen, "-I" + zstd + "/lib", "-DHOS_HAVE_ZSTD",
+               "-MD", "-MF", "/o/x.d", "-c", "/w/host/x.c", "-o", "/o/x.o"]
+        with mock.patch.dict(os.environ, {"AG_ZSTD_SRC": zstd}):
+            self.assertEqual(make_bundle.flags_of(cmd, gen),
+                             ["-I{gen}", "-I{zstd}/lib", "-DHOS_HAVE_ZSTD"])
+        with mock.patch.dict(os.environ, {"AG_ZSTD_SRC": ""}):
+            self.assertEqual(make_bundle.flags_of(cmd, gen),
+                             ["-I{gen}", "-I" + zstd + "/lib", "-DHOS_HAVE_ZSTD"])
+
     def test_flags_of_relative_sysroot_and_sibling_prefix(self):
         cwd = os.getcwd()
         with tempfile.TemporaryDirectory() as d:
@@ -338,7 +352,7 @@ class TestMingwPieces(unittest.TestCase):
         os.makedirs(conv, exist_ok=True)
         man = {}
         calls = []
-        env = {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot, "AG_LZ4_SRC": lz4_src}
+        env = {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot, "AG_LZ4_SRC": lz4_src, "AG_ZSTD_SRC": ""}
         with mock.patch.dict(os.environ, env), mock.patch.object(make_bundle, "run", calls.append):
             with contextlib.redirect_stdout(io.StringIO()):
                 make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=runtime_from), man)
@@ -445,7 +459,7 @@ class TestMingwPieces(unittest.TestCase):
             os.makedirs(conv)
             man = {}
             with mock.patch.dict(os.environ, {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot,
-                                              "AG_LZ4_SRC": lz4_src}), \
+                                              "AG_LZ4_SRC": lz4_src, "AG_ZSTD_SRC": ""}), \
                     mock.patch.object(make_bundle, "run", lambda cmd: None), contextlib.redirect_stdout(io.StringIO()):
                 make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=runtime_from), man)
             self.assertEqual(man["runtime"][-1], "SDL3.dll")
@@ -477,7 +491,7 @@ class TestMingwPieces(unittest.TestCase):
             conv = os.path.join(d, "bundle", "converter")
             os.makedirs(conv)
             man = {}
-            env = {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot, "AG_LZ4_SRC": lz4_src}
+            env = {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot, "AG_LZ4_SRC": lz4_src, "AG_ZSTD_SRC": ""}
             with mock.patch.dict(os.environ, env), mock.patch.object(make_bundle, "run", lambda cmd: None), \
                     contextlib.redirect_stdout(io.StringIO()):
                 make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=runtime_from), man)
@@ -801,7 +815,8 @@ class TestLz4Source(unittest.TestCase):
             conv = os.path.join(d, "bundle", "converter")
             os.makedirs(conv)
             calls = []
-            env = {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot, "AG_LZ4_SRC": os.path.join(d, "missing")}
+            env = {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot, "AG_LZ4_SRC": os.path.join(d, "missing"),
+                   "AG_ZSTD_SRC": ""}
             a = types.SimpleNamespace(runtime_from=runtime_from, lz4_src=explicit)
             with mock.patch.dict(os.environ, env), mock.patch.object(make_bundle, "run", calls.append), \
                     contextlib.redirect_stdout(io.StringIO()):
@@ -885,6 +900,225 @@ class TestToolchainHostWhich(unittest.TestCase):
                 self.assertTrue(toolchain.in_mingw(os.path.join(mroot, "bin", "clang++")))
                 self.assertTrue(toolchain.in_mingw(os.path.join(link, "bin", "clang++")))
                 self.assertFalse(toolchain.in_mingw(os.path.join(d, "elsewhere", "clang++")))
+
+
+class TestMingwZstd(unittest.TestCase):
+    def _source(self, d, name="zstd-src"):
+        src = os.path.join(d, name)
+        put(os.path.join(src, "LICENSE"), b"BSD-3-Clause\n")
+        put(os.path.join(src, "lib", "zstd.h"), b"#define ZSTD_H 1\n")
+        for sub in ("common", "compress", "decompress"):
+            put(os.path.join(src, "lib", sub, sub + ".c"), ("int %s_f;\n" % sub).encode())
+        return src
+
+    def _fake_subprocess(self, calls, lock):
+        def fake_run(cmd, **kw):
+            with lock:
+                calls.append(cmd)
+            if "-c" in cmd:
+                out = cmd[cmd.index("-o") + 1]
+                os.makedirs(os.path.dirname(out), exist_ok=True)
+                put(out, b"obj")
+            elif "rcs" in cmd:
+                put(cmd[cmd.index("rcs") + 1], b"!<arch>\n")
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        return fake_run
+
+    def test_invalid_or_unset_source_returns_none(self):
+        with tempfile.TemporaryDirectory() as d:
+            with mock.patch.dict(os.environ, {"AG_ZSTD_SRC": ""}):
+                self.assertIsNone(build.mingw_zstd(os.path.join(d, "w"), ["clang"]))
+            with mock.patch.dict(os.environ, {"AG_ZSTD_SRC": d}):
+                self.assertIsNone(build.mingw_zstd(os.path.join(d, "w"), ["clang"]))
+            src = self._source(d)
+            shutil.rmtree(os.path.join(src, "lib", "decompress"))
+            with mock.patch.dict(os.environ, {"AG_ZSTD_SRC": src}):
+                self.assertIsNone(build.mingw_zstd(os.path.join(d, "w"), ["clang"]))
+
+    def test_builds_archive_once_and_returns_cflags(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = self._source(d)
+            work = os.path.join(d, "work")
+            calls, lock = [], threading.Lock()
+            fake = self._fake_subprocess(calls, lock)
+            with mock.patch.dict(os.environ, {"AG_ZSTD_SRC": src}), \
+                    mock.patch.object(build.subprocess, "run", side_effect=fake):
+                got = build.mingw_zstd(work, ["clang"], make=True)
+            lib = os.path.join(work, "deps", "zstd", "libzstd.a")
+            self.assertEqual(got, (["-I" + os.path.join(src, "lib"), "-DHOS_HAVE_ZSTD"], lib))
+            compile_cmds = [c for c in calls if "-c" in c]
+            self.assertEqual(sorted(os.path.basename(c[c.index("-c") + 1]) for c in compile_cmds),
+                             ["common.c", "compress.c", "decompress.c"])
+            for c in compile_cmds:
+                self.assertEqual(c[0], "clang")
+                for flag in ("-O2", "-g0", "-DZSTD_DISABLE_ASM", "-I" + os.path.join(src, "lib")):
+                    self.assertIn(flag, c)
+            ar_cmds = [c for c in calls if "rcs" in c]
+            self.assertEqual(len(ar_cmds), 1)
+            self.assertEqual(ar_cmds[0][2], lib)
+            self.assertEqual(len(ar_cmds[0]) - 3, 3)
+            self.assertEqual(read(lib), b"!<arch>\n")
+            calls.clear()
+            with mock.patch.dict(os.environ, {"AG_ZSTD_SRC": src}), \
+                    mock.patch.object(build.subprocess, "run", side_effect=fake):
+                self.assertEqual(build.mingw_zstd(work, ["clang"], make=True)[1], lib)
+            self.assertEqual(calls, [])
+            work2 = os.path.join(d, "work2")
+            with mock.patch.dict(os.environ, {"AG_ZSTD_SRC": src}), \
+                    mock.patch.object(build.subprocess, "run", side_effect=AssertionError("compiled")):
+                self.assertEqual(build.mingw_zstd(work2, ["clang"], make=False),
+                                 (["-I" + os.path.join(src, "lib"), "-DHOS_HAVE_ZSTD"],
+                                  os.path.join(work2, "deps", "zstd", "libzstd.a")))
+
+    def test_place_mingw_builds_static_libzstd_and_appends_lzstd(self):
+        with tempfile.TemporaryDirectory() as d:
+            mroot, sysroot = TestMingwPieces()._fake_mingw(d)
+            src = self._source(d)
+            runtime_from = os.path.join(d, "build")
+            put(os.path.join(runtime_from, "afterglow_vk.dll"), b"MZ vk")
+            lz4_src = os.path.join(d, "lz4src")
+            put(os.path.join(lz4_src, "lib", "lz4.c"), b"int x;")
+            conv = os.path.join(d, "bundle", "converter")
+            os.makedirs(conv)
+            man = {}
+            calls, lock, lz4_calls = [], threading.Lock(), []
+            env = {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot, "AG_LZ4_SRC": lz4_src, "AG_ZSTD_SRC": src}
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(make_bundle, "run", lz4_calls.append), \
+                    mock.patch.object(build.subprocess, "run", side_effect=self._fake_subprocess(calls, lock)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=runtime_from), man)
+            self.assertEqual(read(os.path.join(conv, "sysroot", "lib", "libzstd.a")), b"!<arch>\n")
+            self.assertEqual(read(os.path.join(conv, "sysroot", "licenses", "zstd-LICENSE.txt")),
+                             b"BSD-3-Clause\n")
+            self.assertEqual(man["link_libs"], make_bundle.MINGW_LINK_LIBS + ["-lzstd"])
+            self.assertEqual(man["runtime"], ["afterglow_vk.dll"] + MINGW_DLLS)
+            self.assertEqual(make_bundle.runtime_dlls(os.path.join(sysroot, "bin"),
+                                                      make_bundle.MINGW_LINK_LIBS), MINGW_DLLS)
+            root = os.path.dirname(conv)
+            self.assertFalse(os.path.exists(os.path.join(root, "libzstd.dll")))
+            self.assertFalse(os.path.exists(os.path.join(conv, "prebuilt", "runtime", "libzstd.dll")))
+            self.assertEqual(len(lz4_calls), 1)
+            self.assertEqual(len([c for c in calls if "rcs" in c]), 1)
+
+    def test_place_mingw_links_sysroot_libzstd_without_dll(self):
+        with tempfile.TemporaryDirectory() as d:
+            mroot, sysroot = TestMingwPieces()._fake_mingw(d)
+            put(os.path.join(sysroot, "lib", "libzstd.a"), b"!<arch>\nsysroot\n")
+            put(os.path.join(sysroot, "bin", "libzstd.dll"), b"MZ zstd")
+            runtime_from = os.path.join(d, "build")
+            put(os.path.join(runtime_from, "afterglow_vk.dll"), b"MZ vk")
+            lz4_src = os.path.join(d, "lz4src")
+            put(os.path.join(lz4_src, "lib", "lz4.c"), b"int x;")
+            conv = os.path.join(d, "bundle", "converter")
+            os.makedirs(conv)
+            man = {}
+            env = {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot, "AG_LZ4_SRC": lz4_src,
+                   "AG_ZSTD_SRC": ""}
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(make_bundle, "run", lambda cmd: None), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=runtime_from), man)
+            self.assertEqual(read(os.path.join(conv, "sysroot", "lib", "libzstd.a")),
+                             b"!<arch>\nsysroot\n")
+            self.assertEqual(man["link_libs"], make_bundle.MINGW_LINK_LIBS + ["-lzstd"])
+            self.assertEqual(man["runtime"], ["afterglow_vk.dll"] + MINGW_DLLS)
+            self.assertNotIn("libzstd.dll", man["runtime"])
+            self.assertFalse(os.path.exists(os.path.join(os.path.dirname(conv), "libzstd.dll")))
+
+    def test_zstd_src_option_sets_env_before_dry_run(self):
+        with tempfile.TemporaryDirectory() as d:
+            out = os.path.join(d, "bundle")
+            zsrc = self._source(d)
+            env = {"AFTERGLOW_MINGW": "/m", "RX_WIN_SYSROOT": "/s", "RX_TARGET": "windows",
+                   "PATH": os.environ.get("PATH", "")}
+            argv = ["make_bundle.py", "--out", out, "--runtime-from", d, "--mingw", "--zstd-src", zsrc]
+            seen = {}
+
+            def check_env(*a, **k):
+                seen["AG_ZSTD_SRC"] = os.environ.get("AG_ZSTD_SRC")
+                raise RuntimeError("reached dry_run")
+            with mock.patch.object(sys, "argv", argv), mock.patch.dict(os.environ, env, clear=True), \
+                    mock.patch.object(toolchain, "windows", lambda: True), \
+                    mock.patch.object(make_bundle, "runtime_gen", return_value=os.path.join(d, "gen")), \
+                    mock.patch.object(make_bundle, "dry_run", side_effect=check_env):
+                with self.assertRaisesRegex(RuntimeError, "reached dry_run"):
+                    make_bundle.main()
+            self.assertEqual(seen["AG_ZSTD_SRC"], zsrc)
+
+    def test_invalid_explicit_zstd_src_fails_fast(self):
+        with tempfile.TemporaryDirectory() as d:
+            with self.assertRaises(SystemExit) as e:
+                make_bundle.zstd_source(d)
+            self.assertIn("--zstd-src", str(e.exception))
+
+    def test_cleanup_scratch_removes_mingw_deps_zstd_tree(self):
+        with tempfile.TemporaryDirectory() as d:
+            scratch = os.path.join(d, "_make")
+            put(os.path.join(scratch, "deps", "zstd", "libzstd.a"), b"!<arch>\n")
+            make_bundle.cleanup_scratch(scratch, is_mingw=True)
+            self.assertFalse(os.path.exists(scratch))
+
+    def test_place_mingw_strips_libzstd_dll_a_and_requires_static_archive(self):
+        with tempfile.TemporaryDirectory() as d:
+            # Case 1: AG_ZSTD_SRC set, sysroot also had libzstd.dll.a -> dll.a removed, static libzstd.a used.
+            d1 = os.path.join(d, "with-src")
+            mroot, sysroot = TestMingwPieces()._fake_mingw(d1)
+            put(os.path.join(sysroot, "lib", "libzstd.dll.a"), b"!<arch>\nimp\n")
+            src = self._source(d1)
+            runtime_from = os.path.join(d1, "build")
+            put(os.path.join(runtime_from, "afterglow_vk.dll"), b"MZ vk")
+            lz4_src = os.path.join(d1, "lz4src")
+            put(os.path.join(lz4_src, "lib", "lz4.c"), b"int x;")
+            conv = os.path.join(d1, "bundle", "converter")
+            os.makedirs(conv)
+            man = {}
+            calls, lock = [], threading.Lock()
+            env = {"AFTERGLOW_MINGW": mroot, "RX_WIN_SYSROOT": sysroot, "AG_LZ4_SRC": lz4_src, "AG_ZSTD_SRC": src}
+            with mock.patch.dict(os.environ, env), \
+                    mock.patch.object(make_bundle, "run", lambda cmd: None), \
+                    mock.patch.object(build.subprocess, "run", side_effect=self._fake_subprocess(calls, lock)), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                make_bundle.place_mingw(conv, types.SimpleNamespace(runtime_from=runtime_from), man)
+            self.assertTrue(os.path.isfile(os.path.join(conv, "sysroot", "lib", "libzstd.a")))
+            self.assertFalse(os.path.exists(os.path.join(conv, "sysroot", "lib", "libzstd.dll.a")))
+            self.assertEqual(man["link_libs"], make_bundle.MINGW_LINK_LIBS + ["-lzstd"])
+
+            # Case 2: AG_ZSTD_SRC unset, sysroot only has libzstd.dll.a -> stripped, -lzstd omitted.
+            d2 = os.path.join(d, "dll-a-only")
+            mroot2, sysroot2 = TestMingwPieces()._fake_mingw(d2)
+            put(os.path.join(sysroot2, "lib", "libzstd.dll.a"), b"!<arch>\nimp\n")
+            runtime_from2 = os.path.join(d2, "build")
+            put(os.path.join(runtime_from2, "afterglow_vk.dll"), b"MZ vk")
+            lz4_src2 = os.path.join(d2, "lz4src")
+            put(os.path.join(lz4_src2, "lib", "lz4.c"), b"int x;")
+            conv2 = os.path.join(d2, "bundle", "converter")
+            os.makedirs(conv2)
+            man2 = {}
+            env2 = {"AFTERGLOW_MINGW": mroot2, "RX_WIN_SYSROOT": sysroot2, "AG_LZ4_SRC": lz4_src2, "AG_ZSTD_SRC": ""}
+            with mock.patch.dict(os.environ, env2), \
+                    mock.patch.object(make_bundle, "run", lambda cmd: None), \
+                    contextlib.redirect_stdout(io.StringIO()):
+                make_bundle.place_mingw(conv2, types.SimpleNamespace(runtime_from=runtime_from2), man2)
+            self.assertFalse(os.path.exists(os.path.join(conv2, "sysroot", "lib", "libzstd.dll.a")))
+            self.assertEqual(man2["link_libs"], make_bundle.MINGW_LINK_LIBS)
+
+
+class TestHostSigZstd(unittest.TestCase):
+    def test_zstd_source_path_is_normalized(self):
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
+            def sig_for(root, zdir):
+                put(os.path.join(zdir, "lib", "zstd.h"), b"#define ZSTD_H 1\n")
+                put(os.path.join(root, "host", "a.c"), b"#include <zstd.h>\nint a;\n")
+                scratch = os.path.join(root, "_make")
+                gen = os.path.join(scratch, "sa", "gen")
+                cmd = ["clang", "-O2", "-I" + zdir + "/lib", "-DHOS_HAVE_ZSTD", "-MD", "-MF", "a.d",
+                       "-c", os.path.join(root, "host", "a.c"), "-o", "a.o"]
+                with mock.patch.object(make_bundle, "REPO", root), \
+                        mock.patch.dict(os.environ, {"AG_ZSTD_SRC": zdir}):
+                    return make_bundle.host_sig([cmd], gen, None, scratch, None)
+            self.assertEqual(sig_for(d1, os.path.join(d1, "zstd-src")),
+                             sig_for(d2, os.path.join(d2, "zstd-src")))
 
 
 def _minimal_pe64(dll_names):
