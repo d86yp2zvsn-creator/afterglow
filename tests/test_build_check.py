@@ -472,5 +472,70 @@ class TestHostKey(unittest.TestCase):
             self.assertEqual(k(other, "v1"), k(other, "v2"))
 
 
+class TestFpContractFlags(unittest.TestCase):
+    """FMA-capable chunk, helper, and host builds keep -ffp-contract=off even when A64_FPX_FMA3=0."""
+
+    def test_dry_run_emits_fp_contract_off_for_chunks_helpers_and_host_v3(self):
+        with tempfile.TemporaryDirectory() as d:
+            work = os.path.join(d, "work")
+            host = os.path.join(d, "host")
+            gen = os.path.join(work, "sa", "gen")
+            os.makedirs(gen)
+            os.makedirs(os.path.join(host, "posix"))
+            os.makedirs(os.path.join(work, "sa", "image"))
+            with open(os.path.join(work, "sa", "image", "image.json"), "w") as f:
+                f.write('{"hooks": []}')
+            with open(os.path.join(gen, "code_000.c"), "w") as f:
+                f.write(CHUNK)
+            with open(os.path.join(gen, "a64_suyu.c"), "w") as f:
+                f.write("int dummy_suyu(void) { return 0; }\n")
+            with open(os.path.join(host, "hos_main.c"), "w") as f:
+                f.write(HOST)
+            with open(os.path.join(host, "main_plt_syms.h"), "w") as f:
+                f.write("")
+            bindir = os.path.join(d, "bin")
+            os.makedirs(bindir)
+            demangler = os.path.join(bindir, "llvm-cxxfilt")
+            with open(demangler, "w") as f:
+                f.write("#!/bin/sh\ncat >/dev/null\n")
+            os.chmod(demangler, 0o755)
+            env = {k: v for k, v in os.environ.items()
+                   if not k.startswith(("AFTERGLOW_", "BUILD_CHUNK_OPT", "A64_FPX_"))}
+            env["PYTHONDONTWRITEBYTECODE"] = "1"
+            env["PATH"] = bindir + os.pathsep + env.get("PATH", "")
+            env["A64_FPX_FMA3"] = "0"
+            env["AFTERGLOW_HOST_V3"] = "1"
+            r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "build.py"), "--dry-run",
+                                "--work", work, "--host", host],
+                               capture_output=True, text=True, env=env, timeout=180)
+            self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr[-4000:])
+            lines = r.stdout.splitlines()
+            chunk_lines = [l for l in lines if "code_000.c" in l and "-c" in l]
+            helper_lines = [l for l in lines if "a64_suyu.c" in l and "-c" in l]
+            host_lines = [l for l in lines if "hos_main.c" in l and "-c" in l]
+            self.assertTrue(chunk_lines, r.stdout[-2000:])
+            self.assertTrue(helper_lines, r.stdout[-2000:])
+            self.assertTrue(host_lines, r.stdout[-2000:])
+            self.assertIn("-ffp-contract=off", chunk_lines[0])
+            self.assertIn("-ffp-contract=off", helper_lines[0])
+            self.assertNotIn("-mfma", helper_lines[0])
+            self.assertIn("-march=x86-64-v3", host_lines[0])
+            self.assertIn("-ffp-contract=off", host_lines[0])
+
+            # --chunk-opt O1 with AFTERGLOW_CHUNK_MARCH and A64_FPX_FMA3=0 must also pass -ffp-contract=off
+            env_o1 = dict(env, AFTERGLOW_CHUNK_MARCH="x86-64-v3", AFTERGLOW_HOST_V3="")
+            r2 = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "build.py"), "--dry-run",
+                                 "--chunk-opt", "O1", "--work", work, "--host", host],
+                                capture_output=True, text=True, env=env_o1, timeout=180)
+            self.assertEqual(r2.returncode, 0, r2.stdout[-4000:] + r2.stderr[-4000:])
+            lines2 = r2.stdout.splitlines()
+            chunk_o1 = [l for l in lines2 if "code_000.c" in l and "-c" in l]
+            host_o1 = [l for l in lines2 if "hos_main.c" in l and "-c" in l]
+            self.assertTrue(chunk_o1, r2.stdout[-2000:])
+            self.assertTrue(host_o1, r2.stdout[-2000:])
+            self.assertIn("-ffp-contract=off", chunk_o1[0])
+            self.assertIn("-ffp-contract=off", host_o1[0])
+
+
 if __name__ == "__main__":
     unittest.main()
