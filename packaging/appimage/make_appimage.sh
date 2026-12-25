@@ -20,6 +20,7 @@
 #   usr/lib/llvm-18/bin/          real clang, clang++, ld.lld, llvm-cxxfilt
 #   usr/lib/llvm-18/lib/          LLVM/clang libraries and their private deps
 #   usr/lib/llvm-18/lib/clang/18/include/   clang resource headers
+#   (when the host has them, for the launcher's tuning: usr/bin/llvm-profdata and clang's profile runtime)
 #   usr/lib/llvm-18/sysroot/      baseline glibc link inputs, /usr/include (glibc,
 #                                 kernel, libstdc++, FFmpeg/Opus/OpenSSL/SDL2),
 #                                 crt*.o, libgcc/libstdc++/libatomic.a
@@ -37,7 +38,7 @@
 #
 # Ubuntu packages the runner needs (CI installs them first):
 #   apt-get install -y clang-18 lld-18 llvm-18 libclang-common-18-dev \
-#     libc6-dev libgcc-13-dev libstdc++-13-dev linux-libc-dev binutils \
+#     libclang-rt-18-dev libc6-dev libgcc-13-dev libstdc++-13-dev linux-libc-dev binutils \
 #     pkg-config libvulkan-dev spirv-headers \
 #     libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
 #     libopus-dev libssl-dev libsdl2-dev squashfs-tools unzip curl patchelf
@@ -397,6 +398,21 @@ else
     for n in clang clang++ ld.lld llvm-cxxfilt; do
         set_runpath "usr/lib/llvm-18/bin/$n" "\$ORIGIN/../lib"
     done
+    # the launcher's tuning: llvm-profdata and what -fprofile-generate links; without them only the tuning is missing
+    PROFDATA=$(host_tool llvm-profdata)
+    PROFILE_RT=""
+    for f in linux/libclang_rt.profile-x86_64.a x86_64-pc-linux-gnu/libclang_rt.profile.a; do
+        if [ -f "$(rp "/usr/lib/llvm-18/lib/clang/18/lib/$f")" ]; then PROFILE_RT=$f; break; fi
+    done
+    if [ -n "$PROFDATA" ] && [ -n "$PROFILE_RT" ]; then
+        take_file "usr/lib/llvm-18/bin/llvm-profdata" "$PROFDATA"
+        bundle_closure private "$PROFDATA"
+        set_runpath "usr/lib/llvm-18/bin/llvm-profdata" "\$ORIGIN/../lib"
+        take_file "usr/lib/llvm-18/lib/clang/18/lib/$PROFILE_RT" "$(rp "/usr/lib/llvm-18/lib/clang/18/lib/$PROFILE_RT")"
+    else
+        PROFDATA=""
+        note "no llvm-profdata or libclang_rt.profile (libclang-rt-18-dev): the launcher's tuning will be unavailable"
+    fi
 
     # clang resource headers: /usr/lib/llvm-18/lib/clang/18/include
     take_dir "usr/lib/llvm-18/lib/clang/18/include" "$(rp "/usr/lib/llvm-18/lib/clang/18/include")"
@@ -419,6 +435,7 @@ EOF
     gen_wrapper clang++ ' --sysroot="$here/lib/llvm-18/sysroot" --gcc-toolchain="$here/lib/llvm-18/sysroot/usr"'
     gen_wrapper ld.lld ''
     gen_wrapper llvm-cxxfilt ''
+    if [ -n "$PROFDATA" ]; then gen_wrapper llvm-profdata ''; fi
 
     # ── 3. baseline sysroot: headers, glibc/gcc link inputs, .pc, Vulkan ────
     take_dir "$SYSREL/usr/include" "$(rp /usr/include)"

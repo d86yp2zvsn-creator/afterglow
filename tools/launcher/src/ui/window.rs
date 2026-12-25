@@ -224,6 +224,7 @@ impl LauncherView {
                 let _ = from;
             }
             Event::OpenPads => self.handle(ActionRequest::TestPads, window, cx),
+            Event::Tune(action) => self.handle(ActionRequest::Tune(action), window, cx),
             Event::Done { ok, heading, detail } => {
                 if !ok {
                     self.note_failure();
@@ -233,6 +234,9 @@ impl LauncherView {
                     self.model.finish(ok, &heading, &detail);
                 } else if heading == "Prepare shaders" {
                     self.model.finish_shaders(ok, &detail);
+                } else if heading == "Tuning" {
+                    self.model.finish_tuning(ok, &detail);
+                    self.start_check();
                 } else if heading == "Conversion" {
                     self.model.running = false;
                     self.model.game_running = false;
@@ -319,6 +323,7 @@ impl LauncherView {
                 }
             }
         }
+        self.sync_busy();
         let _ = cx;
     }
 
@@ -441,6 +446,15 @@ impl LauncherView {
                     self.backend.start_prepare_shaders(self.events_tx.clone());
                 }
             }
+            ActionRequest::Tune(action) => {
+                if self.model.running || self.model.game_running || crate::ini::game_running(&self.backend.layout.game) {
+                    self.model.notice = "Tuning: close the game and wait for the running job first.".to_string();
+                    self.model.log.push(self.model.notice.clone());
+                } else {
+                    self.model.start_progress(1);
+                    self.backend.start_tune(self.events_tx.clone(), action);
+                }
+            }
             ActionRequest::Play => {
                 self.model.running = true;
                 self.model.log.push("window: Play".to_string());
@@ -508,7 +522,13 @@ impl LauncherView {
                 }
             }
         }
+        self.sync_busy();
         cx.notify();
+    }
+
+    fn sync_busy(&self) {
+        let busy = self.model.running || self.model.game_running;
+        self.backend.busy.store(busy, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn sync_setup_flags(&mut self) {

@@ -27,6 +27,7 @@ pub mod redact;
 pub mod standin;
 pub mod subcmd;
 pub mod sys;
+pub mod tune;
 pub mod ui;
 pub mod update_sig;
 pub mod updater;

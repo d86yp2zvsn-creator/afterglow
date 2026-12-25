@@ -14,6 +14,7 @@ use crate::cli::{self, Args};
 use crate::layout::{find_layout, Layout};
 use crate::ops;
 use crate::rebuild::{self, BuildPaths, BuildPoll, BuildRun};
+use crate::tune::{self, Action, Built};
 use crate::util::{env, is_dir, is_file};
 use crate::ways;
 
@@ -38,6 +39,8 @@ pub enum Event {
     OptionsSaved,
     /// Open the controller check window from the Settings Controls tab.
     OpenPads,
+    /// A tuning button of the Settings Advanced tab.
+    Tune(crate::tune::Action),
     /// A release-feed check finished (off the UI thread).
     UpdateChecked(Result<crate::updater::CheckOutcome, String>),
     /// A verified download/install finished: AppImage replaced or Windows script staged and started.
@@ -63,6 +66,8 @@ pub struct LiveBackend {
     pub paths: Option<BuildPaths>,
     pub cancelled: Arc<AtomicBool>,
     pub active_stop: Arc<Mutex<Option<rebuild::BuildStopper>>>,
+    /// The window has a job or the game running: the Settings window's tuning buttons read it.
+    pub busy: Arc<AtomicBool>,
 }
 
 /// Drop any `render_height > 1080` from `afterglow_options.ini` when the player
@@ -80,6 +85,18 @@ fn clear_high_render_height(game: &Path) -> Result<(), String> {
     let write_path = crate::ini::write_path(game);
     file.save_guarded(&write_path, crate::ini::game_running(game))
         .map_err(|e| format!("{} could not be written: {e}", write_path.display()))
+}
+
+fn json_str(file: &Path, key: &str) -> Option<String> {
+    let v: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(file).ok()?).ok()?;
+    let s = v.get(key)?.as_str()?;
+    // (it names a folder to delete: one plain name)
+    s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-').then(|| s.to_string())
+}
+
+/// The object folder's name in sa/build of the game build.py made.
+fn objects_of(work: &Path) -> Option<String> {
+    json_str(&work.join("afterglow.build.json"), "obj")
 }
 
 /// Run the game's `--check-online`, and end it when it takes longer than `limit`.
@@ -472,9 +489,106 @@ impl LiveBackend {
         thread::spawn(move || backend.run_lift(tx));
     }
 
+    /// Whether there is a finished game here that a tuning job can build again.
+    pub fn tune_ready(&self) -> bool {
+        if self.has_converter() {
+            return self.converter_files_ready() && self.dump_check().is_good();
+        }
+        self.paths.as_ref().is_some_and(|p| p.inspect().ready)
+    }
+
+    /// Record, apply or reset the tuning: the converter's or build.py's build in that mode.
+    pub fn start_tune(&self, tx: Sender<Event>, action: Action) {
+        let mut backend = self.clone();
+        backend.args.tune = Some(action);
+        if backend.has_converter() {
+            backend.start_convert(tx);
+        } else {
+            backend.reset_cancel();
+            thread::spawn(move || backend.run_tune(tx, action));
+        }
+    }
+
+    /// The build.py side of [`Self::start_tune`].
+    pub fn run_tune(&self, tx: Sender<Event>, action: Action) {
+        let res = self.tune_steps(&tx, action);
+        if self.is_cancelled() {
+            self.send_cancelled(&tx, "Tuning");
+            return;
+        }
+        let (badge, lines) = self.check();
+        let (ok, detail) = match res {
+            Ok(()) => (true, action.done().to_string()),
+            Err(why) => (false, why),
+        };
+        self.send_result(&tx, ok, "Tuning", detail, badge, lines);
+    }
+
+    fn tune_steps(&self, tx: &Sender<Event>, action: Action) -> Result<(), String> {
+        let mut paths = self.paths.clone().ok_or("no source tree found for scripts/build.py")?;
+        if !paths.inspect().ready {
+            return Err("the game is not built yet: build it first".to_string());
+        }
+        if self.layout.use_game_lib() && action != Action::Reset {
+            return Err("AG_GAME_LIB=1 starts the game library, which is not tuned".to_string());
+        }
+        let work = paths.work_dir.clone();
+        let step = |run: std::io::Result<BuildRun>, what: &str, failed: &str| -> Result<(), String> {
+            let run = run.map_err(|e| format!("{what}: {e}"))?;
+            if self.drive(run, tx, what) { Ok(()) } else { Err(failed.to_string()) }
+        };
+        let build_failed = "the build failed; see the log";
+        let was = objects_of(&work);
+        match action {
+            Action::Record => {
+                step(paths.spawn_merge(["--check-tools".into()]), "profile tools",
+                     "this PC's clang cannot record a profile; see the log")?;
+                paths.tuning = Some(Built::Recording);
+                step(paths.spawn_build(), "build.py", build_failed)?;
+                let made = std::fs::read_to_string(paths.build_json()).map_err(|e| e.to_string())?;
+                let made = serde_json::from_str(&made).map_err(|e| format!("afterglow.build.json: {e}"))?;
+                tune::start_recording(&work, &made)?;
+            }
+            Action::Apply => {
+                if tune::profiles(&work).is_empty() {
+                    return Err("no recorded profile yet: record one, then play for a while".to_string());
+                }
+                if let (Some(rec), Some(cur)) = (tune::recorded_on(&work), tune::current_script_gen(&work)) {
+                    if rec != cur {
+                        return Err("the recorded profile is from another version of the game's code: record a new one".to_string());
+                    }
+                }
+                let args = [tune::profile_path(&work).into_os_string(), tune::dir(&work).into_os_string(),
+                            "--build-json".into(), tune::record_file(&work).into_os_string()];
+                step(paths.spawn_merge(args), "merge", "the recorded profiles could not be merged; see the log")?;
+                paths.tuning = Some(Built::Tuned);
+                step(paths.spawn_build(), "build.py", build_failed)?;
+            }
+            Action::Reset => {
+                paths.tuning = Some(Built::Untuned);
+                step(paths.spawn_build(), "build.py", build_failed)?;
+                let recorded = json_str(&tune::record_file(&work), "obj");
+                for name in was.iter().chain(recorded.iter()).filter(|n| n.contains("_pgo")) {
+                    let _ = std::fs::remove_dir_all(work.join("sa").join("build").join(name));
+                }
+                tune::forget(&work)?;
+            }
+        }
+        if action == Action::Apply {   // (the objects of the profile before)
+            for name in was.iter().filter(|n| n.contains("_pgo") && !n.contains("_pgogen") && Some(*n) != objects_of(&work).as_ref()) {
+                let _ = std::fs::remove_dir_all(work.join("sa").join("build").join(name));
+            }
+        }
+        Ok(())
+    }
+
     pub fn start_convert(&self, tx: Sender<Event>) {
         self.reset_cancel();
         let backend = self.clone();
+        let (what, done) = match self.args.tune {
+            Some(action) => ("Tuning", action.done()),
+            None => ("Conversion", ""),
+        };
         thread::spawn(move || {
             let started = std::time::Instant::now();
             let progress_file = backend.layout.game.join("converter_progress.json");
@@ -513,10 +627,10 @@ impl LiveBackend {
                     }
                 }
             });
-            let code = ops::convert_with_events(
+            let (code, outcome) = ops::convert_with_events_outcome(
                 &backend.layout,
                 &backend.args,
-                Some(&backend.active_stop),
+                Some(Arc::clone(&backend.cancelled)),
                 |ev| match ev {
                     crate::convert::Event::Log(s) => {
                         let _ = tx.send(Event::Log(s.clone()));
@@ -531,12 +645,23 @@ impl LiveBackend {
             drop(stop_tx);
             let _ = poller.join();
             rebuild::cleanup_progress_file(&progress_file);
-            if backend.is_cancelled() {
-                backend.send_cancelled(&tx, "Conversion");
+            if backend.is_cancelled() && code != 0 {
+                backend.send_cancelled(&tx, what);
                 return;
             }
             let ok = code == 0;
-            backend.send_done(&tx, ok, "Conversion", if ok { String::new() } else { format!("the converter exited with code {code}") });
+            let detail = if ok {
+                done.to_string()
+            } else if !outcome.heading.is_empty() {
+                if outcome.detail.is_empty() {
+                    outcome.heading
+                } else {
+                    format!("{} {}", outcome.heading, outcome.detail)
+                }
+            } else {
+                format!("the converter exited with code {code}")
+            };
+            backend.send_done(&tx, ok, what, detail);
         });
     }
 
@@ -678,6 +803,7 @@ impl LiveBackend {
         }
         // No window handle for a headless prepare: the game must not try to open one.
         cmd.env("HOS_HEADLESS", "1");
+        tune::no_profile(l, &mut cmd);
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
@@ -906,6 +1032,7 @@ impl LiveBackend {
         if let Ok(spec) = crate::cli::build_launch_spec(&program, &[], &crate::envfile::setting(l, "AG_LAUNCH_ARGS")) {
             cmd.envs(spec.envs);
         }
+        tune::no_profile(l, &mut cmd);
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
@@ -1105,6 +1232,9 @@ impl LiveBackend {
                 }
                 return;
             }
+            if kind == "game" {
+                tune::sync_recording_build(&paths.work_dir);
+            }
         }
         if self.is_cancelled() {
             self.send_cancelled(&tx, "Build");
@@ -1125,6 +1255,9 @@ impl LiveBackend {
                                     self.send_done(&tx, false, "Build", format!("{kind} failed; see the log"));
                                 }
                                 return;
+                            }
+                            if kind == "build.py" {
+                                tune::sync_recording_build(&paths.work_dir);
                             }
                         }
                         Err(e) => {

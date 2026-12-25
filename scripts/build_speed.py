@@ -12,10 +12,10 @@ so objects with other flags are never linked together.
   AFTERGLOW_FUNC_SECTIONS=1       chunks one section per function (lld /OPT:ICF folds and /ORDER moves single functions)
   AFTERGLOW_PGO_GEN=1             chunks, gen helpers and host instrumented (IR-level, -fprofile-generate; the clang
                                   driver links clang_rt.profile from the toolchain); at run time HOS_PGO_WRITE=<s>
-                                  writes the profile every <s> seconds (default 30, host/win/prof.c: the game never
+                                  writes the profile every <s> seconds (default 30, host/*/prof.c: the game never
                                   exits) to LLVM_PROFILE_FILE (relative: the run folder, headless_run's working dir)
   AFTERGLOW_PGO_USE=<.profdata>   chunks, gen helpers and host built with that profile (-fprofile-use); make it with
-                                  scripts/win/pgo_merge.py, whose <.profdata>.json names the lift it was trained on:
+                                  scripts/pgo_merge.py, whose <.profdata>.json names the lift it was trained on:
                                   the build refuses a profile from another lift (AFTERGLOW_PGO_STALE_OK=1 builds anyway)
   AFTERGLOW_LINK_ORDER=<file>     lld /ORDER: these function symbols first, in this order (scripts/win/prof_report.py
                                   --order writes one; needs AFTERGLOW_FUNC_SECTIONS=1 to move single functions)
@@ -271,7 +271,7 @@ class Speed:
         return f
 
     def check_pgo(self, gen_dir):
-        """AFTERGLOW_PGO_USE: the profile must come from this lift (its .json from scripts/win/pgo_merge.py)"""
+        """AFTERGLOW_PGO_USE: the profile must come from this lift (its .json from scripts/pgo_merge.py)"""
         if not self.pgo_use:
             return
         side = self.pgo_use + ".json"

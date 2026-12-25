@@ -386,6 +386,42 @@ impl WayOption {
     }
 }
 
+/// Settings, Advanced, Tuning: the status line and which of its buttons work.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TuneRow {
+    pub status: String,
+    pub record: bool,
+    pub apply: bool,
+    pub reset: bool,
+}
+
+/// `ready`: the game is converted or built. `busy`: it runs, or a job does.
+pub fn tune_row(s: &crate::tune::Status, ready: bool, busy: bool) -> TuneRow {
+    use crate::tune::Built;
+    let files = match s.profiles {
+        1 => "1 profile file".to_string(),
+        n => format!("{n} profile files"),
+    };
+    let mut status = match s.built {
+        Built::Untuned => "Untuned".to_string(),
+        Built::Recording => format!("Recording ({files})"),
+        Built::Tuned => "PGO-tuned".to_string(),
+    };
+    let blocked = s.blocked.as_deref().or((!ready).then_some("there is no finished game yet"));
+    if let Some(why) = blocked {
+        status.push_str(&format!(". Not available: {why}."));
+    } else if s.built == Built::Untuned && s.profiles > 0 {
+        status.push_str(&format!(" ({files} recorded)"));
+    }
+    let free = !busy && ready;
+    TuneRow {
+        status,
+        record: free && s.blocked.is_none(),
+        apply: free && s.blocked.is_none() && s.profiles > 0,
+        reset: free && (s.built != Built::Untuned || s.profiles > 0),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // The launcher model
 
@@ -401,6 +437,8 @@ pub enum ActionRequest {
     Play,
     /// Run the game's `--prepare-shaders` (a job of its own, with Cancel).
     PrepareShaders,
+    /// Record, apply or reset the tuning (a build of its own, with Cancel).
+    Tune(crate::tune::Action),
     CollectLogs,
     TestPads,
     OpenOptions,
@@ -714,6 +752,22 @@ impl LauncherModel {
     /// Prepare shaders is offered only once the game is built and nothing is running.
     pub fn can_prepare_shaders(&self) -> bool {
         self.check == CheckBadge::Ready && self.can_play && !self.running && !self.game_running
+    }
+
+    /// A tuning job ended: what it did, or why not, stays under the button.
+    pub fn finish_tuning(&mut self, ok: bool, detail: &str) {
+        self.running = false;
+        self.game_running = false;
+        self.cancelling = false;
+        self.notice_path = None;
+        if ok {
+            self.progress = None;
+        } else if let Some(p) = self.progress.as_mut() {
+            p.step = BuildStep::Failed;
+            p.detail = detail.to_string();
+        }
+        self.notice = format!("Tuning: {detail}");
+        self.log.push(self.notice.clone());
     }
 
     pub fn start_shaders(&mut self) {
@@ -3482,6 +3536,40 @@ mod tests {
         assert!(!m.can_prepare_shaders());
         m.check = CheckBadge::Checking;
         assert!(!m.can_prepare_shaders());
+    }
+
+    #[test]
+    fn tune_row_says_the_state_and_offers_what_works() {
+        use crate::tune::{Built, Status};
+        let row = |built, profiles, blocked: Option<&str>, ready, busy| {
+            let r = tune_row(&Status { built, profiles, blocked: blocked.map(str::to_string) }, ready, busy);
+            (r.status, r.record, r.apply, r.reset)
+        };
+        assert_eq!(row(Built::Untuned, 0, None, true, false), ("Untuned".into(), true, false, false));
+        assert_eq!(row(Built::Recording, 0, None, true, false), ("Recording (0 profile files)".into(), true, false, true));
+        assert_eq!(row(Built::Recording, 1, None, true, false), ("Recording (1 profile file)".into(), true, true, true));
+        assert_eq!(row(Built::Tuned, 2, None, true, false), ("PGO-tuned".into(), true, true, true));
+        // nothing while the game or a job runs, or before the first conversion
+        assert_eq!(row(Built::Recording, 2, None, true, true), ("Recording (2 profile files)".into(), false, false, false));
+        let (status, record, apply, reset) = row(Built::Untuned, 0, None, false, false);
+        assert!(status.contains("no finished game yet") && !record && !apply && !reset);
+        // a setup without the tools can still go back
+        let (status, record, apply, reset) = row(Built::Tuned, 1, Some("no tools"), true, false);
+        assert_eq!((status.as_str(), record, apply, reset), ("PGO-tuned. Not available: no tools.", false, false, true));
+    }
+
+    #[test]
+    fn finish_tuning_keeps_the_answer_on_screen() {
+        let mut m = LauncherModel::new();
+        m.start_progress(1);
+        m.finish_tuning(true, "done");
+        assert!(!m.running && m.progress.is_none());
+        assert_eq!(m.notice, "Tuning: done");
+        m.start_progress(1);
+        m.finish_tuning(false, "no tools");
+        assert!(!m.running);
+        assert_eq!(m.progress.as_ref().unwrap().step, BuildStep::Failed);
+        assert_eq!(m.notice, "Tuning: no tools");
     }
 
     #[test]
