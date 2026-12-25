@@ -964,6 +964,8 @@ class TestFastReleaseKnobs(unittest.TestCase):
 
     def test_fast_build_stays_v2_safe_and_matches_apprun(self):
         self.assertNotIn("AFTERGLOW_HOST_V3", make_bundle.FAST_BUILD)
+        self.assertEqual(make_bundle.FAST_LIFT.get("AG_LIFT_FASTFP"), "1")
+        self.assertEqual(make_bundle.FAST_LIFT.get("AG_LIFT_MARKCOALESCE"), "1")
         apprun = read(os.path.join(REPO, "packaging", "appimage", "AppRun")).decode("utf-8")
         for k, v in (*make_bundle.FAST_LIFT.items(), *make_bundle.FAST_BUILD.items()):
             self.assertIn(f'export {k}="${{{k}-{v}}}"', apprun)
