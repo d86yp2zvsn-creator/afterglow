@@ -229,5 +229,26 @@ class ChannelTagTest(unittest.TestCase):
                 self.assertFalse(pin_mod.tag_matches_channel(bad, "prerelease"))
 
 
+class ShouldReplaceTest(unittest.TestCase):
+    def _pin(self, tag, commit, published, stable=None):
+        return {"prerelease": {"tag": tag, "commit": commit, "published": published}, "stable": stable}
+
+    def test_skips_equal_and_older_allows_newer_and_fills_stable(self):
+        old = self._pin("v0.0.0-aaaaaaa", "a" * 40, "2026-12-25T13:00:00Z")
+        newer = self._pin("v0.0.0-bbbbbbb", "b" * 40, "2026-12-25T14:00:00Z")
+        older = self._pin("v0.0.0-1111111", "1" * 40, "2026-12-25T12:00:00Z")
+        older_late = self._pin("v0.0.0-1111111", "1" * 40, "2026-12-25T15:00:00Z")
+        with_stable = self._pin("v0.0.0-aaaaaaa", "a" * 40, "2026-12-25T13:00:00Z",
+                                stable={"tag": "v1.0.0", "commit": "c" * 40, "published": "2026-12-26T00:00:00Z"})
+        cleared = {"prerelease": None, "stable": None}
+
+        self.assertFalse(pin_mod.should_replace(old, old, lambda g, c: False)[0])
+        self.assertTrue(pin_mod.should_replace(old, newer, lambda g, c: False)[0])
+        self.assertFalse(pin_mod.should_replace(old, older, lambda g, c: False)[0])
+        self.assertFalse(pin_mod.should_replace(old, older_late, lambda g, c: g == "1" * 40 and c == "a" * 40)[0])
+        self.assertTrue(pin_mod.should_replace(old, with_stable, lambda g, c: False)[0])
+        self.assertFalse(pin_mod.should_replace(old, cleared, lambda g, c: False)[0])
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,6 +11,7 @@ import argparse
 import json
 import os
 import re
+import subprocess
 import sys
 import urllib.error
 import urllib.request
@@ -188,6 +189,32 @@ def update_slot(pin, slot, entry):
     return out
 
 
+def git_is_ancestor(old_commit, new_commit):
+    return subprocess.run(
+        ["git", "merge-base", "--is-ancestor", old_commit, new_commit],
+        capture_output=True,
+    ).returncode == 0
+
+
+def should_replace(old, new, is_ancestor=git_is_ancestor):
+    """Return (replace, reason); keep a newer pin by ancestry or publish time."""
+    if new == old:
+        return False, "already up to date"
+    for slot in SLOTS:
+        cur, gen = old.get(slot), new.get(slot)
+        if gen == cur:
+            continue
+        if not isinstance(gen, dict):
+            return False, f"would clear the {slot} slot"
+        if isinstance(cur, dict):
+            cc, gc = cur.get("commit", ""), gen.get("commit", "")
+            if cc and gc and cc != gc and is_ancestor(gc, cc):
+                return False, f"keeps {slot} {cur.get('tag')}, descendant of {gen.get('tag')}"
+            if str(cur.get("published", "")) > str(gen.get("published", "")):
+                return False, f"keeps {slot} {cur.get('tag')}, newer than {gen.get('tag')}"
+    return True, ""
+
+
 def render(pin):
     validate_pin(pin)
     return json.dumps(pin, indent=2) + "\n"
@@ -203,6 +230,7 @@ def main(argv=None):
     p.add_argument("--pin-file", default=PIN_PATH)
     p.add_argument("--dry-run", action="store_true", help="print the file instead of writing it")
     p.add_argument("--check", action="store_true", help="exit 1 when the file is out of date")
+    p.add_argument("--skip-older", action="store_true", help="leave the file untouched when unchanged or older")
     a = p.parse_args(argv)
 
     try:
@@ -215,7 +243,9 @@ def main(argv=None):
         manifest = json.loads(http_bytes(asset_url(release, "afterglow-manifest.json")).decode("utf-8"))
         sha256_asset = http_bytes(asset_url(release, appimage_name(tag[1:]) + ".sha256")).decode("utf-8")
         entry = entry_from(a.server_url, a.repository, release, manifest, sha256_asset, slot)
-        text = render(update_slot(load_pin(a.pin_file), slot, entry))
+        old_pin = load_pin(a.pin_file)
+        new_pin = update_slot(old_pin, slot, entry)
+        text = render(new_pin)
     except (ValueError, OSError, urllib.error.URLError) as e:
         print(f"update_nix_pin: {e}", file=sys.stderr)
         return 1
@@ -232,6 +262,11 @@ def main(argv=None):
             print(f"update_nix_pin: {a.pin_file} is out of date for {tag}", file=sys.stderr)
             return 1
         return 0
+    if a.skip_older:
+        ok, reason = should_replace(old_pin, new_pin)
+        if not ok:
+            print(f"update_nix_pin: skipped ({reason})", file=sys.stderr)
+            return 0
     os.makedirs(os.path.dirname(a.pin_file) or ".", exist_ok=True)
     with open(a.pin_file, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)

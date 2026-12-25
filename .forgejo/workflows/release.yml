@@ -352,3 +352,55 @@ jobs:
             --published "$RELEASE_PUBLISHED" \
             --repo-dir "$PWD" \
             --keep 10
+      - name: Update the Nix release pin
+        env:
+          FORGEJO_TOKEN: ${{ secrets.RELEASE_TOKEN || github.token }}
+          FORGEJO_SERVER_URL: ${{ github.server_url }}
+          FORGEJO_REPOSITORY: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.changes.outputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ -z "${FORGEJO_TOKEN:-}" ]; then
+            echo "::error::FORGEJO_TOKEN is empty; cannot update the Nix release pin"
+            exit 1
+          fi
+          SERVER="${FORGEJO_SERVER_URL%/}"
+          AUTH="$(printf 'x-access-token:%s' "$FORGEJO_TOKEN" | base64 | tr -d '\n')"
+          echo "::add-mask::$AUTH"
+          export GIT_TERMINAL_PROMPT=0
+          git_auth=(-c "http.${SERVER}/.extraheader=AUTHORIZATION: basic $AUTH")
+          for attempt in 1 2 3; do
+            git "${git_auth[@]}" fetch origin +refs/heads/main:refs/remotes/origin/main
+            git checkout -B nix-pin-update origin/main
+            python3 scripts/ci/update_nix_pin.py \
+              --tag "$RELEASE_TAG" \
+              --server-url "$FORGEJO_SERVER_URL" \
+              --repository "$FORGEJO_REPOSITORY" \
+              --pin-file packaging/nix/release-pin.json \
+              --skip-older
+            if git diff --quiet -- packaging/nix/release-pin.json; then
+              echo "release pin already up to date; nothing to push"
+              exit 0
+            fi
+            git add -- packaging/nix/release-pin.json
+            git -c user.name=afterglow-bot -c user.email=actions@git.duskbluds.com commit -m "chore(nix): update release pin to ${RELEASE_TAG}"
+            push_rc=0
+            push_out=$(git "${git_auth[@]}" push origin HEAD:main 2>&1) || push_rc=$?
+            if [ "$push_rc" -eq 0 ]; then
+              echo "release pin updated to $RELEASE_TAG"
+              exit 0
+            fi
+            echo "$push_out"
+            # retry only a race on main; branch protection or auth failures fail at once
+            if printf '%s\n' "$push_out" | grep -Eqi 'non-fast-forward|fetch first|\[rejected\]'; then
+              if [ "$attempt" -lt 3 ]; then
+                echo "main moved during the pin update; retrying"
+                sleep 2
+                continue
+              fi
+              echo "::error::release pin push still non-fast-forward after 3 attempts"
+              exit 1
+            fi
+            echo "::error::release pin push failed"
+            exit 1
+          done
