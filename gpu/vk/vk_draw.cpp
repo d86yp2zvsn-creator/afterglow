@@ -6079,9 +6079,6 @@ static bool is_f32_vec2plus(VkFormat f) {
     return f == VK_FORMAT_R32G32_SFLOAT || f == VK_FORMAT_R32G32B32_SFLOAT || f == VK_FORMAT_R32G32B32A32_SFLOAT;
 }
 bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d, const Targets& at, const Program& p) {
-    // Yield to RX_VK_UI_EDGE_FILL on ultrawide targets while edge fill is active so popup dimming keeps its strips.
-    float bx, by, bw, bh;
-    if (ui_edge_widen_now() && band_of(at, &bx, &by, &bw, &bh)) return false;
     // Size against the active viewport (e.g. 1920x1080 or 2560x1440 inside a 3840x2160 backing target),
     // rejecting <=1080p and non-candidate draws before abandoning parallel unit recording.
     float eff_w = std::fabs(s.viewport[0][2]), eff_h = std::fabs(s.viewport[0][3]);
@@ -6111,7 +6108,43 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
     if (xmin < -hw_bug - 0.02f || xmax > hw_bug + 0.02f || xmax <= xmin || ymax <= ymin) return false;
     const bool fullscreen = std::fabs(xmin + hw_bug) < 0.02f && std::fabs(xmax - hw_bug) < 0.02f &&
                             std::fabs(ymin + 1.0f) < 0.02f && std::fabs(ymax - 1.0f) < 0.02f;
-    // Ultrawide targets with active RX_VK_UI_EDGE_FILL already returned above so ui_edge_rewrite handles them.
+    // On ultrawide >1080p with active RX_VK_UI_EDGE_FILL, scale the fullscreen composite to the 16:9 band AND widen
+    // it to +-1 with the matching u stretch in one pass so the HUD keeps a constant 16:9 band width between title and
+    // 3D scenes while popup dimming still fills the side strips (overlay cards stay scaled by kx below).
+    bool widen_u = false;
+    uint32_t su = 0, ou = 0, stru = 0;
+    float kw = 1.0f;
+    thread_local std::vector<uint8_t> rawu;
+    if (fullscreen && ui_edge_widen_now() && eff_w > target_16_9 + 1.0f) {
+        for (uint32_t j = 1; j < s.nvattr && j < 16; j++) {
+            const nvn_va_st aj = *reinterpret_cast<const nvn_va_st*>(&s.vattr[j]);
+            const uint32_t sj = aj.stream & 15, oj = aj.offset & 0x3FFF;
+            const uint32_t stj = sj < 15 ? s.vstream[sj].stride : 0;
+            if (sj >= 15 || !s.vbuf[sj].address || oj + 8 > stj || !is_f32_vec2plus(vertex_format(aj.fmt))) continue;
+            rawu.resize((size_t)n * stj);
+            if (!memory_read_as_submitted(s.vbuf[sj].address + (uint64_t)d.first * stj, rawu.data(), rawu.size())) continue;
+            float lo = 1e9f, hi = -1e9f;
+            for (uint32_t i = 0; i < n; i++) {
+                const float* q = reinterpret_cast<const float*>(rawu.data() + (size_t)i * stj + oj);
+                lo = std::min(lo, q[0]), hi = std::max(hi, q[0]);
+            }
+            if (lo < -0.01f || hi > 1.01f || hi - lo < 0.99f) continue;
+            widen_u = true, su = sj, ou = oj, stru = stj;
+            break;
+        }
+        if (!widen_u)
+            for (uint32_t oq = o0 + 8; oq + 8 <= stride; oq += 4) {
+                float lo = 1e9f, hi = -1e9f;
+                for (uint32_t i = 0; i < n; i++) {
+                    const float* q = reinterpret_cast<const float*>(raw.data() + (size_t)i * stride + oq);
+                    lo = std::min(lo, q[0]), hi = std::max(hi, q[0]);
+                }
+                if (lo < -0.01f || hi > 1.01f || hi - lo < 0.99f) continue;
+                widen_u = true, su = s0, ou = oq, stru = stride;
+                break;
+            }
+        if (widen_u) kw = eff_w / target_16_9;
+    }
     if (!fullscreen) {
         // Only scale sub-rect overlay cards whose drawn aspect is actually squished by ~kx relative to their
         // sampled texture UV region; leave 1:1 center-screen prompts (interaction prompts, enemy health bars) alone.
@@ -6177,29 +6210,46 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
     collect_guest_vbufs(s, vbufs, voffs, vsizes, vstrides);
     if (d.first != 0) {
         for (uint32_t b = 0; b < 15; b++) {
-            if (b == s0 || !s.vbuf[b].address) continue;
+            if (b == s0 || (widen_u && b == su) || !s.vbuf[b].address) continue;
             const uint64_t shift = (uint64_t)d.first * vstrides[b];
             if (vsizes[b] != VK_WHOLE_SIZE && vsizes[b] <= shift) return false;
             voffs[b] += shift;
             if (vsizes[b] != VK_WHOLE_SIZE) vsizes[b] -= shift;
         }
     }
+    const float sx = kx * kw;
     for (uint32_t i = 0; i < n; i++) {
         float* q = reinterpret_cast<float*>(raw.data() + (size_t)i * stride + o0);
-        q[0] *= kx;
+        q[0] *= sx;
+        if (widen_u && su == s0) {
+            float* u = reinterpret_cast<float*>(raw.data() + (size_t)i * stride + ou);
+            u[0] = 0.5f + (u[0] - 0.5f) * kw;
+        }
     }
+    const bool widen_sep = widen_u && su != s0;
+    if (widen_sep)
+        for (uint32_t i = 0; i < n; i++) {
+            float* u = reinterpret_cast<float*>(rawu.data() + (size_t)i * stru + ou);
+            u[0] = 0.5f + (u[0] - 0.5f) * kw;
+        }
     const bool quads = d.prim == NVN_DRAW_PRIMITIVE_QUADS;
-    // Reserve once so the second stream_alloc cannot roll over cur->stream and invalidate ai.
-    if (!stream_reserve((uint64_t)raw.size() + (quads ? 24ull + 16ull : 0ull), 16)) return false;
+    // Reserve once so subsequent stream_alloc calls cannot roll over cur->stream and invalidate earlier offsets.
+    const uint64_t need = (uint64_t)raw.size() + 16ull + (widen_sep ? (uint64_t)rawu.size() + 16ull : 0ull) +
+                          (quads ? 24ull + 16ull : 0ull);
+    if (!stream_reserve(need, 16)) return false;
     const uint64_t ai = quads ? stream_alloc(6 * 4, 16) : UINT64_MAX;
     const uint64_t av = stream_alloc((uint64_t)raw.size(), 16);
-    if (av == UINT64_MAX || (quads && ai == UINT64_MAX)) return false;
+    const uint64_t au = widen_sep ? stream_alloc((uint64_t)rawu.size(), 16) : UINT64_MAX;
+    if (av == UINT64_MAX || (quads && ai == UINT64_MAX) || (widen_sep && au == UINT64_MAX)) return false;
     std::memcpy(cur->mapped + av, raw.data(), raw.size());
+    if (widen_sep) std::memcpy(cur->mapped + au, rawu.data(), rawu.size());
     if (quads) {
         const uint32_t tri[6] = {0, 1, 2, 0, 2, 3};
         std::memcpy(cur->mapped + ai, tri, sizeof tri);
     }
     vbufs[s0] = cur->stream, voffs[s0] = (VkDeviceSize)av, vsizes[s0] = (VkDeviceSize)raw.size(), vstrides[s0] = stride;
+    if (widen_sep)
+        vbufs[su] = cur->stream, voffs[su] = (VkDeviceSize)au, vsizes[su] = (VkDeviceSize)rawu.size(), vstrides[su] = stru;
     vkCmdBindVertexBuffers2(cmd, 0, 16, vbufs, voffs, vsizes, vstrides);
     last_vb_valid = false;
     vertex_set.on = false;
@@ -6211,12 +6261,13 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
     }
     static int logged_4k;
     static uint32_t logged_vw, logged_vh;
+    static bool logged_widen;
     const uint32_t ivw = (uint32_t)(eff_w + 0.5f), ivh = (uint32_t)(eff_h + 0.5f);
-    if (logged_4k < 4 || (logged_4k < 16 && (ivw != logged_vw || ivh != logged_vh))) {
+    if (logged_4k < 4 || (logged_4k < 16 && (ivw != logged_vw || ivh != logged_vh || widen_u != logged_widen))) {
         logged_4k++;
-        logged_vw = ivw, logged_vh = ivh;
-        logf("vk: ui 4k scale %016llx: %u verts x %.4f..%.4f -> x%g (viewport %ux%u, target %ux%u)",
-             (unsigned long long)p.key, n, xmin, xmax, kx, ivw, ivh, at.width, at.height);
+        logged_vw = ivw, logged_vh = ivh, logged_widen = widen_u;
+        logf("vk: ui 4k scale %016llx: %u verts x %.4f..%.4f -> x%g%s (viewport %ux%u, target %ux%u)",
+             (unsigned long long)p.key, n, xmin, xmax, sx, widen_u ? " +edge" : "", ivw, ivh, at.width, at.height);
     }
     return true;
 }
