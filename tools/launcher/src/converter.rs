@@ -949,7 +949,8 @@ pub(crate) fn lift(bundle: &Bundle, dump: &Dump, out: &Path, st: &mut State, say
     let lift_py = src.join("scripts").join("lift.py");
     let mut cmd = Command::new(&python);
     cmd.args([show(&lift_py), "--exefs".to_string(), show(&dump.exefs), "--work".to_string(), show(out),
-              "--host".to_string(), show(&src.join("host"))]);
+              "--host".to_string(), show(&src.join("host")),
+              "--progress-json".to_string(), show(&out.join("converter_progress.json"))]);
     child_env(&mut cmd, bundle);
     lift_env(&mut cmd, bundle);
     let mut peak_ws = 0u64;
