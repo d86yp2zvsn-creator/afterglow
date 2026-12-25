@@ -28,6 +28,8 @@ pub enum Event {
     Checked(CheckBadge, Vec<String>),
     Log(String),
     Progress { step: BuildStep, done: u64, total: u64, percent: Option<u8>, eta_seconds: Option<f64>, elapsed: Duration },
+    /// Which part of `--prepare-shaders` its progress is about from here on.
+    ShaderStage(String),
     Done { ok: bool, heading: String, detail: String },
     LogsCollected(PathBuf),
     Cancelled { what: String, badge: CheckBadge, lines: Vec<String> },
@@ -161,7 +163,7 @@ fn shader_eta(base: &mut Option<(Duration, f64)>, elapsed: Duration, f: f64) -> 
     (eta.is_finite() && eta >= 0.0).then_some(eta)
 }
 
-/// Parse a `--prepare-shaders` line: `@@stage shaders <label>`, `@@progress <0..1>`,
+/// Parse a `--prepare-shaders` line: `@@stage <scan|translate|warm> <label>`, `@@progress <0..1>`,
 /// `@@done shaders` or `@@error <why>`.
 pub fn parse_prepare_line(line: &str) -> Option<PrepareLine> {
     let rest = line.trim_end().strip_prefix("@@")?;
@@ -874,8 +876,10 @@ impl LiveBackend {
             }
             match (!from_err).then(|| parse_prepare_line(&line)).flatten() {
                 Some(PrepareLine::Stage { key, label }) => {
-                    let text = if label.is_empty() { format!("shaders: {key}") } else { format!("shaders: {label}") };
-                    self.emit_log(&tx, text);
+                    let label = if label.is_empty() { key } else { label };
+                    eta_base = None;
+                    self.emit_log(&tx, format!("shaders: {label}"));
+                    let _ = tx.send(Event::ShaderStage(label));
                 }
                 Some(PrepareLine::Progress(f)) => {
                     let f = f.clamp(0.0, 1.0);
@@ -905,6 +909,7 @@ impl LiveBackend {
             g.take();
         }
         if self.is_cancelled() {
+            crate::prepare::clean_after_cancel(&self.layout);
             self.send_cancelled(&tx, "Prepare shaders");
             return;
         }
@@ -2149,14 +2154,16 @@ mod tests {
     fn prepare_shaders_reports_stage_progress_and_done() {
         let (backend, dir) = prepare_backend(
             "backend-prepare-ok",
-            "#!/bin/sh\nprintf '@@stage shaders Preparing shaders\\n'\nprintf '@@progress 0.500\\n'\nprintf '@@done shaders\\n'\nexit 0\n",
+            "#!/bin/sh\nprintf '@@stage scan Scanning game shaders\\n@@progress 1.000\\n@@stage translate Translating shaders\\n'\nprintf '@@progress 0.500\\n@@stage warm Warming GPU pipelines\\n'\nprintf '@@done shaders\\n'\nexit 0\n",
         );
         let evs = prepare_events(&backend);
         assert!(
             evs.iter().any(|e| matches!(e, Event::Progress { step: BuildStep::Shaders, done: 500, total: 1000, percent: Some(50), .. })),
             "{evs:?}"
         );
-        assert!(evs.iter().any(|e| matches!(e, Event::Log(s) if s == "shaders: Preparing shaders")), "{evs:?}");
+        let stages: Vec<_> = evs.iter().filter_map(|e| if let Event::ShaderStage(s) = e { Some(s.as_str()) } else { None }).collect();
+        assert_eq!(stages, ["Scanning game shaders", "Translating shaders", "Warming GPU pipelines"]);
+        assert!(evs.iter().any(|e| matches!(e, Event::Log(s) if s == "shaders: Translating shaders")), "{evs:?}");
         assert!(evs.iter().any(|e| matches!(e, Event::Done { ok: true, heading, .. } if heading == "Prepare shaders")), "{evs:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -2183,6 +2190,8 @@ mod tests {
             "backend-prepare-cancel",
             "#!/bin/sh\nprintf '@@stage shaders Preparing shaders\\n'\nexec sleep 30\n",
         );
+        let lock = dir.join("afterglow_prepared.bin.warming");
+        std::fs::write(&lock, b"held").unwrap();
         let mut tries = 0;
         let rx = loop {
             let (tx, rx) = mpsc::channel();
@@ -2214,6 +2223,7 @@ mod tests {
             }
         }
         assert!(cancelled, "no Cancelled event");
+        assert!(!lock.exists(), "a stopped run left its lock: the next one would take it for a driver crash");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

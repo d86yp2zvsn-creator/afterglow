@@ -22,6 +22,7 @@ pub mod ops;
 pub mod options_model;
 pub mod padcheck;
 pub mod plugin_menu;
+pub mod prepare;
 pub mod rebuild;
 pub mod redact;
 pub mod standin;
