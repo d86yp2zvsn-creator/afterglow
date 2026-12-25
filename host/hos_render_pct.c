@@ -220,6 +220,11 @@ ENTRY_HOOK(0x841552c0) {
     } else if (pct) {
         nw = w * (uint64_t)pct / 100u, nh = h * (uint64_t)pct / 100u;
         nw &= ~1ull, nh &= ~1ull;
+        const int max_h = hos_render_max_h();
+        if (max_h && nh > (uint64_t)max_h) {
+            nh = (uint64_t)max_h;
+            nw = (w * nh / h) & ~7ull;
+        }
         if (nw < RENDER_W_MIN) nw = RENDER_W_MIN;
         if (nh < RENDER_H_MIN) nh = RENDER_H_MIN;
     }
@@ -251,10 +256,13 @@ ENTRY_HOOK(0x848fe074) {
     const uint32_t w = G32(desc), h = G32(desc + 4);
     if (!w || !h) return 0;
     uint64_t nh = h;
-    int pct = hos_render_pct_value();
-    if (pct && pct < 100) pct = 100;
-    if (pct) { nh = (h * (uint64_t)pct / 100u) & ~1ull; if (nh < RENDER_H_MIN) nh = RENDER_H_MIN; }
-    if (max_h && nh < (uint64_t)max_h) nh = (uint64_t)max_h;   /* (room for every height the menu offers) */
+    if (max_h) {
+        nh = (uint64_t)max_h;   /* (room for every height the menu offers; caps render_pct too) */
+    } else {
+        int pct = hos_render_pct_value();
+        if (pct && pct < 100) pct = 100;
+        if (pct) { nh = (h * (uint64_t)pct / 100u) & ~1ull; if (nh < RENDER_H_MIN) nh = RENDER_H_MIN; }
+    }
     uint64_t nw = pw ? ((nh * (uint64_t)pw + 540u) / 1080u + 4u) & ~7ull : (w * nh / h) & ~7ull;
     if (nw > 8192) nw = 8192;
     G32(desc) = (uint32_t)nw, G32(desc + 4) = (uint32_t)nh;
@@ -311,7 +319,9 @@ ENTRY_HOOK(0x841501e0) {
             last_h = nh;
             hos_log("render size: %ux%u -> %dx%u (HOS_RENDER_MAX_H, band #%u)", w, h, sw, nh, G32(r + 328));
         }
-        G32(r + 292) = h = nh;
+        G32(r + 288) = (uint32_t)sw;
+        G32(r + 292) = nh;
+        return 0;
     }
     if (!sw || w == (uint32_t)sw) return 0;
     G32(r + 288) = (uint32_t)sw;
