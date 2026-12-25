@@ -321,7 +321,10 @@ bool create_device() {
     if (dev.external_memory_fd) optional(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME, dev.dma_buf_import);
     optional(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME, dev.pipeline_library);
     if (dev.pipeline_library) optional(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME, dev.graphics_pipeline_library);
-    if (dev.graphics_pipeline_library && has_extension(exts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+    // (only to make the prepared libraries or to read them: a player who prepares nothing has the device as it was. RX_VK_PIPELINE_BINARY=1, 0)
+    const char* const binaries = getenv("RX_VK_PIPELINE_BINARY");
+    if ((binaries ? atoi(binaries) != 0 : prepare_only() || library_store_there()) && dev.graphics_pipeline_library &&
+        has_extension(exts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
         optional(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME, dev.pipeline_binary);
         if (dev.pipeline_binary) want.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
     }
@@ -478,10 +481,12 @@ bool create_device() {
         // default to 64 where they like, and the networks' output came out as coloured noise (Hookshot issues 10 and 14)
         VkPhysicalDeviceSubgroupSizeControlProperties sc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
         VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-        sg.pNext = &sc;
+        VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        sg.pNext = &sc, sc.pNext = &dp;
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &sg;
         vkGetPhysicalDeviceProperties2(dev.physical, &p2);
+        dev.nvidia_driver = dev.props.vendorID == 0x10DE && dp.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
         const bool pin = f13.subgroupSizeControl && sc.minSubgroupSize <= 32 && sc.maxSubgroupSize >= 32 && !getenv("RX_VK_NO_SUBGROUP_PIN");
         dev.sg32_stages = pin ? sc.requiredSubgroupSizeStages : 0;
         logf("vk: subgroups: default %u lanes, %u-%u, pinned to 32 on stages %#x", sg.subgroupSize, sc.minSubgroupSize, sc.maxSubgroupSize,
@@ -518,7 +523,7 @@ bool create_device() {
         p2.pNext = &bp;
         vkGetPhysicalDeviceProperties2(dev.physical, &p2);
         own.disableInternalCache = VK_TRUE, own.pNext = &f;
-        if (bp.pipelineBinaryInternalCacheControl) ci.pNext = &own;
+        if (bp.pipelineBinaryInternalCacheControl) ci.pNext = &own, dev.driver_cache_off = true;
     }
     ci.queueCreateInfoCount = 1;
     ci.pQueueCreateInfos = &q;
@@ -749,23 +754,31 @@ bool started_up() {
             printf("@@progress %.3f\n", at / 1000.0);
             fflush(stdout);
         };
-        std::string why;
-        if (!prepare_seed(&why)) {
+        const auto refuse = [](const std::string& why) {
+            logf("vk: the shaders are not prepared: %s", why.c_str());
             printf("@@error %s\n", why.c_str());
             fflush(stdout);
-            prepare_refused = true;
-            return true;
-        }
-        stage("translate", "Translating shaders");
-        const bool prepared = prepare_run(progress, false);
-        stage("warm", "Warming GPU pipelines");
+            return prepare_refused = true;
+        };
+        std::string why;
+        if (!prepare_seed(&why)) return refuse(why);
         const uint64_t archives = seed_file_stamp(seed_path());
-        prepared_mark(archives, 1, false);
+        stage("translate", "Translating shaders");
+        const Prepared prepared = prepare_run(progress, false);
+        prepared_mark(archives, 1, false);   // (not whole until the end: whatever ends the run before that leaves partial=1)
+        if (prepared == Prepared::Failed) return refuse("the translated shaders could not be made or written: is the disk full?");
+        stage("warm", "Warming GPU pipelines");
         const int libraries = warm_run(progress);
-        if (prepared) predict_run(nullptr);
-        precompile_run(nullptr);
+        if (libraries == kWarmFailed) return refuse("the GPU driver's shader libraries could not be made or written: is the disk full?");
+        if (prepared == Prepared::Made && !dev.driver_cache_off) {   // (they are for the driver's own cache alone)
+            stage("predict", "Warming predicted pipelines");
+            predict_run(progress);
+        }
+        stage("noted", "Warming pipelines met in play");
+        precompile_run(progress);
         pipeline_cache_save(true);
-        prepared_mark(archives, libraries, true);
+        if (pcache_write_failed) return refuse("the pipeline cache could not be written: is the disk full?");
+        if (!prepared_mark(archives, libraries, true)) return refuse("afterglow_prepared.txt could not be written: is the disk full?");
         remove(skipped_path().c_str());
         return true;
     }
@@ -806,7 +819,9 @@ bool started_up() {
             WriteFile(console, line, (DWORD)n, &wrote, nullptr);
         };
         const bool update = prepare_is_update();   // (an update: what the notes name now, the rest in play)
-        if (!update && prepare_run(progress, false)) predict_run(progress);
+        // (the seed a cancelled --prepare-shaders left does not hold up Play: that run goes on with it, or RX_VK_PREPARE_AT_START=1)
+        const char* const at_start = getenv("RX_VK_PREPARE_AT_START");
+        if (!update && at_start && atoi(at_start) && prepare_run(progress, false) == Prepared::Made) predict_run(progress);
         if (update) state_list_run();
         precompile_run(progress);
         if (update) prepare_background();

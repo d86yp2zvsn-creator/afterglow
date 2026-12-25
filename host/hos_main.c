@@ -629,7 +629,7 @@ static int prepare_shaders(void) {
     int rx_prepare_shaders(const char *romfs);
     const int r = rx_prepare_shaders(hos_romfs_dir);
     if (r == 1) return printf("@@done shaders\n"), 0;
-    if (r == 2) return 3;   /* (the renderer said why) */
+    if (r == 2) return 2;   /* (the renderer said why) */
     printf("@@error no usable Vulkan here: the game prepares its shaders at its first start\n");
     return 3;
 }

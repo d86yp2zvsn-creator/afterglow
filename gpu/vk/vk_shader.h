@@ -112,6 +112,8 @@ bool seed_is_mesh(size_t i);
 bool stage_store_open();
 bool stage_store_begin();
 bool stage_store_end();
+bool stage_store_taking();   // (false once a write failed)
+bool program_cache_failed();   // (afterglow_programs.bin does not take what is made)
 void stage_store_stats(size_t* stages, uint64_t* bytes);
 size_t seed_stage_count();
 int seed_stage(size_t i);

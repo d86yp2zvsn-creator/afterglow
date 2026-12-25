@@ -986,6 +986,7 @@ FILE* disk_out = nullptr;
 FILE* disk_idx = nullptr;
 bool disk_listing = false;
 bool disk_on = false;
+std::atomic<bool> disk_failed{false};   // (a record was cut short: nothing goes after it, and the next start cuts it off)
 std::atomic<int64_t> st_cache_hits{0};
 constexpr uint32_t kDiskMagic = 0x31505348;
 constexpr uint32_t kIdxMagic = 0x58495048;   // ("HPIX", then a version and the cache's stamp; 20 bytes a record: key, size, kind)
@@ -1327,11 +1328,13 @@ void program_cache_save(const Program& p, const std::vector<std::vector<uint32_t
     }
     const uint64_t head[2] = {p.key, o.size()};
     std::lock_guard lk(disk_mu);
+    if (disk_failed) return;
     _fseeki64(disk_out, 0, SEEK_END);
     const int64_t at = _ftelli64(disk_out);
-    fwrite(head, 8, 2, disk_out);
-    fwrite(o.data(), 1, o.size(), disk_out);
-    fflush(disk_out);
+    if (fwrite(head, 8, 2, disk_out) != 2 || fwrite(o.data(), 1, o.size(), disk_out) != o.size() || fflush(disk_out)) {
+        disk_failed = true;
+        return logf("vk: program cache: a write failed (is the disk full?): no more programs are kept");
+    }
     if (disk_idx) {   // (after the record: an index ahead of the file would name a record it does not have)
         std::vector<uint8_t> e;
         idx_put(e, p.key, o.size(), *(const uint32_t*)o.data());
@@ -2352,7 +2355,7 @@ struct StageEntry {
 struct StageStore {
     std::mutex mu;
     FILE* file = nullptr;   // (being written: the .part file; else the whole one, read)
-    bool writing = false;
+    bool writing = false, failed = false;   // (failed: a write was cut short, and the file is not finished)
     uint64_t end = 0;
     std::unordered_map<uint64_t, StageEntry> index;
 } stage_store;
@@ -2406,9 +2409,9 @@ bool stage_store_put(uint64_t id, const Program& p, const std::vector<uint32_t>&
     put_list(o, p.questions), put_list(o, packed), put_list(o, st.c1);
     put_info(o, st.info);
     std::lock_guard lk(stage_store.mu);
-    if (!stage_store.writing || stage_store.index.count(id)) return false;
+    if (!stage_store.writing || stage_store.failed || stage_store.index.count(id)) return false;
     e.at = stage_store.end, e.size = (uint32_t)o.size();
-    if (fwrite(o.data(), 1, o.size(), stage_store.file) != o.size()) return false;
+    if (fwrite(o.data(), 1, o.size(), stage_store.file) != o.size()) return stage_store.failed = true, false;
     stage_store.end += o.size();
     stage_store.index.emplace(id, e);
     return true;
@@ -2508,8 +2511,12 @@ bool stage_store_begin() {
     stage_store.file = fopen((stages_path() + ".part").c_str(), "w+b");
     const uint8_t head[32]{};
     stage_store.writing = stage_store.file && fwrite(head, 1, sizeof head, stage_store.file) == sizeof head;
-    stage_store.end = sizeof head;
+    stage_store.end = sizeof head, stage_store.failed = false;
     return stage_store.writing;
+}
+bool stage_store_taking() {
+    std::lock_guard lk(stage_store.mu);
+    return stage_store.writing && !stage_store.failed;
 }
 bool stage_store_end() {
     std::lock_guard lk(stage_store.mu);
@@ -2519,7 +2526,7 @@ bool stage_store_end() {
     for (const auto& kv : stage_store.index) list.push_back(kv.second);
     std::sort(list.begin(), list.end(), [](const StageEntry& a, const StageEntry& b) { return a.at < b.at; });
     const uint64_t v[3] = {disk_stamp(), list.size(), stage_store.end};
-    bool ok = fwrite(list.data(), sizeof(StageEntry), list.size(), f) == list.size() && !_fseeki64(f, 0, SEEK_SET) &&
+    bool ok = !stage_store.failed && !ferror(f) && fwrite(list.data(), sizeof(StageEntry), list.size(), f) == list.size() && !_fseeki64(f, 0, SEEK_SET) &&
               fwrite(kStagesMagic, 1, 8, f) == 8 && fwrite(v, 1, sizeof v, f) == sizeof v;
     ok = fclose(f) == 0 && ok;
     stage_store.writing = false, stage_store.file = nullptr;
@@ -2720,6 +2727,10 @@ void program_state_used(const NvnState& s, const Program& p) {
 }
 
 uint64_t program_cache_stamp() { return disk_stamp(); }
+bool program_cache_failed() {
+    disk_init();
+    return disk_failed || (!disk_on && !getenv("RX_VK_NO_PROGRAM_CACHE"));
+}
 /// The settings the stamp is made of, for a preparation's mark: the launcher compares them with those of the next start
 std::string translation_settings() {
     std::vector<std::string> names(std::begin(translation_env), std::end(translation_env)), set;
@@ -2728,6 +2739,7 @@ std::string translation_settings() {
     for (const std::string& n : names) out += n + (&n == &names.back() ? "\n" : ",");
     for (char** e = _environ; e && *e; e++)
         if (std::any_of(names.begin(), names.end(), [&](const std::string& n) { return !strncmp(*e, n.c_str(), n.size()); })) set.push_back(*e);
+    std::sort(set.begin(), set.end());
     for (const std::string& e : set) out += "knob=" + e + "\n";
     return out;
 }

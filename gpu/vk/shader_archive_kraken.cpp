@@ -9,6 +9,8 @@ namespace {
 }
 #undef main
 
+#include <cstring>
+
 #include "shader_archive.h"
 
 namespace agvk {

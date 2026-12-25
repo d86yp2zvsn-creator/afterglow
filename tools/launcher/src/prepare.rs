@@ -63,7 +63,23 @@ pub fn archives_stamp(romfs: &Path) -> u64 {
     h.max(1)
 }
 
-/// The environment a start will have: this process's, Fast mode's, then launcher_env.txt's.
+/// afterglow_env.txt as the game reads it at its start (host/hos_main.c `load_afterglow_env`), over all the rest.
+fn apply_game_env(l: &Layout, env: &mut BTreeMap<String, String>) {
+    let text = match env.get("HOS_ENV_FILE").filter(|p| !p.is_empty()) {
+        Some(p) => crate::util::read_text(&l.game.join(p)),
+        None => ["config/afterglow_env.txt", "afterglow_env.txt"].iter().map(|n| l.game.join(n)).find(|p| p.exists()).and_then(|p| crate::util::read_text(&p)),
+    };
+    for line in text.unwrap_or_default().lines().map(|x| x.trim_matches([' ', '\t', '\r'])).filter(|x| !x.starts_with('#')) {
+        let Some((name, value)) = line.split_once('=').filter(|(n, _)| !n.is_empty()) else { continue };
+        if value.is_empty() && cfg!(windows) {
+            env.remove(name);   // (what _putenv does with it; setenv keeps it, empty)
+        } else {
+            env.insert(name.to_string(), value.to_string());
+        }
+    }
+}
+
+/// The environment a start will have: this process's, Fast mode's, launcher_env.txt's, then afterglow_env.txt's.
 fn start_env(l: &Layout) -> BTreeMap<String, String> {
     let mut env: BTreeMap<String, String> =
         std::env::vars_os().filter_map(|(k, v)| Some((k.into_string().ok()?, v.into_string().ok()?))).collect();
@@ -77,6 +93,7 @@ fn start_env(l: &Layout) -> BTreeMap<String, String> {
             env.insert(e.name, e.value);
         }
     }
+    apply_game_env(l, &mut env);
     env
 }
 
@@ -97,8 +114,8 @@ fn judge(mark: &str, archives: u64, renderer: &str, env: &BTreeMap<String, Strin
     let skipped = field("libraries") == Some("-1");
     let skip = env.get(SKIP_WARM_KEY).is_some_and(|v| !matches!(v.trim(), "" | "0"));
     let same = (archives == 0 || have == archives) && field("renderer").is_none_or(|r| r == renderer) && then == now && (!skipped || skip);
-    // (stale: a start found another driver or translator; partial: stopped while the driver's part was made)
-    if same && field("stale") != Some("1") && field("partial") != Some("1") {
+    // (stale: what the last start that looked found, 0: it fits again; partial: a run that did not get to its end)
+    if same && matches!(field("stale"), None | Some("0")) && field("partial") != Some("1") {
         Preload::Ready
     } else {
         Preload::NeedsUpdate
@@ -142,6 +159,8 @@ mod tests {
         assert_eq!(judge(&mark(""), 0xab, "5:6", &none), Preload::NeedsUpdate, "another game version");
         assert_eq!(judge(&mark(""), 0xaa, "5:7", &none), Preload::NeedsUpdate, "another renderer");
         assert_eq!(judge(&mark("stale=1\n"), 0xaa, "5:6", &none), Preload::NeedsUpdate, "a start found another driver");
+        assert_eq!(judge(&mark("stale=2\n"), 0xaa, "5:6", &none), Preload::NeedsUpdate, "the driver does not take the libraries");
+        assert_eq!(judge(&mark("stale=1\nstale=0\n"), 0xaa, "5:6", &none), Preload::Ready, "and a later one the same again");
         assert_eq!(judge(&mark("partial=1\n"), 0xaa, "5:6", &none), Preload::NeedsUpdate, "stopped before its end");
         assert_eq!(judge("", 0xaa, "5:6", &none), Preload::NotPreloaded);
         let on = env(&[("RX_VK_GP_SPLIT", "1")]);
@@ -157,6 +176,28 @@ mod tests {
         assert_eq!(judge(&off, 0xaa, "5:6", &env(&[])), Preload::NeedsUpdate);
         let unsupported = mark("").replace("libraries=9", "libraries=0");
         assert_eq!(judge(&unsupported, 0xaa, "5:6", &env(&[])), Preload::Ready);
+    }
+
+    #[test]
+    fn the_games_own_env_file_counts_and_a_setting_put_back_is_ready_again() {
+        let dir = crate::util::TestDir::new("prepare_env");
+        let mut l = Layout { game: dir.path().to_path_buf(), romfs: dir.path().join("romfs"), ..Layout::default() };
+        l.env_file = dir.path().join("launcher_env.txt");
+        std::fs::create_dir_all(dir.path().join("config")).unwrap();
+        let mark = |knob: &str| std::fs::write(dir.path().join("afterglow_prepared.txt"), format!("archives=1\nrenderer=-\nlibraries=2\nknobs=RX_VK_TESTED\n{knob}")).unwrap();
+        let beside = dir.path().join("afterglow_env.txt");
+        mark("knob=RX_VK_TESTED=2\n");
+        assert_eq!(status(&l), Preload::NeedsUpdate);
+        std::fs::write(&l.env_file, "RX_VK_TESTED=1\n").unwrap();
+        std::fs::write(&beside, "\u{feff}# notes\r\n  RX_VK_TESTED=2 \r\nnothing\r\n").unwrap();
+        assert_eq!(status(&l), Preload::Ready, "it is read last");
+        std::fs::write(dir.path().join("config/afterglow_env.txt"), "RX_VK_TESTED=3\n").unwrap();
+        assert_eq!(status(&l), Preload::NeedsUpdate, "the one in config is the one read");
+        std::fs::remove_file(dir.path().join("config/afterglow_env.txt")).unwrap();
+        assert_eq!(status(&l), Preload::Ready, "put back");
+        std::fs::write(dir.path().join("other.txt"), "RX_VK_TESTED=4\n").unwrap();
+        std::fs::write(&l.env_file, "HOS_ENV_FILE=other.txt\n").unwrap();
+        assert_eq!(status(&l), Preload::NeedsUpdate, "HOS_ENV_FILE instead of either");
     }
 
     #[test]

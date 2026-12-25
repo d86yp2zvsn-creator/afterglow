@@ -163,7 +163,7 @@ fn shader_eta(base: &mut Option<(Duration, f64)>, elapsed: Duration, f: f64) -> 
     (eta.is_finite() && eta >= 0.0).then_some(eta)
 }
 
-/// Parse a `--prepare-shaders` line: `@@stage <scan|translate|warm> <label>`, `@@progress <0..1>`,
+/// Parse a `--prepare-shaders` line: `@@stage <scan|translate|warm|predict|noted> <label>`, `@@progress <0..1>`,
 /// `@@done shaders` or `@@error <why>`.
 pub fn parse_prepare_line(line: &str) -> Option<PrepareLine> {
     let rest = line.trim_end().strip_prefix("@@")?;

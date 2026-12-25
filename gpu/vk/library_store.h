@@ -44,6 +44,11 @@ public:
         std::lock_guard lk(mu);
         return at.size();
     }
+    /// Whether it takes more: false once a write failed (a full disk)
+    bool writable() {
+        std::lock_guard lk(mu);
+        return writing;
+    }
     uint64_t bytes() {
         std::lock_guard lk(mu);
         return data ? end : 0;

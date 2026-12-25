@@ -100,6 +100,7 @@ void ub_thread_off();
 /// built into it counts one in pcache_built_since_save
 extern VkPipelineCache pcache;
 extern std::atomic<int64_t> pcache_built_since_save;
+extern std::atomic<bool> pcache_write_failed;   // (the last save did not reach the disk)
 void pcache_init();
 /// The pipeline cache to disk (vk_pcache.cpp; force: now, on this thread; else its saver thread looks now)
 void pipeline_cache_save(bool force);
