@@ -11,10 +11,75 @@
    Frames are written as <module>+<offset from its load base>: afterglow and afterglow_vk.so,
    offsets as in their linker maps (position-independent, based at 0). */
 #include "../hos.h"
+#ifdef AFTERGLOW_PGO_GEN
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+#include <windows.h>
+const char *__llvm_profile_get_filename(void);
+void __llvm_profile_set_filename(const char *name);
+int __llvm_profile_write_file(void);
+/* (instrumented builds, scripts/build_speed.py) the game never exits: the profile is written while it runs, every
+   HOS_PGO_WRITE seconds (default 30), atomically replacing LLVM_PROFILE_FILE via a non-.profraw temp file so repeated
+   writes neither append without bound nor corrupt the saved profile if the game closes mid-write. */
+static char pgo_final[1024];
+static char pgo_tmp[1040];
+static volatile int pgo_busy;
+
+static int pgo_write_atomic(void) {
+    if (!pgo_final[0]) return -1;
+    if (__atomic_exchange_n(&pgo_busy, 1, __ATOMIC_ACQUIRE)) return 0;
+    unlink(pgo_tmp);
+    __llvm_profile_set_filename(pgo_tmp);
+    const int r = __llvm_profile_write_file();
+    if (r == 0 && rename(pgo_tmp, pgo_final) != 0) {
+        unlink(pgo_tmp);
+        __atomic_store_n(&pgo_busy, 0, __ATOMIC_RELEASE);
+        return -1;
+    }
+    __atomic_store_n(&pgo_busy, 0, __ATOMIC_RELEASE);
+    return r;
+}
+
+static void pgo_flush_exit(void) {
+    (void)pgo_write_atomic();
+    __llvm_profile_set_filename("/dev/null");
+}
+
+static DWORD WINAPI pgo_thread(void *p) {
+    const DWORD ms = (DWORD)(uintptr_t)p * 1000u;
+    for (;;) {
+        Sleep(ms);
+        const int r = pgo_write_atomic();
+        hos_log("prof: PGO profile written (%d)", r);
+    }
+    return 0;
+}
+
+static void pgo_start(void) {
+    const char *dst = __llvm_profile_get_filename();
+    if (!dst || !dst[0] || strcmp(dst, "/dev/null") == 0) return;
+    if (snprintf(pgo_final, sizeof pgo_final, "%s", dst) >= (int)sizeof pgo_final) return;
+    if (snprintf(pgo_tmp, sizeof pgo_tmp, "%s.part", pgo_final) >= (int)sizeof pgo_tmp) {
+        pgo_final[0] = 0;
+        return;
+    }
+    __llvm_profile_set_filename(pgo_tmp);
+    atexit(pgo_flush_exit);
+    const char *pgo = getenv("HOS_PGO_WRITE");
+    long sec = (pgo && atoi(pgo) > 0) ? atoi(pgo) : 30;
+    if (sec > 86400) sec = 86400;
+    CreateThread(NULL, 0, pgo_thread, (void *)(uintptr_t)sec, 0, NULL);
+}
+#else
+static void pgo_start(void) {}
+#endif
 #ifdef __APPLE__
 /* (macOS) none of these: they read /proc, sample with tgkill and set perf breakpoints. Asked for, they say so. */
 #include <stdlib.h>
 void hos_prof_start(void) {
+    pgo_start();
     static const char *const knobs[] = {"HOS_THREAD_TIMES", "HOS_PROFILE", "HOS_SAMPLE_ALL", "HOS_WATCH"};
     for (size_t i = 0; i < sizeof knobs / sizeof knobs[0]; i++)
         if (getenv(knobs[i]) && *getenv(knobs[i])) hos_log("prof: %s is not available on macOS", knobs[i]);
@@ -505,6 +570,7 @@ static DWORD WINAPI watch_thread(void *p) {
 }
 
 void hos_prof_start(void) {
+    pgo_start();
     const char *tt = getenv("HOS_THREAD_TIMES");
     if (tt && atoi(tt) > 0) CreateThread(NULL, 0, thread_times_thread, (void *)(uintptr_t)atoi(tt), 0, NULL);
     const char *e = getenv("HOS_PROFILE");

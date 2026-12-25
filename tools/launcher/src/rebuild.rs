@@ -72,6 +72,8 @@ pub struct BuildPaths {
     pub objcache: Option<PathBuf>,
     /// Where build.py writes progress JSON.
     pub progress_file: PathBuf,
+    /// The tuning to build for (crate::tune); None keeps the one the game has.
+    pub tuning: Option<crate::tune::Built>,
 }
 
 impl BuildPaths {
@@ -85,6 +87,7 @@ impl BuildPaths {
             afterglow: None,
             objcache: None,
             progress_file: work_dir.join("build-progress.json"),
+            tuning: None,
             work_dir,
             host_dir: host_dir.into(),
         }
@@ -111,6 +114,7 @@ impl BuildPaths {
             afterglow: self.afterglow.as_deref().map(abspath).transpose()?,
             objcache: self.objcache.as_deref().map(abspath).transpose()?,
             progress_file: abspath(&self.progress_file)?,
+            tuning: self.tuning,
         })
     }
 
@@ -176,8 +180,22 @@ impl BuildPaths {
         spec.arg_path("--host", &abs.host_dir);
         spec.env.push(("WORK_DIR".into(), abs.work_dir.as_os_str().to_os_string()));
         if let Some(cache) = &abs.objcache { spec.env.push(("AFTERGLOW_OBJCACHE".into(), cache.as_os_str().to_os_string())); }
+        spec.env.extend(crate::tune::script_env(&abs.work_dir, abs.tuning));
         spec.watch_stdin = true;
         Ok(spec)
+    }
+
+    /// `python3 pgo_merge.py ...`, beside build.py.
+    pub fn merge_command(&self, args: impl IntoIterator<Item = OsString>) -> io::Result<CommandSpec> {
+        let mut spec = CommandSpec::new(python());
+        spec.args.push(self.absolute()?.build_script.with_file_name("pgo_merge.py").into_os_string());
+        spec.args.extend(args);
+        spec.env.push(("PYTHONUNBUFFERED".into(), "1".into()));
+        Ok(spec)
+    }
+
+    pub fn spawn_merge(&self, args: impl IntoIterator<Item = OsString>) -> io::Result<BuildRun> {
+        self.spawn(self.merge_command(args)?)
     }
 
     /// A fresh lift without the hand-written asm entries makes a game that stops at boot on a call into one of them.
@@ -205,6 +223,7 @@ impl BuildPaths {
         spec.env.push(("WORK_DIR".into(), abs.work_dir.as_os_str().to_os_string()));
         if let Some(cache) = &abs.objcache { spec.env.push(("AFTERGLOW_OBJCACHE".into(), cache.as_os_str().to_os_string())); }
         Self::push_memcap_default(&mut spec);
+        spec.env.extend(crate::tune::script_env(&abs.work_dir, abs.tuning));
         spec.watch_stdin = true;
         Ok(spec)
     }
@@ -276,6 +295,7 @@ impl BuildPaths {
         spec.env.push(("WORK_DIR".into(), abs.work_dir.as_os_str().to_os_string()));
         if let Some(cache) = &abs.objcache { spec.env.push(("AFTERGLOW_OBJCACHE".into(), cache.as_os_str().to_os_string())); }
         Self::push_memcap_default(&mut spec);
+        spec.env.extend(crate::tune::script_env(&abs.work_dir, abs.tuning));
         spec.watch_stdin = true;
         Ok(spec)
     }
@@ -1023,6 +1043,13 @@ mod tests {
         let a = p.afterglow_command().unwrap();
         assert_eq!(a.args[0], "build");
         assert!(a.env.iter().any(|(k, v)| k == "WORK_DIR" && Path::new(v).is_absolute()));
+        // the tuning reaches the check, the build and the wrapper alike, or the check would ask for a rebuild
+        let tuned = |s: &CommandSpec| s.env.iter().any(|(k, v)| k == "AFTERGLOW_PGO_GEN" && v == "1");
+        assert!(!tuned(&c) && !tuned(&b) && !tuned(&a));
+        p.tuning = Some(crate::tune::Built::Recording);
+        assert!([p.check_command(), p.build_command(), p.afterglow_command()].iter().all(|s| tuned(s.as_ref().unwrap())));
+        let m = p.merge_command(["x".into()]).unwrap();
+        assert!(Path::new(&m.args[0]).ends_with("pgo_merge.py") && m.args[1] == "x");
     }
 
     #[test]

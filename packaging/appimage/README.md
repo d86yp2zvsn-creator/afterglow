@@ -27,6 +27,7 @@ usr/share/afterglow/                    scripts/, lifter/, host/, third_party/ (
 usr/lib/llvm-18/bin/                    real clang, clang++ (18.1.3), ld.lld, llvm-cxxfilt
 usr/lib/llvm-18/lib/                    LLVM/clang shared libs + their private deps
 usr/lib/llvm-18/lib/clang/18/include/   clang resource headers
+usr/bin/llvm-profdata, usr/lib/llvm-18/lib/clang/18/lib/   for the launcher's tuning, when the build host has them
 usr/lib/llvm-18/sysroot/                baseline glibc-2.39 sysroot:
   usr/include/                          glibc + kernel + libstdc++ + FFmpeg/Opus/OpenSSL/SDL2
   usr/lib/x86_64-linux-gnu/             crt*.o, libc.so/.a, libc.so.6, libm*, libgcc? no:
@@ -74,7 +75,7 @@ Ubuntu 24.04 host/CI, building the inputs from the source checkout on that host
 
 ```sh
 sudo apt-get update
-sudo apt-get install -y clang-18 lld-18 llvm-18 libclang-common-18-dev \
+sudo apt-get install -y clang-18 lld-18 llvm-18 libclang-common-18-dev libclang-rt-18-dev \
   libc6-dev libgcc-13-dev libstdc++-13-dev linux-libc-dev binutils \
   pkg-config libvulkan-dev spirv-headers \
   libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \

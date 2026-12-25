@@ -417,6 +417,22 @@ class TestMingwPieces(unittest.TestCase):
             self.assertEqual(read(os.path.join(conv, "bin", "clang++.exe")), b"tool clang.exe")
             self.assertEqual(os.path.basename(calls[0][0]), "clang.exe")
 
+    def test_place_mingw_stages_the_tuning_tools_only_when_the_release_has_them(self):
+        profile = os.path.join("lib", "clang", "23", "lib", "windows", "libclang_rt.profile-x86_64.a")
+        with tempfile.TemporaryDirectory() as d:
+            conv, man, _ = self._run_place_mingw(d)
+            self.assertNotIn("profdata", man["tools"])   # (the launcher's selftest needs every tool the manifest names)
+            self.assertFalse(os.path.exists(os.path.join(conv, profile)))
+        for ext in ("", ".exe"):
+            with tempfile.TemporaryDirectory() as d:
+                put(os.path.join(d, "llvm-mingw", "bin", "llvm-profdata" + ext), b"tool profdata")
+                put(os.path.join(d, "llvm-mingw", profile), b"!<arch>\nprofile")
+                conv, man, _ = self._run_place_mingw(d, exes=ext or None, tools=ext and (
+                    "clang", "clang++", "lld", "llvm-cxxfilt", "llvm-windres", "llvm-rc"))
+                self.assertEqual(man["tools"]["profdata"], "llvm-profdata" + ext)
+                self.assertEqual(read(os.path.join(conv, "bin", "llvm-profdata" + ext)), b"tool profdata")
+                self.assertEqual(read(os.path.join(conv, profile)), b"!<arch>\nprofile")
+
     def test_place_mingw_optional_sdl3_from_runtime_from(self):
         with tempfile.TemporaryDirectory() as d:
             mroot, sysroot = self._fake_mingw(d)

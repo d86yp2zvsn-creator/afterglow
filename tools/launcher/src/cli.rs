@@ -95,6 +95,8 @@ pub struct Args {
     pub online_real: bool,
     pub sync_online: bool,
     pub check_update: bool,
+    /// --tune-record, --tune-apply or --tune-reset.
+    pub tune: Option<crate::tune::Action>,
     pub bad: String,
 }
 
@@ -159,6 +161,12 @@ pub fn parse(args: &[String]) -> Args {
             "--online-real" => a.online_real = true,
             "--sync-online" => a.sync_online = true,
             "--check-update" => a.check_update = true,
+            "--tune-record" | "--tune-apply" | "--tune-reset" => {
+                if a.tune.is_some() {
+                    a.bad = "give one of --tune-record, --tune-apply and --tune-reset".to_string();
+                }
+                a.tune = crate::tune::Action::parse(&s);
+            }
             "--online-client" => a.online_client = value(args, &mut i, &mut a.bad, &s),
             "--online-switches" => a.online_switches = value(args, &mut i, &mut a.bad, &s),
             "--standin" => a.standin = value(args, &mut i, &mut a.bad, &s),
@@ -196,6 +204,12 @@ pub fn parse(args: &[String]) -> Args {
             a.bad = "--online-switches takes on or off".to_string();
         }
     }
+    if a.tune.is_some() && a.game_lib {
+        a.bad = "the tuning needs the normal game build, not --game-lib".to_string();
+    }
+    if a.tune.is_some() && a.play {
+        a.bad = "start the game with --play after the tuning job, not with it".to_string();
+    }
     if given(&a.seconds) {
         let n = a.seconds.as_deref().unwrap_or_default();
         if !n.trim_start().parse::<f64>().map(|v| v > 0.0).unwrap_or(false) {
@@ -231,6 +245,8 @@ pub const USAGE_LINES: &[&str] = &[
     "  --game-lib             build game/afterglow_game.{dll,so,dylib} instead of the monolithic afterglow.exe",
     "  --check-only           check the game dump and write converter/game.txt, then stop",
     "  --converter <path>     the converter manifest.json, instead of converter/manifest.json",
+    "  --tune-record          build a game that records a profile while you play (into <game>/pgo), without a window",
+    "  --tune-apply           build the game again with the recorded profiles; --tune-reset goes back and removes them",
     "  --collect-logs         put the logs into \"afterglow-logs.zip\" in <game>/logs, this PC's details hidden in them;",
     "                         nothing is uploaded (the window's \"Collect my logs\")",
     "  --check-update         ask the release feed once and print whether a newer build exists; nothing is downloaded or",
@@ -867,6 +883,9 @@ pub fn prepare_with_display(
         say(l, &format!("Fast mode is on: {fast} speed settings"));
     }
     apply_env_file(l);
+    if let Some(line) = crate::tune::apply(l) {
+        say(l, &line);
+    }
     say(l, &display_backend_note(display_backend_for(l, display_backend)));
     if let Err(problem) = split_launch_args(&crate::envfile::setting(l, "AG_LAUNCH_ARGS")) {
         *status = problem;
@@ -1324,6 +1343,7 @@ pub fn console_job(a: &Args) -> bool {
         || (given(&a.build_mod) && !a.test_click)
         || (a.selftest && !a.test_click)
         || (a.convert && !a.test_click)
+        || (a.tune.is_some() && !a.test_click)
         || ((a.play || a.simulate) && !a.test_click)
 }
 
@@ -1395,6 +1415,9 @@ pub fn run_args(args: Vec<String>) -> i32 {
     }
     if a.selftest && !a.test_click {
         return crate::ops::selftest(&l, &a);
+    }
+    if let Some(action) = a.tune.filter(|_| !a.test_click) {
+        return crate::tune::run(&l, &a, action);
     }
     if a.convert && !a.test_click {
         return crate::ops::convert(&l, &a);
@@ -1518,6 +1541,19 @@ mod tests {
     }
 
     #[test]
+    fn parse_takes_one_tuning_job() {
+        use crate::tune::Action;
+        for (flag, want) in [("--tune-record", Action::Record), ("--tune-apply", Action::Apply), ("--tune-reset", Action::Reset)] {
+            let a = parse(&args(&[flag]));
+            assert_eq!((a.tune, a.bad.as_str()), (Some(want), ""));
+        }
+        assert_eq!(parse(&args(&["--convert"])).tune, None);
+        assert!(!parse(&args(&["--tune-record", "--tune-apply"])).bad.is_empty());
+        assert!(!parse(&args(&["--tune-record", "--game-lib"])).bad.is_empty());
+        assert!(!parse(&args(&["--play", "--tune-record"])).bad.is_empty());
+    }
+
+    #[test]
     fn simulate_leaves_the_bot_match_switch_unwritten() {
         let l = layout("botmatch_simulate");
         assert!(botmatch_arg(&l, true, true));
@@ -1572,6 +1608,9 @@ mod tests {
             &["--build-mod", "/b"],
             &["--convert"],
             &["--convert", "--simulate"],
+            &["--tune-record"],
+            &["--tune-apply", "--simulate"],
+            &["--tune-reset"],
             &["--play"],
             &["--simulate"],
             &["--dry-run"],
@@ -1589,6 +1628,7 @@ mod tests {
             &["--test-online", "package"],
             &["--collect-logs", "--test-click"], // (the window's button, not the job)
             &["--convert", "--test-click"],
+            &["--tune-record", "--test-click"],
             &["--selftest", "--test-click"],
         ] {
             assert!(!console_job(&parse(&args(v))), "{:?} must open the window", v);
@@ -1620,6 +1660,8 @@ mod tests {
             "  --botmatch on|off      set the Bot Match switch and quit",
             "  --build-mod <folder>   write the Bot Match text into <folder> (a check)",
             "  --root <bundle>  --game <folder>  --romfs <folder>  --user <folder>   instead of the folders found",
+            "  --tune-record          build a game that records a profile while you play (into <game>/pgo), without a window",
+            "  --tune-apply           build the game again with the recorded profiles; --tune-reset goes back and removes them",
             "  --online-switches off  no nx2_switches.txt for the game (default on)",
         ] {
             assert!(u.contains(line), "{:?}", line);

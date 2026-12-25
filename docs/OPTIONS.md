@@ -137,3 +137,24 @@ Both knobs grow into the same 592 MiB tail behind the last pool, and are refused
 `HOS_PAD_KBM` (on by default; `HOS_PAD_KBM=0` or `kbm_prompts=0` turns it off) draws the key guide's 33 prompt cells (`SB_UI0_KG_0`, in the same file) a second time, as keycaps and mouse glyphs, when the game first opens `menugf/low/11_ui0.tpf.dcx`. Each cell shows the key bound to the button it stands for, taken from the `key_<button>=` lines (the first key, or the second when the first is empty). The face buttons, shoulders, Plus and Minus get one keycap each. The D-pad and left stick cells show the d-pad keys and the `key_move_*` keys: one key, a pair, or four in a cross. The right stick's direction cells show the `key_cam_*` keys, and the right stick itself shows a mouse with four arrows, since the mouse turns the camera. Left, right and middle are drawn as a mouse with that button marked; the side buttons as M4/M5 keys. A button with no key, or a key with no glyph, keeps the pad's own mark for its whole cell (a pair or cross needs every key). At the first present after the last-used device changes, the host rewrites the key guide atlas in place with the matching cells and the renderer re-uploads it. Pages and hints laid out after the switch show the new set, and rebinding a key on the Controls page redraws the cells that show it.
 Prompts already on screen at the switch refresh with it: after the swap the host asks the UI to repaint its views.
 The glyphs are drawn in code (no font file) in the shipped prompts' colours, and the game data itself is never modified. It works with or without `HOS_PAD_ART`: with it the pad cells are the repainted ones, without it the shipped ones.
+
+## Tuning the game for your PC
+
+The compiler makes a faster game when it knows which code runs most. Tuning records that while you play and builds the
+game again with it. It is off until you ask for it, and the profile stays in `<game>/pgo` on your PC.
+
+1. **Record**: Settings, Advanced, **Record profile** (or `--tune-record`) builds a slower game that takes notes.
+2. **Play** it from the launcher for a while, in the places you want faster. It atomically replaces its saved notes every
+   30 seconds, so closing the game loses the last half minute at most without growing unboundedly on disk (each run leaves
+   one `.profraw` snapshot, typically around 80-150 MB).
+3. **Apply**: close the game, then **Apply profile** (or `--tune-apply`) merges the runs and builds the tuned game.
+
+**Reset tuning** (or `--tune-reset`) goes back to the normal game and removes the profile. The three options work
+without a window and take the same folders as `--convert`; they refuse while the game runs.
+
+A later conversion or rebuild keeps the tuning. On Windows, an update that translates the game's code anew drops it and
+says so; record again then. Tuning needs the converter's or the PC's own `llvm-profdata` and clang profile runtime: the
+Windows release has both, and on Linux they come with the `llvm` and `libclang-rt-<version>-dev` packages.
+
+- `HOS_PGO_WRITE=<s>`: seconds between two saves of a recording game (30 by default).
+- `LLVM_PROFILE_FILE=<path>`: where it saves them (the launcher sets `<game>/pgo/pgo-%p.profraw`; `%p` is the process id).

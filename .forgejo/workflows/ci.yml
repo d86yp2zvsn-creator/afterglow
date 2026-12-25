@@ -96,7 +96,7 @@ jobs:
             tests.test_live_knobs tests.test_online_door tests.test_seeds \
             tests.test_install_fhs tests.test_appimage_runtime tests.test_release_contents tests.test_source_notice \
             tests.test_pe_manifest_check tests.test_build_lib tests.test_mark_coalesce tests.test_fastfp tests.test_build_check \
-            tests.test_readfile_errno
+            tests.test_readfile_errno tests.test_pgo_merge
           python3 tests/plugin_test/plugin_log_check.py --selftest
           python3 tools/bridge/host_run_check.py --selftest
 
@@ -123,6 +123,7 @@ jobs:
             clang -fsyntax-only -O2 -g0 -I"$GEN" -Ihost -I"$WORK/sa/build" -Ihost/posix \
               -Ithird_party/stb -D_GNU_SOURCE "${CFLAGS_ARR[@]}" "$f"
           done
+          clang -fsyntax-only -O2 -g0 -DAFTERGLOW_PGO_GEN -I"$GEN" -Ihost -Ihost/posix -D_GNU_SOURCE host/posix/prof.c
           for f in host/*.cpp; do
             clang++ -fsyntax-only -O2 -g0 -std=c++17 -fno-exceptions -fno-rtti \
               -Ithird_party/ooz -Ihost -I"$GEN" "$f"
@@ -231,12 +232,14 @@ jobs:
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python scripts/converter/make_bundle.py --out win-bundle --runtime-from work --launcher-from work/launcher --mingw --jobs 2
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          foreach ($tool in @("clang.exe", "clang++.exe", "ld.lld.exe", "llvm-cxxfilt.exe", "llvm-windres.exe")) {
+          foreach ($tool in @("clang.exe", "clang++.exe", "ld.lld.exe", "llvm-cxxfilt.exe", "llvm-windres.exe", "llvm-profdata.exe")) {
             python scripts/ci/win_start_check.py --clean-path --arg --version "win-bundle/converter/bin/$tool"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           python scripts/ci/win_start_check.py --clean-path --arg /? "win-bundle/converter/bin/llvm-rc.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $profRt = Get-ChildItem -Path "win-bundle/converter/lib/clang" -Recurse -Filter "libclang_rt.profile-x86_64.a" -ErrorAction SilentlyContinue
+          if (-not $profRt) { throw "win-bundle missing libclang_rt.profile-x86_64.a" }
 
       - name: Run the tests/win mingw subset
         if: ${{ vars.WIN_MINGW_ENABLED == 'true' }}
@@ -322,6 +325,7 @@ jobs:
             clang -fsyntax-only -O2 -g0 -I"$GEN" -Ihost -I"$WORK/sa/build" -Ihost/posix \
               -Ithird_party/stb -D_GNU_SOURCE -D_DARWIN_C_SOURCE "${CFLAGS_ARR[@]}" "$f"
           done
+          clang -fsyntax-only -O2 -g0 -DAFTERGLOW_PGO_GEN -I"$GEN" -Ihost -Ihost/posix -D_GNU_SOURCE -D_DARWIN_C_SOURCE host/posix/prof.c
           for f in host/*.cpp; do
             clang++ -fsyntax-only -O2 -g0 -std=c++17 -fno-exceptions -fno-rtti \
               -Ithird_party/ooz -Ihost -I"$GEN" "$f"
