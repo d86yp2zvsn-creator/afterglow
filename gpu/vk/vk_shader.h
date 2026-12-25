@@ -22,6 +22,7 @@ struct Stage {
     int nvn_stage = 0;   // 0 vertex, 1 fragment, 5 compute (what its banks are read for)
     VkShaderStageFlagBits vk_stage = VK_SHADER_STAGE_VERTEX_BIT;
     VkShaderModule module = VK_NULL_HANDLE;
+    uint64_t spirv = 0;   // (a hash of the module's words: library_key, vk_draw.cpp)
     Shader::Info info;
     std::vector<uint8_t> c1;   // its c1 constants (the code area's tail)
 };
@@ -35,6 +36,7 @@ uint32_t stage_handle(const NvnState& s, const Stage& st, uint32_t program);
 struct Program {
     uint64_t key = 0;
     bool compute = false, failed = false;
+    bool cold = false;   // (not prepared: translated when a draw first asked for it, so no cache and no library holds its pipeline)
     std::atomic<bool> ready{false};   // translated (graphics programs are translated on a worker: vk_jobs.h)
     std::vector<Stage> stages;
     std::array<uint32_t, 3> workgroup{1, 1, 1};
@@ -104,6 +106,24 @@ void seed_close();
 /// Program i of the seed, translated and kept for the default state (null: kept already, or it does not translate); its modules are yours
 std::unique_ptr<Program> seed_program(size_t i, int inputs = 0);
 bool seed_is_compute(size_t i);
+bool seed_is_mesh(size_t i);
+/// (afterglow) The stage store (afterglow_stages.bin): the seed's graphics stages, each translated once and alone; program_pick puts the
+/// programs a draw needs together from it. Written between stage_store_begin and stage_store_end, by seed_stage for each seed stage
+bool stage_store_open();
+bool stage_store_begin();
+bool stage_store_end();
+void stage_store_stats(size_t* stages, uint64_t* bytes);
+size_t seed_stage_count();
+int seed_stage(size_t i);
+/// A stage library (VK_EXT_graphics_pipeline_library) some program of the seed needs: which program, which part of it
+struct SeedLibrary {
+    uint64_t id = 0;
+    uint32_t program = 0;
+    bool fragment = false, passed = false;   // (passed: with integers where the vertex stage only passes an attribute on)
+    uint64_t mesh = 0;                       // (a task and mesh program's key: it is whole in afterglow_programs.bin, not in the stage store)
+};
+std::vector<SeedLibrary> seed_libraries();
+std::unique_ptr<Program> seed_compose(const SeedLibrary& l, uint32_t* patch);
 /// (afterglow) Seed program i, a compute program, kept in afterglow_programs.bin with every texture variant its questions can make (up
 /// to cap variants); made is given each variant not kept before
 struct SeedVariants {

@@ -365,8 +365,16 @@ int rx_start(void *hwnd) {
     return ok;
 }
 /* (afterglow) afterglow --prepare-shaders: the Vulkan back end started with no window and no game, which prepares
-   every shader in its start (gpu/vk/vk_main.cpp started_up) and is then let go. 0 when there is no usable Vulkan */
-int rx_prepare_shaders(void) {
+   every shader of romfs (NULL: those of the last time) in its start (gpu/vk/vk_main.cpp started_up). 0: no usable Vulkan,
+   2: no shaders to prepare, said on stdout */
+int rx_prepare_shaders(const char *romfs) {
+#ifdef _WIN32
+    _putenv_s("AFTERGLOW_PREPARE_ONLY", "1");
+    _putenv_s("AFTERGLOW_PREPARE_ROMFS", romfs ? romfs : "");
+#else
+    setenv("AFTERGLOW_PREPARE_ONLY", "1", 1);
+    setenv("AFTERGLOW_PREPARE_ROMFS", romfs ? romfs : "", 1);
+#endif
     const AgVkRenderer *r = load_vulkan("afterglow_vk.dll", NULL);
     return r && r->start(NULL);
 }

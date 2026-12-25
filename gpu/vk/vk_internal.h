@@ -80,6 +80,7 @@ struct Device {
          sparse_buffers = false, // (sparse-bound buffers on the queue: a pool imported as several dma-bufs)
          view_2d_of_3d = false, // (VK_EXT_image_2d_view_of_3d: a 3D texture a 2D sample instruction reads)
          coop_matrix = false,   // (VK_KHR_cooperative_matrix with its feature)
+         pipeline_binary = false, // (VK_KHR_pipeline_binary: compiled shader libraries, kept in afterglow_libraries.bin)
          native_mma = false;    // (HMMA on it: the cooperative matrix test passed, vk_coopmat.cpp)
     bool pipeline_robustness = false;   // (M4b) VK_EXT_pipeline_robustness: each pipeline states its own bounds-checking
     bool eds3_polygon = false, eds3_clamp = false, eds3_blend = false, eds3_a2c = false;
@@ -396,7 +397,12 @@ bool create_swapchain(uint32_t width, uint32_t height);
 bool replay_start();                          // vk_replay.cpp
 bool precompile_wanted();                     // vk_draw.cpp
 void precompile_run(void (*progress)(size_t done, size_t total));
+std::string seed_path();
+std::string translation_settings();   // (vk_shader.cpp: afterglow_shaders.bin, beside the game)
 bool prepare_run(void (*progress)(size_t done, size_t total), bool background);
+int warm_run(void (*progress)(size_t done, size_t total));   // (after prepare_run: the graphics stage libraries, for the driver's cache)
+void prepared_mark(uint64_t archives, int libraries, bool whole);
+int prepared_libraries();
 bool prepare_is_update();
 void prepare_background();
 void state_list_run();                        // (an update: the state list's pipelines noted before precompile_run)

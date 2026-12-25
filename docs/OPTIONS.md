@@ -158,3 +158,29 @@ Windows release has both, and on Linux they come with the `llvm` and `libclang-r
 
 - `HOS_PGO_WRITE=<s>`: seconds between two saves of a recording game (30 by default).
 - `LLVM_PROFILE_FILE=<path>`: where it saves them (the launcher sets `<game>/pgo/pgo-%p.profraw`; `%p` is the process id).
+
+## Preparing shaders
+
+```sh
+$WORK_DIR/afterglow --prepare-shaders --romfs $GAME_DIR/romfs
+```
+
+makes the game's shaders before the game starts, once, on this PC and from its own dump: nothing of the game's shaders ships with Afterglow. The launcher's **Prepare shaders** runs the same. The arguments go in any order. It has three stages:
+
+1. *Scanning game shaders* reads every archive in `<romfs>/shader` (DCX with DFLT or KRAK data) into `afterglow_shaders.bin`: each different shader once, and which ones the game's own files put together.
+2. *Translating shaders* writes their Vulkan code to `afterglow_stages.bin` and `afterglow_programs.bin`, and builds the compute pipelines.
+3. *Warming GPU pipelines* has the driver compile each program's two shader libraries (`VK_EXT_graphics_pipeline_library`) into `afterglow_libraries.bin`. In play a new pipeline is then linked from them, which takes a fraction of a millisecond, and the full build that replaces it runs behind. A library that is not there is never compiled where a draw waits.
+
+On an RTX 4060 with an i5-13400F the network test's 83,941 programs took about 19 minutes, nearly all of it in the third stage, with 1.8 GB of memory at most and 3.5 GB of disk (libraries 2.0 GB, stages 1.0 GB, the scan 0.3 GB). A second run finds everything there and takes 4 seconds. A stopped run goes on where it was. An update of Afterglow translates again but keeps the libraries whose shaders came out the same; another GPU driver version starts them over.
+
+A GPU without `VK_KHR_pipeline_binary` keeps the libraries in its driver's own cache, as many as that holds, and one without fast-linking pipeline libraries leaves the third stage out: the first two still help there.
+
+A driver that crashes on a shader does so once more at most: what was being built is in `afterglow_prepared.bin.warming` until it is done, and what was in there at two crashes is left out from then on (`afterglow_prepared.bin.skip`, until the driver changes).
+
+- `RX_VK_NO_WARM_LIBRARIES=1`: leaves the third stage out (Settings > Advanced, "Prepare shaders without the GPU driver"). `RX_VK_NO_WARM=1` leaves out the compute pipelines as well.
+- `RX_VK_WARM_STALL_S=<s>`: a library the driver has not finished in that time is left out, and another thread goes on (180 by default; 0 waits).
+- `RX_VK_PRECOMPILE_WORKERS=<n>`: threads for the second and third stage (by default half the CPUs, and all but two).
+- `RX_VK_PREPARE_AGAIN=1`: does the translation again.
+- `RX_VK_GPL=0`: draws do not link the prepared libraries; `=1` links whatever the preparation left, or what the driver's cache holds. By default they are linked once a preparation is there for this driver and translator.
+- `RX_VK_WARM_STANDIN=1`: a pipeline whose program was not prepared is first built without the driver's optimizer, on a thread before the others, and replaced by the full build. Off by default: on NVIDIA that build takes 280-320 ms where the full one takes 335-450.
+- `RX_VK_NO_STAGE_STORE=1`: ignores `afterglow_stages.bin` in play.

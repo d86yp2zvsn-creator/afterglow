@@ -133,6 +133,10 @@ Designed after totk-pc-recomp's runtime/vk_*.c (MIT) and Eden's renderer_vulkan,
   in the last 2 presents (TOTK's `TOTK_PIPE_SKIP` rule; `RX_VK_PIPE_SKIP_RECENT=<n>` sets the window, `=0` turns the
   window off, the old rule). It waits when its targets hold no earlier picture or were all idle for longer.
   `RX_VK_PIPE_SKIP=0` always waits. The pipeline cache persists (`afterglow_vk_pipelines.bin`).
+- **Prepared shaders** (`--prepare-shaders`, docs/OPTIONS.md): `shader_archive.cpp` reads the player's own shader
+  archives into a seed, `vk_shader.cpp` translates its stages into the stage store, `warm_run` compiles each program's
+  two shader libraries into `library_store.h`'s file. A draw of such a program links them (`gpl_link`, `library_kept`)
+  while a worker builds the whole pipeline; a program translated in play (`Program::cold`) goes the way above.
 - **Uniform updates** (`UPDATE_UB`) go to guest memory at the end of their recording; draws after one bind a copy
   of the range with it applied (`ub_overlay`).
 - **The VRAM mirror** (`vk_memory.cpp`, TOTK's): pools bound as buffers get a device-local copy at the next

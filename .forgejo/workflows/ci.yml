@@ -96,7 +96,7 @@ jobs:
             tests.test_live_knobs tests.test_online_door tests.test_seeds \
             tests.test_install_fhs tests.test_appimage_runtime tests.test_release_contents tests.test_source_notice \
             tests.test_pe_manifest_check tests.test_build_lib tests.test_mark_coalesce tests.test_fastfp tests.test_build_check \
-            tests.test_readfile_errno tests.test_pgo_merge tests.test_parallel_emit
+            tests.test_readfile_errno tests.test_pgo_merge tests.test_parallel_emit tests.test_shader_archive tests.test_prepare_shaders
           python3 tests/plugin_test/plugin_log_check.py --selftest
           python3 tools/bridge/host_run_check.py --selftest
 

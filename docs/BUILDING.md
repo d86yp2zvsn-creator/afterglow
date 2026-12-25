@@ -124,7 +124,7 @@ Running is the same as on Linux: with no arguments the exe looks for `image.bin`
 
 ```bat
 afterglow.exe D:\dump\sa\image\image.bin --romfs D:\dump\romfs --user D:\saves
-afterglow.exe --prepare-shaders
+afterglow.exe --prepare-shaders --romfs D:\dump\romfs
 ```
 
 ## Launcher
@@ -133,7 +133,7 @@ afterglow.exe --prepare-shaders
 
 A release that changes no host code does not ask for a new convert, so the converted game keeps the previous `AFTERGLOW_VERSION` in its logs and crash reports: `host_sig` leaves the version header out on purpose.
 
-Once the converted game is ready, **Prepare shaders** runs the game's `--prepare-shaders` (`@@stage`, `@@progress`, `@@done shaders` and `@@error` lines on its output): the same progress bar shows its stage and progress, with Cancel. `RX_VK_PRECOMPILE=1` in Settings > Advanced stays the per-start option (docs/OPTIONS.md).
+Once the converted game is ready, **Prepare shaders** runs the game's `--prepare-shaders` (`@@stage`, `@@progress`, `@@done shaders` and `@@error` lines on its output): the same progress bar shows its stage and progress, with Cancel. Beside the button the window says `Not preloaded`, `Ready` or `Needs update` (another game version, renderer, GPU driver or shader setting, or a run that was stopped), and it offers the step after a conversion; Play works without it. See [Preparing shaders](OPTIONS.md#preparing-shaders). `RX_VK_PRECOMPILE=1` in Settings > Advanced stays the per-start option (docs/OPTIONS.md).
 
 The Settings window edits `config/afterglow_options.ini` the way the overlay does: the known keys in place, every other line (comments, blanks, keys of a later version) as it was, `options_version=6` written on save, and nothing written while the game runs (the game holds `config/afterglow.lock` in its folder for as long as it runs, and the launcher counts a game as running only while that lock is held; under AG_GAME_LIB=1 the game finds its folder from the game library's own path, so the lock, `config/` and `logs/` are in the game folder there too). A second start on a folder whose lock is held refuses: Play and `--play` report "Afterglow is already running from this game folder", and the game itself (also `--prepare-shaders`) exits with code 4 before it rotates the log. A start reads the folder layout, the last run's `logs/afterglow_crash.txt` (as a notice), `config/launcher_env.txt`, the Bot Match switch (`user/beta/botmatch.txt`) and the online way, and writes the game's log into `logs/afterglow_log.txt` through the launcher with this PC's details hidden.
 
