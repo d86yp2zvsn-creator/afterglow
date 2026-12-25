@@ -115,7 +115,7 @@ _FUNC_HEAD_RE = re.compile(r"^(void f_([0-9a-f]{8})\(Ctx \*__restrict A64_NOESC 
 _SAFE_ATOMIC_PTR_RE = re.compile(r"__atomic_(?:load_n|fetch_add)\(\([\w ]+\*\)A64_PTR\(")
 _BAD_TOKENS = (
     "excl_", "recomp_sj", "recomp_ldxr", "recomp_stxr", "recomp_ldxp", "recomp_stxp", "recomp_clrex",
-    "a64_svc", "recomp_svc", "c->pc", "c->fpcr =", "c->fpcr=", "a64_poll", "A64_POLL",
+    "a64_svc", "recomp_svc", "c->pc", "c->fpcr =", "c->fpcr=", "= c->fpsr;", "c->fpsr = ", "a64_poll", "A64_POLL",
     "c->tpidr_el0 =", "c->tpidr_el0=", "c->tpidrro_el0 =", "c->tpidrro_el0=",
     "a64_cas", "a64_ldar", "a64_ldaxr", "a64_stlr", "a64_stlxr", "a64_ldxr", "a64_stxr",
     "__atomic_store", "A64_PTR", "a64_set_nzcv", "a64_fcmp32(", "a64_fcmp64(", "a64_fcmp_set(",

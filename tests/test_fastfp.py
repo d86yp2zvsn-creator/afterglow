@@ -111,7 +111,7 @@ class TestFastFpPython(unittest.TestCase):
         self.assertNotIn("TAILCALL(", out2.split("#else")[0])
 
     def test_rewrite_skips_unsafe_tokens(self):
-        for tok in ("a64_svc(c, 1);", "c->fpcr = c->x[0];", "a64_cas64(c, 0, 0, 0);"):
+        for tok in ("a64_svc(c, 1);", "c->fpcr = c->x[0];", "c->x[0] = c->fpsr;", "c->fpsr = c->x[0];", "a64_cas64(c, 0, 0, 0);"):
             raw = (
                 "void f_80001010(Ctx *__restrict A64_NOESC c) {\n"
                 "    a64_vfpx_add32(c, c->vreg[0], c->vreg[1], c->vreg[2], 4);\n"
@@ -126,6 +126,24 @@ class TestFastFpPython(unittest.TestCase):
             self.assertFalse(changed, tok)
             self.assertEqual(out, raw)
             self.assertEqual(stats["fastfp_skipped"], 1)
+
+    def test_rewrite_keeps_itof4_and_fpsr_flag_updates(self):
+        raw = (
+            "void f_80001018(Ctx *__restrict A64_NOESC c) {\n"
+            "    a64_vfpx_add32(c, c->vreg[0], c->vreg[1], c->vreg[2], 4);\n"
+            "    a64_vfpx_add32(c, c->vreg[0], c->vreg[1], c->vreg[2], 4);\n"
+            "    a64_vfpx_add32(c, c->vreg[0], c->vreg[1], c->vreg[2], 4);\n"
+            "    { uint32_t _a[4],_r[4]={0}; memcpy(_a,c->vreg[1],16); "
+            "for(int _i=0;_i<4;_i++) _r[_i]=(uint32_t)recomp_fixed_to_fp(_a[_i],32,32,0,1,c->fpcr,&c->fpsr); "
+            "a64_vst16(c->vreg[0],_r); }\n"
+            "    c->fpsr|=1;\n"
+            "}\n"
+        )
+        stats = collections.Counter()
+        out, changed = fastfp.rewrite(raw, raw, 4, stats)
+        self.assertTrue(changed)
+        self.assertEqual(stats["fastfp_fp_functions"], 1)
+        self.assertIn("a64_ffp_itof4(c->vreg[0],c->vreg[1],4,1);", out)
 
     def test_rewrite_pure_vector_zero_fp(self):
         lines = ["    a64_vm_st(c->vreg[%d], A64_VM_LD(c->vreg[%d]));" % (i % 4, (i + 1) % 4) for i in range(8)]
