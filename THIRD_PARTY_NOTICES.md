@@ -201,3 +201,9 @@ These crates are resolved in `tools/launcher/Cargo.lock` and consumed unmodified
 
 ## OpenSSL (Windows converter bundle)
 - The Windows llvm-mingw bundle stages OpenSSL 4.1.0 (https://github.com/openssl/openssl/releases/tag/openssl-4.1.0, MSYS2 UCRT64 mingw-w64-ucrt-x86_64-openssl-4.1.0-1, Apache License 2.0): `libcrypto-4-x64.dll`, `libssl-4-x64.dll`, headers/import libs, `etc/ssl`, `share/licenses/openssl/LICENSE`.
+
+## zstd (Zstandard)
+- Source: https://github.com/facebook/zstd/releases/tag/v1.5.7 (pinned archive `v1.5.7.tar.gz`, SHA-256 `37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3`)
+- License: dual-licensed under BSD 3-Clause and GPLv2; this project elects the BSD 3-Clause license (`converter/sysroot/licenses/zstd-LICENSE.txt` in Windows bundles), which is compatible with GPL-3.0-or-later.
+- Components used: on Windows (llvm-mingw and MSVC), `lib/common`, `lib/compress` and `lib/decompress` are compiled unmodified into static `libzstd.a` / `zstd.lib` (`converter/sysroot/lib/libzstd.a`) and linked into the host runtime and launcher; on Linux and macOS, the system `libzstd` library is linked via `pkg-config`.
+- Use: decompressing and recompressing the BCAT regulation file in `host/dusk_fullmap.c` (`HOS_HAVE_ZSTD`) for the Bot Match / full-map mission entries.

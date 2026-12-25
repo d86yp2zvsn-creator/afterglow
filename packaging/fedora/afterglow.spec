@@ -29,6 +29,7 @@ BuildRequires:  sdl2-compat-devel
 BuildRequires:  ffmpeg-free-devel
 BuildRequires:  opus-devel
 BuildRequires:  openssl-devel
+BuildRequires:  libzstd-devel
 BuildRequires:  vulkan-headers
 BuildRequires:  spirv-headers-devel
 BuildRequires:  vulkan-loader-devel
@@ -59,6 +60,7 @@ Requires:       opus
 Requires:       opus-devel
 Requires:       openssl
 Requires:       openssl-devel
+Requires:       libzstd-devel
 Requires:       vulkan-headers
 Requires:       spirv-headers-devel
 Requires:       vulkan-loader

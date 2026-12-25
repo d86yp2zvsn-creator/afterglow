@@ -21,7 +21,7 @@
 #   usr/lib/llvm-18/lib/          LLVM/clang libraries and their private deps
 #   usr/lib/llvm-18/lib/clang/18/include/   clang resource headers
 #   usr/lib/llvm-18/sysroot/      baseline glibc link inputs, /usr/include (glibc,
-#                                 kernel, libstdc++, FFmpeg/Opus/OpenSSL/SDL2),
+#                                 kernel, libstdc++, FFmpeg/Opus/OpenSSL/SDL2/zstd),
 #                                 crt*.o, libgcc/libstdc++/libatomic.a
 #                                 (static), relocated .pc files, Vulkan/SPIR-V/VMA
 #                                 headers, symlinks for shared libs
@@ -40,7 +40,7 @@
 #     libc6-dev libgcc-13-dev libstdc++-13-dev linux-libc-dev binutils \
 #     pkg-config libvulkan-dev spirv-headers \
 #     libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
-#     libopus-dev libssl-dev libsdl2-dev squashfs-tools unzip curl patchelf
+#     libopus-dev libssl-dev libsdl2-dev libzstd-dev squashfs-tools unzip curl patchelf
 #
 # Usage: packaging/appimage/make_appimage.sh [options]
 set -euo pipefail
@@ -433,9 +433,11 @@ EOF
     for f in crt1.o crti.o crtn.o Scrt1.o gcrt1.o rcrt1.o libc.so libc_nonshared.a \
              libc.so.6 libm.so libm.so.6 libmvec.so.1 libmvec.so ld-linux-x86-64.so.2 \
              libpthread.a libdl.a librt.a libresolv.a libutil.a libanl.a \
-             libpthread.so.0 libdl.so.2 librt.so.1 libm.a; do
+             libpthread.so.0 libdl.so.2 librt.so.1 libm.a libzstd.so; do
         sys_lib "$f"
     done
+    # link-time only: -lzstd resolves inside the sysroot, while libzstd.so.1 is a host library (is_host_lib)
+    take_optional "$SYSREL/usr/lib/x86_64-linux-gnu/libzstd.a" "$(rp "/usr/lib/x86_64-linux-gnu/libzstd.a")"
     for f in crtbegin.o crtbeginS.o crtbeginT.o crtend.o crtendS.o \
              libgcc.a libgcc_eh.a libatomic.a libstdc++.a; do
         sys_gcc "$f"
@@ -453,7 +455,7 @@ EOF
     # .pc files: copied into the sysroot and relocated with ${pcfiledir}
     PC_SRC="$(rp /usr/lib/x86_64-linux-gnu/pkgconfig)"
     PC_DST="$SYS/usr/lib/x86_64-linux-gnu/pkgconfig"
-    for pc in libavcodec libavutil libswscale libswresample opus openssl libssl libcrypto sdl2 zlib; do
+    for pc in libavcodec libavutil libswscale libswresample opus openssl libssl libcrypto sdl2 zlib libzstd; do
         if [ -f "$PC_SRC/$pc.pc" ]; then
             take_file "$SYSREL/usr/lib/x86_64-linux-gnu/pkgconfig/$pc.pc" "$PC_SRC/$pc.pc"
             if [ "$PLAN" = 0 ]; then

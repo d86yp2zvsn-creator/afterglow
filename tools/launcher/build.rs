@@ -278,6 +278,11 @@ fn emit_pkg_config_libs(repo: &Path, mac: bool) {
             }
         }
     }
+    if Command::new("pkg-config").args(["--exists", "libzstd"]).current_dir(repo).output()
+        .is_ok_and(|o| o.status.success())
+    {
+        pkgs.push("libzstd");
+    }
     let out = Command::new("pkg-config")
         .arg("--libs")
         .args(&pkgs)
@@ -332,6 +337,7 @@ fn main() {
     let target = std::env::var("TARGET").unwrap_or_default();
     let windows = target.contains("windows");
     let mac = target.contains("apple-darwin");
+    println!("cargo:rerun-if-env-changed=AG_ZSTD_SRC");
 
     println!("cargo:rustc-env=AG_GIT_SHA={}", git_commit(&repo));
     if let Some(t) = git_commit_time(&repo) {
@@ -479,6 +485,13 @@ fn main() {
         }
         for l in ["SDL2", "avcodec", "swscale", "swresample", "avutil", "opus", "ssl", "crypto"] {
             println!("cargo:rustc-link-lib=dylib={l}");
+        }
+        let zstd_dir = work.join("deps").join("zstd");
+        if zstd_dir.join("libzstd.a").is_file() {
+            println!("cargo:rustc-link-search=native={}", zstd_dir.display());
+            println!("cargo:rustc-link-lib=static=zstd");
+        } else if !sysroot.is_empty() && Path::new(&sysroot).join("lib").join("libzstd.a").is_file() {
+            println!("cargo:rustc-link-lib=static=zstd");
         }
         println!("cargo:rustc-link-lib=static=pthread");
         for l in ["ws2_32", "winmm", "ole32", "avrt", "bcrypt", "psapi", "dwmapi", "shlwapi", "gdi32", "user32", "kernel32", "advapi32", "shell32", "synchronization"] {

@@ -6,6 +6,7 @@ if not defined AFTERGLOW_MINGW set "AFTERGLOW_MINGW=C:\dusk\llvm-mingw"
 if not defined RX_WIN_SYSROOT set "RX_WIN_SYSROOT=C:\dusk\win-sysroot"
 if not defined RX_TARGET set "RX_TARGET=windows"
 if not defined AG_LZ4_SRC set "AG_LZ4_SRC=C:\dusk\cpm\lz4\ebb370ca83"
+if not defined AG_ZSTD_SRC set "AG_ZSTD_SRC=C:\dusk\cpm\zstd\33618c8"
 if not defined WORK_DIR set "WORK_DIR=C:\dusk\afterglow-work"
 if not defined GAME_DIR set "GAME_DIR=%USERPROFILE%\Documents\Duskbloods Launcher\THE DUSKBLOODS NETWORK TEST VER\base"
 if defined AG_ENV_DONE exit /b 0

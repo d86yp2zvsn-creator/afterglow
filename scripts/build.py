@@ -602,6 +602,73 @@ def build_a62_fix5_chunks(gen_dir, hook_dir, src_paths, already=None, write=True
     return out
 
 
+def _mingw_ar(toolchain):
+    """the archiver for the MinGW static zstd library: llvm-ar from the toolchain, else the host's ar"""
+    for name in ("llvm-ar", "ar"):
+        candidate = toolchain.find(name)
+        if candidate and os.path.isfile(candidate):
+            return candidate
+        candidate = shutil.which(name)
+        if candidate:
+            return candidate
+    raise SystemExit("zstd: no llvm-ar or ar found to archive libzstd.a (llvm-mingw or binutils)")
+
+
+def mingw_zstd(work, cc, make=True):
+    """(cflags, libzstd.a) for the MinGW host's regulation editor (host/dusk_fullmap.c) from AG_ZSTD_SRC's
+    lib/common, compress and decompress, built once into <work>/deps/zstd (like win_build.zstd for MSVC); None when
+    AG_ZSTD_SRC is unset or is not a zstd source tree."""
+    zstd_src = os.environ.get("AG_ZSTD_SRC", "")
+    if not zstd_src:
+        return None
+    src = os.path.join(zstd_src, "lib")
+    if (not os.path.isfile(os.path.join(src, "zstd.h")) or
+            not all(os.path.isdir(os.path.join(src, d)) for d in ("common", "compress", "decompress"))):
+        print("Warning: AG_ZSTD_SRC=%r is missing lib/zstd.h or lib/{common,compress,decompress}; "
+              "building without zstd (HOS_HAVE_ZSTD)" % (zstd_src,), file=sys.stderr)
+        return None
+    prefix = os.path.join(work, "deps", "zstd")
+    lib = os.path.join(prefix, "libzstd.a")
+    cflags = ["-I" + src, "-DHOS_HAVE_ZSTD"]
+    if make and not os.path.exists(lib):
+        tools_dir = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+                                 "third_party", "a64-kit", "tools")
+        if tools_dir not in sys.path:
+            sys.path.insert(0, tools_dir)
+        import toolchain
+        obj_dir = os.path.join(prefix, "obj")
+        os.makedirs(obj_dir, exist_ok=True)
+        jobs = []
+        for sub in ("common", "compress", "decompress"):
+            for f in sorted(os.listdir(os.path.join(src, sub))):
+                if f.endswith(".c"):
+                    jobs.append((os.path.join(src, sub, f),
+                                 os.path.join(obj_dir, sub + "_" + f[:-2] + ".o")))
+
+        def compile_one(job):
+            cpath, obj = job
+            cmd = cc + ["-O2", "-g0", "-DZSTD_DISABLE_ASM", "-I" + src, "-c", cpath, "-o", obj]
+            r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+            if r.returncode:
+                raise SystemExit("zstd compile failed: %s\n%s%s" % (" ".join(cmd), r.stdout, r.stderr))
+            return obj
+
+        with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, min(len(jobs), os.cpu_count() or 1))) as ex:
+            objs = list(ex.map(compile_one, jobs))
+        ar = _mingw_ar(toolchain)
+        os.makedirs(prefix, exist_ok=True)
+        cmd = [ar, "rcs", lib] + objs
+        r = subprocess.run(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        if r.returncode:
+            try:
+                os.remove(lib)
+            except OSError:
+                pass
+            raise SystemExit("zstd archive failed: %s\n%s%s" % (" ".join(cmd), r.stdout, r.stderr))
+        print("libzstd.a: %d files" % len(objs))
+    return cflags, lib
+
+
 def bundled_runtime_dir():
     """AFTERGLOW_BUNDLE_RUNTIME: the AppImage's usr/lib, set by AppRun; empty in a source checkout."""
     return os.environ.get("AFTERGLOW_BUNDLE_RUNTIME", "").strip()
@@ -1060,6 +1127,15 @@ def main():
                 "-L" + os.path.join(win_sysroot, "lib"),
                 "-lSDL2", "-lavcodec", "-lswscale", "-lswresample", "-lavutil", "-lopus", "-lssl", "-lcrypto",
             ]
+            zstd = mingw_zstd(args.work, cc, make=not (args.dry_run or args.check))
+            if zstd:
+                zcflags, zlib = zstd
+                pkg_cflags += zcflags
+                pkg_libs.append(zlib)
+            elif (os.path.isfile(os.path.join(win_sysroot, "include", "zstd.h")) and
+                  os.path.isfile(os.path.join(win_sysroot, "lib", "libzstd.a"))):
+                pkg_cflags.append("-DHOS_HAVE_ZSTD")
+                pkg_libs.append(os.path.join(win_sysroot, "lib", "libzstd.a"))
         else:
             pkgs = ["sdl2", "libavcodec", "libswscale", "libswresample", "libavutil", "opus", "openssl"]
             if MAC:   # (SDL is only loaded at run time, hos_sdl.c; Homebrew's OpenSSL is keg-only)
@@ -1074,6 +1150,11 @@ def main():
                 pkg_cflags = r.stdout.split()
                 r = subprocess.run(["pkg-config", "--libs"] + pkgs, capture_output=True, text=True, check=True)
                 pkg_libs = r.stdout.split()
+                if subprocess.run(["pkg-config", "--exists", "libzstd"], capture_output=True).returncode == 0:
+                    r = subprocess.run(["pkg-config", "--cflags", "libzstd"], capture_output=True, text=True, check=True)
+                    pkg_cflags += r.stdout.split() + ["-DHOS_HAVE_ZSTD"]
+                    r = subprocess.run(["pkg-config", "--libs", "libzstd"], capture_output=True, text=True, check=True)
+                    pkg_libs += r.stdout.split()
             except Exception as e:
                 print(f"Warning: pkg-config failed: {e}", file=sys.stderr)
         # hos_sdl.c dlopens SDL3 first (window icon, newer input); its -L only becomes an rpath, nothing links it
