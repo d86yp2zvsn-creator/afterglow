@@ -629,7 +629,7 @@ impl LauncherModel {
         }
         if self.convert_offered
             && matches!(self.stage, SetupStage::Lift | SetupStage::BuildRenderer | SetupStage::BuildGame)
-            && self.game_folder.is_some()
+            && (self.game_folder.is_some() || self.work_check.is_good())
         {
             // Pending conversion wins over dev build steps when a converter bundle
             // is present and the game is not converted yet (including after a partial run).
@@ -2570,6 +2570,14 @@ mod tests {
             m.stage = stage;
             assert_eq!(m.primary_label(), "Convert my game");
         }
+        // A fresh release bundle whose game/ dir has not been created yet still offers Convert.
+        let mut fresh = LauncherModel::new();
+        fresh.convert_offered = true;
+        fresh.work_check = FolderCheck::Good("Valid".to_string());
+        fresh.apply_check(CheckBadge::NeedsLift);
+        assert_eq!(fresh.game_folder, None);
+        assert_eq!(fresh.primary_action(), PrimaryAction::Convert);
+        assert_eq!(fresh.primary_label(), "Convert my game");
         m.convert_offered = false;
         m.stage = SetupStage::Lift;
         m.finish(true, "Lifted", "");

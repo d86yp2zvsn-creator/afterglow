@@ -1733,7 +1733,7 @@ pub fn channel() -> (Sender<Event>, Receiver<Event>) {
 /// The initial model values (folder, ways, bot-match) from the layout.
 pub fn seed_model(model: &mut super::state::LauncherModel, backend: &LiveBackend, start: CheckBadge) {
     let l = &backend.layout;
-    if is_dir(&l.game) {
+    if is_dir(&l.game) || (backend.has_work_location() && backend.work_check().is_good()) {
         model.set_game_folder(l.game.clone(), super::state::FolderFrom::Found);
     }
     let mut by_env = false;
@@ -3176,6 +3176,56 @@ GAME_DIR=/repo/dump
         std::fs::write(conv.join("manifest.json"), br#"{"lift_sig":"L","host_sig":"H2"}"#).unwrap();
         assert_eq!(backend.check().0, CheckBadge::NeedsLift);
         assert_eq!(backend.quick_badge(), CheckBadge::NeedsLift);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fresh_converter_bundle_without_game_dir_offers_convert_not_lift() {
+        // Release zips strip the empty game/ folder before zipping (#90): first-time setup
+        // must still offer "Convert my game", never source-tree "Lift my game".
+        let dir = std::env::temp_dir().join(format!("ag-fresh-bundle-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let dump = dir.join("dump");
+        std::fs::create_dir_all(dump.join("exefs")).unwrap();
+        std::fs::create_dir_all(dump.join("romfs")).unwrap();
+        let mut head = [0u8; 0x100];
+        head[..4].copy_from_slice(b"NSO0");
+        head[0x40..0x48].copy_from_slice(&hex::decode(crate::converter::GAME_BUILD).unwrap());
+        for m in ["main", "subsdk0", "sdk"] {
+            std::fs::write(dump.join("exefs").join(m), head).unwrap();
+        }
+        std::fs::write(dump.join("romfs/regulation_nt.bin"), b"reg").unwrap();
+        let bundle = dir.join("bundle");
+        let game = bundle.join("game");
+        let conv = bundle.join("converter");
+        std::fs::create_dir_all(&conv).unwrap();
+        std::fs::write(conv.join("manifest.json"), b"{}").unwrap();
+        assert!(!game.exists());
+
+        let mut args = Args::default();
+        args.root = Some(bundle.to_string_lossy().into_owned());
+        args.game = Some(game.to_string_lossy().into_owned());
+        let mut backend = LiveBackend::new(args);
+        backend.args.dump = None;
+        backend.refresh();
+        let mut model = super::super::state::LauncherModel::new();
+        let start = backend.quick_badge();
+        seed_model(&mut model, &backend, start);
+        assert_eq!(model.game_folder, Some(backend.layout.game.clone()));
+        assert!(!backend.layout.game.exists());
+        assert!(model.work_check.is_good());
+        assert!(model.convert_offered);
+
+        backend.set_dump_folder(dump);
+        model.convert_offered = backend.layout.convert;
+        model.dump_check = backend.dump_check();
+        model.work_check = backend.work_check();
+        let (badge, lines) = backend.check();
+        assert_eq!(badge, CheckBadge::NeedsLift);
+        assert!(lines.iter().any(|l| l == "the game has not been converted yet"));
+        model.apply_check(badge);
+        assert_eq!(model.primary_action(), super::super::state::PrimaryAction::Convert);
+        assert_eq!(model.primary_label(), "Convert my game");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

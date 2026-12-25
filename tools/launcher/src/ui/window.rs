@@ -515,6 +515,13 @@ impl LauncherView {
         self.model.convert_offered = self.backend.layout.convert;
         self.model.dump_check = self.backend.dump_check();
         self.model.work_check = self.backend.work_check();
+        if self.model.game_folder.is_none()
+            && self.backend.has_work_location()
+            && self.model.work_check.is_good()
+        {
+            self.model.game_folder = Some(self.backend.layout.game.clone());
+            self.model.folder_from = FolderFrom::Found;
+        }
         self.model.missing_work = self.model.dump_check.is_good() && !self.model.work_check.is_good();
         self.model.can_play = self.backend.can_play_existing();
     }
