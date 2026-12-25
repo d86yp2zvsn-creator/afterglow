@@ -105,7 +105,7 @@ class ReadbackRingWiring(unittest.TestCase):
         end = self.rep.find("texture_async_readback_end(r.cmd, r.value);")
         self.assertNotEqual(end, -1)
         self.assertGreater(end, at)
-        self.assertLess(end, self.rep.find("submit_recording(r, signal, at);"))
+        self.assertLess(end, self.rep.find("submit_recording(r, signal, at,"))
         f = body(self.tex, "void texture_async_readback_end(VkCommandBuffer cmd, uint64_t value) {")
         # (nothing of its own submitted or waited for: the copy rides in the recording, and the read waits on nothing)
         self.assertNotIn("vkQueueSubmit", f)

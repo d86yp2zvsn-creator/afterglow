@@ -68,9 +68,10 @@ class SwapchainWiring(unittest.TestCase):
         self.assertIn('getenv("RX_VK_PRESENT_WINDOWED_SYNC")', self.src)
 
     def test_the_log_says_the_mode_and_why(self):
-        log = self.src[self.src.find('logf("vk: swapchain'):]
-        self.assertIn("exclusive fullscreen", log[:400])
-        self.assertIn("RX_VK_PRESENT_WINDOWED_SYNC=0", log[:400])
+        at = self.src.find('logf("vk: swapchain')
+        log = self.src[at:self.src.find(");", at)]
+        self.assertIn("exclusive fullscreen", log)
+        self.assertIn("RX_VK_PRESENT_WINDOWED_SYNC=0", log)
 
 
 if __name__ == "__main__":

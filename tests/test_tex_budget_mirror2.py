@@ -67,7 +67,8 @@ class DrawBindKinds(unittest.TestCase):
     SITES = [
         ("u.addr", "Uniform"),                                  # (the UBO bind)
         ("base, n, d.is_written && !bare", "StorageRead"),       # (a storage descriptor)
-        ("base, m, d.is_written && !bare", "StorageRead"),       # (its shrunken retry)
+        ("base, raw_n, d.is_written && !bare", "StorageRead"),   # (its un-stretched retry)
+        ("base, m, d.is_written && !bare", "StorageRead"),       # (its shrunken retries, bare and table)
         ("(head + 3) & ~3ull, true", "StorageWrite"),            # (a bare entry's written head)
         ("base, wide_n", "StorageRead"),                         # (RX_VK_SSBO_WIDE's longer read)
         ("addr, 16, false", "StorageRead"),                      # (a dumped mesh indirect range)
@@ -85,7 +86,7 @@ class DrawBindKinds(unittest.TestCase):
         ("std::max(d.count, 1) * unit", "Index"),                # (a direct draw's)
         ("indirect, 12, false", "Indirect"),                     # (a dispatch's arguments)
     ]
-    EXPECTED = Counter({"Uniform": 1, "StorageRead": 6, "StorageWrite": 1, "Indirect": 9,
+    EXPECTED = Counter({"Uniform": 1, "StorageRead": 8, "StorageWrite": 1, "Indirect": 9,
                         "Vertex": 2, "Index": 2})
     DRAW_INPUTS = {"Vertex", "Index", "Uniform", "Indirect"}
 
@@ -119,13 +120,13 @@ class DrawBindKinds(unittest.TestCase):
 
     def test_kind_totals_match_the_table(self):
         self.assertEqual(Counter(self.kinds()), self.EXPECTED)
-        self.assertEqual(len(self.statements()), 21)
+        self.assertEqual(len(self.statements()), 23)
 
     def test_every_site_names_its_kind(self):
         for fragment, kind in self.SITES:
             lines = [l for l in self.src.splitlines() if fragment in l and "gpu_buffer_bind_kind" in l]
-            self.assertEqual(len(lines), 3 if fragment == "d.count_addr, 4, false" else 1,
-                             "%r should be bound once: %s" % (fragment, lines))
+            want = {"d.count_addr, 4, false": 3, "base, m, d.is_written && !bare": 2}.get(fragment, 1)
+            self.assertEqual(len(lines), want, "%r should be bound %d time(s): %s" % (fragment, want, lines))
             for l in lines:
                 self.assertIn("(int)mirror2::BindKind::" + kind, l, fragment)
 

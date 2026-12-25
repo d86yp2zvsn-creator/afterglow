@@ -3,6 +3,7 @@
    a64_lift.py), and around the calls inside builtins that their handler tables name (lifter/v8catch.py,
    a64_lift.py v8_catch_wrap). Built and run by tests/test_v8_unwind.py. */
 #include "hos.h"
+#include <windows.h>   /* (host/posix/windows.h off Windows: SIZE_T, VirtualQuery) */
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>

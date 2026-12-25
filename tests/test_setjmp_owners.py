@@ -116,7 +116,7 @@ class TestOwnerWrapper(unittest.TestCase):
                 f.write('#include "a64.h"\n__attribute__((returns_twice)) int recomp_sj_setjmp(void **slot);\n')
                 f.write("".join("void %s(Ctx *A64_NOESC);\n" % n for n in sorted(refs)))
                 f.write("".join(t for t, _ in out.values()))
-            r = subprocess.run([clang] + toolchain.native_target() + ["-fsyntax-only", "-Werror", "-I" + d,
+            r = subprocess.run([clang] + toolchain.native_target() + ["-fsyntax-only", "-Werror", "-Wno-unused-command-line-argument", "-I" + d,
                                 "-I" + os.path.join(REPO, "third_party", "a64-kit", "rt"), src],
                                capture_output=True, text=True)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
