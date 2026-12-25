@@ -69,6 +69,23 @@ export AG_LIFT_DIRTYSUM="${AG_LIFT_DIRTYSUM-1}"
 export AG_LIFT_BLR_IC="${AG_LIFT_BLR_IC-1}"
 export AFTERGLOW_FUNC_SECTIONS="${AFTERGLOW_FUNC_SECTIONS-1}"
 export AFTERGLOW_CHUNK_CAPTURE="${AFTERGLOW_CHUNK_CAPTURE-1000}"
+# Enable x86-64-v3 for host objects when the CPU supports the full x86-64-v3 feature set
+# (keeps the AppImage runnable on x86-64-v2 CPUs; explicit AFTERGLOW_HOST_V3 always wins).
+if [ -z "${AFTERGLOW_HOST_V3+x}" ] && [ -r /proc/cpuinfo ]; then
+    if awk -F: 'BEGIN { ok = 0 }
+        /^flags[[:space:]]*:/ {
+            f = " " $2 " "
+            if (index(f, " cx16 ") && index(f, " lahf_lm ") && index(f, " popcnt ") &&
+                index(f, " ssse3 ") && index(f, " sse4_2 ") &&
+                index(f, " avx ") && index(f, " avx2 ") && index(f, " bmi1 ") && index(f, " bmi2 ") &&
+                index(f, " fma ") && index(f, " f16c ") && index(f, " movbe ") && index(f, " xsave ") &&
+                (index(f, " abm ") || index(f, " lzcnt "))) ok = 1
+            exit
+        }
+        END { exit(ok ? 0 : 1) }' /proc/cpuinfo 2>/dev/null; then
+        export AFTERGLOW_HOST_V3=1
+    fi
+fi
 
 
 if [ ! -x "$APPDIR/usr/bin/afterglow" ]; then
