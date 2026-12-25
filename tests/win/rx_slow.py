@@ -26,6 +26,7 @@ RUNS = [(None, 0), ("0", 0), ("slow", 0), ("100", 100)]
 TIMED = ["rx_nvn_submit", "rx_nvn_submit_q", "rx_nvn_fence_q", "rx_nvn_wait", "rx_wait_writebacks_reading",
          "rx_nvn_finish", "rx_nvn_present", "rx_nvn_register_texture", "rx_nvn_register_sampler",
          "rx_nvn_set_texture_pool_size", "rx_nvn_texture_released", "rx_nvn_texture_created", "rx_nvn_program_released",
+         "rx_nvn_program_set",
          "rx_nvn_read_texels", "rx_nvn_write_texels", "rx_nvn_invalidate", "rx_guest_imported", "rx_nvn_event_signal",
          "rx_nvn_vmap_changing", "rx_nvn_pool_created"]
 fails = 0

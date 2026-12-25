@@ -221,12 +221,42 @@ class Linking(unittest.TestCase):
         # (from its binaries, which leaves nothing to compile, or with the flag that makes the driver refuse to)
         body = cut(DRAW, "VkPipeline library_kept(", "\n}\n")
         self.assertEqual(body.count("build_graphics("), 2)
-        self.assertRegex(body, r"lib_build\.from = &all;\s+if \(!all\.empty\(\) && .*\) made = build_graphics\(p, s, at, topo, part\);\s+lib_build = \{\};")
+        self.assertRegex(body, r"lib_build\.from = &binaries;\s+made = build_graphics\(p, s, at, topo, part\);\s+lib_build = \{\};")
+        self.assertRegex(body, r"if \(whole && !made\) from\(all\);")
         self.assertRegex(body, r"lib_build\.cached_only = true;\s+made = build_graphics\(p, s, at, topo, part\);\s+lib_build = \{\};")
         self.assertIn("if (part >= 0 && lib_build.cached_only) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;", DRAW)
         usable = cut(DRAW, "bool gpl_usable() {", "}")
         for need in ("graphics_pipeline_library", "pipelineCreationCacheControl", "eds3_blend", "eds3_polygon", "eds3_clamp", "eds3_a2c"):
             self.assertIn(need, usable)
+
+    def test_a_store_the_driver_cannot_read_is_made_again(self):
+        # NVIDIA's binaries need a dictionary that is in its own cache alone: that cache is kept beside the store from the first
+        # preparation on, set before the driver is loaded; and a store that no longer reads is noticed by the next one, and in play
+        here = cut(DRAW, "void driver_cache_here() {", "\n}\n")
+        self.assertIn('getenv(name) || (!getenv("AFTERGLOW_PREPARE_ONLY") && !std::filesystem::exists(library_store_path(), ec))', here)
+        self.assertRegex(MAIN, r"driver_cache_here\(\);\s+if \(!load_global\(\)\) \{")
+        warm = cut(DRAW, "int warm_run(", "\n}\n")
+        self.assertRegex(warm, r"!library_store_reads\(w->list\)\) \{\s+library_store\.close\(\);\s+remove\(library_store_path\(\)\.c_str\(\)\);")
+        self.assertRegex(cut(DRAW, "PipeEntry* graphics_pipeline(", "\n}\n"), r"n == 32 && n \* 2 > st_links\.load\(\)\) \{[^}]*prepared_stale\(\);")
+
+    def test_libraries_are_read_ahead_off_the_games_thread(self):
+        # nvnProgramSetShaders reaches the renderer, which reads the stages there and the driver's libraries on threads of its own; a
+        # draw then finds them by what they are made of, and a library found that way is never destroyed under the draws linked with it
+        self.assertRegex(read("host", "nvn_native.c"), r"o->serial = new_serial\(\);\s+rx_nvn_program_set\(o\);")
+        self.assertIn("if (vk && vk->nvn_program_set) vk->nvn_program_set(p);", read("host", "rx_backend.c"))
+        ahead = cut(DRAW, "void program_ahead(", "\n}\n")
+        self.assertRegex(ahead, r"if \(!on \|\| !g \|\| !g->nstage \|\| !gpl_wanted\(\)\) return;")
+        self.assertIn("program_borrow(*g, gpl_ahead)", ahead)
+        part = cut(DRAW, "VkPipeline gpl_part(", "\n}\n")
+        self.assertRegex(part, r"made = kept \? gpl_ahead_find\(kept\) : VK_NULL_HANDLE;")
+        self.assertIn("if (!fresh && !ahead) vkDestroyPipeline(dev.device, made, nullptr);", part)
+
+    def test_a_handle_the_shader_computes_makes_no_variant(self):
+        # (the translator answers for such a handle itself, so what is bound there cannot change the program)
+        texture = read("gpu", "vk", "eden", "shader_recompiler", "ir_opt", "texture_pass.cpp")
+        self.assertEqual(len(re.findall(r"if \(cbuf\.handle_program != ~0U\) return ", texture)), 3)
+        answer = cut(SHADER, "uint8_t canonical_answer(", "\n}\n")
+        self.assertLess(answer.index("handle_program != ~0U"), answer.index("if (strict) return type;"))
 
     def test_linking_is_on_only_when_prepared(self):
         self.assertIn('gpl_usable() && (e ? atoi(e) != 0 : prepared_libraries() != 0)', cut(DRAW, "bool gpl_wanted() {", "\n}\n"))

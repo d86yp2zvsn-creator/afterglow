@@ -499,6 +499,11 @@ void rx_nvn_program_released(const nvn_prog *p) {
     vk ? vk->nvn_program_released(p) : wgr_nvn_program_released(p);
     rx_slow_end("a program release (ProgramFinalize, or SetShaders again)", t0);
 }
+void rx_nvn_program_set(const nvn_prog *p) {
+    const int64_t t0 = rx_slow_begin();
+    if (vk && vk->nvn_program_set) vk->nvn_program_set(p);
+    rx_slow_end("a program's shaders set (ProgramSetShaders)", t0);
+}
 void rx_nvn_read_texels(const nvn_tex *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst,
                         size_t row, size_t img) {
     const int64_t t0 = rx_slow_begin();

@@ -124,6 +124,9 @@ struct SeedLibrary {
 };
 std::vector<SeedLibrary> seed_libraries();
 std::unique_ptr<Program> seed_compose(const SeedLibrary& l, uint32_t* patch);
+/// The same for a program the game has just made, from what is prepared: its stages are read here, where it is made, and what comes back is
+/// for another thread: fn gets the program as each draw can want it. Null: a program seen before, or none of ours
+std::function<void()> program_borrow(const nvn_prog& g, std::function<void(Program& p, uint32_t patch)> fn);
 /// (afterglow) Seed program i, a compute program, kept in afterglow_programs.bin with every texture variant its questions can make (up
 /// to cap variants); made is given each variant not kept before
 struct SeedVariants {
@@ -138,6 +141,7 @@ struct KeptProgram {
     std::vector<std::pair<VkShaderStageFlagBits, std::vector<uint32_t>>> stages;
 };
 void program_cache_each(const std::function<void(const KeptProgram&)>& fn);
+void program_drop(Program& p);
 void program_cache_borrow(uint64_t key, const std::function<void(Program&)>& fn);   // (made for fn, then let go; still kept)
 const Program* program_find(uint64_t key, uint64_t variant);
 /// (afterglow) The pipeline state list (vk_draw.cpp): a program by its stages' code keys (graphics: vertex, fragment; mesh: mesh,

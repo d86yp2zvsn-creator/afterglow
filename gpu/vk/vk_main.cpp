@@ -917,6 +917,7 @@ const AgVkRenderer* agvk_init(const AgVkHost* h) {
     using namespace agvk;
     if (!h || h->version != AGVK_API_VERSION) return nullptr;
     host = h;
+    driver_cache_here();
     if (!load_global()) {
         logf("vk: vulkan-1.dll not found");
         return nullptr;

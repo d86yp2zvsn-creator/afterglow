@@ -764,6 +764,11 @@ uint8_t answer_of(uint32_t handle, bool image) {
 // Only ignore an answer bit when the translated module already has the corresponding type.
 // Keep the entries themselves: handle/version tracking and binding-stage masks still use them.
 uint8_t canonical_answer(const Program& p, const Program::Answer& a, uint8_t type) {
+    // (a handle the shader computes: the translation never asks what is bound there (texture_pass.cpp), so nothing bound makes a variant.
+    // It was translated again, to the same words, for each integer image such a slot held)
+    const auto own = [](const auto& d, uint8_t plain) { return (uint8_t)(plain | (d.is_integer ? 0x80 : 0)); };
+    if (const auto& i = p.stages[a.stage].info; a.image ? i.image_descriptors[a.desc].handle_program != ~0U : i.texture_descriptors[a.desc].handle_program != ~0U)
+        return a.image ? own(i.image_descriptors[a.desc], 0) : own(i.texture_descriptors[a.desc], (uint8_t)i.texture_descriptors[a.desc].type);
     static const bool strict = [] {
         const char* capture = getenv("RX_VK_CAPTURE");
         return getenv("RX_VK_HANDLES_LIVE") || getenv("RX_VK_REGISTER_AT_ONCE") ||
@@ -1515,7 +1520,10 @@ void integer_inputs(const Shader::IR::Program& program, uint16_t out[3]) {
                 const uint32_t plain = generic(inst.Arg(k), false), g = generic(inst.Arg(k), true);
                 read |= plain;
                 if (!moves && op != Op::BitCastU32F32) value |= plain;
-                if (!moves && op != Op::BitCastF32U32) bits |= g;
+                const Shader::IR::Value other = g && inst.NumArgs() == 2 ? inst.Arg(1 - k).Resolve() : Shader::IR::Value{};
+                const uint32_t mask = !other.IsEmpty() && other.IsImmediate() && other.Type() == Shader::IR::Type::U32 ? other.U32() : 0;
+                if ((op == Op::BitwiseXor32 && mask == 0x80000000) || (op == Op::BitwiseAnd32 && mask == 0x7FFFFFFF)) value |= g;   // (-x, |x|)
+                else if (!moves && op != Op::BitCastF32U32) bits |= g;
                 if (op == Op::ConvertF32S32 || op == Op::ConvertF16S32) with_sign |= g;
                 if (op == Op::ConvertF32U32 || op == Op::ConvertF16U32) without |= g;
             }
@@ -2777,11 +2785,14 @@ void program_cache_borrow(uint64_t key, const std::function<void(Program&)>& fn)
     program_cache_load(key, variants, true);
     for (auto& p : variants) {
         fn(*p);
-        for (Stage& st : p->stages)
-            if (st.module) inline_later_forget(st.module), vkDestroyShaderModule(dev.device, st.module, nullptr);
-        if (p->layout) vkDestroyPipelineLayout(dev.device, p->layout, nullptr);
-        if (p->set_layout) vkDestroyDescriptorSetLayout(dev.device, p->set_layout, nullptr);
+        program_drop(*p);
     }
+}
+/// A borrowed program's modules and layouts let go
+void program_drop(Program& p) {
+    drop_modules(p);
+    if (p.layout) vkDestroyPipelineLayout(dev.device, p.layout, nullptr);
+    if (p.set_layout) vkDestroyDescriptorSetLayout(dev.device, p.set_layout, nullptr);
 }
 
 /// (afterglow, the prediction: vk_predict.cpp) every kept graphics program variant, read without making its modules
@@ -2984,22 +2995,30 @@ bool integer_attributes(const uint16_t integers[3], bool passed, uint32_t vattr[
     }
     return (plain | with_sign) != 0;
 }
-/// A graphics program of the seed by its stages' keys and headers, as stage_compose takes it
+/// A graphics program by its stages' keys and headers alone, as stage_compose takes it
 struct SeedHeads {
     Code code[8];
     const Code* by_stage[8]{};
     uint32_t vattr[16]{};
     bool either = false;   // (its vertex stage passes attributes on that may be integers)
+    void take(uint32_t stage, uint64_t key, const uint8_t* sph) {
+        Code& c = code[stage & 7];
+        c.key = key;
+        std::memcpy(c.sph, sph, sizeof c.sph);
+        by_stage[stage & 7] = &c;
+    }
     bool read(size_t i, bool passed) {
-        static const uint8_t no_types[8]{};
         for (const uint32_t n : seed.programs[i]) {
             const SeedStage& st = seed.stages[n];
-            Code& c = code[st.stage & 7];
             if (!st.end) return false;
-            c.key = st.key;
-            std::memcpy(c.sph, st.sph, sizeof c.sph);
-            by_stage[st.stage & 7] = &c;
+            take(st.stage, st.key, st.sph);
         }
+        return inputs(passed);
+    }
+    /// The vertex inputs it is drawn with. False: not a graphics program, or its vertex stage is not in the store
+    bool inputs(bool passed) {
+        static const uint8_t no_types[8]{};
+        std::memset(vattr, 0, sizeof vattr);
         if (!by_stage[0] || by_stage[5] || by_stage[7]) return false;
         const auto it = stage_store.index.find(stage_id(code[0], 0, vattr, no_types));
         if (it == stage_store.index.end()) return false;
@@ -3007,6 +3026,16 @@ struct SeedHeads {
         either = integers[2] != 0;
         integer_attributes(integers, passed, vattr);
         return true;
+    }
+    std::unique_ptr<Program> compose(uint32_t* patch) const {
+        static const uint8_t no_types[8]{};
+        auto p = std::make_unique<Program>();
+        std::vector<std::vector<uint32_t>> kept;
+        p->key = graphics_key(code[0], by_stage[1], by_stage[3], by_stage[4], vattr, no_types);
+        if (!stage_compose(*p, by_stage, vattr, no_types, kept) || !make_modules(*p, kept)) return nullptr;
+        *patch = by_stage[3] ? (uint32_t)header_of(code[3]).common2.threads_per_input_primitive : 0;
+        p->ready.store(true, std::memory_order_release);
+        return p;
     }
 };
 /// Each shader library a program of the seed needs, once: a library is its stages and the whole program's descriptors, the pipeline layout
@@ -3054,16 +3083,44 @@ std::vector<SeedLibrary> seed_libraries() {
 /// The library's program put together from the stage store, its modules yours (null: a stage of it is not there). patch: its patches'
 /// control points, 0: not tessellated
 std::unique_ptr<Program> seed_compose(const SeedLibrary& l, uint32_t* patch) {
-    static const uint8_t no_types[8]{};
     SeedHeads h;
-    if (!h.read(l.program, l.passed)) return nullptr;
-    auto p = std::make_unique<Program>();
-    std::vector<std::vector<uint32_t>> kept;
-    p->key = graphics_key(h.code[0], h.by_stage[1], h.by_stage[3], h.by_stage[4], h.vattr, no_types);
-    if (!stage_compose(*p, h.by_stage, h.vattr, no_types, kept) || !make_modules(*p, kept)) return nullptr;
-    *patch = h.by_stage[3] ? (uint32_t)header_of(h.code[3]).common2.threads_per_input_primitive : 0;
-    p->ready.store(true, std::memory_order_release);
-    return p;
+    return h.read(l.program, l.passed) ? h.compose(patch) : nullptr;
+}
+std::function<void()> program_borrow(const nvn_prog& g, std::function<void(Program& p, uint32_t patch)> fn) {
+    static std::mutex mu;
+    static std::unordered_set<uint64_t> seen;
+    if (!stage_store_open()) return nullptr;
+    const auto h = std::make_shared<SeedHeads>();
+    std::vector<uint8_t> area;
+    uint64_t all = 0;
+    for (uint32_t i = 0; i < g.nstage && i < 6; i++) {   // (as read_code and parse_code, without the code itself)
+        uint8_t ctl[kControlSize], sph[sizeof h->code[0].sph]{};
+        uint32_t end = 0, len;
+        uint16_t stage;
+        if (!g.sd[i].control || !g.sd[i].data || !host->gpu_read(g.sd[i].control, ctl, sizeof ctl) || !control_end(ctl, &end)) return nullptr;
+        area.resize(end);
+        if (!host->gpu_read(g.sd[i].data, area.data(), end)) return nullptr;
+        std::memcpy(&len, ctl + 0x38, 4), std::memcpy(&stage, ctl + 0x56, 2);
+        if (stage == 5) return nullptr;   // (compute: its pipeline is in the driver's cache)
+        if (len <= kAmpereHeader + 16) continue;
+        std::memcpy(sph, area.data(), std::min<size_t>(sizeof sph, end));
+        h->take(stage, code_key(ctl, area.data(), end), sph);
+        all = hash_bytes(&h->code[stage & 7].key, 8, all + stage);
+    }
+    {
+        std::lock_guard lk(mu);
+        if (!seen.insert(all).second) return nullptr;
+    }
+    return [h, fn = std::move(fn)] {
+        static const uint8_t no_types[8]{};
+        if (h->by_stage[7])
+            return program_cache_borrow(mesh_key(h->by_stage[6], h->code[7], h->by_stage[1], nullptr, no_types), [&](Program& p) { fn(p, 0); });
+        for (int passed = 0; passed < 2; passed++) {
+            uint32_t patch = 0;
+            if (!h->inputs(passed != 0) || (passed && !h->either)) return;
+            if (const std::unique_ptr<Program> p = h->compose(&patch)) fn(*p, patch), program_drop(*p);
+        }
+    };
 }
 size_t seed_stage_count() { return seed.stages.size(); }
 /// Seed stage i, a graphics one, translated alone for the stage store: how many were kept (a vertex stage that takes integers from its

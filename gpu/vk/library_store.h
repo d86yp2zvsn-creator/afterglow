@@ -1,7 +1,8 @@
 // The driver's compiled shader libraries (VK_EXT_graphics_pipeline_library), kept on disk: afterglow_libraries.bin, each binary the driver
 // gave out (VK_KHR_pipeline_binary) once, whichever libraries it is in (NVIDIA has one of 2 MB in most), and each library the list of its
-// own; found by key and read when a draw links it. The driver's own cache cannot be counted on for them (NVIDIA's stops at 1 GB), nor does
-// a VkPipelineCache give them back there. No Vulkan here: tests/test_prepare_shaders.py builds it alone.
+// own; found by key and read when a draw links it. The driver's own cache cannot be counted on for them (NVIDIA's stops at 1 GB). That
+// one of 2 MB is the dictionary the others are packed with, which NVIDIA does not take back from us: vk_draw.cpp, driver_cache_here.
+// No Vulkan here: tests/test_prepare_shaders.py builds it alone.
 //   the file: "HKLIBS01", the driver's id (32 bytes), then the data of each entry
 //   beside it, .idx: "HKLIBS01", the id, then an Entry for each. What a crash cut short is cut off
 #pragma once

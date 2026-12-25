@@ -400,8 +400,11 @@ void precompile_run(void (*progress)(size_t done, size_t total));
 std::string seed_path();
 std::string translation_settings();   // (vk_shader.cpp: afterglow_shaders.bin, beside the game)
 bool prepare_run(void (*progress)(size_t done, size_t total), bool background);
+void driver_cache_here();   // (before the driver is loaded)
 int warm_run(void (*progress)(size_t done, size_t total));   // (after prepare_run: the graphics stage libraries, for the driver's cache)
 void prepared_mark(uint64_t archives, int libraries, bool whole);
+void program_ahead(const nvn_prog* p);   // (the game made this program: its shader libraries read back before a draw needs them)
+void prepared_stale();
 int prepared_libraries();
 bool prepare_is_update();
 void prepare_background();
