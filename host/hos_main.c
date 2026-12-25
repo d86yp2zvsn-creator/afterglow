@@ -971,6 +971,8 @@ int main(int argc, char **argv) {
     }
     (void)want_console;
 #ifndef _WIN32
+    // a closed 0-2 would become the lock fd and log into it; children inherit these, so no CLOEXEC.
+    for (int fd = 0; fd < 3; fd++) if (fcntl(fd, F_GETFD) < 0 && errno == EBADF) open("/dev/null", O_RDWR);
     /* no core dumps by default (they land on the root disk); HOS_KEEP_CORE=1 keeps the inherited limit */
     if (!getenv("HOS_KEEP_CORE")) setrlimit(RLIMIT_CORE, &(struct rlimit){0, 0});
     signal(SIGTERM, on_term_signal);
