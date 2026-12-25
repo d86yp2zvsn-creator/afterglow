@@ -1,0 +1,450 @@
+name: Release
+
+# GitHub Actions mirror of .forgejo/workflows/release.yml for preview testing of
+# Afterglow main (2b0cde2) + unmerged PRs (#111, #113).
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      release: ${{ steps.gate.outputs.release }}
+      version: ${{ steps.gate.outputs.version }}
+      tag: ${{ steps.gate.outputs.tag }}
+      channel: ${{ steps.gate.outputs.channel }}
+      commit_time: ${{ steps.gate.outputs.commit_time }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Decide whether this run releases and its version
+        id: gate
+        env:
+          GITHUB_EVENT_NAME: ${{ github.event_name }}
+          GITHUB_REF: ${{ github.ref }}
+          GITHUB_SHA: ${{ github.sha }}
+          EVENT_BEFORE: ${{ github.event.before }}
+        run: python3 scripts/ci/release_gate.py --repo "$PWD"
+
+  linux-release:
+    needs: changes
+    if: needs.changes.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('tools/launcher/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check launcher version matches the release tag
+        env:
+          REF: ${{ github.ref }}
+          VER: ${{ needs.changes.outputs.version }}
+        run: |
+          if [[ "$REF" == refs/tags/v* ]]; then
+            CARGO_VERSION="$(sed -n 's/^version[[:space:]]*=[[:space:]]*"\([^"]*\)".*/\1/p' tools/launcher/Cargo.toml | head -n 1)"
+            if [ "$CARGO_VERSION" != "$VER" ]; then
+              echo "::error::tools/launcher/Cargo.toml version '$CARGO_VERSION' does not match release tag version '$VER'"
+              exit 1
+            fi
+          fi
+
+      - name: Install Ubuntu 24.04 build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang-18 lld-18 llvm-18 libclang-common-18-dev libclang-rt-18-dev \
+            libc6-dev libgcc-13-dev libstdc++-13-dev linux-libc-dev binutils \
+            pkg-config libvulkan-dev spirv-headers \
+            libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
+            libopus-dev libssl-dev libsdl2-dev libzstd-dev squashfs-tools unzip curl \
+            patchelf file \
+            libwayland-dev libxkbcommon-dev libxkbcommon-x11-dev libfontconfig1-dev \
+            libfreetype-dev libx11-dev libxcb1-dev libxcb-render0-dev libxcb-shape0-dev \
+            libxcb-xfixes0-dev libxcb-xkb-dev libxcb-xinput-dev libxcb-randr0-dev \
+            libxcb-sync-dev libxcb-shm0-dev libxcb-glx0-dev libxcb-icccm4-dev \
+            libasound2-dev python3-lz4
+
+      - name: Set up Rust 1.100.0
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+
+      - name: Install pinned Vulkan-Headers 1.4.345 (noble ships 1.3.275)
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/vkh.tar.gz" https://github.com/KhronosGroup/Vulkan-Headers/archive/refs/tags/v1.4.345.tar.gz
+          echo "99e19205df172c33229f18b5574c9258bc73ea229ec7d6b04daa357b2430f6c8  $RUNNER_TEMP/vkh.tar.gz" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/vkh.tar.gz" -C "$RUNNER_TEMP"
+          sudo cp -r "$RUNNER_TEMP/Vulkan-Headers-1.4.345/include/." /usr/include/
+
+      - name: Build the Linux launcher
+        working-directory: tools/launcher
+        env:
+          AFTERGLOW_GIT_COMMIT: ${{ github.sha }}
+          AFTERGLOW_GIT_COMMIT_TIME: ${{ needs.changes.outputs.commit_time }}
+          AFTERGLOW_BUILD_CHANNEL: ${{ needs.changes.outputs.channel }}
+          VULKAN_HEADERS_DIR: /usr
+          SPIRV_HEADERS_DIR: /usr
+          VMA_DIR: ${{ github.workspace }}/gpu/vk/compat/vma_direct
+          VULKAN_LOADER_DIR: ${{ github.workspace }}/work/vk-loader-empty
+        run: |
+          mkdir -p "$GITHUB_WORKSPACE/work/vk-loader-empty/lib"
+          cargo build --release
+
+      - name: Build the Vulkan backend
+        env:
+          VULKAN_HEADERS_DIR: /usr
+          SPIRV_HEADERS_DIR: /usr
+          VMA_DIR: ${{ github.workspace }}/gpu/vk/compat/vma_direct
+          VULKAN_LOADER_DIR: ${{ github.workspace }}/work/vk-loader-empty
+        run: |
+          mkdir -p work/vk-loader-empty/lib
+          python3 scripts/build_vk.py --repo "$PWD" --work "$PWD/work" --jobs 2
+
+      - name: Build liba64emit
+        run: python3 third_party/a64-kit/lift/build_emit.py
+
+      - name: Assemble the Linux AppImage
+        env:
+          VER: ${{ needs.changes.outputs.version }}
+          AFTERGLOW_GIT_COMMIT: ${{ github.sha }}
+          AFTERGLOW_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          AFTERGLOW_SOURCE_TAG: ${{ needs.changes.outputs.tag }}
+        run: |
+          if [ ! -f packaging/appimage/make_appimage.sh ]; then
+            echo "::error::packaging/appimage/make_appimage.sh is missing (packaging/appimage contract)"
+            exit 1
+          fi
+          mkdir -p dist
+          bash packaging/appimage/make_appimage.sh \
+            --src "$PWD" \
+            --work "$RUNNER_TEMP/appimage" \
+            --out "$PWD/dist/afterglow-${VER}-linux-x86_64.AppImage" \
+            --launcher "$PWD/tools/launcher/target/release/afterglow" \
+            --vk "$PWD/work/afterglow_vk.so" \
+            --a64emit "$PWD/third_party/a64-kit/lift/liba64emit.so" \
+            --cache "$RUNNER_TEMP/appimage-cache"
+          test -s "dist/afterglow-${VER}-linux-x86_64.AppImage"
+
+      - name: Upload the Linux AppImage
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-release
+          path: dist/afterglow-*-linux-x86_64.AppImage
+          if-no-files-found: error
+
+  windows-release:
+    needs: changes
+    if: needs.changes.outputs.release == 'true'
+    runs-on: windows-2022
+    timeout-minutes: 60
+    env:
+      WORK_DIR: '${{ github.workspace }}\work'
+      PYTHONUTF8: '1'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: Cache Cargo registry
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry
+            ~/.cargo/git
+          key: ${{ runner.os }}-cargo-${{ hashFiles('tools/launcher/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-
+
+      - name: Check launcher version matches the release tag
+        shell: pwsh
+        env:
+          REF: ${{ github.ref }}
+          VER: ${{ needs.changes.outputs.version }}
+        run: |
+          if ($env:REF -like 'refs/tags/v*') {
+            $line = Select-String -Path "tools/launcher/Cargo.toml" -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1
+            if (-not $line) { throw "tools/launcher/Cargo.toml has no package version" }
+            $cargoVersion = $line.Matches[0].Groups[1].Value
+            if ($cargoVersion -ne $env:VER) {
+              throw "tools/launcher/Cargo.toml version '$cargoVersion' does not match release tag version '$env:VER'"
+            }
+          }
+
+      - name: Set up Rust 1.100.0
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.0 --profile minimal
+          rustup default 1.100.0
+          rustup target add x86_64-pc-windows-gnullvm
+
+      # Pinned URL/SHA-256 defaults live in windows_mingw_setup.ps1; WIN_SYSROOT_* come from repo Actions variables.
+      - name: Set up the pinned llvm-mingw cross toolchain
+        shell: pwsh
+        env:
+          WIN_LLVM_MINGW_URL: ${{ vars.WIN_LLVM_MINGW_URL }}
+          WIN_LLVM_MINGW_SHA256: ${{ vars.WIN_LLVM_MINGW_SHA256 }}
+          WIN_SYSROOT_URL: ${{ vars.WIN_SYSROOT_URL }}
+          WIN_SYSROOT_SHA256: ${{ vars.WIN_SYSROOT_SHA256 }}
+          WIN_VULKAN_HEADERS_URL: ${{ vars.WIN_VULKAN_HEADERS_URL }}
+          WIN_VULKAN_HEADERS_SHA256: ${{ vars.WIN_VULKAN_HEADERS_SHA256 }}
+          WIN_SPIRV_HEADERS_URL: ${{ vars.WIN_SPIRV_HEADERS_URL }}
+          WIN_SPIRV_HEADERS_SHA256: ${{ vars.WIN_SPIRV_HEADERS_SHA256 }}
+          WIN_VMA_URL: ${{ vars.WIN_VMA_URL }}
+          WIN_VMA_SHA256: ${{ vars.WIN_VMA_SHA256 }}
+          WIN_LZ4_SRC_URL: ${{ vars.WIN_LZ4_SRC_URL }}
+          WIN_LZ4_SRC_SHA256: ${{ vars.WIN_LZ4_SRC_SHA256 }}
+          WIN_ZSTD_SRC_URL: ${{ vars.WIN_ZSTD_SRC_URL }}
+          WIN_ZSTD_SRC_SHA256: ${{ vars.WIN_ZSTD_SRC_SHA256 }}
+        run: ./scripts/ci/windows_mingw_setup.ps1
+
+      - name: Build the Windows launcher
+        shell: pwsh
+        env:
+          AFTERGLOW_GIT_COMMIT: ${{ github.sha }}
+          AFTERGLOW_GIT_COMMIT_TIME: ${{ needs.changes.outputs.commit_time }}
+          AFTERGLOW_BUILD_CHANNEL: ${{ needs.changes.outputs.channel }}
+        run: |
+          Push-Location tools/launcher
+          cargo build --release --target x86_64-pc-windows-gnullvm
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Pop-Location
+          New-Item -ItemType Directory -Force -Path work/launcher | Out-Null
+          Copy-Item "tools/launcher/target/x86_64-pc-windows-gnullvm/release/afterglow.exe" "work/launcher/afterglow.exe"
+
+      - name: Check afterglow.exe manifest
+        shell: pwsh
+        run: |
+          $exe = "tools\launcher\target\x86_64-pc-windows-gnullvm\release\afterglow.exe"
+          if (-not (Test-Path -LiteralPath $exe)) { throw "afterglow.exe not built: $exe" }
+          python scripts/ci/pe_manifest_check.py $exe
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Build the Windows Vulkan DLL
+        shell: pwsh
+        run: |
+          python scripts/build_vk.py --repo . --work work --jobs 2
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Copy optional SDL3.dll into the runtime folder
+        shell: pwsh
+        run: |
+          $sdl3 = Join-Path $env:RX_WIN_SYSROOT "bin\SDL3.dll"
+          if (Test-Path -LiteralPath $sdl3) {
+            New-Item -ItemType Directory -Force -Path work | Out-Null
+            Copy-Item -LiteralPath $sdl3 -Destination "work\SDL3.dll" -Force
+            Write-Host "runtime SDL3.dll: bundled from $sdl3"
+          } else {
+            Write-Host "runtime SDL3.dll: not present in sysroot; optional SDL3 is not bundled"
+          }
+
+      - name: Build the Windows converter bundle
+        shell: pwsh
+        env:
+          AFTERGLOW_GIT_COMMIT: ${{ github.sha }}
+          AFTERGLOW_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
+          AFTERGLOW_SOURCE_TAG: ${{ needs.changes.outputs.tag }}
+        run: |
+          python scripts/converter/make_bundle.py --out win-bundle --runtime-from work --launcher-from work/launcher --mingw --jobs 2 --fast
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $zstdLib = "win-bundle/converter/sysroot/lib/libzstd.a"
+          if (-not (Test-Path -LiteralPath $zstdLib)) { throw "converter bundle is missing $zstdLib" }
+          $manifest = Get-Content -Raw -LiteralPath "win-bundle/converter/manifest.json" | ConvertFrom-Json
+          if ($manifest.link_libs -notcontains "-lzstd") { throw "win-bundle converter manifest.json link_libs has no -lzstd" }
+          if (-not (Test-Path -LiteralPath "win-bundle/converter/prebuilt/obj_v2")) { throw "win-bundle missing prebuilt/obj_v2" }
+          foreach ($tool in @("clang.exe", "clang++.exe", "ld.lld.exe", "llvm-cxxfilt.exe", "llvm-windres.exe", "llvm-profdata.exe")) {
+            python scripts/ci/win_start_check.py --clean-path --arg --version "win-bundle/converter/bin/$tool"
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          python scripts/ci/win_start_check.py --clean-path --arg /? "win-bundle/converter/bin/llvm-rc.exe"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $profRt = Get-ChildItem -Path "win-bundle/converter/lib/clang" -Recurse -Filter "libclang_rt.profile-x86_64.a" -ErrorAction SilentlyContinue
+          if (-not $profRt) { throw "win-bundle missing libclang_rt.profile-x86_64.a" }
+
+      - name: Zip the Windows bundle
+        shell: pwsh
+        env:
+          VER: ${{ needs.changes.outputs.version }}
+        run: |
+          foreach ($dir in @("game", "user", "config", "logs")) {
+            $p = Join-Path "win-bundle" $dir
+            if (Test-Path -LiteralPath $p) {
+              throw "win-bundle contains updater-protected path '$dir' (would break Windows self-update)"
+            }
+          }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          $zip = "dist/afterglow-$($env:VER)-windows-x86_64.zip"
+          Compress-Archive -Path "win-bundle/*" -DestinationPath $zip -CompressionLevel Optimal
+          if (-not (Test-Path $zip) -or (Get-Item $zip).Length -eq 0) { throw "zip was not created: $zip" }
+
+      - name: Upload the Windows zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-release
+          path: dist/afterglow-*-windows-x86_64.zip
+          if-no-files-found: error
+
+  publish:
+    needs: [changes, linux-release, windows-release]
+    if: needs.changes.outputs.release == 'true'
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: linux-release
+          path: dist
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: windows-release
+          path: dist
+
+      - name: Stamp the publish time
+        id: meta
+        run: echo "published=$(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_OUTPUT"
+
+      - name: Generate and sign the update manifest
+        env:
+          UPDATE_SIGNING_KEY: ${{ secrets.UPDATE_SIGNING_KEY }}
+          RELEASE_VERSION: ${{ needs.changes.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.changes.outputs.channel }}
+          RELEASE_COMMIT: ${{ github.sha }}
+          RELEASE_COMMIT_TIME: ${{ needs.changes.outputs.commit_time }}
+          RELEASE_PUBLISHED: ${{ steps.meta.outputs.published }}
+        run: |
+          python3 - <<'PY'
+          import os, sys
+          sys.path.insert(0, os.path.join("scripts", "ci"))
+          import forgejo_release as fr
+
+          key = os.environ.get("UPDATE_SIGNING_KEY", "")
+          if not key.strip():
+              raise SystemExit("set the UPDATE_SIGNING_KEY repository secret")
+          openssl = fr.require_openssl()
+          fr.check_signing_key(openssl, key, os.getcwd())
+          channel = os.environ["RELEASE_CHANNEL"]
+          fr.prepare_dist(
+              os.path.join(os.getcwd(), "dist"),
+              os.environ["RELEASE_VERSION"],
+              channel,
+              os.environ["RELEASE_COMMIT"],
+              os.environ["RELEASE_PUBLISHED"],
+              channel == "prerelease",
+              int(os.environ["RELEASE_COMMIT_TIME"]),
+              key,
+          )
+          PY
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.changes.outputs.tag }}
+          RELEASE_VERSION: ${{ needs.changes.outputs.version }}
+          RELEASE_CHANNEL: ${{ needs.changes.outputs.channel }}
+        run: |
+          cd dist
+          ls -la
+          cat <<'EOF' > /tmp/release_notes.md
+          Preview release mirroring `Afterglow/afterglow` `main` (`2b0cde2`, which already includes merged PRs `#100`, `#106`, `#107`, `#108`, `#109`, `#110`, `#112`) plus our two still-unmerged PRs:
+          - **PR #111**: 4K GPU arena headroom (+2 GiB demand-committed), auto-enabled C8 safety guard, and viewport-aware 1440p/4K UI scaling with combined ultrawide edge-fill widening (fixes Hub crashes, pitch-black Hub lighting, and 1440p/4K UI scaling)
+          - **PR #113**: Zero-stutter offline shader & pipeline library preloader (**Prepare shaders** button / `--prepare-shaders`) — eliminates shader/pipeline compile stutter in play (cold-cache shader/pipeline waits 17.8 s -> 0 ms, p99 490 -> 46 ms, frames >250 ms 27 -> 0)
+          - **GitHub Releases self-update**: Launcher checks and self-updates directly from GitHub Releases with signed Ed25519 manifests (while keeping `dusk-plugin` updates on Gitea)
+
+          ### Windows quick start
+          1. Download `afterglow-*-windows-x86_64.zip` and extract to a clean folder (or click **Check for updates** inside an existing GitHub preview launcher).
+          2. Run `afterglow.exe`, pick your game dump folder, and click **Convert my game**.
+          3. Optional: click **Prepare shaders** to pre-compile all shaders/pipelines before playing (one-time ~18 min, ~3.3 GB disk).
+          EOF
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" ./* --clobber
+          else
+            if [ "$RELEASE_CHANNEL" = "prerelease" ]; then
+              gh release create "$RELEASE_TAG" ./* \
+                --target "$GITHUB_SHA" \
+                --title "Afterglow ${RELEASE_VERSION}" \
+                --notes-file /tmp/release_notes.md \
+                --prerelease
+            else
+              gh release create "$RELEASE_TAG" ./* \
+                --target "$GITHUB_SHA" \
+                --title "Afterglow ${RELEASE_VERSION}" \
+                --notes-file /tmp/release_notes.md
+            fi
+          fi
+
+      - name: Prune old GitHub prereleases
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          CURRENT_TAG: ${{ needs.changes.outputs.tag }}
+        run: |
+          python3 - <<'PY'
+          import json, os, subprocess, sys
+          sys.path.insert(0, os.path.join("scripts", "ci"))
+          import forgejo_release as fr
+
+          repo = os.environ["GH_REPO"]
+          def gh(*args):
+              r = subprocess.run(["gh", *args], capture_output=True, text=True)
+              if r.returncode:
+                  raise SystemExit(f"gh {' '.join(args)}: {r.stderr.strip() or r.stdout.strip()}")
+              return r.stdout
+
+          releases, page = [], 1
+          while True:
+              batch = json.loads(gh("api", f"repos/{repo}/releases?per_page=100&page={page}"))
+              if not isinstance(batch, list) or not batch:
+                  break
+              releases.extend(batch)
+              if len(batch) < 100:
+                  break
+              page += 1
+
+          doomed = fr.select_pruned(
+              releases, 10,
+              current_tag=os.environ["CURRENT_TAG"],
+              protected_tags=fr.pinned_tags("."),
+          )
+          for rel in doomed:
+              tag = rel.get("tag_name")
+              if tag:
+                  gh("release", "delete", tag, "--cleanup-tag", "--yes")
+                  print(f"pruned {tag}")
+          print(f"retention: kept newest 10 prereleases, deleted {len(doomed)}")
+          PY
