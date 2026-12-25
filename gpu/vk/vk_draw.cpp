@@ -6066,23 +6066,34 @@ bool movie_box_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d
 // whole target as its x and stretch its u into proportion (u' = 0.5 + (u - 0.5) * w / bw): the middle keeps its own scale, and
 // each strip asks for u outside 0..1, which the layer's sampler must clamp (sampler_edge_for) so it repeats the layer's own edge
 // column - the dim when a popup is up, nothing when it is not.
-// (afterglow 4K) RX_VK_UI_4K_SCALE=1: scale 1920x1080 UI composite quad and squished overlay cards at >1080p
+// (afterglow 4K) RX_VK_UI_4K_SCALE: scale 1920x1080 UI composite quad and squished overlay cards
+// whenever the active viewport is >1080p (default on; RX_VK_UI_4K_SCALE=0 disables).
 static bool ui_4k_scale_enabled() {
-    static const bool on = getenv("RX_VK_UI_4K_SCALE") && atoi(getenv("RX_VK_UI_4K_SCALE")) != 0;
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_UI_4K_SCALE");
+        return (e && *e) ? (atoi(e) != 0) : true;
+    }();
     return on;
 }
 static bool is_f32_vec2plus(VkFormat f) {
     return f == VK_FORMAT_R32G32_SFLOAT || f == VK_FORMAT_R32G32B32_SFLOAT || f == VK_FORMAT_R32G32B32A32_SFLOAT;
 }
 bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d, const Targets& at, const Program& p) {
-    if (at.width <= 1920 || at.height <= 1080) return false;
+    // Size against the active viewport (e.g. 1920x1080 or 2560x1440 inside a 3840x2160 backing target),
+    // rejecting <=1080p and non-candidate draws before abandoning parallel unit recording.
+    float eff_w = std::fabs(s.viewport[0][2]), eff_h = std::fabs(s.viewport[0][3]);
+    if (eff_w <= 0.0f || eff_h <= 0.0f) eff_w = (float)at.width, eff_h = (float)at.height;
+    if (eff_w <= 1920.0f || eff_h <= 1080.0f) return false;
+    const float target_16_9 = std::min(eff_w, eff_h * 16.0f / 9.0f);
+    const float kx = target_16_9 / 1920.0f;
+    if (kx <= 1.01f) return false;
     if (d.indirect || d.indexed || d.instances > 1 || s.nvattr == 0 || d.count < 4 || d.count > 8 || d.first < 0) return false;
     if (d.prim == NVN_DRAW_PRIMITIVE_QUADS && d.count != 4) return false;
-    if (tl_unit) throw UnitAbandon{};
     const nvn_va_st a0 = *reinterpret_cast<const nvn_va_st*>(&s.vattr[0]);
     const uint32_t s0 = a0.stream & 15, o0 = a0.offset & 0x3FFF;
     const uint32_t stride = s0 < 15 ? s.vstream[s0].stride : 0;
     if (s0 >= 15 || !s.vbuf[s0].address || stride < o0 + 8 || !is_f32_vec2plus(vertex_format(a0.fmt))) return false;
+    if (tl_unit) throw UnitAbandon{};
     const uint32_t n = (uint32_t)d.count;
     thread_local std::vector<uint8_t> raw;
     raw.resize((size_t)n * stride);
@@ -6093,11 +6104,8 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
         xmin = std::min(xmin, q[0]), xmax = std::max(xmax, q[0]);
         ymin = std::min(ymin, q[1]), ymax = std::max(ymax, q[1]);
     }
-    const float hw_bug = 1920.0f / (float)at.width;
+    const float hw_bug = 1920.0f / eff_w;
     if (xmin < -hw_bug - 0.02f || xmax > hw_bug + 0.02f || xmax <= xmin || ymax <= ymin) return false;
-    const float target_16_9 = std::min((float)at.width, (float)at.height * 16.0f / 9.0f);
-    const float kx = target_16_9 / 1920.0f;
-    if (kx <= 1.01f) return false;
     const bool fullscreen = std::fabs(xmin + hw_bug) < 0.02f && std::fabs(xmax - hw_bug) < 0.02f &&
                             std::fabs(ymin + 1.0f) < 0.02f && std::fabs(ymax - 1.0f) < 0.02f;
     // Note: RX_VK_UI_4K_SCALE and RX_VK_UI_EDGE_FILL are mutually exclusive on >1080p ultrawide (scaling the 1920px quad to the 16:9 band).
@@ -6154,8 +6162,8 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
         if (du <= 1e-4f || dv <= 1e-4f) return false;
         const float src_w = du * (float)tex->width;
         const float src_h = dv * (float)tex->height;
-        const float dst_w = (xmax - xmin) * 0.5f * (float)at.width;
-        const float dst_h = (ymax - ymin) * 0.5f * (float)at.height;
+        const float dst_w = (xmax - xmin) * 0.5f * eff_w;
+        const float dst_h = (ymax - ymin) * 0.5f * eff_h;
         const float ratio = (dst_h / src_h) / (dst_w / src_w);
         const float lo_ratio = std::max(0.5f * (1.0f + kx), kx * 0.80f);
         const float hi_ratio = kx * 1.25f;
@@ -6199,9 +6207,14 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
         vkCmdDraw(cmd, n, 1, 0, 0);
     }
     static int logged_4k;
-    if (logged_4k++ < 4)
-        logf("vk: ui 4k scale %016llx: %u verts x %.4f..%.4f -> x%g (target %ux%u)",
-             (unsigned long long)p.key, n, xmin, xmax, kx, at.width, at.height);
+    static uint32_t logged_vw, logged_vh;
+    const uint32_t ivw = (uint32_t)(eff_w + 0.5f), ivh = (uint32_t)(eff_h + 0.5f);
+    if (logged_4k < 4 || (logged_4k < 16 && (ivw != logged_vw || ivh != logged_vh))) {
+        logged_4k++;
+        logged_vw = ivw, logged_vh = ivh;
+        logf("vk: ui 4k scale %016llx: %u verts x %.4f..%.4f -> x%g (viewport %ux%u, target %ux%u)",
+             (unsigned long long)p.key, n, xmin, xmax, kx, ivw, ivh, at.width, at.height);
+    }
     return true;
 }
 
