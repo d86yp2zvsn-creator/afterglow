@@ -8,8 +8,10 @@
 // Pipelines persist in a VkPipelineCache next to the executable (afterglow_vk_pipelines.bin, vk_pcache.cpp).
 #include <algorithm>
 #include <filesystem>
+#include <fstream>
 #include <atomic>
 #include <chrono>
+#include <condition_variable>
 #include <memory>
 #include <cstdio>
 #include <cstring>
@@ -43,6 +45,8 @@
 #include "mirror2_policy.h"
 #include "movie_upscale_policy.h"
 #include "compute_wait.h"
+#include "library_store.h"
+#include "shader_archive.h"
 
 #include "shaders/clear_f_frag_spv.h"
 #include "shaders/clear_i_frag_spv.h"
@@ -715,7 +719,7 @@ void skip_report_impl(double frames) {
         last_patch = patch_total;
     }
 }
-std::atomic<int64_t> st_pipelines, st_links, st_link_us;
+std::atomic<int64_t> st_pipelines, st_links, st_link_us, st_links_cold, st_cold;
 std::atomic<int64_t> retired_compute{0};   // (M4b) compute pipelines of the other robustness state, kept alive (shortcut)
 std::atomic<int64_t> st_pipeline_us;
 double st_wait_ms;
@@ -749,7 +753,7 @@ static inline const VkComputePipelineCreateInfo* robust_compute_ci(const VkCompu
 }
 #ifdef _WIN32
 __declspec(noinline) VkResult guarded_graphics(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* ci, VkPipeline* pl) {
-    if (ci && ci->pInputAssemblyState && ci->pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST && !ci->pTessellationState) {
+    if (ci && ci->stageCount && ci->pInputAssemblyState && ci->pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST && !ci->pTessellationState) {
         logf("FATAL: guarded_graphics: PATCH_LIST pipeline without pTessellationState");
         assert(false && "PATCH_LIST requires pTessellationState");
         abort();
@@ -812,7 +816,7 @@ static void install_driver_fault_guard() {
 }
 
 VkResult guarded_graphics(VkPipelineCache cache, const VkGraphicsPipelineCreateInfo* ci, VkPipeline* pl) {
-    if (ci && ci->pInputAssemblyState && ci->pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST && !ci->pTessellationState) {
+    if (ci && ci->stageCount && ci->pInputAssemblyState && ci->pInputAssemblyState->topology == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST && !ci->pTessellationState) {
         logf("FATAL: guarded_graphics: PATCH_LIST pipeline without pTessellationState");
         assert(false && "PATCH_LIST requires pTessellationState");
         abort();
@@ -1207,32 +1211,214 @@ void state_list_prepare(void (*progress)(size_t done, size_t total)) {
 }
 
 // ---- (afterglow) Stage libraries, as TotK Recomp's runtime/vk_pipeline.c: the part of a pipeline that costs is its shaders, and with
-// VK_EXT_graphics_pipeline_library they are built apart from what a draw adds (vertex layout, target formats). prepare_run builds
-// each program's two shader libraries once, for the driver's own cache to keep; a draw that needs a pipeline nothing has built gets
-// them back from that cache, links them on the spot, and draws at once. The worker's full build then takes over. Needs the blend,
-// polygon, clamp and alpha-to-coverage state dynamic, or those would be in the libraries too. RX_VK_GPL=1: on ----
+// VK_EXT_graphics_pipeline_library they are built apart from what a draw adds (vertex layout, target formats). warm_run builds
+// each program's two shader libraries once and keeps them (library_store.h); a draw that needs a pipeline nothing has built gets
+// them back from there, links them on the spot, and draws at once. The worker's full build then takes over. Needs the blend,
+// polygon, clamp and alpha-to-coverage state dynamic, or those would be in the libraries too ----
 /// (M4b) What a pipeline's robustness adds to its key, 0 when the live knob is off. A row change re-keys the next lookup,
 /// and the pipeline it used before stays in the cache, alive, for the draws already recorded with it.
 static inline int robust_key_part() { return robust_live() ? robust_state() + 1 : 0; }
+/// (a draw takes a library that is kept, and only that: a cold one is never compiled where it waits)
+bool gpl_usable() {
+    return dev.graphics_pipeline_library && dev.vk13.pipelineCreationCacheControl && dev.eds3_blend && dev.eds3_polygon && dev.eds3_clamp &&
+           dev.eds3_a2c;
+}
+/// How build_graphics makes a stage library: from these binaries, only if the driver's cache has it, or compiled (its binaries kept for us)
+struct LibBuild {
+    const std::vector<VkPipelineBinaryKHR>* from = nullptr;
+    bool cached_only = false, capture = false;
+};
+thread_local LibBuild lib_build;
+LibraryStore library_store;
+std::atomic<int64_t> st_parts{0}, st_parts_ahead{0}, st_ahead{0}, st_programs_set{0};   // (gpl_part, gpl_ahead)
+std::atomic<int64_t> st_unread{0};   // (libraries that are there and that the driver does not take)
+std::string library_store_path() { return game_dir() + "afterglow_libraries.bin"; }
+/// The fixed state build_graphics gives a stage library: a change there goes up by one, or old libraries link with the new state
+constexpr uint64_t kLibraryState = 1;
+bool mesh_optimized() {
+    static const bool on = getenv("RX_VK_MESH_OPT") != nullptr;
+    return on;
+}
+LibraryStore::Id library_store_id() {
+    LibraryStore::Id id;
+    const uint32_t v[4] = {dev.props.vendorID, dev.props.deviceID, dev.props.driverVersion, 3};
+    std::memcpy(id.b, v, 16), std::memcpy(id.b + 16, dev.props.pipelineCacheUUID, 16);
+    // (and the driver's word on whether binaries it gave out before still fit it)
+    VkPipelineBinaryKeyKHR global{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+    if (vkGetPipelineKeyKHR(dev.device, nullptr, &global) == VK_SUCCESS)
+        for (uint32_t i = 0; i < std::min(global.keySize, VK_MAX_PIPELINE_BINARY_KEY_SIZE_KHR); i++) id.b[16 + i % 16] = (uint8_t)(id.b[16 + i % 16] * 31 + global.key[i]);
+    return id;
+}
+/// What a stage library (part 1 or 2) is compiled from: its shaders, the whole program's descriptors, and the state that is not dynamic.
+/// 0: no shader of the program is in that part
+uint64_t library_key(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part) {
+    static const bool noopt = getenv("RX_VK_NOOPT") != nullptr;
+    uint64_t key = mix((uint64_t)part | (uint64_t)robust_key_part() << 8 | (uint64_t)noopt << 16 | (uint64_t)p.push << 17,
+                       part == 2 ? (uint64_t)at.samples : topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? (uint64_t)s.patch_size : 0);
+    key = mix(key, (uint64_t)dev.sg32_stages << 32 | kLibraryState << 1 | (uint64_t)(p.mesh && mesh_optimized()));
+    bool any = false;
+    const auto counts = [&](const auto& l) {
+        for (const auto& d : l) key = mix(key, d.count);
+        key = mix(key, ~(uint64_t)l.size());
+    };
+    for (const Stage& st : p.stages) {
+        key = mix(key, st.vk_stage);
+        counts(st.info.constant_buffer_descriptors), counts(st.info.storage_buffers_descriptors), counts(st.info.texture_buffer_descriptors);
+        counts(st.info.image_buffer_descriptors), counts(st.info.texture_descriptors), counts(st.info.image_descriptors);
+        if ((st.vk_stage == VK_SHADER_STAGE_FRAGMENT_BIT) == (part == 2)) key = mix(key, st.spirv), any = true;
+    }
+    return any ? key : 0;
+}
+/// A library's binaries into the store, each once (they are known by their keys), and then the library: the list of them
+bool library_keep(uint64_t library, VkPipeline lib) {
+    VkPipelineBinaryCreateInfoKHR ci{VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR};
+    ci.pipeline = lib;
+    VkPipelineBinaryHandlesInfoKHR h{VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
+    if (vkCreatePipelineBinariesKHR(dev.device, &ci, nullptr, &h) != VK_SUCCESS || !h.pipelineBinaryCount) return false;
+    std::vector<VkPipelineBinaryKHR> all(h.pipelineBinaryCount, VK_NULL_HANDLE);
+    h.pPipelineBinaries = all.data();
+    bool ok = vkCreatePipelineBinariesKHR(dev.device, &ci, nullptr, &h) == VK_SUCCESS;
+    std::vector<uint8_t> list, data;
+    for (const VkPipelineBinaryKHR b : all) {
+        VkPipelineBinaryDataInfoKHR di{VK_STRUCTURE_TYPE_PIPELINE_BINARY_DATA_INFO_KHR};
+        di.pipelineBinary = b;
+        VkPipelineBinaryKeyKHR key{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+        size_t n = 0;
+        if (!(ok = ok && vkGetPipelineBinaryDataKHR(dev.device, &di, &key, &n, nullptr) == VK_SUCCESS && key.keySize <= sizeof key.key)) break;
+        uint64_t id = mix(0x62696e61, key.keySize);
+        for (uint32_t i = 0; i < key.keySize; i++) id = mix(id, key.key[i]);
+        list.insert(list.end(), (const uint8_t*)&id, (const uint8_t*)&id + 8);
+        if (library_store.has(id)) continue;
+        // (the key's size, the key, the data)
+        data.resize(4 + key.keySize + n);
+        std::memcpy(data.data(), &key.keySize, 4), std::memcpy(data.data() + 4, key.key, key.keySize);
+        if (!(ok = vkGetPipelineBinaryDataKHR(dev.device, &di, &key, &n, data.data() + 4 + key.keySize) == VK_SUCCESS)) break;
+        data.resize(4 + key.keySize + n);
+        if (!library_store.put(id, data) && !library_store.has(id)) ok = false;
+    }
+    for (const VkPipelineBinaryKHR b : all)
+        if (b) vkDestroyPipelineBinaryKHR(dev.device, b, nullptr);
+    return ok && (library_store.put(library, list) || library_store.has(library));
+}
+/// One binary from the store. A large one is in most libraries: made once and kept
+VkPipelineBinaryKHR binary_from_store(uint64_t id, bool* keep) {
+    static std::mutex mu;
+    static std::unordered_map<uint64_t, VkPipelineBinaryKHR> large;
+    {
+        std::lock_guard lk(mu);
+        if (const auto it = large.find(id); it != large.end()) return *keep = true, it->second;
+    }
+    static thread_local std::vector<uint8_t> d;
+    uint32_t n = 0;
+    if (!library_store.get(id, d) || d.size() < 4) return VK_NULL_HANDLE;
+    std::memcpy(&n, d.data(), 4);
+    VkPipelineBinaryKeyKHR key{VK_STRUCTURE_TYPE_PIPELINE_BINARY_KEY_KHR};
+    if (n > sizeof key.key || n > d.size() - 4) return VK_NULL_HANDLE;
+    key.keySize = n, std::memcpy(key.key, d.data() + 4, n);
+    const VkPipelineBinaryDataKHR data{d.size() - 4 - n, d.data() + 4 + n};
+    const VkPipelineBinaryKeysAndDataKHR both{1, &key, &data};
+    VkPipelineBinaryCreateInfoKHR ci{VK_STRUCTURE_TYPE_PIPELINE_BINARY_CREATE_INFO_KHR};
+    ci.pKeysAndDataInfo = &both;
+    VkPipelineBinaryKHR b = VK_NULL_HANDLE;
+    VkPipelineBinaryHandlesInfoKHR h{VK_STRUCTURE_TYPE_PIPELINE_BINARY_HANDLES_INFO_KHR};
+    h.pipelineBinaryCount = 1, h.pPipelineBinaries = &b;
+    if (vkCreatePipelineBinariesKHR(dev.device, &ci, nullptr, &h) != VK_SUCCESS || !b) return VK_NULL_HANDLE;
+    if (data.dataSize < 1 << 20) return b;
+    std::lock_guard lk(mu);
+    if (!large.emplace(id, b).second) return b;   // (another thread's is kept)
+    return *keep = true, b;
+}
+/// A stage library without compiling it: from the store, or else if the driver's own cache has it; null when neither does
+VkPipeline library_kept(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part, uint64_t kept) {
+    static thread_local std::vector<uint8_t> list;
+    VkPipeline made = VK_NULL_HANDLE;
+    if (dev.pipeline_binary && library_store.get(kept, list)) {
+        std::vector<VkPipelineBinaryKHR> all, ours;
+        for (size_t i = 0; i + 8 <= list.size(); i += 8) {
+            uint64_t id;
+            std::memcpy(&id, &list[i], 8);
+            bool keep = false;
+            const VkPipelineBinaryKHR b = binary_from_store(id, &keep);
+            if (!b) break;
+            all.push_back(b);
+            if (!keep) ours.push_back(b);
+        }
+        const bool whole = !all.empty() && all.size() == list.size() / 8;
+        const auto from = [&](const std::vector<VkPipelineBinaryKHR>& binaries) {
+            lib_build.from = &binaries;
+            made = build_graphics(p, s, at, topo, part);
+            lib_build = {};
+        };
+        // (NVIDIA copies its dictionary, 2 MB, into each library it is given with, and takes the others without it: it reads its own.
+        // Vulkan asks for all of them, so another driver gets that, and this one too should it want them. RX_VK_BIN_FULL_LIST=1: always)
+        static const bool full = getenv("RX_VK_BIN_FULL_LIST") && atoi(getenv("RX_VK_BIN_FULL_LIST"));
+        if (whole && dev.nvidia_driver && !full && !ours.empty() && ours.size() < all.size()) from(ours);
+        if (whole && !made) from(all);
+        for (const VkPipelineBinaryKHR b : ours) vkDestroyPipelineBinaryKHR(dev.device, b, nullptr);
+        st_unread += !made;
+    }
+    if (made) return made;
+    lib_build.cached_only = true;
+    made = build_graphics(p, s, at, topo, part);
+    lib_build = {};
+    return made;
+}
+/// Draws link their pipelines: once --prepare-shaders has built the libraries (warm_run) for this driver. RX_VK_GPL=1, 0: always, never
 bool gpl_wanted() {
-    static const bool on = dev.graphics_pipeline_library && dev.eds3_blend && dev.eds3_polygon && dev.eds3_clamp && dev.eds3_a2c &&
-                           getenv("RX_VK_GPL") != nullptr;   // (off until the driver step is safe: linked cold, the libraries stall the draw)
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_GPL");
+        const bool want = gpl_usable() && (e ? atoi(e) != 0 : prepared_libraries() != 0);
+        if (want) {
+            const bool kept = dev.pipeline_binary && library_store.open(library_store_path(), library_store_id(), false);
+            logf("vk: a new pipeline is linked from its shader libraries when they are prepared: %zu entries, %llu MB (RX_VK_GPL=0: not)",
+                 kept ? library_store.count() : 0, (unsigned long long)(library_store.bytes() >> 20));
+        }
+        return want;
+    }();
     return on;
 }
 std::mutex gpl_mu;
-std::unordered_map<uint64_t, VkPipeline> gpl_libs;
+std::unordered_map<uint64_t, VkPipeline> gpl_libs;   // (by program and state, and a shader library by its library_key too: gpl_ahead)
+VkPipeline gpl_ahead_find(uint64_t kept) {
+    std::lock_guard lk(gpl_mu);
+    const auto it = gpl_libs.find(mix(kept, 0x6168656164));
+    return it != gpl_libs.end() ? it->second : VK_NULL_HANDLE;
+}
 VkPipeline gpl_part(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part, uint64_t key) {
     key = mix(key, (uint64_t)part | (uint64_t)robust_key_part() << 8);
     {
         std::lock_guard lk(gpl_mu);
         if (auto it = gpl_libs.find(key); it != gpl_libs.end()) return it->second;
     }
-    VkPipeline made = build_graphics(p, s, at, topo, part);
+    // (a part with no shader, a depth pass's fragment part, compiles nothing)
+    const uint64_t kept = part == 1 || part == 2 ? library_key(p, s, at, topo, part) : 0;
+    VkPipeline made = kept ? gpl_ahead_find(kept) : VK_NULL_HANDLE;
+    const bool ahead = made != VK_NULL_HANDLE;
+    if (kept) st_parts++, st_parts_ahead += ahead;
+    if (!made) made = kept ? library_kept(p, s, at, topo, part, kept) : build_graphics(p, s, at, topo, part);
     if (!made) return VK_NULL_HANDLE;
     std::lock_guard lk(gpl_mu);
     const auto [it, fresh] = gpl_libs.emplace(key, made);
-    if (!fresh) vkDestroyPipeline(dev.device, made, nullptr);
+    if (!fresh && !ahead) vkDestroyPipeline(dev.device, made, nullptr);
     return it->second;
+}
+/// A program's shader libraries read back now: the driver takes 2 ms and more to unpack one, and a new scene draws with many at once
+void gpl_ahead(Program& p, uint32_t patch) {
+    static thread_local const std::unique_ptr<NvnState> state = std::make_unique<NvnState>();
+    state->nvattr = 16, state->patch_size = (int32_t)patch;
+    ensure_layout(p);
+    Targets at{};
+    at.samples = VK_SAMPLE_COUNT_1_BIT;
+    const VkPrimitiveTopology topo = patch ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+    for (const int part : {1, 2}) {
+        const uint64_t kept = library_key(p, *state, at, topo, part);
+        if (!kept || gpl_ahead_find(kept)) continue;
+        const VkPipeline made = library_kept(p, *state, at, topo, part, kept);
+        if (!made) continue;
+        std::lock_guard lk(gpl_mu);
+        if (gpl_libs.emplace(mix(kept, 0x6168656164), made).second) st_ahead++;
+        else vkDestroyPipeline(dev.device, made, nullptr);
+    }
 }
 VkPipeline gpl_link(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo) {
     const uint64_t program = mix(p.key, p.variant);
@@ -1249,7 +1435,9 @@ VkPipeline gpl_link(const Program& p, const NvnState& s, const Targets& at, VkPr
     VkPipeline libs[4];
     uint32_t n = 0;
     if (!p.mesh) libs[n++] = gpl_part(p, s, at, topo, 0, input);
-    libs[n++] = gpl_part(p, s, at, topo, 1, program);
+    const uint64_t patch = topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? (uint64_t)s.patch_size : 0;   // (in the pre-rasterization part)
+    libs[n++] = gpl_part(p, s, at, topo, 1, patch ? mix(program, patch) : program);
+    if (!libs[n - 1]) return VK_NULL_HANDLE;
     libs[n++] = gpl_part(p, s, at, topo, 2, mix(program, (uint64_t)at.samples));
     libs[n++] = gpl_part(p, s, at, topo, 3, output);
     for (uint32_t i = 0; i < n; i++)
@@ -1354,6 +1542,18 @@ bool fast_first_on() {
     return on;
 }
 
+/// RX_VK_WARM_STANDIN=1: the same, only for what --prepare-shaders did not reach: a program translated in play, or one whose libraries the
+/// driver's cache has let go. Off by default: on NVIDIA an unoptimized build takes 0.8 of the full one's time
+bool standin_on() {
+    static const bool on = [] {
+        const char* e = getenv("RX_VK_WARM_STANDIN");
+        const bool want = e && atoi(e) != 0 && dev.vk13.pipelineCreationCacheControl;
+        if (want) logf("vk: RX_VK_WARM_STANDIN on: a pipeline that was not prepared is drawn with an unoptimized stand-in until its full build is done");
+        return want;
+    }();
+    return on;
+}
+
 PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, const uint8_t color_types[8],
                              bool urgent) {
     // the key: what is baked into it (the rest is dynamic state)
@@ -1407,7 +1607,7 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
         return remember(e);
     }
     // (linked here, from the libraries: the draw goes ahead, and the worker's full build replaces it when it is done)
-    if (gpl_wanted() && !p.fallback) {
+    if (gpl_wanted() && !p.fallback && !p.cold) {
         const auto t0 = std::chrono::steady_clock::now();
         const VkPipeline linked = gpl_link(p, s, at, topo);
         st_link_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
@@ -1415,7 +1615,17 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
         if (linked) {
             e->pipeline = linked;
             e->ready.store(true, std::memory_order_release);
+            urgent = false;
+        } else if (const int64_t n = ++st_links_cold; n <= 32) {
+            logf("vk: program %016llx: its shader libraries are not kept: its pipeline is compiled", (unsigned long long)p.key);
+            // (not those a preparation that was stopped has yet to make: with a store of our own it is known which are there)
+            if (n == 32 && (dev.pipeline_binary ? st_unread.load() : n) >= 32 && n * 2 > st_links.load()) {
+                logf("vk: the driver no longer takes the kept shader libraries (its own cache was cleared?): --prepare-shaders makes them again");
+                prepared_stale(kStaleUnread);
+            }
         }
+    } else if (gpl_wanted() && st_cold++ < 32) {
+        logf("vk: program %016llx: not among the prepared shaders: its pipeline is compiled", (unsigned long long)p.key);
     }
     struct Job {
         PipeEntry* e;
@@ -1426,7 +1636,7 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
     };
     auto job = std::make_shared<Job>();
     job->e = e, job->p = &p, job->s = s, job->at = at, job->topo = topo;
-    if (fast_first_on() && !e->ready.load(std::memory_order_relaxed)) {
+    if ((fast_first_on() || (standin_on() && (p.cold || gpl_wanted()))) && !e->ready.load(std::memory_order_relaxed)) {
         // (the caches first; else the stand-in, and the full build queued behind the others. The stand-in is never destroyed: draws
         // recorded with it may still be on their way, as with a linked one)
         jobs_push([job] {
@@ -1650,6 +1860,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
         }
     }
     VkPipeline pl = VK_NULL_HANDLE;
+    if (part >= 0 && lib_build.cached_only) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     if (part < 0 && pipe_build_mode == 1) ci.flags |= VK_PIPELINE_CREATE_FAIL_ON_PIPELINE_COMPILE_REQUIRED_BIT;
     if (part < 0 && pipe_build_mode == 2) ci.flags |= VK_PIPELINE_CREATE_DISABLE_OPTIMIZATION_BIT;
     {   // (local) RX_VK_NOOPT=1: build every pipeline without the driver's optimizer. AMD's proprietary compiler crashes
@@ -1665,8 +1876,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
             vkGetPhysicalDeviceProperties(dev.physical, &pr);
             return pr.vendorID == 0x1002;
         }();
-        static const bool mesh_opt = getenv("RX_VK_MESH_OPT") != nullptr;
-        if (amd && !mesh_opt) {
+        if (amd && !mesh_optimized()) {
             bool mesh = false;
             for (const Stage& st : p.stages) mesh |= (st.vk_stage & (VK_SHADER_STAGE_TASK_BIT_EXT | VK_SHADER_STAGE_MESH_BIT_EXT)) != 0;
             if (mesh) {
@@ -1675,6 +1885,16 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
                 if (told++ < 1) logf("vk: task and mesh programs built without the driver's optimizer (AMD; RX_VK_MESH_OPT=1: with it)");
             }
         }
+    }
+    VkPipelineBinaryInfoKHR from{VK_STRUCTURE_TYPE_PIPELINE_BINARY_INFO_KHR};
+    if (part >= 0 && lib_build.from) {
+        from.binaryCount = (uint32_t)lib_build.from->size(), from.pPipelineBinaries = lib_build.from->data();
+        from.pNext = ci.pNext, ci.pNext = &from;
+    }
+    VkPipelineCreateFlags2CreateInfoKHR flags2{VK_STRUCTURE_TYPE_PIPELINE_CREATE_FLAGS_2_CREATE_INFO_KHR};   // (these over ci.flags)
+    if (part >= 0 && lib_build.capture) {
+        flags2.flags = ci.flags | VK_PIPELINE_CREATE_2_CAPTURE_DATA_BIT_KHR;
+        flags2.pNext = ci.pNext, ci.pNext = &flags2;
     }
     const VkResult r = guarded_graphics(part >= 0 || driver_cache_only || pipe_build_mode == 2 ? VK_NULL_HANDLE : pcache, &ci, &pl);
     pipe_slow_log(pipe_build_inlined ? "graphics (inlined)" : "graphics", p.key, t0);
@@ -1692,7 +1912,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
     if (part >= 0) {
         if (r != VK_SUCCESS) {
             static std::atomic<int> logged;
-            if (logged++ < 10) logf("vk: library %d of %016llx not made (%d)", part, (unsigned long long)p.key, (int)r);
+            if (r != VK_PIPELINE_COMPILE_REQUIRED && logged++ < 10) logf("vk: library %d of %016llx not made (%d)", part, (unsigned long long)p.key, (int)r);
             return VK_NULL_HANDLE;
         }
         return pl;
@@ -6768,7 +6988,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             ensure_layout(p);
         }
         // (urgent, with the look-ahead or the stand-ins: ahead of the builds queued for later draws)
-        pe = graphics_pipeline(p, s, at, topo, types, lookahead_on() || fast_first_on());
+        pe = graphics_pipeline(p, s, at, topo, types, lookahead_on() || fast_first_on() || standin_on());
     }
     if (!pe->ready.load(std::memory_order_acquire)) {
         if (tl_unit) unit_abandon("a program or pipeline not made yet");
@@ -7707,6 +7927,91 @@ std::string prepared_path() {
     std::string path(exe, exe_n);
     return path.substr(0, path.find_last_of("\\/") + 1) + "afterglow_prepared.bin";
 }
+std::string this_driver() {
+    char id[64];
+    snprintf(id, sizeof id, "%x:%x:%x", dev.props.vendorID, dev.props.deviceID, dev.props.driverVersion);
+    return id;
+}
+/// A driver whose compiler crashes or never returns on one shader (it happens: TotK Recomp's issue 30) would do so at every start. What each
+/// thread is building is kept in <prepared>.warming while it is built: what is found there at the next start was being built when the last
+/// one died, and what that happened to twice is left out from then on (<prepared>.skip). A run that ends removes the file, and so does
+/// the launcher when it is the one that stops the run. Another driver version starts with no such list
+struct WarmGuard {
+    static constexpr int kSlots = 256;
+    static std::string file(const char* suffix) { return prepared_path() + suffix; }
+    void open() {
+        std::lock_guard lk(mu);
+        if (FILE* f = fopen(file(".skip").c_str(), "r")) {
+            unsigned long long id;
+            int deaths;
+            char driver[64]{};
+            const bool same = fscanf(f, "%63s", driver) == 1 && this_driver() == driver;
+            while (same && fscanf(f, "%llx %d", &id, &deaths) == 2) known[id] = deaths;
+            fclose(f);
+            if (!same) remove(file(".skip").c_str());
+        }
+        size_t died = 0;
+        if (FILE* f = fopen(file(".warming").c_str(), "rb")) {
+            uint64_t id;
+            while (fread(&id, 8, 1, f) == 1)
+                if (id) known[id]++, died++;
+            fclose(f);
+            write_known();
+            logf("vk: the last preparation did not end: %zu builds were under way in the driver; one that is twice is left out", died);
+        }
+        slots = fopen(file(".warming").c_str(), "wb");
+        const uint64_t none[kSlots]{};
+        if (slots) fwrite(none, 8, kSlots, slots), fflush(slots);
+    }
+    /// Whether to build it; then leave() when built
+    bool enter(uint64_t id) {
+        std::lock_guard lk(mu);
+        if (const auto it = known.find(id); it != known.end() && it->second >= 2) return left_out++, false;
+        put(id);
+        return true;
+    }
+    /// (built: what it was under way with when another run ended was not its doing. One given up stays left out, though it came back)
+    void leave(uint64_t id) {
+        std::lock_guard lk(mu);
+        put(0);
+        if (const auto it = known.find(id); it != known.end() && it->second < 2) known.erase(it), write_known();
+    }
+    /// (a build that never returned: as if it had died twice)
+    void give_up(uint64_t id) {
+        std::lock_guard lk(mu);
+        known[id] = 2;
+        write_known();
+    }
+    void close() {
+        std::lock_guard lk(mu);
+        if (!slots) return;
+        fclose(slots), slots = nullptr;
+        remove(file(".warming").c_str());
+    }
+    ~WarmGuard() { close(); }
+    std::atomic<size_t> left_out{0};
+
+private:
+    void put(uint64_t id) {
+        static std::atomic<int> threads{0};
+        static thread_local const int mine = threads++ % kSlots;
+        if (!slots) return;
+        fseek(slots, mine * 8, SEEK_SET);
+        fwrite(&id, 8, 1, slots), fflush(slots);
+    }
+    void write_known() {
+        if (known.empty()) remove(file(".skip").c_str());
+        else if (FILE* f = fopen(file(".skip").c_str(), "w")) {
+            fprintf(f, "%s\n", this_driver().c_str());
+            for (const auto& [id, deaths] : known) fprintf(f, "%llx %d\n", (unsigned long long)id, deaths);
+            fclose(f);
+        }
+    }
+    std::mutex mu;
+    FILE* slots = nullptr;
+    std::unordered_map<uint64_t, int> known;
+};
+
 /// (afterglow) An update: every shader was prepared once here, for another translator. Each release changes the translator, and every
 /// update then held the game's start for the whole seed again (116k variants, minutes on most PCs: "shaders need to be prepared every
 /// update"). With RX_VK_PREPARE_BACKGROUND=1 only what the notes name is built before the game (precompile_run), the rest in play
@@ -7722,48 +8027,41 @@ bool prepare_is_update() {
     fclose(f);
     return read && have != program_cache_stamp();
 }
-/// Every shader of the game, before its first start (vk_shader.cpp, the seed): once for this translator. True: prepared now.
+/// Every shader of the game, before its first start (vk_shader.cpp, the seed): once for this translator and this seed.
 /// background: in play, behind the game: a few workers at idle priority, translation only (the driver's part is left to first use:
 /// its compiler crashing in here would take the game with it)
-bool prepare_run(void (*progress)(size_t done, size_t total), bool background) {
+Prepared prepare_run(void (*progress)(size_t done, size_t total), bool background) {
     const auto t0 = std::chrono::steady_clock::now();
     const std::string path = prepared_path();
-    const uint64_t stamp = program_cache_stamp();
+    const uint64_t stamp[2] = {program_cache_stamp(), seed_file_stamp(seed_path())};
     if (FILE* f = fopen(path.c_str(), "rb")) {
-        uint64_t have = 0;
-        const bool same = fread(&have, 8, 1, f) == 1 && have == stamp;
+        uint64_t have[2]{};
+        const bool same = fread(have, 8, 2, f) == 2 && !std::memcmp(have, stamp, sizeof stamp);
         fclose(f);
-        if (same && !getenv("RX_VK_PREPARE_AGAIN")) {
+        if (same && !getenv("RX_VK_PREPARE_AGAIN") && stage_store_open()) {
             if (getenv("RX_VK_SEED_CHECK")) seed_open();
-            return false;
+            return Prepared::Already;
         }
     }
     const size_t programs = seed_open();
-    if (!programs) return false;
-    const size_t total = programs * 3;   // (each program for float, one and two integer bone inputs)
-    // The driver's part: each program's stage libraries, built once and let go, for the driver's own disk cache. What stays with us is
-    // nothing: a kept library costs memory, and our pipeline cache would be read in whole at every start. A driver whose compiler
-    // crashes on one of them (it happens: TotK Recomp's issue 30) would crash here at every start: the file says this step began and
-    // did not end, and the next start goes without it. Those libraries are then built when a draw first needs them
-    const std::string warming = path + ".warming";
-    bool warm = gpl_wanted() && !getenv("RX_VK_NO_WARM") && !background;
-    bool warm_cs = !getenv("RX_VK_NO_WARM") && !background;
-    if (background) {
-    } else if (FILE* f = fopen(warming.c_str(), "rb")) {
-        fclose(f);
-        warm = warm_cs = false;
-        logf("vk: the last start did not finish the driver's part of the shaders: left out");
-    } else if (warm || warm_cs) {
-        if (FILE* w = fopen(warming.c_str(), "wb")) fclose(w);
-    }
-    auto blank = std::make_unique<NvnState>();
-    blank->nvattr = 16;
+    if (!programs) return Prepared::Failed;
+    // (the graphics stages one by one: a draw's program is put together from them; compute and mesh programs whole)
+    const size_t stages = seed_stage_count();
+    std::vector<size_t> whole;
+    for (size_t i = 0; i < programs; i++)
+        if (seed_is_compute(i) || seed_is_mesh(i)) whole.push_back(i);
+    const size_t total = stages + whole.size();
+    if (!stage_store_begin()) return logf("vk: the stage store does not open for writing: no shaders prepared"), seed_close(), Prepared::Failed;
+    // The driver's part here is the compute pipelines; the graphics programs' libraries are warm_run's
+    const bool warm_cs = !getenv("RX_VK_NO_WARM") && !background;
+    WarmGuard guard;
+    if (warm_cs) guard.open();
     pcache_init();   // (once, here: the workers below build compute pipelines into it)
-    std::atomic<size_t> next{0}, done{0}, made{0}, libs{0}, variants{0}, asking{0}, capped{0};
+    std::atomic<size_t> next{0}, done{0}, made{0}, refused{0}, libs{0}, variants{0}, asking{0}, capped{0};
     // (afterglow) compute pipelines too, for the driver's own cache: built in play they stopped the game while the driver compiled
     // them, seconds each for the culling programs (53caac5f: 6.5 s, 41 s inlined), which looked like a hang
     const auto warm_compute = [&](Program& p) {
-        if (!warm_cs || taau_key(p.key)) return;
+        if (!warm_cs || taau_key(p.key) || !guard.enter(mix(p.key, p.variant))) return;
         ensure_layout(p);
         VkComputePipelineCreateInfo ci{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
         ci.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -7781,9 +8079,11 @@ bool prepare_run(void (*progress)(size_t done, size_t total), bool background) {
             libs++;
             pcache_built_since_save++;
         }
+        guard.leave(mix(p.key, p.variant));
         if (p.layout) vkDestroyPipelineLayout(dev.device, p.layout, nullptr), p.layout = VK_NULL_HANDLE;
         if (p.set_layout) vkDestroyDescriptorSetLayout(dev.device, p.set_layout, nullptr), p.set_layout = VK_NULL_HANDLE;
     };
+    const auto writes = [] { return stage_store_taking() && !program_cache_failed(); };
     const auto worker = [&] {
         ub_thread_off();   // (a background thread: see ub_thread_off)
         SetThreadDescription(GetCurrentThread(), background ? L"agvk prepare in play" : L"agvk prepare");
@@ -7791,30 +8091,17 @@ bool prepare_run(void (*progress)(size_t done, size_t total), bool background) {
         SetThreadPriority(GetCurrentThread(), background ? THREAD_PRIORITY_IDLE : THREAD_PRIORITY_BELOW_NORMAL);
         for (;;) {
             const size_t i = next++;
-            if (i >= total) return;
-            if (seed_is_compute(i / 3)) {   // (afterglow) a compute program with each of its texture variants, each warmed
-                if (i % 3 == 0) {
-                    const SeedVariants v = seed_compute(i / 3, 64, warm_compute);
-                    made += v.variants != 0, variants += v.variants, asking += v.variants > 1, capped += v.capped && v.variants;
-                }
-                done++;
-                continue;
-            }
-            if (std::unique_ptr<Program> p = seed_program(i / 3, (int)(i % 3))) {
-                if (!p->failed) made++;
-                if (!p->failed && warm && !p->compute) {
-                    ensure_layout(*p);
-                    Targets at{};
-                    for (int part = 1; part <= 2; part++)
-                        if (const VkPipeline lib = build_graphics(*p, *blank, at, VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, part)) {
-                            vkDestroyPipeline(dev.device, lib, nullptr);
-                            libs++;
-                        }
-                }
+            if (i >= total || !writes()) return;
+            if (i < stages) {   // (a graphics stage, for the stage store)
+                const int n = seed_stage(i);
+                made += n > 0 ? (size_t)n : 0, refused += n < 0;
+            } else if (const size_t k = whole[i - stages]; seed_is_compute(k)) {   // (each of its texture variants, each warmed)
+                const SeedVariants v = seed_compute(k, 64, warm_compute);
+                variants += v.variants, asking += v.variants > 1, capped += v.capped && v.variants, refused += v.failed;
+            } else if (std::unique_ptr<Program> p = seed_program(k, 0)) {   // (a mesh program)
+                p->failed ? refused++ : variants++;
                 for (Stage& st : p->stages)
                     if (st.module) inline_later_forget(st.module), vkDestroyShaderModule(dev.device, st.module, nullptr);
-                if (p->layout) vkDestroyPipelineLayout(dev.device, p->layout, nullptr);
-                if (p->set_layout) vkDestroyDescriptorSetLayout(dev.device, p->set_layout, nullptr);
             }
             done++;
         }
@@ -7827,20 +8114,291 @@ bool prepare_run(void (*progress)(size_t done, size_t total), bool background) {
     while (done.load() < total) {
         if (progress) progress(done.load(), total);
         Sleep(100);
-        if (next.load() >= total + threads.size()) break;
+        if (next.load() >= total + threads.size() || !writes()) break;
     }
     for (std::thread& t : threads) t.join();
+    size_t kept = 0;
+    uint64_t bytes = 0;
+    stage_store_stats(&kept, &bytes);
+    if (!stage_store_end() || program_cache_failed()) return seed_close(), Prepared::Failed;
     if (!background) state_list_prepare(nullptr);   // (in play it is too late for the precompile: an update's is state_list_run, before)
     if (!getenv("RX_VK_SEED_CHECK")) seed_close();
-    int64_t translated = 0, failed = 0;
-    shader_stats(&translated, &failed);
-    logf("vk: prepared %zu shader programs%s (%zu new, %lld failed, %zu stage libraries; %zu compute variants, %zu programs with "
-         "texture variants, %zu at the limit) in %.1f s; %u threads", programs, background ? " in play" : "", made.load(), (long long)failed, libs.load(), variants.load(),
-         asking.load(), capped.load(), std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), workers);
-    if (!background) remove(warming.c_str());
-    if (FILE* f = fopen(path.c_str(), "wb")) fwrite(&stamp, 8, 1, f), fclose(f);
-    return true;
+    logf("vk: prepared %zu shaders%s: %zu graphics stages of %zu programs (%zu MB), %zu compute and mesh programs in %zu variants (%zu with "
+         "texture variants, %zu at the limit), %zu not translated, %zu compute pipelines, in %.1f s; %u threads", stages, background ? " in play" : "",
+         kept, programs, (size_t)(bytes >> 20), whole.size(), variants.load(), asking.load(), capped.load(), refused.load(), libs.load(),
+         std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), workers);
+    guard.close();
+    FILE* const f = fopen(path.c_str(), "wb");
+    const bool wrote = f && fwrite(stamp, 8, 2, f) == 2;
+    if (f && fclose(f) == 0 && wrote) return Prepared::Made;
+    remove(path.c_str());
+    return logf("vk: %s does not write (is the disk full?)", path.c_str()), Prepared::Failed;
 }
+/// Library l's program put together for fn, and let go again. False: it was not translated
+using LibraryFn = std::function<void(Program& p, const Targets& at, VkPrimitiveTopology topo, int part, uint64_t key)>;
+bool with_library(const SeedLibrary& l, NvnState& state, const LibraryFn& fn) {
+    uint32_t patch = 0;
+    bool any = false;
+    const auto run = [&](Program& p) {
+        any = true;
+        ensure_layout(p);
+        Targets at{};
+        at.samples = VK_SAMPLE_COUNT_1_BIT;
+        state.patch_size = (int32_t)patch;
+        const VkPrimitiveTopology topo = patch ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST;
+        const int part = l.fragment ? 2 : 1;
+        fn(p, at, topo, part, library_key(p, state, at, topo, part));
+    };
+    if (l.mesh) return program_cache_borrow(l.mesh, run), any;
+    const std::unique_ptr<Program> p = seed_compose(l, &patch);
+    if (!p) return false;
+    run(*p);
+    program_drop(*p);
+    return any;
+}
+/// Whether the driver still takes what is in the store: it does not once its own cache, with the dictionary for them, is gone (driver_cache_here)
+bool library_store_reads(const std::vector<SeedLibrary>& list) {
+    auto state = std::make_unique<NvnState>();
+    state->nvattr = 16;
+    size_t asked = 0, got = 0;
+    for (size_t i = 0, step = list.size() / 256 + 1; i < list.size() && asked < 32; i += step)
+        with_library(list[i], *state, [&](Program& p, const Targets& at, VkPrimitiveTopology topo, int part, uint64_t key) {
+            if (!library_store.has(key)) return;
+            const VkPipeline lib = library_kept(p, *state, at, topo, part, key);
+            asked++, got += lib != VK_NULL_HANDLE;
+            if (lib) vkDestroyPipeline(dev.device, lib, nullptr);
+        });
+    if (got * 4 >= asked * 3) return true;
+    logf("vk: the driver takes %zu of %zu kept shader libraries: its own cache was cleared, and they are made again", got, asked);
+    return false;
+}
+/// (afterglow) The driver's part of the graphics shaders: each stage library a program of the seed can need (seed_libraries), built once and
+/// kept in afterglow_libraries.bin; a draw gets it back from there in under a millisecond and links it (gpl_link). A driver without
+/// VK_KHR_pipeline_binary keeps them in its own cache instead, as many as that takes. What is there already is passed over, so a run that was stopped goes on where it was. RX_VK_NO_WARM_LIBRARIES=1 (the launcher's switch)
+/// and RX_VK_NO_WARM=1: left out. The libraries kept then; 0: this GPU does without, -1: left out, kWarmFailed: they could not be kept
+int warm_run(void (*progress)(size_t done, size_t total)) {
+    const char* e = getenv("RX_VK_NO_WARM_LIBRARIES");
+    if ((e && atoi(e)) || getenv("RX_VK_NO_WARM")) return logf("vk: the driver's part of the graphics shaders is switched off"), -1;
+    if (!gpl_usable()) return logf("vk: no driver part of the graphics shaders: the GPU has no pipeline libraries (or not all it needs for them)"), 0;
+    if (!seed_open() || !stage_store_open()) return logf("vk: no shader libraries made: the seed or the stage store does not read"), kWarmFailed;
+    const auto t0 = std::chrono::steady_clock::now();
+    // (on the heap, and let go with a build that never returns)
+    struct Warm {
+        std::vector<SeedLibrary> list;
+        std::atomic<size_t> next{0}, done{0}, held{0}, made{0}, refused{0};
+        std::atomic<int64_t> busy_us{0}, longest_us{0};
+        std::atomic<int> live{0};
+        WarmGuard guard;
+        std::atomic<bool> failed{false};   // (the store takes no more: every thread stops)
+        struct Slot { std::atomic<uint64_t> id{0}; std::atomic<int64_t> since{0}; };   // (since: 0 idle, kGivenUp: its thread is to end)
+        std::deque<Slot> slots;
+        std::vector<std::thread> threads;
+    };
+    Warm* const w = new Warm;
+    w->list = seed_libraries();
+    if (dev.pipeline_binary && !library_store.open(library_store_path(), library_store_id(), true))
+        return delete w, logf("vk: %s does not open for writing: no shader libraries made", library_store_path().c_str()), kWarmFailed;
+    if (dev.pipeline_binary && !library_store_reads(w->list)) {
+        library_store.close();
+        remove(library_store_path().c_str());
+        if (!library_store.open(library_store_path(), library_store_id(), true)) return delete w, kWarmFailed;
+    }
+    static constexpr int64_t kGivenUp = INT64_MIN;
+    w->guard.open();
+    const auto now_us = [] { return std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count(); };
+    const auto worker = [w, now_us](Warm::Slot* slot) {
+        SetThreadDescription(GetCurrentThread(), L"agvk warm");
+        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+        auto state = std::make_unique<NvnState>();
+        state->nvattr = 16;
+        bool given_up = false;
+        while (!w->failed) {
+            const size_t i = w->next++;
+            if (i >= w->list.size()) break;
+            const SeedLibrary& l = w->list[i];
+            const bool there = with_library(l, *state, [&](Program& p, const Targets& at, VkPrimitiveTopology topo, int part, uint64_t key) {
+                if (given_up) return;
+                VkPipeline lib = VK_NULL_HANDLE;
+                if (dev.pipeline_binary ? library_store.has(key) : (lib = library_kept(p, *state, at, topo, part, key)) != VK_NULL_HANDLE) {
+                    w->held++;
+                } else if (w->guard.enter(l.id)) {
+                    const int64_t from = now_us();
+                    slot->id = l.id, slot->since = from;
+                    lib_build.capture = dev.pipeline_binary;
+                    lib = build_graphics(p, *state, at, topo, part);
+                    lib_build = {};
+                    given_up = slot->since.exchange(0) == kGivenUp;
+                    w->guard.leave(l.id);
+                    const int64_t us = now_us() - from;
+                    w->busy_us += us;
+                    for (int64_t m = w->longest_us; us > m && !w->longest_us.compare_exchange_weak(m, us);) {}
+                    if (!given_up) lib && (!dev.pipeline_binary || library_keep(key, lib)) ? w->made++ : w->refused++;
+                    if (dev.pipeline_binary && !library_store.writable()) w->failed = true;
+                }
+                if (lib) vkDestroyPipeline(dev.device, lib, nullptr);
+            });
+            if (given_up) return;   // (another thread took its place, and the run may be over)
+            w->refused += !there;
+            w->done++;
+        }
+        w->live--;
+    };
+    const unsigned cpus = std::max(1u, std::thread::hardware_concurrency());
+    // (the player waits for this and nothing else runs: all the CPUs but two, below normal priority)
+    const unsigned workers = jobs_boot_workers() ? jobs_boot_workers() : std::clamp(cpus - std::min(cpus / 4, 2u), 1u, 64u);
+    const auto start = [&] { w->live++, w->threads.emplace_back(worker, &w->slots.emplace_back()); };
+    for (unsigned i = 0; i < workers; i++) start();
+    static const int stall_s = getenv("RX_VK_WARM_STALL_S") ? atoi(getenv("RX_VK_WARM_STALL_S")) : 180;
+    size_t stuck = 0;
+    while (w->live.load() > (int)stuck) {
+        if (progress) progress(w->done.load(), w->list.size());
+        Sleep(100);
+        for (size_t i = 0; stall_s > 0 && i < w->slots.size(); i++) {
+            int64_t since = w->slots[i].since.load();
+            if (since <= 0 || now_us() - since < stall_s * 1000000ll || !w->slots[i].since.compare_exchange_strong(since, kGivenUp)) continue;
+            const uint64_t id = w->slots[i].id.load();
+            logf("vk: the driver has not finished shader library %016llx in %d s: left out from now on, another thread goes on", (unsigned long long)id, stall_s);
+            w->guard.give_up(id), stuck++;
+            start();
+        }
+    }
+    const bool failed = w->failed;
+    const int held = (int)(w->held.load() + w->made.load());
+    logf("vk: shader libraries: %zu of %zu programs' parts are kept (%zu were there, %zu built, %.0f ms each, the longest %.1f s; %zu "
+         "refused, %zu left out, %zu never finished) in %.1f s; %u threads", (size_t)held, w->list.size(), w->held.load(), w->made.load(),
+         w->busy_us.load() / 1000.0 / (double)std::max<size_t>(1, w->made.load()), w->longest_us.load() / 1e6, w->refused.load(),
+         w->guard.left_out.load(), stuck, std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count(), workers);
+    w->guard.close();
+    for (std::thread& t : w->threads) stuck ? t.detach() : t.join();
+    const bool none = !held && !w->list.empty();   // (not one could be kept: nothing was prepared)
+    if (!stuck) delete w, seed_close();
+    if (failed) logf("vk: %s takes no more (is the disk full?): the shader libraries are not whole", library_store_path().c_str());
+    return failed || none ? kWarmFailed : held;
+}
+
+// ---- what a --prepare-shaders run left, in words, for the launcher (tools/launcher/src/prepare.rs) and for the next start ----
+/// nvnProgramSetShaders, on the game's thread: its libraries on threads of their own (the jobs' queue has the full builds in it).
+/// RX_VK_LIBRARIES_AHEAD=0: only when a draw needs them
+void program_ahead(const nvn_prog* g) {
+    static const bool on = !getenv("RX_VK_LIBRARIES_AHEAD") || atoi(getenv("RX_VK_LIBRARIES_AHEAD"));
+    if (!on || !g || !g->nstage || !gpl_wanted()) return;
+    struct Queue {   // (never freed: its threads outlive main)
+        std::mutex mu;
+        std::condition_variable cv;
+        std::deque<std::function<void()>> todo;
+        Queue() {
+            for (unsigned i = 0, n = std::clamp(std::thread::hardware_concurrency() / 4, 1u, 3u); i < n; i++) std::thread([this] { run(); }).detach();
+        }
+        void run() {
+            SetThreadDescription(GetCurrentThread(), L"agvk libraries");
+            SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_BELOW_NORMAL);
+            for (;;) {
+                std::unique_lock lk(mu);
+                cv.wait(lk, [this] { return !todo.empty(); });
+                const std::function<void()> job = std::move(todo.front());
+                todo.pop_front();
+                lk.unlock();
+                try {
+                    job();
+                } catch (const std::exception& e) {   // (the draw reads it back itself)
+                    logf("vk: shader libraries not read ahead: %s", e.what());
+                }
+            }
+        }
+    };
+    static Queue* const queue = new Queue;
+    st_programs_set++;
+    std::function<void()> job = program_borrow(*g, gpl_ahead);
+    if (!job) return;
+    std::lock_guard lk(queue->mu);
+    queue->todo.push_back(std::move(job));
+    queue->cv.notify_one();
+}
+std::string prepared_mark_path() { return prepared_path().substr(0, prepared_path().size() - 4) + ".txt"; }
+/// (the renderer's own file, its size and time: an update replaces it)
+std::string this_renderer() {
+    const std::string dir = prepared_path().substr(0, prepared_path().find_last_of("\\/") + 1);
+    std::error_code ec;
+    for (const char* name : {"afterglow_vk.dll", "afterglow_vk.so", "afterglow_vk.dylib"}) {
+        const std::filesystem::path p = dir + name;
+        const auto size = std::filesystem::file_size(p, ec);
+        if (ec) continue;
+#ifdef _WIN32
+        struct _stat64 st{};
+        if (_stat64(p.string().c_str(), &st)) continue;
+#else
+        struct stat st{};
+        if (::stat(p.c_str(), &st)) continue;
+#endif
+        return std::to_string(size) + ":" + std::to_string((long long)st.st_mtime);
+    }
+    return "-";
+}
+/// (whole: false while the driver's part is still being made. A run stopped there leaves what it made to be used)
+bool prepared_mark(uint64_t archives, int libraries, bool whole) {
+    FILE* f = fopen(prepared_mark_path().c_str(), "w");
+    if (!f) return false;
+    const int n = fprintf(f, "archives=%016llx\ntranslator=%016llx\ndriver=%s\nrenderer=%s\nlibraries=%d\n%s%s", (unsigned long long)archives,
+            (unsigned long long)program_cache_stamp(), this_driver().c_str(), this_renderer().c_str(), libraries, whole ? "" : "partial=1\n",
+            translation_settings().c_str());
+    if (fclose(f) == 0 && n > 0) return true;
+    remove(prepared_mark_path().c_str());   // (cut short it could read as a whole one)
+    return false;
+}
+bool library_store_there() {
+    std::error_code ec;
+    return std::filesystem::exists(library_store_path(), ec);
+}
+/// NVIDIA packs the binaries it gives out with a dictionary it makes on this PC and keeps in its own cache alone: without that one nothing
+/// in our store can be read again. So with a store (made, or to be made now) its cache is a folder beside that. A place the player chose
+/// stays; RX_VK_DRIVER_CACHE_HERE=0: where it is without us
+void driver_cache_here() {
+    static const char* const name = "__GL_SHADER_DISK_CACHE_PATH";
+    const char* const e = getenv("RX_VK_DRIVER_CACHE_HERE");
+    std::error_code ec;
+    if ((e && !atoi(e)) || getenv(name) || (!getenv("AFTERGLOW_PREPARE_ONLY") && !library_store_there())) return;
+    const std::string dir = game_dir() + "afterglow_driver_cache";
+    std::filesystem::create_directories(dir, ec);
+    if (ec) return;
+#ifdef _WIN32
+    _putenv_s(name, dir.c_str());
+#else
+    setenv(name, dir.c_str(), 0);
+#endif
+}
+/// What the mark's last stale= line says, for the launcher: it shows then that the shaders need preparing again
+void prepared_stale(int why) {
+    if (FILE* a = fopen(prepared_mark_path().c_str(), "a")) fprintf(a, "stale=%d\n", why), fclose(a);
+}
+/// The shader libraries the last preparation left in this driver's cache; 0: none, or it was for another driver or translator
+int prepared_libraries() {
+    static const int n = [] {
+        std::ifstream f(prepared_mark_path());
+        if (!f) return 0;
+        std::string line, driver, settings;
+        unsigned long long translator = 0;
+        int libraries = 0, stale = 0;
+        while (std::getline(f, line)) {
+            sscanf(line.c_str(), "translator=%llx", &translator);
+            sscanf(line.c_str(), "libraries=%d", &libraries);
+            sscanf(line.c_str(), "stale=%d", &stale);
+            if (!line.compare(0, 7, "driver=")) driver = line.substr(7);
+            if (!line.compare(0, 4, "knob")) settings += line + "\n";
+        }
+        f.close();
+        const bool same_driver = this_driver() == driver;
+        if (translator == program_cache_stamp() && same_driver) {
+            if (stale == kStaleOther) prepared_stale(0);
+            return std::max(0, libraries);
+        }
+        logf("vk: the shaders were prepared for another %s: --prepare-shaders makes them again", same_driver ? "translator" : "driver");
+        // (another setting is left out: the launcher sees that itself, and sees it put back)
+        if (!stale && (!same_driver || settings == translation_settings())) prepared_stale(kStaleOther);
+        return 0;
+    }();
+    return n;
+}
+
 /// (afterglow) An update (prepare_is_update): the seed is prepared in play, behind the game, too late for the precompile; the pipelines
 /// of the state list are made now, before it, so that precompile_run builds them before the game as on a first start
 void state_list_run() {
@@ -8508,7 +9066,13 @@ void pipeline_ahead_report() {
     if (lookahead_on())
         logf("vk: look-ahead so far: %lld walks, %lld pipelines queued ahead of their draws (%lld after their programs)",
              (long long)st_la_walks, (long long)st_la_queued, (long long)st_la_later);
-    if (fast_first_on())
+    if (gpl_wanted())
+        logf("vk: linked so far: %lld pipelines asked for, %.2f ms each, %lld not kept; %lld of programs not prepared; %lld of %lld shader "
+             "libraries read ahead (%lld programs made, %lld libraries)",
+             (long long)st_links.load(), st_link_us.load() / 1000.0 / (double)std::max<int64_t>(1, st_links.load()), (long long)st_links_cold.load(),
+             (long long)st_cold.load(), (long long)st_parts_ahead.load(), (long long)st_parts.load(), (long long)st_programs_set.load(),
+             (long long)st_ahead.load());
+    if (fast_first_on() || standin_on())
         logf("vk: fast-first so far: %lld pipelines from the caches, %lld unoptimized stand-ins (%.0f ms), each replaced by its full build",
              (long long)st_fast_hits.load(), (long long)st_fast_standins.load(), st_fast_standin_us.load() / 1000.0);
 }

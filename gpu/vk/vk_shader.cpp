@@ -125,6 +125,8 @@ void ptr_diag_log(uint64_t key, const char* kind) {
 }
 } // namespace
 #include "vk_shader.h"
+#include "shader_archive.h"
+#include "spv_pack.h"
 
 namespace agvk {
 namespace {
@@ -146,6 +148,7 @@ struct Code {
     std::vector<uint64_t> code;   // header (0x50 bytes, zeros for compute), Maxwell instructions, native address map
     std::vector<uint8_t> c1;
     uint32_t local[3]{};
+    uint32_t local_memory = 0;    // compute: bytes a thread, from the control section (+0x68; +0x50 is a whole warp's)
     uint32_t shared_memory = 0;   // compute: bytes from the NVN2 control section (+0x64; klimovich008's PR 91)
     uint32_t texture_bound = ~0u;   // the bank native TEX instructions name (~0: none; TEXS take the stage's own)
     bool isbe = false;              // an NVN2 task (stage 6) or mesh (stage 7) program: it writes the internal stage buffer
@@ -348,6 +351,8 @@ Code parse_code(const uint8_t* ctl, const std::vector<uint8_t>& area) {
     if (!graphics) {
         std::memcpy(c.local, ctl + 0x58, 12);
         std::memcpy(&c.shared_memory, ctl + 0x64, 4);
+        std::memcpy(&c.local_memory, ctl + 0x68, 4);
+        if (c.local_memory > 0x10000) c.local_memory = 0;
     }
     c.ok = true;
     return c;
@@ -444,7 +449,7 @@ public:
         if (st != Shader::Stage::Compute) {
             std::memcpy(&sph, reinterpret_cast<const uint8_t*>(nvn.code.data()), sizeof sph);
             local_memory = static_cast<uint32_t>(sph.LocalMemorySize()) + sph.common3.shader_local_memory_crs_size;
-        }
+        } else local_memory = c.local_memory;
         is_proprietary_driver = true;
     }
     u64 ReadInstruction(u32 address) override {
@@ -632,14 +637,15 @@ std::unique_ptr<Translation> translate(Env& env, bool graphics, bool one_exit = 
     return t;
 }
 
-VkShaderModule make_module(const std::vector<uint32_t>& spirv) {
+VkShaderModule make_module(Stage& st, const std::vector<uint32_t>& spirv) {
     VkShaderModuleCreateInfo ci{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
     ci.codeSize = spirv.size() * 4;
     ci.pCode = spirv.data();
-    VkShaderModule m = VK_NULL_HANDLE;
-    vkCreateShaderModule(dev.device, &ci, nullptr, &m);
-    inline_later_note(m, ci.pCode, ci.codeSize / 4);   // (RX_VK_INLINE_LATER)
-    return m;
+    st.module = VK_NULL_HANDLE, st.spirv = 0xcbf29ce484222325ull ^ spirv.size();
+    for (const uint32_t w : spirv) st.spirv = (st.spirv ^ w) * 0x9e3779b97f4a7c15ull, st.spirv ^= st.spirv >> 32;
+    vkCreateShaderModule(dev.device, &ci, nullptr, &st.module);
+    inline_later_note(st.module, ci.pCode, ci.codeSize / 4);   // (RX_VK_INLINE_LATER)
+    return st.module;
 }
 
 } // namespace
@@ -758,6 +764,11 @@ uint8_t answer_of(uint32_t handle, bool image) {
 // Only ignore an answer bit when the translated module already has the corresponding type.
 // Keep the entries themselves: handle/version tracking and binding-stage masks still use them.
 uint8_t canonical_answer(const Program& p, const Program::Answer& a, uint8_t type) {
+    // (a handle the shader computes: the translation never asks what is bound there (texture_pass.cpp), so nothing bound makes a variant.
+    // It was translated again, to the same words, for each integer image such a slot held)
+    const auto own = [](const auto& d, uint8_t plain) { return (uint8_t)(plain | (d.is_integer ? 0x80 : 0)); };
+    if (const auto& i = p.stages[a.stage].info; a.image ? i.image_descriptors[a.desc].handle_program != ~0U : i.texture_descriptors[a.desc].handle_program != ~0U)
+        return a.image ? own(i.image_descriptors[a.desc], 0) : own(i.texture_descriptors[a.desc], (uint8_t)i.texture_descriptors[a.desc].type);
     static const bool strict = [] {
         const char* capture = getenv("RX_VK_CAPTURE");
         return getenv("RX_VK_HANDLES_LIVE") || getenv("RX_VK_REGISTER_AT_ONCE") ||
@@ -975,6 +986,7 @@ FILE* disk_out = nullptr;
 FILE* disk_idx = nullptr;
 bool disk_listing = false;
 bool disk_on = false;
+std::atomic<bool> disk_failed{false};   // (a record was cut short: nothing goes after it, and the next start cuts it off)
 std::atomic<int64_t> st_cache_hits{0};
 constexpr uint32_t kDiskMagic = 0x31505348;
 constexpr uint32_t kIdxMagic = 0x58495048;   // ("HPIX", then a version and the cache's stamp; 20 bytes a record: key, size, kind)
@@ -1003,6 +1015,19 @@ void idx_write(const std::string& path, uint64_t stamp, const std::vector<std::p
     else remove(path.c_str());   // (a short one would only be read as far as it goes, but the next start makes it again anyway)
 }
 
+// every env knob that changes emitted SPIR-V; scripts/check_translation_env.py fails when one is missing
+static const char* const translation_env[] = {
+    "RX_VK_AFTERGLOW", "RX_VK_MMA", "RX_VK_NATIVE", "RX_VK_NAN", "RX_VK_TASK_CAP", "RX_VK_NETWORK", "RX_VK_GP",
+    "RX_VK_FOLLOW", "RX_VK_NO_FOLLOW", "RX_VK_NO_F16", "RX_VK_SHARED", "RX_VK_MESH",
+    // (exactly the translator's 7 EDEN_ knobs, whole names with "=": a bare "EDEN_" also took the online plugin's
+    // EDEN_NX2_DUSK_* settings, new at each sign-in. scripts/check_translation_env.py keeps this set exact)
+    "EDEN_NX2_GM_LEGACY=", "EDEN_NX2_GM_SPLIT=", "EDEN_NX2_GM_NATIVE=", "EDEN_NX2_GM_COMPETING=",
+    "EDEN_NX2_UNDEF_ZERO=", "EDEN_NX2_LOCAL_ZERO=", "EDEN_F32_ADD_TRACK=",
+    "RX_VK_PTR_SPLIT_FALLBACK", "RX_VK_NO_CBUF_LOAD_RULE", "RX_VK_MISS_LOG", "RX_VK_BLOCK_PROBE", "RX_VK_ALL_GLOBAL_PROGS",
+    "RX_VK_NO_DRAW_PARAMS", "RX_VK_TESS_DOMAIN", "RX_VK_GLOBAL_PAGE_FIRST", "RX_VK_GLOBAL_LOOKUP_DEDUP", "RX_VK_STENCIL_VIEW",
+    "RX_VK_DIRECT_BIND", "RX_VK_GLOBAL_GROUP", "RX_VK_GLOBAL_INLINE",
+    "RX_VK_DEPTH_LESS",
+};
 uint64_t disk_stamp() {
     uint64_t h = 0xCBF29CE484222325ull;
     const auto add = [&h](const void* d, size_t n) {
@@ -1039,19 +1064,6 @@ uint64_t disk_stamp() {
     add(modes, sizeof modes);
     // (only where it is not every stage, so caches made elsewhere keep their stamp)
     if (const uint32_t stages = subgroup_stages(); stages != VK_SHADER_STAGE_ALL) add(&stages, sizeof stages);
-    // every env knob that changes emitted SPIR-V; scripts/check_translation_env.py fails when one is missing
-    static const char* const translation_env[] = {
-        "RX_VK_AFTERGLOW", "RX_VK_MMA", "RX_VK_NATIVE", "RX_VK_NAN", "RX_VK_TASK_CAP", "RX_VK_NETWORK", "RX_VK_GP",
-        "RX_VK_FOLLOW", "RX_VK_NO_FOLLOW", "RX_VK_NO_F16", "RX_VK_SHARED", "RX_VK_MESH",
-        // (exactly the translator's 7 EDEN_ knobs, whole names with "=": a bare "EDEN_" also took the online plugin's
-        // EDEN_NX2_DUSK_* settings, new at each sign-in. scripts/check_translation_env.py keeps this set exact)
-        "EDEN_NX2_GM_LEGACY=", "EDEN_NX2_GM_SPLIT=", "EDEN_NX2_GM_NATIVE=", "EDEN_NX2_GM_COMPETING=",
-        "EDEN_NX2_UNDEF_ZERO=", "EDEN_NX2_LOCAL_ZERO=", "EDEN_F32_ADD_TRACK=",
-        "RX_VK_PTR_SPLIT_FALLBACK", "RX_VK_NO_CBUF_LOAD_RULE", "RX_VK_MISS_LOG", "RX_VK_BLOCK_PROBE", "RX_VK_ALL_GLOBAL_PROGS",
-        "RX_VK_NO_DRAW_PARAMS", "RX_VK_TESS_DOMAIN", "RX_VK_GLOBAL_PAGE_FIRST", "RX_VK_GLOBAL_LOOKUP_DEDUP", "RX_VK_STENCIL_VIEW",
-        "RX_VK_DIRECT_BIND", "RX_VK_GLOBAL_GROUP", "RX_VK_GLOBAL_INLINE",
-        "RX_VK_DEPTH_LESS",
-    };
     for (char** e = _environ; e && *e; e++)
         for (const char* pre : translation_env)
             if (!strncmp(*e, pre, strlen(pre))) add(*e, strlen(*e));
@@ -1316,11 +1328,13 @@ void program_cache_save(const Program& p, const std::vector<std::vector<uint32_t
     }
     const uint64_t head[2] = {p.key, o.size()};
     std::lock_guard lk(disk_mu);
+    if (disk_failed) return;
     _fseeki64(disk_out, 0, SEEK_END);
     const int64_t at = _ftelli64(disk_out);
-    fwrite(head, 8, 2, disk_out);
-    fwrite(o.data(), 1, o.size(), disk_out);
-    fflush(disk_out);
+    if (fwrite(head, 8, 2, disk_out) != 2 || fwrite(o.data(), 1, o.size(), disk_out) != o.size() || fflush(disk_out)) {
+        disk_failed = true;
+        return logf("vk: program cache: a write failed (is the disk full?): no more programs are kept");
+    }
     if (disk_idx) {   // (after the record: an index ahead of the file would name a record it does not have)
         std::vector<uint8_t> e;
         idx_put(e, p.key, o.size(), *(const uint32_t*)o.data());
@@ -1382,7 +1396,7 @@ void program_cache_read(FILE* in, std::mutex* mu, uint64_t key, const std::vecto
                 ok = false;
                 break;
             }
-            st.module = make_module(spirv);
+            make_module(st, spirv);
             ok = ok && st.module;
         }
         if (!ok) {
@@ -1485,6 +1499,43 @@ struct ProgramTranslationKnobs {
     }
 };
 
+thread_local uint16_t (*vertex_integers)[3] = nullptr;   // (seed_stage: what integer_inputs finds)
+/// The generic attributes a vertex shader reads as integers, unsigned and signed: it counts with their bits, never with their value as a
+/// float; and those it only passes on, which could be either
+void integer_inputs(const Shader::IR::Program& program, uint16_t out[3]) {
+    using Op = Shader::IR::Opcode;
+    uint32_t read = 0, bits = 0, value = 0, with_sign = 0, without = 0;
+    const auto generic = [](const Shader::IR::Value& v, bool cast) -> uint32_t {   // (cast: through a BitCastU32F32)
+        const Shader::IR::Value r = v.Resolve();
+        if (r.IsImmediate() || r.IsEmpty() || r.Type() == Shader::IR::Type::Attribute) return 0;
+        const Shader::IR::Inst* const i = r.InstRecursive();
+        if (cast != (i->GetOpcode() == Op::BitCastU32F32)) return 0;
+        const Shader::IR::Value from = cast ? i->Arg(0).Resolve() : r;
+        if (from.IsImmediate() || from.InstRecursive()->GetOpcode() != Op::GetAttribute) return 0;
+        const Shader::IR::Attribute a = from.InstRecursive()->Arg(0).Attribute();
+        return Shader::IR::IsGeneric(a) ? 1u << Shader::IR::GenericAttributeIndex(a) : 0;
+    };
+    for (const Shader::IR::Block* const block : program.blocks)
+        for (const Shader::IR::Inst& inst : block->Instructions()) {
+            const Op op = inst.GetOpcode();
+            for (size_t k = 0; k < inst.NumArgs(); k++) {
+                const bool moves = op == Op::Phi || op == Op::SelectF32 || op == Op::SelectU32 || op == Op::SetAttribute || op == Op::Identity;
+                const uint32_t plain = generic(inst.Arg(k), false), g = generic(inst.Arg(k), true);
+                read |= plain;
+                if (!moves && op != Op::BitCastU32F32) value |= plain;
+                const Shader::IR::Value other = g && inst.NumArgs() == 2 ? inst.Arg(1 - k).Resolve() : Shader::IR::Value{};
+                const uint32_t mask = !other.IsEmpty() && other.IsImmediate() && other.Type() == Shader::IR::Type::U32 ? other.U32() : 0;
+                if ((op == Op::BitwiseXor32 && mask == 0x80000000) || (op == Op::BitwiseAnd32 && mask == 0x7FFFFFFF)) value |= g;   // (-x, |x|)
+                else if (!moves && op != Op::BitCastF32U32) bits |= g;
+                if (op == Op::ConvertF32S32 || op == Op::ConvertF16S32) with_sign |= g;
+                if (op == Op::ConvertF32U32 || op == Op::ConvertF16U32) without |= g;
+            }
+        }
+    out[1] = (uint16_t)(bits & ~value & with_sign & ~without);
+    out[0] = (uint16_t)(bits & ~value & ~out[1]);
+    out[2] = (uint16_t)(read & ~bits & ~value);
+}
+
 void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* fsc, const Code* csc,
                     const Code* tcsc, const Code* tesc, const uint8_t color_types[8]) {
     const auto t0 = std::chrono::steady_clock::now();
@@ -1570,7 +1621,7 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
             Stage st;
             st.nvn_stage = 5;
             st.info = t->program.info;
-            st.module = make_module(spirv);
+            make_module(st, spirv);
             kept.push_back(spirv);
             st.vk_stage = VK_SHADER_STAGE_COMPUTE_BIT;
             st.c1 = csc->c1;
@@ -1578,48 +1629,55 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
             p.shared_memory = t->program.shared_memory_size;
             p.stages.push_back(std::move(st));
         } else {
-            Env vs_env{s, *vsc, Shader::Stage::VertexB};
-            auto vs = translate(vs_env, true);
-            questions += vs_env.texture_questions;
-            Shader::RuntimeInfo vrt{};
-            if (!vs->program.info.stores[Shader::IR::Attribute::PointSize]) vrt.fixed_state_point_size = 1.0f;
-            // (an attribute the draw leaves unset: build_graphics gives it a stream of (0, 0, 0, 1). It took Disabled here, under the
-            // same key)
-            for (int i = 0; i < 16; i++) vrt.generic_input_types[i] = attribute_type_of(s.vattr[i]);
-            vrt.previous_stage_stores.mask.set();
-            vrt.convert_depth_mode = (host->depth_minus_w() != 0) && (tesc == nullptr);
-            Stage v;
-            v.nvn_stage = 0;
-            const std::vector<uint32_t> vspirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), vrt, vs->program, bindings);
-            dump_ir(p, "vertex", vs->program);
-            {   // (the programs that read the draw's parameters from the driver bank, each once)
-                const auto& ld = vs->program.info.loads;
-                const bool bi = ld[Shader::IR::Attribute::BaseInstance], bv = ld[Shader::IR::Attribute::BaseVertex],
-                           di = ld[Shader::IR::Attribute::DrawID];
-                static std::atomic<int> logged{0};
-                if ((bi || bv || di) && logged++ < 64)
-                    logf("vk: program %016llx reads the draw's%s%s%s", (unsigned long long)p.key, bv ? " base vertex" : "",
-                         bi ? " base instance" : "", di ? " draw index" : "");
+            // (a stage alone, for the stage store: what is before it is taken to write all that it reads)
+            std::unique_ptr<Translation> vs;
+            Shader::VaryingState every;
+            every.mask.set();
+            if (vsc) {
+                Env vs_env{s, *vsc, Shader::Stage::VertexB};
+                vs = translate(vs_env, true);
+                questions += vs_env.texture_questions;
+                Shader::RuntimeInfo vrt{};
+                if (!vs->program.info.stores[Shader::IR::Attribute::PointSize]) vrt.fixed_state_point_size = 1.0f;
+                // (an attribute the draw leaves unset: build_graphics gives it a stream of (0, 0, 0, 1). It took Disabled here, under the
+                // same key)
+                for (int i = 0; i < 16; i++) vrt.generic_input_types[i] = attribute_type_of(s.vattr[i]);
+                vrt.previous_stage_stores.mask.set();
+                vrt.convert_depth_mode = (host->depth_minus_w() != 0) && (tesc == nullptr);
+                Stage v;
+                v.nvn_stage = 0;
+                const std::vector<uint32_t> vspirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), vrt, vs->program, bindings);
+                dump_ir(p, "vertex", vs->program);
+                {   // (the programs that read the draw's parameters from the driver bank, each once)
+                    const auto& ld = vs->program.info.loads;
+                    const bool bi = ld[Shader::IR::Attribute::BaseInstance], bv = ld[Shader::IR::Attribute::BaseVertex],
+                               di = ld[Shader::IR::Attribute::DrawID];
+                    static std::atomic<int> logged{0};
+                    if ((bi || bv || di) && logged++ < 64)
+                        logf("vk: program %016llx reads the draw's%s%s%s", (unsigned long long)p.key, bv ? " base vertex" : "",
+                             bi ? " base instance" : "", di ? " draw index" : "");
+                }
+                if (vertex_integers) integer_inputs(vs->program, *vertex_integers);
+                v.info = vs->program.info;
+                make_module(v, vspirv);
+                kept.push_back(vspirv);
+                v.vk_stage = VK_SHADER_STAGE_VERTEX_BIT;
+                v.c1 = vsc->c1;
+                p.stages.push_back(std::move(v));
             }
-            v.info = vs->program.info;
-            v.module = make_module(vspirv);
-            kept.push_back(vspirv);
-            v.vk_stage = VK_SHADER_STAGE_VERTEX_BIT;
-            v.c1 = vsc->c1;
-            p.stages.push_back(std::move(v));
             std::unique_ptr<Translation> tcs;
             if (tcsc) {
                 Env tcs_env{s, *tcsc, Shader::Stage::TessellationControl};
                 tcs = translate(tcs_env, true);
                 questions += tcs_env.texture_questions;
                 Shader::RuntimeInfo trt{};
-                trt.previous_stage_stores = vs->program.info.stores;
+                trt.previous_stage_stores = vs ? vs->program.info.stores : every;
                 dump_ir(p, "tess_control", tcs->program);
                 const std::vector<uint32_t> tspirv = Shader::Backend::SPIRV::EmitSPIRV(profile(), trt, tcs->program, bindings);
                 Stage t;
                 t.nvn_stage = 3;
                 t.info = tcs->program.info;
-                t.module = make_module(tspirv);
+                make_module(t, tspirv);
                 kept.push_back(tspirv);
                 t.vk_stage = VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT;
                 t.c1 = tcsc->c1;
@@ -1631,7 +1689,7 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
                 tes = translate(tes_env, true);
                 questions += tes_env.texture_questions;
                 Shader::RuntimeInfo ert{};
-                ert.previous_stage_stores = tcs ? tcs->program.info.stores : vs->program.info.stores;
+                ert.previous_stage_stores = tcs ? tcs->program.info.stores : vs ? vs->program.info.stores : every;
                 ert.tess_primitive = s.patch_size == 4 ? Shader::TessPrimitive::Quads : Shader::TessPrimitive::Triangles;
                 ert.tess_spacing = Shader::TessSpacing::Equal;
                 ert.tess_clockwise = false;
@@ -1644,7 +1702,7 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
                 Stage e;
                 e.nvn_stage = 4;
                 e.info = tes->program.info;
-                e.module = make_module(espirv);
+                make_module(e, espirv);
                 kept.push_back(espirv);
                 e.vk_stage = VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
                 e.c1 = tesc->c1;
@@ -1655,7 +1713,7 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
                 auto fs = translate(fs_env, true);
                 questions += fs_env.texture_questions;
                 Shader::RuntimeInfo frt{};
-                frt.previous_stage_stores = tes ? tes->program.info.stores : vs->program.info.stores;
+                frt.previous_stage_stores = tes ? tes->program.info.stores : vs ? vs->program.info.stores : every;
                 for (int i = 0; i < 8; i++) frt.color_output_types[i] = static_cast<Shader::AttributeType>(color_types[i]);
                 static const bool nan_guard = !getenv("RX_VK_NAN_GUARD") || atoi(getenv("RX_VK_NAN_GUARD")) != 0;
                 if (nan_guard) {
@@ -1675,7 +1733,7 @@ void translate_into(Program& p, const NvnState& s, const Code* vsc, const Code* 
                 Stage f;
                 f.nvn_stage = 1;
                 f.info = fs->program.info;
-                f.module = make_module(fspirv);
+                make_module(f, fspirv);
                 kept.push_back(fspirv);
                 f.vk_stage = VK_SHADER_STAGE_FRAGMENT_BIT;
                 f.c1 = fsc->c1;
@@ -1778,7 +1836,7 @@ void translate_mesh_into(Program& p, const NvnState& s, const Code* task, const 
             Stage st;
             st.nvn_stage = bank_stage(*task);
             st.info = task_t->program.info;
-            st.module = make_module(spirv);
+            make_module(st, spirv);
             st.vk_stage = fallback ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_TASK_BIT_EXT;
             st.c1 = task->c1;
             p.stages.push_back(std::move(st));
@@ -1813,7 +1871,7 @@ void translate_mesh_into(Program& p, const NvnState& s, const Code* task, const 
         Stage ms;
         ms.nvn_stage = bank_stage(mesh);
         ms.info = mesh_t->program.info;
-        ms.module = make_module(mspirv);
+        make_module(ms, mspirv);
         ms.vk_stage = fallback ? VK_SHADER_STAGE_COMPUTE_BIT : VK_SHADER_STAGE_MESH_BIT_EXT;
         ms.c1 = mesh.c1;
         p.stages.push_back(std::move(ms));
@@ -1844,7 +1902,7 @@ void translate_mesh_into(Program& p, const NvnState& s, const Code* task, const 
             Stage v;
             v.nvn_stage = 0;
             v.vk_stage = VK_SHADER_STAGE_VERTEX_BIT;
-            v.module = make_module(vspirv);
+            make_module(v, vspirv);
             v.c1 = mesh.c1;
             p.stages.push_back(std::move(v));
             const u32 topo{mesh.topology == 3 ? 4u : mesh.topology == 1 ? 0u : mesh.topology};
@@ -1888,7 +1946,7 @@ void translate_mesh_into(Program& p, const NvnState& s, const Code* task, const 
             Stage f;
             f.nvn_stage = 1;
             f.info = fs->program.info;
-            f.module = make_module(fspirv);
+            make_module(f, fspirv);
             f.vk_stage = VK_SHADER_STAGE_FRAGMENT_BIT;
             f.c1 = fsc->c1;
             p.stages.push_back(std::move(f));
@@ -1996,6 +2054,7 @@ const Program* mesh_program_locked(const NvnState& s, const uint8_t color_types[
     miss_note(key, "mesh", mesh->key, fsc ? fsc->key : 0, s, color_types, variants.size());
     auto p = std::make_unique<Program>();
     p->key = key;
+    p->cold = true;
     p->mesh = dev.mesh_shader;   // (not a native mesh program: a fallback one is an ordinary graphics pipeline)
     p->fallback = !dev.mesh_shader;   // (the GPU has no mesh shaders: its stages are compute and vertex)
     std::memcpy(p->codes, codes, sizeof codes);
@@ -2282,6 +2341,206 @@ const Program* program_for(const NvnState& s, ProgramKind kind, const uint8_t co
     return keep(picked);
 }
 
+namespace {
+// ---- (afterglow) The stage store, afterglow_stages.bin: every graphics stage of the game translated once, alone, with nothing bound
+// (prepare_run). A program is its stages one after another: what one of them takes from the others is where its bindings begin and
+// whether what it reads is written, so a program is put together from the store when a draw first needs it, whatever stages the game
+// pairs. The seed's programs translated whole were 12 GB; its stages are a few hundred MB ----
+constexpr char kStagesMagic[9] = "HKSTAGE1";
+struct StageEntry {
+    uint64_t id = 0, at = 0, layout = 0;   // (layout: its descriptors' types and counts)
+    uint32_t size = 0, bindings = 0;
+    uint16_t integers[4]{};   // (a vertex stage's: integer_inputs)
+};
+struct StageStore {
+    std::mutex mu;
+    FILE* file = nullptr;   // (being written: the .part file; else the whole one, read)
+    bool writing = false, failed = false;   // (failed: a write was cut short, and the file is not finished)
+    uint64_t end = 0;
+    std::unordered_map<uint64_t, StageEntry> index;
+} stage_store;
+std::string beside_exe(const char* name);
+std::string stages_path() { return beside_exe("afterglow_stages.bin"); }
+
+/// A stage and what else its translation takes: a vertex stage its inputs' types, a fragment stage its outputs'
+uint64_t stage_id(const Code& c, int stage, const uint32_t vattr[16], const uint8_t color_types[8]) {
+    uint64_t id = hash_bytes(&stage, sizeof stage, c.key);
+    if (stage == 0)
+        for (int i = 0; i < 16; i++) {
+            const auto used = header_of(c).vtg.InputGeneric((size_t)i);
+            const bool read = used[0] || used[1] || used[2] || used[3];
+            id = id * 1099511628211ull ^ (uint64_t)(read ? attribute_type_of(vattr[i]) : Shader::AttributeType::Float) << i;
+        }
+    if (stage != 1) return id;
+    uint8_t written[8];
+    written_types(&c, color_types, written);
+    return hash_bytes(written, 8, id);
+}
+template <class Fn> void each_binding(const Shader::Info& i, const Fn& fn) {   // (in the SPIR-V back end's order: ensure_layout)
+    for (const auto& d : i.constant_buffer_descriptors) fn(0u, d.count);
+    for (const auto& d : i.storage_buffers_descriptors) fn(1u, d.count);
+    for (const auto& d : i.texture_buffer_descriptors) fn(2u, d.count);
+    for (const auto& d : i.image_buffer_descriptors) fn(3u, d.count);
+    for (const auto& d : i.texture_descriptors) fn(4u, d.count);
+    for (const auto& d : i.image_descriptors) fn(5u, d.count);
+}
+/// The stage's bindings moved up by n (decorations come before the first function)
+void shift_bindings(std::vector<uint32_t>& spirv, uint32_t n) {
+    for (size_t at = 5; n && at < spirv.size();) {
+        const uint32_t op = spirv[at] & 0xffff, words = spirv[at] >> 16;
+        if (!words || op == 54) return;                                             // (OpFunction)
+        if (op == 71 && words == 4 && spirv[at + 2] == 33) spirv[at + 3] += n;      // (OpDecorate Binding)
+        at += words;
+    }
+}
+bool stage_store_put(uint64_t id, const Program& p, const std::vector<uint32_t>& spirv, const uint16_t integers[3]) {
+    const Stage& st = p.stages[0];
+    StageEntry e;
+    e.id = id, e.layout = 0xcbf29ce484222325ull;
+    std::memcpy(e.integers, integers, 3 * sizeof *integers);
+    each_binding(st.info, [&](uint32_t type, uint32_t count) {
+        const uint32_t d[2] = {type, count};
+        e.layout = hash_bytes(d, sizeof d, e.layout), e.bindings++;
+    });
+    std::vector<uint8_t> o;
+    put(o, st.nvn_stage), put(o, st.vk_stage);
+    std::vector<uint8_t> packed;
+    spv_pack(spirv, packed);
+    put_list(o, p.questions), put_list(o, packed), put_list(o, st.c1);
+    put_info(o, st.info);
+    std::lock_guard lk(stage_store.mu);
+    if (!stage_store.writing || stage_store.failed || stage_store.index.count(id)) return false;
+    e.at = stage_store.end, e.size = (uint32_t)o.size();
+    if (fwrite(o.data(), 1, o.size(), stage_store.file) != o.size()) return stage_store.failed = true, false;
+    stage_store.end += o.size();
+    stage_store.index.emplace(id, e);
+    return true;
+}
+bool stage_store_get(const StageEntry& e, Stage& st, std::vector<uint8_t>& questions, std::vector<uint32_t>& spirv) {
+    std::vector<uint8_t> data(e.size);
+    {
+        std::lock_guard lk(stage_store.mu);
+        if (!stage_store.file || _fseeki64(stage_store.file, (int64_t)e.at, SEEK_SET) ||
+            fread(data.data(), 1, data.size(), stage_store.file) != data.size())
+            return false;
+    }
+    Reader r{data.data(), data.data() + data.size()};
+    st.nvn_stage = r.get<int>(), st.vk_stage = r.get<VkShaderStageFlagBits>();
+    std::vector<uint8_t> packed;
+    r.list(questions), r.list(packed), r.list(st.c1);
+    get_info(r, st.info);
+    return !r.bad && spv_unpack(packed.data(), packed.data() + packed.size(), spirv) && !spirv.empty();
+}
+/// p's stages from the store, by the stages' codes (their keys and headers): false when one is not there, or reads what the one before
+/// it does not write (such a stage is translated otherwise). kept: their SPIR-V, for afterglow_programs.bin
+bool stage_compose(Program& p, const Code* const by_stage[8], const uint32_t vattr[16], const uint8_t color_types[8],
+                   std::vector<std::vector<uint32_t>>& kept) {
+    if (stage_store.index.empty() || host->depth_minus_w()) return false;
+    static const int order[4] = {0, 3, 4, 1};
+    uint32_t base = 0;
+    int tes = -1;
+    for (const int k : order) {
+        if (!by_stage[k]) continue;
+        const auto it = stage_store.index.find(stage_id(*by_stage[k], k, vattr, color_types));
+        if (it == stage_store.index.end()) return false;
+        Stage st;
+        std::vector<uint8_t> questions;
+        std::vector<uint32_t> spirv;
+        if (!stage_store_get(it->second, st, questions, spirv)) return false;
+        if (!p.stages.empty()) {   // (as translate_into: a fragment stage after the evaluation stage or the vertex stage)
+            const Shader::Info& before = p.stages[k == 1 && tes >= 0 ? (size_t)tes : k == 1 ? 0 : p.stages.size() - 1].info;
+            for (size_t g = 0; g < 32; g++)
+                if (st.info.loads.Generic(g) && !before.stores.Generic(g)) return false;
+        }
+        if (k == 4) tes = (int)p.stages.size();
+        shift_bindings(spirv, base);
+        base += it->second.bindings;
+        p.questions.insert(p.questions.end(), questions.begin(), questions.end());
+        p.stages.push_back(std::move(st));
+        kept.push_back(std::move(spirv));
+    }
+    if (!p.questions.empty() || std::any_of(p.stages.begin(), p.stages.end(), [](const Stage& st) {
+            return !st.info.texture_descriptors.empty() || !st.info.image_descriptors.empty();
+        })) {
+        static const NvnState* const blank = new NvnState{};
+        record_answers(p, *blank);
+    }
+    return !p.stages.empty();
+}
+void drop_modules(Program& p) {
+    for (Stage& st : p.stages)
+        if (st.module) inline_later_forget(st.module), vkDestroyShaderModule(dev.device, st.module, nullptr), st.module = VK_NULL_HANDLE;
+}
+bool make_modules(Program& p, const std::vector<std::vector<uint32_t>>& kept) {
+    for (size_t i = 0; i < p.stages.size(); i++)
+        if (!make_module(p.stages[i], kept[i])) return drop_modules(p), false;
+    return true;
+}
+std::atomic<int64_t> st_composed{0}, st_composed_us{0};
+} // namespace
+
+bool stage_store_open() {
+    static bool tried = false;
+    std::lock_guard lk(stage_store.mu);
+    if (stage_store.file) return !stage_store.writing;
+    if (tried) return false;
+    tried = true;
+    FILE* f = getenv("RX_VK_NO_STAGE_STORE") ? nullptr : fopen(stages_path().c_str(), "rb");
+    if (!f) return false;
+    uint8_t head[32];
+    uint64_t v[3]{};
+    std::vector<StageEntry> list;
+    bool ok = fread(head, 1, sizeof head, f) == sizeof head && !std::memcmp(head, kStagesMagic, 8);
+    if (ok) std::memcpy(v, head + 8, 24);   // (stamp, stages, where their list is)
+    if (ok && v[0] != disk_stamp()) ok = false, logf("vk: stage store: made by another translator: left out until the shaders are prepared again");
+    if (ok && v[1] < 10000000 && !_fseeki64(f, (int64_t)v[2], SEEK_SET)) {
+        list.resize((size_t)v[1]);
+        ok = fread(list.data(), sizeof(StageEntry), list.size(), f) == list.size();
+    }
+    if (!ok) return fclose(f), false;
+    for (const StageEntry& e : list) stage_store.index.emplace(e.id, e);
+    stage_store.file = f;
+    logf("vk: stage store: %zu stages, %llu MB", list.size(), (unsigned long long)(v[2] >> 20));
+    return true;
+}
+/// The store made again: stages go to a file of its own (seed_stage), which takes the store's place at stage_store_end
+bool stage_store_begin() {
+    std::lock_guard lk(stage_store.mu);
+    if (stage_store.file) fclose(stage_store.file);
+    stage_store.index.clear();
+    stage_store.file = fopen((stages_path() + ".part").c_str(), "w+b");
+    const uint8_t head[32]{};
+    stage_store.writing = stage_store.file && fwrite(head, 1, sizeof head, stage_store.file) == sizeof head;
+    stage_store.end = sizeof head, stage_store.failed = false;
+    return stage_store.writing;
+}
+bool stage_store_taking() {
+    std::lock_guard lk(stage_store.mu);
+    return stage_store.writing && !stage_store.failed;
+}
+bool stage_store_end() {
+    std::lock_guard lk(stage_store.mu);
+    if (!stage_store.writing) return false;
+    FILE* const f = stage_store.file;
+    std::vector<StageEntry> list;
+    for (const auto& kv : stage_store.index) list.push_back(kv.second);
+    std::sort(list.begin(), list.end(), [](const StageEntry& a, const StageEntry& b) { return a.at < b.at; });
+    const uint64_t v[3] = {disk_stamp(), list.size(), stage_store.end};
+    bool ok = !stage_store.failed && !ferror(f) && fwrite(list.data(), sizeof(StageEntry), list.size(), f) == list.size() && !_fseeki64(f, 0, SEEK_SET) &&
+              fwrite(kStagesMagic, 1, 8, f) == 8 && fwrite(v, 1, sizeof v, f) == sizeof v;
+    ok = fclose(f) == 0 && ok;
+    stage_store.writing = false, stage_store.file = nullptr;
+    const std::string part = stages_path() + ".part";
+    if (ok) ok = MoveFileExA(part.c_str(), stages_path().c_str(), MOVEFILE_REPLACE_EXISTING) != 0;
+    if (!ok) return remove(part.c_str()), stage_store.index.clear(), logf("vk: stage store: not written (is the disk full?)"), false;
+    stage_store.file = fopen(stages_path().c_str(), "rb");
+    return stage_store.file != nullptr;
+}
+void stage_store_stats(size_t* stages, uint64_t* bytes) {
+    std::lock_guard lk(stage_store.mu);
+    *stages = stage_store.index.size(), *bytes = stage_store.end;
+}
+
 const Program* program_pick(const NvnState& s, ProgramKind kind, const uint8_t color_types[8]) {
     const bool compute = kind == ProgramKind::Compute;
     std::lock_guard lk(shader_mu);
@@ -2311,11 +2570,30 @@ const Program* program_pick(const NvnState& s, ProgramKind kind, const uint8_t c
         if (p->failed) return nullptr;
         if (still_valid(s, *p)) return p.get();
     }
+    if (!compute && stage_store_open()) {   // (every stage of it prepared: put together here, and the draw goes ahead)
+        const auto t0 = std::chrono::steady_clock::now();
+        auto p = std::make_unique<Program>();
+        auto kept = std::make_shared<std::vector<std::vector<uint32_t>>>();
+        p->key = key;
+        std::memcpy(p->codes, codes, sizeof codes);
+        if (stage_compose(*p, stage_code, s.vattr, color_types, *kept) && still_valid(s, *p) &&
+            std::none_of(variants.begin(), variants.end(), [&](const auto& v) { return v->variant == p->variant; }) && make_modules(*p, *kept)) {
+            p->ready.store(true, std::memory_order_release);
+            Program* const raw = p.get();
+            variants.push_back(std::move(p));
+            jobs_push([raw, kept] { program_cache_save(*raw, *kept); });   // (as a translated one: the next start's precompile finds it)
+            st_composed_us += std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - t0).count();
+            if (const int64_t n = ++st_composed; n <= 4 || n % 256 == 0)
+                logf("vk: %lld programs put together from the stage store, %.2f ms each", (long long)n, st_composed_us.load() / 1000.0 / (double)n);
+            return raw;
+        }
+    }
     miss_note(key, compute ? "compute" : "graphics", stage_code[compute ? 5 : 0]->key, stage_code[1] ? stage_code[1]->key : 0, s, color_types,
               variants.size());
     auto p = std::make_unique<Program>();
     p->key = key;
     p->compute = compute;
+    p->cold = true;
     std::memcpy(p->codes, codes, sizeof codes);
     Program* raw = p.get();
     variants.push_back(std::move(p));
@@ -2449,6 +2727,22 @@ void program_state_used(const NvnState& s, const Program& p) {
 }
 
 uint64_t program_cache_stamp() { return disk_stamp(); }
+bool program_cache_failed() {
+    disk_init();
+    return disk_failed || (!disk_on && !getenv("RX_VK_NO_PROGRAM_CACHE"));
+}
+/// The settings the stamp is made of, for a preparation's mark: the launcher compares them with those of the next start
+std::string translation_settings() {
+    std::vector<std::string> names(std::begin(translation_env), std::end(translation_env)), set;
+    names.insert(names.end(), {"RX_VK_NO_NAN_GUARD", "RX_VK_NO_INVARIANT", "RX_VK_INVARIANT"});   // (disk_stamp's modes[])
+    std::string out = "knobs=";
+    for (const std::string& n : names) out += n + (&n == &names.back() ? "\n" : ",");
+    for (char** e = _environ; e && *e; e++)
+        if (std::any_of(names.begin(), names.end(), [&](const std::string& n) { return !strncmp(*e, n.c_str(), n.size()); })) set.push_back(*e);
+    std::sort(set.begin(), set.end());
+    for (const std::string& e : set) out += "knob=" + e + "\n";
+    return out;
+}
 /// (the precompile, before the game: vk_draw.cpp) the kept compute programs and those named, ready, each given to fn. The rest of the
 /// game's programs stay on disk until a draw asks for one
 size_t program_cache_load_some(const std::unordered_set<uint64_t>& wanted, const std::function<void(Program&)>& fn, bool computes) {
@@ -2503,11 +2797,14 @@ void program_cache_borrow(uint64_t key, const std::function<void(Program&)>& fn)
     program_cache_load(key, variants, true);
     for (auto& p : variants) {
         fn(*p);
-        for (Stage& st : p->stages)
-            if (st.module) inline_later_forget(st.module), vkDestroyShaderModule(dev.device, st.module, nullptr);
-        if (p->layout) vkDestroyPipelineLayout(dev.device, p->layout, nullptr);
-        if (p->set_layout) vkDestroyDescriptorSetLayout(dev.device, p->set_layout, nullptr);
+        program_drop(*p);
     }
+}
+/// A borrowed program's modules and layouts let go
+void program_drop(Program& p) {
+    drop_modules(p);
+    if (p.layout) vkDestroyPipelineLayout(dev.device, p.layout, nullptr);
+    if (p.set_layout) vkDestroyDescriptorSetLayout(dev.device, p.set_layout, nullptr);
 }
 
 /// (afterglow, the prediction: vk_predict.cpp) every kept graphics program variant, read without making its modules
@@ -2590,39 +2887,26 @@ size_t seed_open() {
         _fseeki64(f, 0, SEEK_END);
         seed.blob.resize((size_t)_ftelli64(f));
         _fseeki64(f, 0, SEEK_SET);
-        if (seed.blob.size() < 16 || fread(seed.blob.data(), 1, seed.blob.size(), f) != seed.blob.size() ||
-            memcmp(seed.blob.data(), "HKSEED01", 8))
-            seed.blob.clear();
+        if (fread(seed.blob.data(), 1, seed.blob.size(), f) != seed.blob.size()) seed.blob.clear();
         fclose(f);
     }
-    if (seed.blob.empty()) return 0;
+    std::vector<SeedSpan> spans;
+    if (!seed_layout(seed.blob, spans, seed.programs)) return seed = Seed{}, 0;
     disk_init();
     disk_listing = true;
-    size_t at = 16;
-    const uint32_t nprograms = *(uint32_t*)(seed.blob.data() + 8), nstages = *(uint32_t*)(seed.blob.data() + 12);
-    seed.stages.resize(nstages);
-    for (SeedStage& st : seed.stages) {
-        const uint8_t* h = seed.blob.data() + at;
-        const uint32_t csize = *(uint32_t*)(h + 12), bytes = *(uint32_t*)(h + 16);
-        st.stage = *(uint32_t*)(h + 8);
-        st.control = at + 20;
-        st.code = st.control + csize;
-        at = st.code + bytes;
-        if (at > seed.blob.size()) return seed.blob.clear(), seed.stages.clear(), 0;
-        if (csize < kControlSize || !control_end(seed.blob.data() + st.control, &st.end) || st.end > bytes) {
+    seed.stages.resize(spans.size());
+    for (size_t i = 0; i < spans.size(); i++) {
+        const SeedSpan& s = spans[i];
+        SeedStage& st = seed.stages[i];
+        st.stage = s.stage, st.control = s.control, st.code = s.code;
+        if (s.control_size < kControlSize || !control_end(seed.blob.data() + st.control, &st.end) || st.end > s.bytes) {
             st.end = 0;   // (not one this game's programs can be)
             continue;
         }
         st.key = code_key(seed.blob.data() + st.control, seed.blob.data() + st.code, st.end);
         seed_keys.insert(st.key);
-        seed.index.emplace(st.key, (uint32_t)(&st - seed.stages.data()));
+        seed.index.emplace(st.key, (uint32_t)i);
         std::memcpy(st.sph, seed.blob.data() + st.code, std::min<size_t>(sizeof st.sph, st.end));
-    }
-    seed.programs.resize(nprograms);
-    for (auto& list : seed.programs) {
-        const uint32_t n = *(uint32_t*)(seed.blob.data() + at);
-        list.assign((uint32_t*)(seed.blob.data() + at + 4), (uint32_t*)(seed.blob.data() + at + 4) + n);
-        at += 4 + n * 4;
     }
     return seed.programs.size();
 }
@@ -2711,9 +2995,189 @@ std::unique_ptr<Program> seed_translate(const SeedStage* const by_stage[8], cons
     return p;
 }
 
+/// The attribute types a vertex stage is taken to be drawn with, by its integer_inputs (passed: and integers where it only passes one
+/// on). False: all float
+bool integer_attributes(const uint16_t integers[3], bool passed, uint32_t vattr[16]) {
+    const uint32_t plain = integers[0] | (passed ? integers[2] : 0), with_sign = integers[1];
+    std::memset(vattr, 0, 16 * sizeof *vattr);
+    for (int g = 0; g < 16; g++) {
+        nvn_va_st a{};
+        a.fmt = plain >> g & 1 ? NVN_FORMAT_RGBA8UI : NVN_FORMAT_RGBA16I;
+        if ((plain | with_sign) >> g & 1) std::memcpy(&vattr[g], &a, 4);
+    }
+    return (plain | with_sign) != 0;
+}
+/// A graphics program by its stages' keys and headers alone, as stage_compose takes it
+struct SeedHeads {
+    Code code[8];
+    const Code* by_stage[8]{};
+    uint32_t vattr[16]{};
+    bool either = false;   // (its vertex stage passes attributes on that may be integers)
+    void take(uint32_t stage, uint64_t key, const uint8_t* sph) {
+        Code& c = code[stage & 7];
+        c.key = key;
+        std::memcpy(c.sph, sph, sizeof c.sph);
+        by_stage[stage & 7] = &c;
+    }
+    bool read(size_t i, bool passed) {
+        for (const uint32_t n : seed.programs[i]) {
+            const SeedStage& st = seed.stages[n];
+            if (!st.end) return false;
+            take(st.stage, st.key, st.sph);
+        }
+        return inputs(passed);
+    }
+    /// The vertex inputs it is drawn with. False: not a graphics program, or its vertex stage is not in the store
+    bool inputs(bool passed) {
+        static const uint8_t no_types[8]{};
+        std::memset(vattr, 0, sizeof vattr);
+        if (!by_stage[0] || by_stage[5] || by_stage[7]) return false;
+        const auto it = stage_store.index.find(stage_id(code[0], 0, vattr, no_types));
+        if (it == stage_store.index.end()) return false;
+        const uint16_t integers[3] = {it->second.integers[0], it->second.integers[1], it->second.integers[2]};
+        either = integers[2] != 0;
+        integer_attributes(integers, passed, vattr);
+        return true;
+    }
+    std::unique_ptr<Program> compose(uint32_t* patch) const {
+        static const uint8_t no_types[8]{};
+        auto p = std::make_unique<Program>();
+        std::vector<std::vector<uint32_t>> kept;
+        p->key = graphics_key(code[0], by_stage[1], by_stage[3], by_stage[4], vattr, no_types);
+        if (!stage_compose(*p, by_stage, vattr, no_types, kept) || !make_modules(*p, kept)) return nullptr;
+        *patch = by_stage[3] ? (uint32_t)header_of(code[3]).common2.threads_per_input_primitive : 0;
+        p->ready.store(true, std::memory_order_release);
+        return p;
+    }
+};
+/// Each shader library a program of the seed needs, once: a library is its stages and the whole program's descriptors, the pipeline layout
+/// being of both parts
+std::vector<SeedLibrary> seed_libraries() {
+    static const uint8_t no_types[8]{};
+    std::vector<SeedLibrary> out;
+    std::unordered_set<uint64_t> have;
+    for (size_t i = 0; i < seed.programs.size(); i++)
+        for (int passed = 0; passed < 2; passed++) {
+            SeedHeads h;
+            if (!h.read(i, passed != 0) || (passed && !h.either)) break;
+            uint64_t ids[5]{}, layouts[5]{};
+            bool whole = true;
+            for (const int k : {0, 1, 3, 4}) {
+                if (!h.by_stage[k]) continue;
+                const auto it = stage_store.index.find(stage_id(*h.by_stage[k], k, h.vattr, no_types));
+                if (it == stage_store.index.end()) { whole = false; break; }
+                ids[k] = it->first, layouts[k] = it->second.layout;
+            }
+            if (!whole) break;
+            const uint64_t front[4] = {ids[0], ids[3], ids[4], layouts[1]}, back[4] = {ids[1], layouts[0], layouts[3], layouts[4]};
+            const auto add = [&](const uint64_t (&of)[4], bool fragment) {
+                if (const uint64_t id = hash_bytes(of, sizeof of); have.insert(id).second) out.push_back({id, (uint32_t)i, fragment, passed != 0});
+            };
+            add(front, false);
+            if (ids[1]) add(back, true);
+        }
+    for (size_t i = 0; i < seed.programs.size(); i++) {
+        if (!seed_is_mesh(i)) continue;
+        Code code[8];
+        const Code* by_stage[8]{};
+        for (const uint32_t n : seed.programs[i]) {
+            const SeedStage& st = seed.stages[n];
+            code[st.stage & 7].key = st.key;
+            std::memcpy(code[st.stage & 7].sph, st.sph, sizeof st.sph);
+            by_stage[st.stage & 7] = &code[st.stage & 7];
+        }
+        const uint64_t key = mesh_key(by_stage[6], code[7], by_stage[1], nullptr, no_types);
+        for (const bool fragment : {false, true})
+            if (!fragment || by_stage[1]) out.push_back({key + fragment, (uint32_t)i, fragment, false, key});
+    }
+    return out;
+}
+/// The library's program put together from the stage store, its modules yours (null: a stage of it is not there). patch: its patches'
+/// control points, 0: not tessellated
+std::unique_ptr<Program> seed_compose(const SeedLibrary& l, uint32_t* patch) {
+    SeedHeads h;
+    return h.read(l.program, l.passed) ? h.compose(patch) : nullptr;
+}
+std::function<void()> program_borrow(const nvn_prog& g, std::function<void(Program& p, uint32_t patch)> fn) {
+    static std::mutex mu;
+    static std::unordered_set<uint64_t> seen;
+    if (!stage_store_open()) return nullptr;
+    const auto h = std::make_shared<SeedHeads>();
+    std::vector<uint8_t> area;
+    uint64_t all = 0;
+    for (uint32_t i = 0; i < g.nstage && i < 6; i++) {   // (as read_code and parse_code, without the code itself)
+        uint8_t ctl[kControlSize], sph[sizeof h->code[0].sph]{};
+        uint32_t end = 0, len;
+        uint16_t stage;
+        if (!g.sd[i].control || !g.sd[i].data || !host->gpu_read(g.sd[i].control, ctl, sizeof ctl) || !control_end(ctl, &end)) return nullptr;
+        area.resize(end);
+        if (!host->gpu_read(g.sd[i].data, area.data(), end)) return nullptr;
+        std::memcpy(&len, ctl + 0x38, 4), std::memcpy(&stage, ctl + 0x56, 2);
+        if (stage == 5) return nullptr;   // (compute: its pipeline is in the driver's cache)
+        if (len <= kAmpereHeader + 16) continue;
+        std::memcpy(sph, area.data(), std::min<size_t>(sizeof sph, end));
+        h->take(stage, code_key(ctl, area.data(), end), sph);
+        all = hash_bytes(&h->code[stage & 7].key, 8, all + stage);
+    }
+    {
+        std::lock_guard lk(mu);
+        if (!seen.insert(all).second) return nullptr;
+    }
+    return [h, fn = std::move(fn)] {
+        static const uint8_t no_types[8]{};
+        if (h->by_stage[7])
+            return program_cache_borrow(mesh_key(h->by_stage[6], h->code[7], h->by_stage[1], nullptr, no_types), [&](Program& p) { fn(p, 0); });
+        for (int passed = 0; passed < 2; passed++) {
+            uint32_t patch = 0;
+            if (!h->inputs(passed != 0) || (passed && !h->either)) return;
+            if (const std::unique_ptr<Program> p = h->compose(&patch)) fn(*p, patch), program_drop(*p);
+        }
+    };
+}
+size_t seed_stage_count() { return seed.stages.size(); }
+/// Seed stage i, a graphics one, translated alone for the stage store: how many were kept (a vertex stage that takes integers from its
+/// vertices is made for those as well), -1: it does not translate
+int seed_stage(size_t i) {
+    static const uint8_t no_types[8]{};
+    const SeedStage& st = seed.stages[i];
+    const int k = (int)st.stage;
+    if (!st.end || (k != 0 && k != 1 && k != 3 && k != 4)) return 0;
+    const Code code = stage_of_seed(st);
+    if (!code.ok) return -1;
+    if (k == 4 && !code.tess_mode) return 0;   // (its domain is the draw's to say)
+    auto blank = std::make_unique<NvnState>();
+    blank->nvattr = 16;
+    uint16_t integers[3]{};
+    int made = 0;
+    const auto run = [&] {
+        Program p;
+        std::vector<std::vector<uint32_t>> spirv;
+        p.key = st.key;
+        seed_capture = &spirv;
+        vertex_integers = made ? nullptr : &integers;
+        translate_into(p, *blank, k == 0 ? &code : nullptr, k == 1 ? &code : nullptr, nullptr, k == 3 ? &code : nullptr, k == 4 ? &code : nullptr,
+                       no_types);
+        seed_capture = nullptr, vertex_integers = nullptr;
+        const bool ok = !p.failed && !spirv.empty();
+        if (ok) made += stage_store_put(stage_id(code, k, blank->vattr, no_types), p, spirv[0], integers);
+        drop_modules(p);
+        return ok;
+    };
+    if (!run()) return -1;
+    for (int v = 0; k == 0 && v < (integers[2] ? 2 : 1); v++)
+        if (integer_attributes(integers, v != 0, blank->vattr)) run();
+    return made;
+}
+
 bool seed_is_compute(size_t i) {
     for (const uint32_t k : seed.programs[i])
         if ((seed.stages[k].stage & 7) == 5) return true;
+    return false;
+}
+
+bool seed_is_mesh(size_t i) {
+    for (const uint32_t k : seed.programs[i])
+        if ((seed.stages[k].stage & 7) == 7) return true;
     return false;
 }
 

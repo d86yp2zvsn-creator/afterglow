@@ -615,6 +615,25 @@ static int game_lock(void) {
     return held ? LOCK_HELD : opened ? LOCK_BUSY : LOCK_UNOPENABLE;
 }
 
+/* (afterglow) --prepare-shaders: every shader of the RomFS made ready, with no game. No --romfs: the folder beside the executable */
+static int prepare_shaders(void) {
+    static char beside[MAX_PATH + 8];
+    if (!hos_romfs_dir) {
+        const DWORD n = hos_game_path_a(beside, MAX_PATH);
+        char *slash = n ? strrchr(beside, SEP) : NULL;
+        if (slash && (size_t)(slash - beside) + 7 < sizeof beside) {
+            strcpy(slash + 1, "romfs");
+            if (GetFileAttributesA(beside) != INVALID_FILE_ATTRIBUTES) hos_romfs_dir = beside;
+        }
+    }
+    int rx_prepare_shaders(const char *romfs);
+    const int r = rx_prepare_shaders(hos_romfs_dir);
+    if (r == 1) return printf("@@done shaders\n"), 0;
+    if (r == 2) return 2;   /* (the renderer said why) */
+    printf("@@error no usable Vulkan here: the game prepares its shaders at its first start\n");
+    return 3;
+}
+
 static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow.env first) */
 #ifdef _WIN32
     {   // (the whole process, not only the window's thread: the renderer asks the window's size from its own, and on a 4K screen at 150%
@@ -625,26 +644,15 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
     }
 #endif
     const char *image = NULL;
+    int prepare = 0;   /* (after the loop: --romfs may stand on either side of it) */
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--romfs") && i + 1 < argc) hos_romfs_dir = argv[++i];
         else if (!strcmp(argv[i], "--user") && i + 1 < argc) hos_user_dir = argv[++i];
         else if (!strcmp(argv[i], "--trace")) hos_trace = 1;
-        else if (!strcmp(argv[i], "--prepare-shaders")) {   /* (afterglow) a build's last step: no game */
-#ifdef _WIN32
-            _putenv("AFTERGLOW_PREPARE_ONLY=1");
-#else
-            setenv("AFTERGLOW_PREPARE_ONLY", "1", 1);
-#endif
-            int rx_prepare_shaders(void);
-            if (rx_prepare_shaders()) {
-                printf("@@done shaders\n");
-                return 0;
-            }
-            printf("@@error no usable Vulkan here: the game prepares its shaders at its first start\n");
-            return 3;
-        }
+        else if (!strcmp(argv[i], "--prepare-shaders")) prepare = 1;
         else if (!image) image = argv[i];
     }
+    if (prepare) return prepare_shaders();
     if (!hos_online_real()) hos_local_server_init();
     { const char *fo = getenv("HOS_FORCE_ONLINE"); hos_log("hos: HOS_FORCE_ONLINE=%s (effective=%d)", fo ? fo : "(unset)", hos_force_online()); }
     static char beside_image[MAX_PATH], beside_romfs[MAX_PATH], beside_user[MAX_PATH];

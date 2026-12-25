@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define AGVK_API_VERSION 17
+#define AGVK_API_VERSION 18
 
 /* (afterglow) Besides the table below, the DLL looks up by name in the executable's exports (not part of the version):
    int hos_nvn_pool_list(uint64_t *addr, uint64_t *size, uint32_t *flags, int max): the live NVN memory pools with guest
@@ -176,6 +176,8 @@ typedef struct AgVkRenderer {
     int (*idle)(uint64_t timeout_ns);
     /* (nvnTextureInvalidateTexels) texture-scoped invalidate: allows own-page small readbacks */
     void (*nvn_invalidate_texels)(uint64_t gpu, uint64_t size);
+    /* a program was given its shaders (nvnProgramSetShaders): what is prepared of it is made ready before its first draw */
+    void (*nvn_program_set)(const nvn_prog *p);
 } AgVkRenderer;
 
 /* the DLL's one export: null when Vulkan is not usable (the executable then falls back to WebGPU) */

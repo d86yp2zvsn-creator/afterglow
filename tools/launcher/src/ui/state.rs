@@ -266,8 +266,11 @@ impl Progress {
         self.eta().map(format_duration).unwrap_or_else(|| "--:--".to_string())
     }
 
-    /// "compile 3/10 - 30% - ETA 0:42"
+    /// "compile 3/10 - 30% - ETA 0:42"; for the shaders the part they are at: "Translating shaders - 30% - ETA 0:42"
     pub fn line(&self) -> String {
+        if self.step == BuildStep::Shaders && !self.detail.is_empty() {
+            return format!("{} - {}% - ETA {}", self.detail, self.percent(), self.format_eta());
+        }
         let mut s = format!("{} {}/{} - {}%", self.step.label(), self.done, self.total, self.percent());
         if self.step == BuildStep::Failed {
             return format!("{} {} {}/{}", self.step.label(), self.detail, self.done, self.total);
@@ -520,6 +523,8 @@ pub struct LauncherModel {
     pub missing_work: bool,
     /// True when valid folders and built game binaries exist even if `--check` errored.
     pub can_play: bool,
+    /// Whether the shaders are prepared for the next start (crate::prepare).
+    pub preload: crate::prepare::Preload,
     /// The self-update status the banner shows.
     pub update: UpdateUiState,
     /// A failed staged Windows update (`_update/error.txt` without `applied`), shown as a warning.
@@ -549,6 +554,7 @@ impl Default for LauncherModel {
             convert_offered: true,
             missing_work: false,
             can_play: false,
+            preload: crate::prepare::Preload::NotPreloaded,
             update: UpdateUiState::Idle,
             update_error: None,
         }
@@ -768,6 +774,27 @@ impl LauncherModel {
         }
         self.notice = format!("Tuning: {detail}");
         self.log.push(self.notice.clone());
+    }
+
+    /// The preparation is worth pointing at: possible, and not done for this game, renderer and settings.
+    pub fn preload_offered(&self) -> bool {
+        self.can_prepare_shaders() && self.preload != crate::prepare::Preload::Ready
+    }
+
+    /// The words after a conversion: the game can start, and the shaders can be prepared before it does.
+    pub fn conversion_notice(&self) -> &'static str {
+        if self.preload == crate::prepare::Preload::Ready {
+            "Conversion complete"
+        } else {
+            "Conversion complete. Prepare shaders now for play without stutter (it takes a while, once), or press Play to skip it."
+        }
+    }
+
+    /// `--prepare-shaders` went on to its next part.
+    pub fn shader_stage(&mut self, label: String) {
+        if let Some(p) = self.progress.as_mut().filter(|p| p.step == BuildStep::Shaders) {
+            *p = Progress { step: BuildStep::Shaders, detail: label, elapsed: p.elapsed, weighted_eta: Some(None), ..Progress::new(1000) };
+        }
     }
 
     pub fn start_shaders(&mut self) {
@@ -1431,10 +1458,11 @@ impl AdvKnob {
     }
 }
 
-pub static ADV_KNOBS: [AdvKnob; 68] = [
+pub static ADV_KNOBS: [AdvKnob; 69] = [
     AdvKnob { key: crate::fast::KEY, name: "Fast mode", on_value: "1", experimental: false, help: "Turns on the speed settings that were tested together, for a higher frame rate. A setting you change yourself keeps your value (an off override stays as KEY=0 in launcher_env.txt). Made for processors with 12 or more threads. Applies at the next start." },
     AdvKnob { key: "HOS_RENDER_MAX_H", name: "Live 1080p / 1440p / 4K resolution", on_value: "2160", experimental: false, help: "Enables live in-game switching between 1080p, 1440p, and 4K in the Graphics menu without restarting (allocates up to 4K targets at boot; +2 GB guest GPU arena, committed on first touch)." },
     AdvKnob { key: "RX_VK_PRECOMPILE", name: "Precompile shaders", on_value: "1", experimental: false, help: "Builds the noted shader programs and pipelines before the game starts, trading roughly a second at boot to avoid first-run stalls." },
+    AdvKnob { key: crate::prepare::SKIP_WARM_KEY, name: "Prepare shaders without the GPU driver", on_value: "1", experimental: false, help: "Prepare shaders stops after the translation, which takes a minute instead of several. The GPU driver then compiles each shader when it is first drawn, which can stutter. Turn it on if the driver crashes during the preparation." },
     AdvKnob { key: "AG_CLOSE_ON_PLAY", name: "Close launcher after game launch", on_value: "1", experimental: false, help: "Closes this window once Play starts the game." },
     AdvKnob { key: "AG_LAUNCHER_CONSOLE", name: "Show launcher console", on_value: "1", experimental: false, help: "Opens a console window with the launcher's own messages at start (Windows only)." },
     AdvKnob { key: "AG_GAME_CONSOLE", name: "Show game console", on_value: "1", experimental: false, help: "Passes --console to the game so its log window opens (Windows only)." },
@@ -2795,12 +2823,12 @@ mod tests {
 
     #[test]
     fn the_advanced_tab_switches_cover_preferences_and_experimental() {
-        assert_eq!(ADV_KNOBS.len(), 68);
+        assert_eq!(ADV_KNOBS.len(), 69);
         let prefs: Vec<_> = ADV_KNOBS.iter().filter(|k| !k.experimental).collect();
         let experimental: Vec<_> = ADV_KNOBS.iter().filter(|k| k.experimental).collect();
         assert_eq!(
             prefs.iter().map(|k| k.key).collect::<Vec<_>>(),
-            vec!["AG_FAST", "HOS_RENDER_MAX_H", "RX_VK_PRECOMPILE", "AG_CLOSE_ON_PLAY", "AG_LAUNCHER_CONSOLE", "AG_GAME_CONSOLE", "AG_START_DIRECT"]
+            vec!["AG_FAST", "HOS_RENDER_MAX_H", "RX_VK_PRECOMPILE", "RX_VK_NO_WARM_LIBRARIES", "AG_CLOSE_ON_PLAY", "AG_LAUNCHER_CONSOLE", "AG_GAME_CONSOLE", "AG_START_DIRECT"]
         );
         assert_eq!(experimental.len(), 61);
         if cfg!(windows) {
@@ -3589,6 +3617,27 @@ mod tests {
         m.cancel_finished("Prepare shaders");
         assert!(!m.running && m.progress.is_none());
         assert!(m.can_prepare_shaders());
+    }
+
+    #[test]
+    fn the_shader_stages_name_the_bar_and_start_it_again() {
+        let mut m = LauncherModel::new();
+        m.check = CheckBadge::Ready;
+        m.can_play = true;
+        assert!(m.preload_offered());
+        assert!(m.conversion_notice().contains("Prepare shaders") && m.conversion_notice().contains("Play"));
+        m.start_shaders();
+        assert!(!m.preload_offered());
+        m.shader_stage("Translating shaders".to_string());
+        assert_eq!(m.progress.as_ref().unwrap().line(), "Translating shaders - 0% - ETA --:--");
+        m.report_with(BuildStep::Shaders, 300, 1000, Some(30), Some(42.0), Duration::from_secs(9));
+        assert_eq!(m.progress.as_ref().unwrap().line(), "Translating shaders - 30% - ETA 0:42");
+        m.shader_stage("Warming GPU pipelines".to_string());
+        assert_eq!(m.progress.as_ref().unwrap().line(), "Warming GPU pipelines - 0% - ETA --:--");
+        m.finish_shaders(true, "");
+        m.preload = crate::prepare::Preload::Ready;
+        assert!(m.can_prepare_shaders() && !m.preload_offered());
+        assert_eq!(m.conversion_notice(), "Conversion complete");
     }
 
     #[test]
