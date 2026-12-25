@@ -1553,7 +1553,10 @@ static inline __attribute__((always_inline)) uint64_t a64_rev32_64(uint64_t v) {
     return (uint64_t)__builtin_bswap32((uint32_t)v) | (uint64_t)__builtin_bswap32((uint32_t)(v >> 32)) << 32;
 }
 static inline __attribute__((always_inline)) uint64_t a64_rev64(uint64_t v) { return __builtin_bswap64(v); }
+#ifndef A64_CLZ32_DEFINED
+#define A64_CLZ32_DEFINED
 static inline __attribute__((always_inline)) uint32_t a64_clz32(uint32_t v) { return v ? (uint32_t)__builtin_clz(v) : 32u; }
+#endif
 static inline __attribute__((always_inline)) uint32_t a64_clz64(uint64_t v) { return v ? (uint32_t)__builtin_clzll(v) : 64u; }
 static inline __attribute__((always_inline)) uint32_t a64_ctz32(uint32_t v) { return v ? (uint32_t)__builtin_ctz(v) : 32u; }
 static inline __attribute__((always_inline)) uint32_t a64_ctz64(uint64_t v) { return v ? (uint32_t)__builtin_ctzll(v) : 64u; }

@@ -1095,7 +1095,7 @@ def main():
     if fma3_on:
         print("Build: A64_FPX_FMA3 enabled (-mfma -ffp-contract=off)")
         chunk_tail += ["-mfma", "-ffp-contract=off"]
-    elif MAC:   # (arm64 clang contracts to FMADD by default; the guest's separate roundings must stay)
+    elif MAC or args.chunk_opt == "O2":   # (arm64 and x86-64-v3 enable FMA; the guest's separate roundings must stay)
         chunk_tail += ["-ffp-contract=off"]
     selected = set(speed.select_chunks(chunk_srcs)) if speed.selective() else None
     if selected is not None:
@@ -1156,7 +1156,7 @@ def main():
         ] + extra_host_inc + ([] if win_any else ["-I" + os.path.join(args.host, "posix")]) + [
             "-I" + os.path.join(os.path.dirname(args.host), "third_party", "stb"),
             "-D_WIN32_WINNT=0x0A00" if win_mingw else "-D_GNU_SOURCE",
-        ] + (["-D_DARWIN_C_SOURCE", "-ffp-contract=off"] if MAC else []) + (["-DAFTERGLOW_GAME_LIB"] if args.lib else []) + (["-fPIC"] if args.lib and not win_any else []) + wt_flags + ic_flags + speed.host_flags() + pkg_cflags
+        ] + (["-D_DARWIN_C_SOURCE", "-ffp-contract=off"] if MAC else (["-ffp-contract=off"] if speed.host_v3 else [])) + (["-DAFTERGLOW_GAME_LIB"] if args.lib else []) + (["-fPIC"] if args.lib and not win_any else []) + wt_flags + ic_flags + speed.host_flags() + pkg_cflags
         if ooz_srcs and not win_msvc:   # (win_msvc: win_build.deps adds it, only when it has built ooz.lib)
             host_flags.append("-DHOS_HAVE_OOZ")
         cmd = host_flags + [

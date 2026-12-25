@@ -296,7 +296,7 @@ def main():
             "-D_GNU_SOURCE", "-DVK_NO_PROTOTYPES", "-DAGVK_BUILDING",
             "-DAGVK_INCLUDES=2",
             "-DNDEBUG", "-Wno-everything"
-        ] + (["-D_DARWIN_C_SOURCE", "-mcpu=apple-m1"] if MAC else []) + includes
+        ] + (["-D_DARWIN_C_SOURCE", "-mcpu=apple-m1", "-ffp-contract=off"] if MAC else []) + includes
     cpp_srcs = []
     for sub in ("eden", os.path.join("sirit", "src")):
         for d, _, files in os.walk(os.path.join(vk_dir, sub)):
@@ -355,6 +355,8 @@ def main():
     vk_arch = os.environ.get("AFTERGLOW_VK_ARCH") or ""
     if vk_arch:
         cxx_flags.append(f"-march={vk_arch}")
+        if "-ffp-contract=off" not in cxx_flags:
+            cxx_flags.append("-ffp-contract=off")
         print(f"VK ARCH: -march={vk_arch}")
     print("afterglow " + version_flag(args.repo).split('"')[1])
 

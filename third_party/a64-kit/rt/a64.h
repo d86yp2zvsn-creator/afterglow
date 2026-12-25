@@ -197,6 +197,11 @@ void a64_svc(Ctx *A64_NOESC c, uint32_t imm);                 /* SVC #imm (sdk o
 void a64_trap(Ctx *A64_NOESC c, uint64_t pc, uint32_t insn);  /* BRK, HLT, UDF and words that are not code */
 void a64_ret_mismatch(Ctx *A64_NOESC c, uint64_t pc);         /* RET to something other than the caller (debug builds) */
 
+#ifndef A64_CLZ32_DEFINED
+#define A64_CLZ32_DEFINED
+A64_INLINE uint32_t a64_clz32(uint32_t v) { return v ? (uint32_t)__builtin_clz(v) : 32u; }
+#endif
+
 #include "a64_suyu.h"
 #include "a64_fpx.h"
 

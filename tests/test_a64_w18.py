@@ -459,5 +459,40 @@ class TestKnobSummary(unittest.TestCase):
             self.assertNotIn("fpx slow", s)
 
 
+class TestClz32RuntimeHeader(unittest.TestCase):
+    """a64_clz32 in rt/a64.h must work whether AG_LIFT_BITOPS is off or on (no clash with BITOPS_HEADER)."""
+
+    def test_a64_h_with_and_without_bitops(self):
+        cc = _compiler()
+        if not cc:
+            self.skipTest("no C compiler")
+        import a64_lift  # noqa: E402
+        src = (
+            '#include <stdio.h>\n'
+            '#include "a64.h"\n'
+            'int main(void) {\n'
+            '    if (a64_clz32(0u) != 32u) return 1;\n'
+            '    if (a64_clz32(1u) != 31u) return 2;\n'
+            '    if (a64_clz32(0x80000000u) != 0u) return 3;\n'
+            '    if (a64_clz32(0x00100000u) != 11u) return 4;\n'
+            '    printf("ok\\n");\n'
+            '    return 0;\n'
+            '}\n'
+        )
+        for label, fpx_h in (("no_bitops", ""), ("with_bitops", a64_lift.BITOPS_HEADER)):
+            with tempfile.TemporaryDirectory() as d:
+                _newline(os.path.join(d, "a64_suyu.h"), "")
+                _newline(os.path.join(d, "a64_fpx.h"), fpx_h)
+                _newline(os.path.join(d, "t.c"), src)
+                exe = os.path.join(d, "t.exe" if os.name == "nt" else "t")
+                r = subprocess.run([cc, "-std=c11", "-O2", "-DA64_NO_MARKS", "-I", d, "-I", RT,
+                                    os.path.join(d, "t.c"), "-o", exe],
+                                   capture_output=True, text=True, timeout=60)
+                self.assertEqual(r.returncode, 0, "%s:\n%s" % (label, r.stderr))
+                run = subprocess.run([exe], capture_output=True, text=True, timeout=30)
+                self.assertEqual(run.returncode, 0, "%s: %s" % (label, run.stderr))
+                self.assertEqual(run.stdout.strip(), "ok")
+
+
 if __name__ == "__main__":
     unittest.main()
