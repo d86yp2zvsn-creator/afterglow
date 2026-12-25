@@ -1228,6 +1228,7 @@ struct LibBuild {
 thread_local LibBuild lib_build;
 LibraryStore library_store;
 std::atomic<int64_t> st_parts{0}, st_parts_ahead{0}, st_ahead{0}, st_programs_set{0};   // (gpl_part, gpl_ahead)
+std::atomic<int64_t> st_unread{0};   // (libraries that are there and that the driver does not take)
 std::string library_store_path() { return game_dir() + "afterglow_libraries.bin"; }
 LibraryStore::Id library_store_id() {
     LibraryStore::Id id;
@@ -1343,6 +1344,7 @@ VkPipeline library_kept(const Program& p, const NvnState& s, const Targets& at, 
         if (whole && dev.props.vendorID == 0x10DE && !ours.empty() && ours.size() < all.size()) from(ours);
         if (whole && !made) from(all);
         for (const VkPipelineBinaryKHR b : ours) vkDestroyPipelineBinaryKHR(dev.device, b, nullptr);
+        st_unread += !made;
     }
     if (made) return made;
     lib_build.cached_only = true;
@@ -1605,7 +1607,8 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
             urgent = false;
         } else if (const int64_t n = ++st_links_cold; n <= 32) {
             logf("vk: program %016llx: its shader libraries are not kept: its pipeline is compiled", (unsigned long long)p.key);
-            if (n == 32 && n * 2 > st_links.load()) {
+            // (not those a preparation that was stopped has yet to make: with a store of our own it is known which are there)
+            if (n == 32 && (dev.pipeline_binary ? st_unread.load() : n) >= 32 && n * 2 > st_links.load()) {
                 logf("vk: the driver no longer takes the kept shader libraries (its own cache was cleared?): --prepare-shaders makes them again");
                 prepared_stale();
             }

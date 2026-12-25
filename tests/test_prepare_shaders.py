@@ -237,7 +237,9 @@ class Linking(unittest.TestCase):
         self.assertRegex(MAIN, r"driver_cache_here\(\);\s+if \(!load_global\(\)\) \{")
         warm = cut(DRAW, "int warm_run(", "\n}\n")
         self.assertRegex(warm, r"!library_store_reads\(w->list\)\) \{\s+library_store\.close\(\);\s+remove\(library_store_path\(\)\.c_str\(\)\);")
-        self.assertRegex(cut(DRAW, "PipeEntry* graphics_pipeline(", "\n}\n"), r"n == 32 && n \* 2 > st_links\.load\(\)\) \{[^}]*prepared_stale\(\);")
+        self.assertRegex(cut(DRAW, "PipeEntry* graphics_pipeline(", "\n}\n"), r"n == 32 && \(dev\.pipeline_binary \? st_unread\.load\(\) : n\) >= 32 && n \* 2 > st_links\.load\(\)\) \{[^}]*prepared_stale\(\);")
+        # (a library that is only not there yet, a preparation having been stopped, says nothing of the driver)
+        self.assertRegex(cut(DRAW, "VkPipeline library_kept(", "\n}\n"), r"st_unread \+= !made;\s+\}\s+if \(made\) return made;")
 
     def test_libraries_are_read_ahead_off_the_games_thread(self):
         # nvnProgramSetShaders reaches the renderer, which reads the stages there and the driver's libraries on threads of its own; a
