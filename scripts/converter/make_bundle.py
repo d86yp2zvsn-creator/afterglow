@@ -601,6 +601,12 @@ def place_mingw(conv, a, man):
         base = name + (".exe" if src.lower().endswith(".exe") else "")   # (the name the driver is run under)
         place(src, os.path.join(conv, "bin", base))
         man["tools"][key] = base
+    # (the launcher's tuning merges the player's own profiles with it: a release without it only loses the tuning)
+    for ext in ("", ".exe"):
+        src = os.path.join(mroot, "bin", "llvm-profdata" + ext)
+        if os.path.isfile(src):
+            place(src, os.path.join(conv, "bin", "llvm-profdata" + ext))
+            man["tools"]["profdata"] = "llvm-profdata" + ext
     # (bin\mingw32-common.cfg and the target .cfg beside clang: the driver reads them for -stdlib=libc++, -rtlib=
     #  compiler-rt and -unwindlib=libunwind. Without them a C++ link asks lld for -lstdc++ / -lgcc, which llvm-mingw
     #  does not ship)
@@ -620,6 +626,10 @@ def place_mingw(conv, a, man):
     builtins = "libclang_rt.builtins-x86_64.a"
     place(os.path.join(res, "lib", "windows", builtins),
           os.path.join(conv, "lib", "clang", major, "lib", "windows", builtins))
+    profile = "libclang_rt.profile-x86_64.a"   # (what -fprofile-generate links: the tuning's, optional as llvm-profdata)
+    if os.path.isfile(os.path.join(res, "lib", "windows", profile)):
+        place(os.path.join(res, "lib", "windows", profile),
+              os.path.join(conv, "lib", "clang", major, "lib", "windows", profile))
     # the mingw target's own headers and libraries (x86_64 only). The 20261117 Windows zip puts all headers at
     # <root>/include (no x86_64-w64-mingw32/include); stage whichever tree the release has where clang searches.
     inc = os.path.join(mroot, "x86_64-w64-mingw32", "include")
@@ -764,11 +774,15 @@ def main():
     sysroot = os.environ.get("RX_WIN_SYSROOT", "") if a.mingw else None
     hostc = next(c for c in cmds if c[c.index("-c") + 1].endswith("hos_patches.c"))
     man["flags"] = {"chunk": flags_of(chunk, gen, sysroot), "gen": flags_of(genh, gen, sysroot)}
-    if a.kernels:   # (compiled on the player's PC as host files are here; kernels never include zstd.h)
-        man["flags"]["kernels"] = [f.replace(REPO, "{src}").replace(scratch, "{out}")
-                                   for f in flags_of(hostc, gen, sysroot)
-                                   if f != "-DHOS_HAVE_ZSTD" and not f.startswith("-I{zstd}")] + \
-                                  ["-march=x86-64-v3", "-ffp-contract=off"]
+    def on_pc(cmd):   # (a host file's flags, for one compiled on the player's PC; never include zstd.h)
+        return [f.replace(REPO, "{src}").replace(scratch, "{out}")
+                for f in flags_of(cmd, gen, sysroot)
+                if f != "-DHOS_HAVE_ZSTD" and not f.startswith("-I{zstd}")]
+    if a.kernels:
+        man["flags"]["kernels"] = on_pc(hostc) + ["-march=x86-64-v3", "-ffp-contract=off"]
+    if a.mingw:   # (the tuning's recording build compiles this one file again, with the profile writer in it)
+        man["flags"]["prof"] = on_pc(next(c for c in cmds
+                                          if c[c.index("-c") + 1].replace("\\", "/").endswith("host/win/prof.c")))
     pre_obj = os.path.join(conv, "prebuilt", "obj")
     os.makedirs(pre_obj, exist_ok=True)
     host = []

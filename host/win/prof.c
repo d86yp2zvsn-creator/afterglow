@@ -442,24 +442,65 @@ static DWORD WINAPI sample_all_thread(void *p) {
 }
 
 #ifdef AFTERGLOW_PGO_GEN
+const char *__llvm_profile_get_filename(void);
+void __llvm_profile_set_filename(const char *name);
 int __llvm_profile_write_file(void);
-/* (instrumented builds, scripts/build_speed.py) the game never exits: the profile is written while it runs, every
-   HOS_PGO_WRITE seconds (default 30), to LLVM_PROFILE_FILE */
+/* the game never exits: every HOS_PGO_WRITE s (30) a snapshot replaces LLVM_PROFILE_FILE via <file>.part */
+static char pgo_final[1024];
+static char pgo_tmp[1040];
+static volatile LONG pgo_busy;
+
+static int pgo_write_atomic(void) {
+    if (!pgo_final[0]) return -1;
+    if (InterlockedExchange(&pgo_busy, 1)) return 0;
+    DeleteFileA(pgo_tmp);
+    __llvm_profile_set_filename(pgo_tmp);
+    const int r = __llvm_profile_write_file();
+    if (r == 0 && !MoveFileExA(pgo_tmp, pgo_final, MOVEFILE_REPLACE_EXISTING)) {
+        DeleteFileA(pgo_tmp);
+        InterlockedExchange(&pgo_busy, 0);
+        return -1;
+    }
+    InterlockedExchange(&pgo_busy, 0);
+    return r;
+}
+
+static void pgo_flush_exit(void) {
+    (void)pgo_write_atomic();
+    __llvm_profile_set_filename("NUL");
+}
+
 static DWORD WINAPI pgo_thread(void *p) {
+    const DWORD ms = (DWORD)(uintptr_t)p * 1000u;
     for (;;) {
-        Sleep((DWORD)(uintptr_t)p * 1000);
-        const int r = __llvm_profile_write_file();
+        Sleep(ms);
+        const int r = pgo_write_atomic();
         hos_log("prof: PGO profile written (%d)", r);
     }
     return 0;
 }
+
+static void pgo_start(void) {
+    const char *dst = __llvm_profile_get_filename();
+    if (!dst || !dst[0] || _stricmp(dst, "NUL") == 0 || strcmp(dst, "/dev/null") == 0) return;
+    if (snprintf(pgo_final, sizeof pgo_final, "%s", dst) >= (int)sizeof pgo_final) return;
+    if (snprintf(pgo_tmp, sizeof pgo_tmp, "%s.part", pgo_final) >= (int)sizeof pgo_tmp) {
+        pgo_final[0] = 0;
+        return;
+    }
+    __llvm_profile_set_filename(pgo_tmp);
+    atexit(pgo_flush_exit);
+    const char *pgo = getenv("HOS_PGO_WRITE");
+    long sec = (pgo && atoi(pgo) > 0) ? atoi(pgo) : 30;
+    if (sec > 86400) sec = 86400;
+    CreateThread(NULL, 0, pgo_thread, (void *)(uintptr_t)sec, 0, NULL);
+}
+#else
+static void pgo_start(void) {}
 #endif
 
 void hos_prof_start(void) {
-#ifdef AFTERGLOW_PGO_GEN
-    const char *pgo = getenv("HOS_PGO_WRITE");
-    CreateThread(NULL, 0, pgo_thread, (void *)(uintptr_t)(pgo && atoi(pgo) > 0 ? atoi(pgo) : 30), 0, NULL);
-#endif
+    pgo_start();
     const char *tt = getenv("HOS_THREAD_TIMES");
     if (tt && atoi(tt) > 0) CreateThread(NULL, 0, thread_times_thread, (void *)(uintptr_t)atoi(tt), 0, NULL);
     const char *e = getenv("HOS_PROFILE");

@@ -62,6 +62,19 @@ write. When the host has an HLE for an import the last lift did not hook, it pri
 writes the version header and the hooked chunk copies, so pass the same `--work`/`--host` paths (the stamp records
 them) and the same `AFTERGLOW_OBJCACHE` setting as the build.
 
+A build tuned with a profile of your own play is the launcher's Settings, Advanced, Tuning
+([how it works](OPTIONS.md#tuning-the-game-for-your-pc)). By hand it is two builds:
+
+```sh
+AFTERGLOW_PGO_GEN=1 python3 scripts/build.py      # a game that records; keep this build's afterglow.build.json
+# play with LLVM_PROFILE_FILE=$WORK_DIR/pgo/pgo-%p.profraw HOS_PGO_WRITE=30
+python3 scripts/pgo_merge.py $WORK_DIR/pgo/tuned.profdata $WORK_DIR/pgo --build-json $WORK_DIR/afterglow.build.json
+AFTERGLOW_PGO_USE=$WORK_DIR/pgo/tuned.profdata python3 scripts/build.py
+```
+
+`python3 scripts/pgo_merge.py --check-tools` says whether your clang has the profile runtime this needs. A profile is
+made from the game's code, so do not share one or add it to the repo.
+
 ### With Nix
 
 `nix build .#afterglow-git` builds the renderer and packages it with the lifter and scripts. `nix develop` gives a shell with the whole toolchain for the steps above. The packaged `afterglow` command works on your own dump, so no game code enters the Nix store:

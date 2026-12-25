@@ -14,6 +14,7 @@ ENTRY_POINTS = (
     "scripts/build.py",
     "scripts/lift.py",
     "scripts/build_vk.py",
+    "scripts/pgo_merge.py",
     "third_party/a64-kit/lift/build_emit.py",
 )
 SEARCH_ROOTS = (

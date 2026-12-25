@@ -228,6 +228,8 @@ pub struct OptionsView {
     pub(super) home: super::online_tab::Home,
     /// The Advanced tab's release channel dropdown (`AG_UPDATE_CHANNEL`).
     channel_select: Entity<SelectState<SearchableVec<ChoiceItem>>>,
+    /// The Advanced tab's tuning row, read from the game folder once a second while the tab is open.
+    tune: TuneRow,
     controls_page: bool,
     rows_scroll: ScrollHandle,
     control_selects: Vec<(
@@ -422,6 +424,26 @@ impl OptionsView {
             },
         ));
         let home = super::online_tab::Home::new(&backend.layout, window, cx);
+        let tune = Self::read_tune(&backend);
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_secs(1)).await;
+                let alive = this.update_in(cx, |view, _window, cx| {
+                    if view.model.tab != OptionsTab::Advanced {
+                        return;
+                    }
+                    let now = Self::read_tune(&view.backend);
+                    if now != view.tune {
+                        view.tune = now;
+                        cx.notify();
+                    }
+                });
+                if alive.is_err() {
+                    return;
+                }
+            }
+        })
+        .detach();
         let mut view = OptionsView {
             model,
             backend,
@@ -438,6 +460,7 @@ impl OptionsView {
             check_task: None,
             home,
             channel_select,
+            tune,
             controls_page: false,
             rows_scroll: ScrollHandle::default(),
             control_selects: Vec::new(),
@@ -1332,6 +1355,44 @@ impl OptionsView {
         rows.push(self.setting_row(cx, "check-server", "Check server", text, 1.0, check.into_any_element()));
     }
 
+    fn read_tune(backend: &LiveBackend) -> TuneRow {
+        let busy = backend.busy.load(std::sync::atomic::Ordering::Relaxed)
+            || crate::ini::game_running(&backend.layout.game);
+        tune_row(&crate::tune::status(&backend.layout), backend.tune_ready(), busy)
+    }
+
+    /// The tuning's status line and its three buttons; the main window runs the job.
+    fn tune_rows(&self, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        use crate::tune::Action;
+        let button = |id: &'static str, label: &'static str, on: bool, action: Action, cx: &mut Context<Self>| {
+            Button::new(id).label(label).small().disabled(!on).on_click(cx.listener(
+                move |this, _: &ClickEvent, _window, cx| {
+                    // (no second press before the window has taken this one)
+                    (this.tune.record, this.tune.apply, this.tune.reset) = (false, false, false);
+                    this.notice = "The build runs in the main window: its progress is there.".to_string();
+                    let _ = this.tx.send(Event::Tune(action));
+                    cx.notify();
+                },
+            ))
+        };
+        let buttons = gpui_component::h_flex()
+            .gap_2()
+            .child(button("tune-record", "Record profile", self.tune.record, Action::Record, cx))
+            .child(button("tune-apply", "Apply profile", self.tune.apply, Action::Apply, cx))
+            .child(button("tune-reset", "Reset tuning", self.tune.reset, Action::Reset, cx));
+        vec![
+            self.heading(
+                cx,
+                "Tuning",
+                "Builds the game again around what your own play uses most. Record profile makes a slower game that \
+                 takes notes in <game>/pgo; play it for a while, close it, then Apply profile. The profile stays on this PC."
+                    .to_string(),
+            ),
+            self.setting_row(cx, "tuning", "Status", self.tune.status.clone(), 1.0, buttons.into_any_element()),
+            Separator::horizontal().into_any_element(),
+        ]
+    }
+
     /// The Advanced tab: the optional preferences, then the switches that
     /// change how the emulator runs under the game (all off by default).
     fn advanced_rows(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -1395,6 +1456,7 @@ impl OptionsView {
                 .into_any_element(),
         ));
         rows.push(Separator::horizontal().into_any_element());
+        rows.extend(self.tune_rows(cx));
         rows.push(self.heading(
             cx,
             "Experimental",

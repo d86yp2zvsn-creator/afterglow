@@ -22,6 +22,9 @@ __pycache__/
 *.save
 *.dump
 *.disasm
+*.profraw
+*.profdata
+pgo/
 exefs/
 romfs/
 

@@ -4,8 +4,10 @@ use std::path::{Path, PathBuf};
 use crate::cli::{say, Args};
 use crate::collect::{self, CollectResult, Entry};
 use crate::convert::{self, Event, Next, Outcome, Watch};
+use crate::converter::PgoMode;
 use crate::layout::{find_layout, Layout, HIDDEN_LABELS};
 use crate::online;
+use crate::tune;
 use crate::util::{env, full, is_dir, is_file, parent, show};
 
 pub fn logs_zip_path(l: &Layout) -> PathBuf {
@@ -166,6 +168,7 @@ pub fn selftest(l: &Layout, a: &Args) -> i32 {
         bundle, game: None, out: Some(l.game.clone()), march: crate::converter::March::V3,
         jobs: a.jobs.as_deref().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0),
         check_only: false, dry_run: false, game_txt: None, log: false, game_lib: a.game_lib, selftest: true,
+        pgo: PgoMode::None, cancel: None,
     };
     crate::converter::run(&opts, |line| say(l, line))
 }
@@ -173,10 +176,19 @@ pub fn selftest(l: &Layout, a: &Args) -> i32 {
 pub(crate) fn convert_with_events(
     l: &Layout,
     a: &Args,
-    stop: Option<&std::sync::Arc<std::sync::Mutex<Option<crate::rebuild::BuildStopper>>>>,
-    mut on_event: impl FnMut(&Event),
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    on_event: impl FnMut(&Event),
 ) -> i32 {
-    let _ = stop;
+    convert_with_events_outcome(l, a, cancel, on_event).0
+}
+
+pub(crate) fn convert_with_events_outcome(
+    l: &Layout,
+    a: &Args,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+    mut on_event: impl FnMut(&Event),
+) -> (i32, Outcome) {
+    let err_out = |msg: &str| Outcome { code: 1, heading: msg.to_string(), detail: String::new(), next: Next::None };
     say(
         l,
         &format!(
@@ -197,11 +209,9 @@ pub(crate) fn convert_with_events(
         },
     };
     if dump.as_os_str().is_empty() {
-        say(
-            l,
-            "convert: your game was not found: give --dump <your unpacked game: the folder that holds exefs and romfs>",
-        );
-        return 1;
+        let msg = "convert: your game was not found: give --dump <your unpacked game: the folder that holds exefs and romfs>";
+        say(l, msg);
+        return (1, err_out(msg));
     }
     crate::cli::set_dump(&dump); // (hidden in the log file)
     say(l, &format!("convert: your game: {} ({})", show(&dump), from));
@@ -210,16 +220,17 @@ pub(crate) fn convert_with_events(
         None => crate::converter::saved_march(&l.game).unwrap_or(crate::converter::March::V3),
     };
     let jobs = a.jobs.as_deref().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0);
-    let (ok, r) = convert_run(l, &dump, march, jobs, a, &mut on_event);
+    let (ok, r) = convert_run(l, &dump, march, jobs, a, cancel, &mut on_event);
     print_only(&r.heading);
     if !r.detail.is_empty() {
         print_only(&r.detail);
     }
     if !ok {
-        return if r.code > 0 && r.code < 256 { r.code } else { 1 };
+        let code = if r.code > 0 && r.code < 256 { r.code } else { 1 };
+        return (code, r);
     }
     if !a.starts_game() {
-        return 0;
+        return (0, r);
     }
     let l = find_layout(a);
     let mut status = String::new();
@@ -231,9 +242,9 @@ pub(crate) fn convert_with_events(
     }
     crate::cli::wait_game(&l);
     if started {
-        0
+        (0, r)
     } else {
-        1
+        (1, r)
     }
 }
 
@@ -288,8 +299,10 @@ fn convert_run(
     march: crate::converter::March,
     jobs: Option<usize>,
     a: &Args,
+    cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     on_event: &mut impl FnMut(&Event),
 ) -> (bool, Outcome) {
+    let is_cancelled = || cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst));
     let mut r = Outcome { code: 0, heading: String::new(), detail: String::new(), next: Next::None };
     let Some(bundle) = crate::converter::resolve_bundle(&l.tool) else {
         r.heading = "The converter is missing.".to_string();
@@ -309,10 +322,26 @@ fn convert_run(
     let mut last = String::new();
     emit_progress(&format!("Checking your game ({})...", show(dump)), &mut last, on_event);
 
+    // (a folder that does not load is converter::run's to report)
+    let tools = crate::converter::Bundle::load(&bundle).ok();
+    let (pgo, dropped) = match a.tune {
+        Some(tune::Action::Record) => (PgoMode::Record, None),
+        Some(tune::Action::Apply) => (PgoMode::Use(tune::profile_path(&out)), None),
+        Some(tune::Action::Reset) => (PgoMode::None, None),
+        None => tools.as_ref().map(|b| crate::converter::kept_tuning(b, &out, a.game_lib)).unwrap_or_default(),
+    };
+
     if a.simulate {
+        if a.tune == Some(tune::Action::Apply) && tune::profiles(&out).is_empty() {
+            r.code = 1;
+            r.heading = "Tuning: no recorded profile yet: record one, then play for a while.".to_string();
+            say(l, &r.heading);
+            return (false, r);
+        }
         let opts = crate::converter::Options {
             bundle, game: Some(dump.to_path_buf()), out: Some(out.clone()), march, jobs,
             check_only: false, dry_run: true, game_txt: None, log: false, game_lib: a.game_lib, selftest: false,
+            pgo, cancel: cancel.clone(),
         };
         let mut wd = Watch::dry();
         let code = crate::converter::run(&opts, |line| feed_line(&mut wd, line, l, &mut last, on_event));
@@ -329,7 +358,7 @@ fn convert_run(
     let opts1 = crate::converter::Options {
         bundle: bundle.clone(), game: Some(dump.to_path_buf()), out: Some(out.clone()), march, jobs,
         check_only: true, dry_run: false, game_txt: Some(game_txt.clone()), log: true,
-        game_lib: a.game_lib, selftest: false,
+        game_lib: a.game_lib, selftest: false, pgo: PgoMode::None, cancel: cancel.clone(),
     };
     let mut w1 = Watch::new();
     let code1 = crate::converter::run(&opts1, |line| feed_line(&mut w1, line, l, &mut last, on_event));
@@ -347,18 +376,63 @@ fn convert_run(
         return (true, r1o);
     }
     let game = convert::first_line(&game_txt).filter(|s| !s.is_empty()).unwrap_or_else(|| show(dump));
+    let mut w2 = Watch::new();
+    if let Some(note) = &dropped {
+        feed_line(&mut w2, note, l, &mut last, on_event);
+    }
+    if is_cancelled() {
+        r.code = 1;
+        r.heading = "Cancelled.".to_string();
+        return (false, r);
+    }
+    if let (Some(tune::Action::Apply), Some(b)) = (a.tune, &tools) {
+        let merged = crate::converter::merge_profiles(b, &out, |line| feed_line(&mut w2, line, l, &mut last, on_event));
+        if let Err(why) = merged {
+            r.code = 1;
+            r.heading = why;
+            say(l, &r.heading);
+            return (false, r);
+        }
+    }
+    if is_cancelled() {
+        r.code = 1;
+        r.heading = "Cancelled.".to_string();
+        return (false, r);
+    }
     // 2. lift, compile, link; a stop carries on at the next run
     emit_progress("Your game passed the check. Converting...", &mut last, on_event);
     let opts2 = crate::converter::Options {
-        bundle, game: Some(PathBuf::from(game)), out: Some(out.clone()), march, jobs,
+        bundle: bundle.clone(), game: Some(PathBuf::from(game)), out: Some(out.clone()), march, jobs,
         check_only: false, dry_run: false, game_txt: None, log: true, game_lib: a.game_lib, selftest: false,
+        pgo, cancel: cancel.clone(),
     };
-    let mut w2 = Watch::new();
     let code2 = crate::converter::run(&opts2, |line| feed_line(&mut w2, line, l, &mut last, on_event));
     let mut r2o = convert::explain(code2, &w2, &out);
     r2o.code = code2;
+    if code2 == 0 && !is_cancelled() {
+        if dropped.is_some() {
+            if let Some(b) = &tools {
+                crate::converter::remove_tuned_objects(b, &out, None);
+            }
+        }
+        if let Some(action) = a.tune {
+            r2o.heading = action.done().to_string();
+            if action == tune::Action::Reset {
+                if let Some(b) = &tools {
+                    crate::converter::remove_tuned_objects(b, &out, None);
+                }
+                if let Err(why) = tune::forget(&out) {
+                    r2o.code = 1;
+                    r2o.heading = "Reset failed.".to_string();
+                    r2o.detail = why;
+                    say(l, &format!("convert: {}{}", r2o.heading, flat(&r2o.detail)));
+                    return (false, r2o);
+                }
+            }
+        }
+    }
     say(l, &format!("convert: {}{}", r2o.heading, flat(&r2o.detail)));
-    (code2 == 0, r2o)
+    (code2 == 0 && !is_cancelled(), r2o)
 }
 
 /// no option, --test-click: the window (the gpui one is src/main.rs; the CLI binary has none).

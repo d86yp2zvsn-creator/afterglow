@@ -882,7 +882,8 @@ fn lift_done(bundle: &Bundle, dump: &Dump, out: &Path, st: &State) -> bool {
 pub(crate) fn game_current(bundle: &Bundle, dump: &Dump, out: &Path) -> bool {
     let st = load_state(out);
     lift_done(bundle, dump, out, &st) && host_current(bundle, &st)
-        && march_of(&st).map_or(true, |m| !flags_changed(&st, &flags_stamp(bundle, m)))
+        && march_of(&st).map_or(true, |m| !stamp_changed(st.get("pgo").map_or(st.get("flags"), |p| p.get("flags")),
+                                                          &flags_stamp(bundle, m)))
 }
 
 /// The chunk and gen flags a compile for march uses: compile_all stamps them, game_current compares.
@@ -891,12 +892,14 @@ fn flags_stamp(bundle: &Bundle, march: March) -> Value {
 }
 
 /// st has a flags stamp and it differs from want (no stamp, or an empty one, is not a change).
-fn flags_changed(st: &State, want: &Value) -> bool {
-    let truthy = st.get("flags").map(|v| match v {
+fn flags_changed(st: &State, want: &Value) -> bool { stamp_changed(st.get("flags"), want) }
+
+fn stamp_changed(have: Option<&Value>, want: &Value) -> bool {
+    let truthy = have.map(|v| match v {
         Value::Object(m) => !m.is_empty(), Value::Array(a) => !a.is_empty(), Value::String(s) => !s.is_empty(),
         Value::Bool(b) => *b, Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0, _ => false,
     }).unwrap_or(false);
-    truthy && st.get("flags") != Some(want)
+    truthy && have != Some(want)
 }
 
 fn host_current(bundle: &Bundle, st: &State) -> bool {
@@ -985,6 +988,115 @@ pub(crate) fn lift(bundle: &Bundle, dump: &Dump, out: &Path, st: &mut State, say
     st.set("lift_peak", json!([peak_ws, peak_commit]));
     save_state(out, st).map_err(Fail::failed)?;
     Ok(())
+}
+
+// ---- tuning (profile-guided optimisation on the player's own PC, crate::tune) ----------------------------------------
+/// How a conversion compiles the game's code: plainly, to record a profile, or with a recorded one.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum PgoMode {
+    #[default]
+    None,
+    Record,
+    Use(PathBuf),
+}
+impl PgoMode {
+    /// Each mode has an object folder of its own: objects of two modes are never linked together.
+    fn obj_subdir(&self, base: &str) -> Result<String, String> {
+        Ok(match self {
+            PgoMode::None => base.to_string(),
+            PgoMode::Record => format!("{base}_pgogen"),
+            PgoMode::Use(p) => format!("{base}_pgo_{}", file_hash8(p)?),
+        })
+    }
+    fn compile_flags(&self) -> Vec<String> {
+        match self {
+            PgoMode::None => Vec::new(),
+            PgoMode::Record => vec!["-fprofile-generate".into(), "-DAFTERGLOW_PGO_GEN".into()],
+            // (as scripts/build_speed.py: code the profile never saw, or saw differently, is not an error)
+            PgoMode::Use(p) => vec![format!("-fprofile-use={}", show(p)), "-Wno-profile-instr-unprofiled".into(),
+                                    "-Wno-profile-instr-out-of-date".into(), "-Wno-backend-plugin".into()],
+        }
+    }
+}
+
+fn file_hash8(p: &Path) -> Result<String, String> {
+    let mut f = File::open(p).map_err(|e| format!("cannot read {}: {e}", show(p)))?;
+    let mut h = Sha256::new();
+    std::io::copy(&mut f, &mut h).map_err(|e| format!("cannot read {}: {e}", show(p)))?;
+    Ok(hex::encode(h.finalize())[..8].to_string())
+}
+
+/// Why this bundle cannot tune the game, if it cannot.
+pub fn tuning_unavailable(bundle: &Bundle) -> Option<&'static str> {
+    if !bundle.is_mingw() {
+        return Some("this converter uses Microsoft's libraries, which it cannot compile the profile writer against");
+    }
+    let named = bundle.manifest.get("tools").is_some_and(|t| t.get("profdata").is_some());
+    let major = bundle.manifest.get("clang_major").and_then(Value::as_str).unwrap_or_default();
+    let runtime = bundle.dir.join("lib").join("clang").join(major).join("lib").join("windows")
+        .join("libclang_rt.profile-x86_64.a");
+    if !named || !is_file(&bundle.tool("profdata")) || !is_file(&runtime) || bundle.flags("prof").is_empty() {
+        return Some("this converter was made without the profile tools");
+    }
+    None
+}
+
+/// The tuning a plain conversion of `out` keeps, and what to say when it cannot be kept.
+pub(crate) fn kept_tuning(bundle: &Bundle, out: &Path, game_lib: bool) -> (PgoMode, Option<String>) {
+    if game_lib {
+        return (PgoMode::None, None);
+    }
+    let st = load_state(out);
+    let Some(p) = st.get("pgo") else { return (PgoMode::None, None) };
+    let use_it = p.get("mode").and_then(Value::as_str) == Some("use");
+    let profile = crate::tune::profile_path(out);
+    let why = if p.get("lift_sig") != Some(&bundle.lift_sig()) {
+        "the profile is from another version of the game's code"
+    } else if let Some(why) = tuning_unavailable(bundle) {
+        why
+    } else if use_it && !is_file(&profile) {
+        "the tuned profile is gone"
+    } else {
+        return (if use_it { PgoMode::Use(profile) } else { PgoMode::Record }, None);
+    };
+    (PgoMode::None, Some(format!("Tuning: {why}; converting without it. Record a new profile to tune the game again.")))
+}
+
+/// Merges what the recording build wrote into the profile an Apply compiles with.
+pub(crate) fn merge_profiles(bundle: &Bundle, out: &Path, mut report: impl FnMut(&str)) -> Result<PathBuf, String> {
+    if let Some(why) = tuning_unavailable(bundle) { return Err(format!("Tuning: {why}.")); }
+    if crate::tune::profiles(out).is_empty() {
+        return Err("Tuning: no recorded profile yet: record one, then play for a while.".to_string());
+    }
+    let sig = bundle.lift_sig();
+    if crate::tune::recorded_on(out).as_ref() != Some(&sig) {
+        return Err("Tuning: the recorded profile is from another version of the game's code: record a new one.".to_string());
+    }
+    let dst = crate::tune::profile_path(out);
+    let mut cmd = Command::new(resolve_python(&bundle.dir, "Tuning:")?);
+    cmd.arg(bundle.dir.join("src").join("scripts").join("pgo_merge.py"))
+        .arg(&dst).arg(crate::tune::dir(out))
+        .arg("--lift-sig").arg(sig.as_str().unwrap_or_default())
+        .arg("--tool").arg(bundle.tool("profdata"));
+    child_env(&mut cmd, bundle);
+    report("Tuning: merging the recorded profiles ...");
+    match run_streaming(cmd, &mut report)? {
+        (0, _, _) => Ok(dst),
+        (rc, _, _) => Err(format!("Tuning: the profiles could not be merged (code {rc}, see above).")),
+    }
+}
+
+/// Removes the object folders of the tuning modes, except `keep`.
+pub(crate) fn remove_tuned_objects(bundle: &Bundle, out: &Path, keep: Option<&Path>) {
+    let base = bundle.str_field("obj_subdir").unwrap_or_else(|| "obj".to_string());
+    let Ok(rd) = fs::read_dir(out.join("sa").join("build")) else { return };
+    for e in rd.flatten() {
+        let name = e.file_name().to_string_lossy().into_owned();
+        let tag = name.strip_prefix(&base).unwrap_or_default();
+        if (tag == "_pgogen" || tag.starts_with("_pgo_")) && keep != Some(e.path().as_path()) {
+            let _ = fs::remove_dir_all(e.path());
+        }
+    }
 }
 
 // ---- compile --------------------------------------------------------------------------------------------------------
@@ -1244,9 +1356,12 @@ pub struct CompileOut {
 }
 
 pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut State, march: March,
-                          prog: &mut ProgressWriter, game_lib: bool, say: &mut Emitter) -> Result<CompileOut, Fail> {
+                          pgo: &PgoMode, prog: &mut ProgressWriter, game_lib: bool,
+                          cancel: Option<&std::sync::Arc<std::sync::atomic::AtomicBool>>, say: &mut Emitter)
+                          -> Result<CompileOut, Fail> {
     let gen = out.join("sa").join("gen");
     let obj_subdir = bundle.str_field("obj_subdir").unwrap_or_else(|| "obj".to_string());
+    let obj_subdir = pgo.obj_subdir(&obj_subdir).map_err(Fail::failed)?;
     let obj_dir = out.join("sa").join("build").join(obj_subdir);
     fs::create_dir_all(&obj_dir).map_err(|e| Fail::failed(format!("cannot create {}: {e}", show(&obj_dir))))?;
     let clang = bundle.tool("clang");
@@ -1254,10 +1369,28 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
         vec!["-nostdlibinc".to_string(), "-isystem".to_string(), show(&bundle.dir.join("sysinc"))]
     };
     let sysroot = bundle.dir.join("sysroot");
-    let chunk = chunk_flags(bundle, march);
-    let gen_flags = bundle.flags("gen");
+    let mut chunk = chunk_flags(bundle, march);
+    let mut gen_flags = bundle.flags("gen");
+    chunk.extend(pgo.compile_flags());
+    gen_flags.extend(pgo.compile_flags());
+    let host_flags = |which: &str| -> Vec<String> {
+        bundle.flags(which).iter()
+            .map(|f| f.replace("{src}", &show(&bundle.dir.join("src"))).replace("{out}", &show(out))).collect()
+    };
     let flags_now = flags_stamp(bundle, march);
-    let force = flags_changed(st, &flags_now);
+    let force = *pgo == PgoMode::None && flags_changed(st, &flags_now);
+    if *pgo != PgoMode::None {   // (a stamp beside the objects: the state's "flags" stay the untuned objects')
+        let stamp = obj_dir.join("flags.json");
+        let want = if *pgo == PgoMode::Record {
+            json!({"flags": flags_now, "host_sig": bundle.host_sig(), "prof": host_flags("prof")}).to_string()
+        } else {
+            flags_now.to_string()
+        };
+        if fs::read_to_string(&stamp).ok().as_deref() != Some(want.as_str()) {
+            fs::remove_dir_all(&obj_dir).and_then(|_| fs::create_dir_all(&obj_dir)).and_then(|_| fs::write(&stamp, &want))
+                .map_err(|e| Fail::failed(format!("cannot renew {}: {e}", show(&obj_dir))))?;
+        }
+    }
 
     let host_dir = bundle.dir.join("src").join("host");
     let win_any = cfg!(windows) || bundle.is_mingw();
@@ -1328,9 +1461,13 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
         specs.push(("afterglow_game_entry.c".to_string(), entry, "afterglow_game_entry.o".to_string(), eflags));
     }
 
+    if *pgo == PgoMode::Record {   // (the bundle's own win_prof.o has no profile writer: this one is linked in its place)
+        let mut flags = host_flags("prof");
+        flags.extend(pgo.compile_flags());
+        specs.push(("prof.c".to_string(), host_dir.join("win").join("prof.c"), "win_prof.o".to_string(), flags));
+    }
     if let Some(dir) = &kernels {
-        let mut flags: Vec<String> = bundle.flags("kernels").iter()
-            .map(|f| f.replace("{src}", &show(&bundle.dir.join("src"))).replace("{out}", &show(out))).collect();
+        let mut flags = host_flags("kernels");
         flags.push(format!("-I{}", show(dir)));
         let mut files: Vec<PathBuf> = fs::read_dir(dir).map_err(|e| Fail::failed(format!("cannot read {}: {e}", show(dir))))?
             .flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "c")).collect();
@@ -1360,8 +1497,10 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
         all_jobs.push(job);
     }
 
-    st.set("flags", flags_now);
-    save_state(out, st).map_err(Fail::failed)?;
+    if *pgo == PgoMode::None {
+        st.set("flags", flags_now);
+        save_state(out, st).map_err(Fail::failed)?;
+    }
     let total_bytes: f64 = if todo.is_empty() { 1.0 } else {
         todo.iter().map(|j| fs::metadata(&j.src).map(|m| m.len()).unwrap_or(0) as f64).sum::<f64>().max(1.0)
     };
@@ -1381,7 +1520,9 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
             let tx = tx.clone();
             let todo_arc = std::sync::Arc::clone(&todo_arc);
             let next = std::sync::Arc::clone(&next);
+            let cancel_w = cancel.cloned();
             std::thread::spawn(move || loop {
+                if cancel_w.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) { break; }
                 let i = next.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 if i >= todo_arc.len() { break; }
                 let job = &todo_arc[i];
@@ -1410,6 +1551,9 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
             prog.add(size as f64);
             let pct = if total_bytes > 0.0 { done_bytes as f64 * 100.0 / total_bytes } else { 0.0 };
             say.say(&compile_line(n, todo_len, pct, &label, ws));
+        }
+        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
+            return Err(Fail::coded(code::FAILED, "Compile: cancelled."));
         }
         if let Some((label, text)) = first_fail {
             for line in text.lines() { say.say(line); }
@@ -1707,15 +1851,20 @@ fn resolve_link_lib(bundle: &Bundle, name: &str) -> String {
     if is_file(&prebuilt) { show(&prebuilt) } else { name.to_string() }
 }
 
-pub(crate) fn link_monolithic(bundle: &Bundle, out: &Path, objs: &[PathBuf], mut prog: Option<&mut ProgressWriter>,
-                              say: &mut Emitter) -> Result<PathBuf, Fail> {
+/// The bundle's own objects a link takes: one compiled on this PC replaces the prebuilt one of its name.
+fn prebuilt_objs(bundle: &Bundle, objs: &[PathBuf]) -> Vec<PathBuf> {
+    bundle.array_field("prebuilt_objs").into_iter()
+        .filter(|o| !objs.iter().any(|p| p.file_name().is_some_and(|n| n == o.as_str())))
+        .map(|o| bundle.dir.join("prebuilt").join("obj").join(o)).collect()
+}
+
+pub(crate) fn link_monolithic(bundle: &Bundle, out: &Path, objs: &[PathBuf], pgo: &PgoMode,
+                              mut prog: Option<&mut ProgressWriter>, say: &mut Emitter) -> Result<PathBuf, Fail> {
     let exe = out.join("afterglow.exe");
     let tmp = out.join("afterglow.new.exe");
-    let pre: Vec<PathBuf> = bundle.array_field("prebuilt_objs").into_iter()
-        .map(|o| bundle.dir.join("prebuilt").join("obj").join(o)).collect();
     let rsp = out.join("sa").join("build").join("converter_objs.rsp");
     let mut all = objs.to_vec();
-    all.extend(pre.iter().cloned());
+    all.extend(prebuilt_objs(bundle, objs));
     let log = out.join("converter_link.log");
     say.say(&format!("Link: {} objects ...", all.len()));
     if let Some(p) = prog.as_deref_mut() { p.linking(); }
@@ -1731,6 +1880,7 @@ pub(crate) fn link_monolithic(bundle: &Bundle, out: &Path, objs: &[PathBuf], mut
         args.extend(["-Wl,-Bstatic".to_string(), "-lpthread".to_string(), "-Wl,-Bdynamic".to_string()]);
         args.extend(bundle.array_field("link_syslibs"));
         args.extend(bundle.array_field("link_flags"));
+        if *pgo == PgoMode::Record { args.push("-fprofile-generate".into()); }   // (the profile runtime)
         args.extend(["-o".to_string(), show(&tmp)]);
         cmd = Command::new(bundle.tool("clang++"));
         cmd.args(&args);
@@ -1888,6 +2038,17 @@ pub struct Options {
     pub log: bool,
     pub game_lib: bool,
     pub selftest: bool,
+    pub pgo: PgoMode,
+    pub cancel: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+}
+
+/// The free space a conversion needs, less what `used` already holds; a tuning mode's first build adds its objects.
+fn disk_need(bundle: &Bundle, out: &Path, used: f64, pgo: &PgoMode) -> f64 {
+    let need = bundle.num_field("disk_need_gb", 4.0) * GB - used;
+    let base = bundle.str_field("obj_subdir").unwrap_or_else(|| "obj".to_string());
+    let extra = match pgo { PgoMode::None => return need, PgoMode::Record => 5.0, PgoMode::Use(_) => 2.0 };
+    let there = pgo.obj_subdir(&base).is_ok_and(|d| is_dir(&out.join("sa").join("build").join(d)));
+    need.max(0.0) + if there { 0.0 } else { extra * GB }
 }
 
 pub fn run<F: FnMut(&str)>(opts: &Options, mut report: F) -> i32 {
@@ -1930,6 +2091,15 @@ pub fn run<F: FnMut(&str)>(opts: &Options, mut report: F) -> i32 {
         }
         return code::DONE;
     }
+    if opts.pgo != PgoMode::None {
+        let why = if opts.game_lib { Some("the tuning needs the normal game build, not --game-lib") }
+                  else { tuning_unavailable(&bundle) };
+        if let Some(why) = why { say.say(&format!("Tuning: {why}.")); return code::FAILED; }
+        say.say(match opts.pgo {
+            PgoMode::Record => "Tuning: building a game that records a profile while you play (slower than usual).",
+            _ => "Tuning: building the game with your recorded profile.",
+        });
+    }
     let jobs = match opts.jobs { Some(n) if n > 0 => n, _ => default_jobs(bundle.num_field("gb_per_job", 3.5)) };
     let target = if opts.game_lib { out.join(game_lib_name()) } else { out.join("afterglow.exe") };
     if opts.dry_run {
@@ -1944,7 +2114,7 @@ pub fn run<F: FnMut(&str)>(opts: &Options, mut report: F) -> i32 {
         say.say(&format!("Compile: the lift's chunk files and the game helpers, {} at a time, for x86-64-{}.", jobs, opts.march.as_str()));
         say.say(&format!("Link: {}", show(&target)));
         let used = if is_dir(&out.join("sa")) { dir_size(&out.join("sa")) as f64 } else { 0.0 };
-        let need = bundle.num_field("disk_need_gb", 4.0) * GB - used;
+        let need = disk_need(&bundle, &out, used, &opts.pgo);
         let free = disk_free(&out);
         say.say(&format!("Disk: {:.1} GB needed, {:.1} GB free on {}.", need / GB, free as f64 / GB, drive_of(&out)));
         if (free as f64) < need {
@@ -1960,31 +2130,45 @@ pub fn run<F: FnMut(&str)>(opts: &Options, mut report: F) -> i32 {
     }
     let mut st = load_state(&out);
     let used = if is_dir(&out.join("sa")) { dir_size(&out.join("sa")) as f64 } else { 0.0 };
-    let need = bundle.num_field("disk_need_gb", 4.0) * GB - used;
+    let need = disk_need(&bundle, &out, used, &opts.pgo);
     let free = disk_free(&out);
     if (free as f64) < need {
         say.say(&format!("REFUSED: {} has {:.1} GB free; the conversion needs {:.1} GB more.",
                          show(&out), free as f64 / GB, need / GB));
         return code::DISK;
     }
+    let cancelled = || opts.cancel.as_ref().is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst));
+    if cancelled() {
+        say.say("Cancelled.");
+        return code::FAILED;
+    }
     let t0 = Instant::now();
     if let Err(f) = lift(&bundle, &dump, &out, &mut st, &mut say) {
         if let Some(m) = f.message { say.say(&m); }
         return f.code;
     }
+    if cancelled() {
+        say.say("Cancelled.");
+        return code::FAILED;
+    }
     let lift_s = t0.elapsed().as_secs_f64();
     let mut prog = ProgressWriter::new(&out, jobs, &target);
     let t0 = Instant::now();
-    let comp = match compile_all(&bundle, &out, jobs, &mut st, opts.march, &mut prog, opts.game_lib, &mut say) {
+    let comp = match compile_all(&bundle, &out, jobs, &mut st, opts.march, &opts.pgo, &mut prog, opts.game_lib,
+                                 opts.cancel.as_ref(), &mut say) {
         Ok(c) => c,
         Err(f) => { if let Some(m) = f.message { say.say(&m); } return f.code; }
     };
+    if cancelled() {
+        say.say("Cancelled.");
+        return code::FAILED;
+    }
     let compile_s = t0.elapsed().as_secs_f64();
     let t0 = Instant::now();
     let link_res = if opts.game_lib {
         link_game_lib(&bundle, &out, &comp.objs, Some(&mut prog), &mut say)
     } else {
-        link_monolithic(&bundle, &out, &comp.objs, Some(&mut prog), &mut say)
+        link_monolithic(&bundle, &out, &comp.objs, &opts.pgo, Some(&mut prog), &mut say)
     };
     let exe = match link_res {
         Ok(e) => e,
@@ -1993,10 +2177,23 @@ pub fn run<F: FnMut(&str)>(opts: &Options, mut report: F) -> i32 {
     let link_s = t0.elapsed().as_secs_f64();
     st.set("done", json!({"exe": show(&exe), "main": main_id, "converter": bundle.version(),
                           "host_sig": bundle.host_sig(), "march": opts.march.as_str()}));
+    if !opts.game_lib {
+        let mode = match &opts.pgo { PgoMode::None => "", PgoMode::Record => "record", PgoMode::Use(_) => "use" };
+        if mode.is_empty() {
+            st.remove("pgo");
+        } else {
+            st.set("pgo", json!({"mode": mode, "lift_sig": bundle.lift_sig(), "flags": flags_stamp(&bundle, opts.march)}));
+        }
+    }
+    if matches!(opts.pgo, PgoMode::Use(_)) { remove_tuned_objects(&bundle, &out, Some(&comp.obj_dir)); }
     st.set("steps_s", json!({"lift": lift_s, "compile": compile_s, "link": link_s}));
     let out_bytes = dir_size(&out);
     st.set("out_bytes", json!(out_bytes));
-    if let Err(e) = save_state(&out, &st) {
+    let mut saved = save_state(&out, &st);
+    if opts.pgo == PgoMode::Record {
+        saved = saved.and_then(|_| crate::tune::start_recording(&out, &json!({"lift": bundle.lift_sig()})));
+    }
+    if let Err(e) = saved {
         say.say(&e);
         return code::FAILED;
     }
@@ -2162,7 +2359,7 @@ mod tests {
         let opts = Options {
             bundle: dir.clone(), game: None, out: None, march: March::V3, jobs: None,
             check_only: false, dry_run: false, game_txt: None, log: false, game_lib: false,
-            selftest: false,
+            selftest: false, pgo: PgoMode::None, cancel: None,
         };
         let mut lines = Vec::new();
         let rc = run(&opts, |line| lines.push(line.to_string()));
@@ -2363,5 +2560,134 @@ mod tests {
         assert!(err.contains("defined twice"), "{err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A mingw bundle with the profile tools, its paths under `dir`.
+    fn tuning_bundle(dir: &Path) -> Bundle {
+        let put = |rel: &str| {
+            let p = dir.join(rel);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"x").unwrap();
+        };
+        put("bin/llvm-profdata.exe");
+        put("lib/clang/21/lib/windows/libclang_rt.profile-x86_64.a");
+        Bundle { dir: dir.to_path_buf(), manifest: json!({
+            "toolchain": "mingw", "clang_major": "21", "lift_sig": "L", "host_sig": "H", "obj_subdir": "obj_t",
+            "tools": {"profdata": "llvm-profdata.exe"}, "flags": {"prof": ["-O2"]},
+            "prebuilt_objs": ["win_main.o", "win_prof.o"]}) }
+    }
+
+    #[test]
+    fn each_tuning_mode_has_its_own_objects_and_flags() {
+        let dir = tmp_dir("pgo-modes");
+        let (a, b) = (dir.join("a"), dir.join("b"));
+        fs::write(&a, b"one").unwrap();
+        fs::write(&b, b"two").unwrap();
+        let sub = |m: &PgoMode| m.obj_subdir("obj_t").unwrap();
+        assert_eq!(sub(&PgoMode::None), "obj_t");
+        assert_eq!(sub(&PgoMode::Record), "obj_t_pgogen");
+        let (ua, ub) = (PgoMode::Use(a.clone()), PgoMode::Use(b));
+        assert_eq!(sub(&ua).len(), "obj_t_pgo_".len() + 8);
+        assert_ne!(sub(&ua), sub(&ub)); // (the name follows the profile's bytes, not its path)
+        assert!(PgoMode::Use(dir.join("gone")).obj_subdir("obj_t").is_err());
+        assert!(PgoMode::None.compile_flags().is_empty());
+        assert_eq!(PgoMode::Record.compile_flags(), ["-fprofile-generate", "-DAFTERGLOW_PGO_GEN"]);
+        assert_eq!(ua.compile_flags()[0], format!("-fprofile-use={}", show(&a)));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn tuning_needs_a_mingw_bundle_with_the_profile_tools() {
+        let dir = tmp_dir("pgo-tools");
+        let mut b = tuning_bundle(&dir);
+        assert_eq!(tuning_unavailable(&b), None);
+        fs::remove_file(dir.join("bin").join("llvm-profdata.exe")).unwrap();
+        assert!(tuning_unavailable(&b).is_some());
+        b = tuning_bundle(&dir);
+        b.manifest["tools"] = json!({});
+        assert!(tuning_unavailable(&b).is_some());
+        b = tuning_bundle(&dir);
+        b.manifest["toolchain"] = json!("msvc");
+        assert!(tuning_unavailable(&b).unwrap().contains("Microsoft"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_plain_conversion_keeps_only_a_tuning_that_still_fits() {
+        let root = tmp_dir("pgo-kept");
+        let (b, out) = (tuning_bundle(&root.join("converter")), root.join("game"));
+        fs::create_dir_all(crate::tune::dir(&out)).unwrap();
+        assert_eq!(kept_tuning(&b, &out, false), (PgoMode::None, None)); // (never tuned: nothing to say)
+        let state = |mode: &str, lift: &str| {
+            let mut st = State::default();
+            st.set("pgo", json!({"mode": mode, "lift_sig": lift, "flags": {}}));
+            save_state(&out, &st).unwrap();
+        };
+        state("record", "L");
+        assert_eq!(kept_tuning(&b, &out, false), (PgoMode::Record, None));
+        state("use", "L");
+        let (mode, why) = kept_tuning(&b, &out, false);
+        assert!(mode == PgoMode::None && why.unwrap().contains("is gone"));
+        let profile = crate::tune::profile_path(&out);
+        fs::write(&profile, b"x").unwrap();
+        assert_eq!(kept_tuning(&b, &out, false), (PgoMode::Use(profile), None));
+        assert_eq!(kept_tuning(&b, &out, true), (PgoMode::None, None));
+        state("use", "older");
+        let (mode, why) = kept_tuning(&b, &out, false);
+        assert!(mode == PgoMode::None && why.unwrap().contains("another version"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn merging_wants_recorded_profiles_of_this_lift() {
+        let root = tmp_dir("pgo-merge");
+        let (b, out) = (tuning_bundle(&root.join("converter")), root.join("game"));
+        let err = || merge_profiles(&b, &out, |_| {}).unwrap_err();
+        assert!(err().contains("no recorded profile yet"));
+        crate::tune::start_recording(&out, &json!({"lift": "older"})).unwrap();
+        fs::write(crate::tune::dir(&out).join("pgo-1.profraw"), b"x").unwrap();
+        assert!(err().contains("another version"));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_profile_writer_replaces_the_prebuilt_one_only_when_compiled() {
+        let b = tuning_bundle(&tmp_dir("pgo-prof"));
+        let names = |objs: &[PathBuf]| -> Vec<String> {
+            prebuilt_objs(&b, objs).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+        };
+        assert_eq!(names(&[PathBuf::from("code_000.o")]), ["win_main.o", "win_prof.o"]);
+        assert_eq!(names(&[PathBuf::from("code_000.o"), PathBuf::from("win_prof.o")]), ["win_main.o"]);
+        let _ = fs::remove_dir_all(&b.dir);
+    }
+
+    #[test]
+    fn reset_removes_only_the_tuning_objects() {
+        let root = tmp_dir("pgo-reset");
+        let b = tuning_bundle(&root.join("converter"));
+        let build = root.join("sa").join("build");
+        for d in ["obj_t", "obj_t_pgogen", "obj_t_pgo_01234567", "obj_t_pgo_89abcdef", "obj_other"] {
+            fs::create_dir_all(build.join(d)).unwrap();
+        }
+        let there = || {
+            let mut v: Vec<String> = fs::read_dir(&build).unwrap().flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned()).collect();
+            v.sort();
+            v
+        };
+        remove_tuned_objects(&b, &root, Some(&build.join("obj_t_pgo_01234567")));
+        assert_eq!(there(), ["obj_other", "obj_t", "obj_t_pgo_01234567"]);
+        remove_tuned_objects(&b, &root, None);
+        assert_eq!(there(), ["obj_other", "obj_t"]);
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_tuned_game_compares_its_own_flags_stamp() {
+        let b = Bundle { dir: PathBuf::new(), manifest: json!({"flags": {"chunk": ["-O2"]}}) };
+        let now = flags_stamp(&b, March::V3);
+        assert!(!stamp_changed(Some(&now), &now));
+        assert!(!stamp_changed(None, &now)); // (no stamp: not a change)
+        assert!(stamp_changed(Some(&json!({"chunk": ["-O1"]})), &now));
     }
 }

@@ -78,7 +78,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang-18 lld-18 llvm-18 libclang-common-18-dev \
+            clang-18 lld-18 llvm-18 libclang-common-18-dev libclang-rt-18-dev \
             libc6-dev libgcc-13-dev libstdc++-13-dev linux-libc-dev binutils \
             pkg-config libvulkan-dev spirv-headers \
             libavcodec-dev libavutil-dev libswscale-dev libswresample-dev \
@@ -275,12 +275,14 @@ jobs:
           if (-not (Test-Path -LiteralPath $zstdLib)) { throw "converter bundle is missing $zstdLib" }
           $manifest = Get-Content -Raw -LiteralPath "win-bundle/converter/manifest.json" | ConvertFrom-Json
           if ($manifest.link_libs -notcontains "-lzstd") { throw "win-bundle converter manifest.json link_libs has no -lzstd" }
-          foreach ($tool in @("clang.exe", "clang++.exe", "ld.lld.exe", "llvm-cxxfilt.exe", "llvm-windres.exe")) {
+          foreach ($tool in @("clang.exe", "clang++.exe", "ld.lld.exe", "llvm-cxxfilt.exe", "llvm-windres.exe", "llvm-profdata.exe")) {
             python scripts/ci/win_start_check.py --clean-path --arg --version "win-bundle/converter/bin/$tool"
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           }
           python scripts/ci/win_start_check.py --clean-path --arg /? "win-bundle/converter/bin/llvm-rc.exe"
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          $profRt = Get-ChildItem -Path "win-bundle/converter/lib/clang" -Recurse -Filter "libclang_rt.profile-x86_64.a" -ErrorAction SilentlyContinue
+          if (-not $profRt) { throw "win-bundle missing libclang_rt.profile-x86_64.a" }
 
       - name: Zip the Windows bundle
         shell: pwsh
