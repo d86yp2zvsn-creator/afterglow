@@ -574,8 +574,10 @@ impl LiveBackend {
                 tune::forget(&work)?;
             }
         }
-        if action == Action::Apply {   // (the objects of the profile before)
-            for name in was.iter().filter(|n| n.contains("_pgo") && !n.contains("_pgogen") && Some(*n) != objects_of(&work).as_ref()) {
+        if action == Action::Apply {   // (the recording objects and any earlier profile's objects)
+            let keep = objects_of(&work);
+            let recorded = json_str(&tune::record_file(&work), "obj");
+            for name in was.iter().chain(recorded.iter()).filter(|n| n.contains("_pgo") && Some(*n) != keep.as_ref()) {
                 let _ = std::fs::remove_dir_all(work.join("sa").join("build").join(name));
             }
         }

@@ -2163,17 +2163,6 @@ pub fn run<F: FnMut(&str)>(opts: &Options, mut report: F) -> i32 {
         return code::FAILED;
     }
     let compile_s = t0.elapsed().as_secs_f64();
-    // Persist the upcoming PGO mode before replacing the executable so a crash or failure in finish_link
-    // never leaves an instrumented executable marked as untuned (game-lib builds leave monolithic PGO state alone).
-    if !opts.game_lib {
-        let mode = match &opts.pgo { PgoMode::None => "", PgoMode::Record => "record", PgoMode::Use(_) => "use" };
-        if mode.is_empty() {
-            st.remove("pgo");
-        } else {
-            st.set("pgo", json!({"mode": mode, "lift_sig": bundle.lift_sig(), "flags": flags_stamp(&bundle, opts.march)}));
-        }
-        let _ = save_state(&out, &st);
-    }
     let t0 = Instant::now();
     let link_res = if opts.game_lib {
         link_game_lib(&bundle, &out, &comp.objs, Some(&mut prog), &mut say)
@@ -2187,6 +2176,14 @@ pub fn run<F: FnMut(&str)>(opts: &Options, mut report: F) -> i32 {
     let link_s = t0.elapsed().as_secs_f64();
     st.set("done", json!({"exe": show(&exe), "main": main_id, "converter": bundle.version(),
                           "host_sig": bundle.host_sig(), "march": opts.march.as_str()}));
+    if !opts.game_lib {
+        let mode = match &opts.pgo { PgoMode::None => "", PgoMode::Record => "record", PgoMode::Use(_) => "use" };
+        if mode.is_empty() {
+            st.remove("pgo");
+        } else {
+            st.set("pgo", json!({"mode": mode, "lift_sig": bundle.lift_sig(), "flags": flags_stamp(&bundle, opts.march)}));
+        }
+    }
     if matches!(opts.pgo, PgoMode::Use(_)) { remove_tuned_objects(&bundle, &out, Some(&comp.obj_dir)); }
     st.set("steps_s", json!({"lift": lift_s, "compile": compile_s, "link": link_s}));
     let out_bytes = dir_size(&out);
