@@ -318,13 +318,20 @@ pub fn cpu_features() -> HashSet<String> {
     }
 }
 
-pub fn chunk_flags(bundle: &Bundle, march: March) -> Vec<String> {
-    let mut flags = bundle.flags("chunk");
+fn march_flags(mut flags: Vec<String>, march: March) -> Vec<String> {
     if march == March::V2 {
         flags = flags.into_iter().filter(|f| f != "-mfma")
             .map(|f| if f == "-march=x86-64-v3" { "-march=x86-64-v2".to_string() } else { f }).collect();
     }
     flags
+}
+
+pub fn chunk_flags(bundle: &Bundle, march: March) -> Vec<String> {
+    march_flags(bundle.flags("chunk"), march)
+}
+
+pub fn gen_flags(bundle: &Bundle, march: March) -> Vec<String> {
+    march_flags(bundle.flags("gen"), march)
 }
 
 fn check_cpu_with(march: March, detect: impl Fn(&str) -> bool) -> Result<March, Refused> {
@@ -888,7 +895,7 @@ pub(crate) fn game_current(bundle: &Bundle, dump: &Dump, out: &Path) -> bool {
 
 /// The chunk and gen flags a compile for march uses: compile_all stamps them, game_current compares.
 fn flags_stamp(bundle: &Bundle, march: March) -> Value {
-    json!({"chunk": chunk_flags(bundle, march), "gen": bundle.flags("gen")})
+    json!({"chunk": chunk_flags(bundle, march), "gen": gen_flags(bundle, march)})
 }
 
 /// st has a flags stamp and it differs from want (no stamp, or an empty one, is not a change).
@@ -1370,11 +1377,11 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
     };
     let sysroot = bundle.dir.join("sysroot");
     let mut chunk = chunk_flags(bundle, march);
-    let mut gen_flags = bundle.flags("gen");
+    let mut gen_flags = gen_flags(bundle, march);
     chunk.extend(pgo.compile_flags());
     gen_flags.extend(pgo.compile_flags());
     let host_flags = |which: &str| -> Vec<String> {
-        bundle.flags(which).iter()
+        march_flags(bundle.flags(which), march).iter()
             .map(|f| f.replace("{src}", &show(&bundle.dir.join("src"))).replace("{out}", &show(out))).collect()
     };
     let flags_now = flags_stamp(bundle, march);
@@ -1851,20 +1858,28 @@ fn resolve_link_lib(bundle: &Bundle, name: &str) -> String {
     if is_file(&prebuilt) { show(&prebuilt) } else { name.to_string() }
 }
 
-/// The bundle's own objects a link takes: one compiled on this PC replaces the prebuilt one of its name.
-fn prebuilt_objs(bundle: &Bundle, objs: &[PathBuf]) -> Vec<PathBuf> {
-    bundle.array_field("prebuilt_objs").into_iter()
-        .filter(|o| !objs.iter().any(|p| p.file_name().is_some_and(|n| n == o.as_str())))
-        .map(|o| bundle.dir.join("prebuilt").join("obj").join(o)).collect()
+fn prebuilt_obj_path(bundle: &Bundle, march: March, name: &str) -> PathBuf {
+    if march == March::V2 {
+        let v2 = bundle.dir.join("prebuilt").join("obj_v2").join(name);
+        if is_file(&v2) { return v2; }
+    }
+    bundle.dir.join("prebuilt").join("obj").join(name)
 }
 
-pub(crate) fn link_monolithic(bundle: &Bundle, out: &Path, objs: &[PathBuf], pgo: &PgoMode,
+/// The bundle's own objects a link takes: one compiled on this PC replaces the prebuilt one of its name.
+fn prebuilt_objs(bundle: &Bundle, objs: &[PathBuf], march: March) -> Vec<PathBuf> {
+    bundle.array_field("prebuilt_objs").into_iter()
+        .filter(|o| !objs.iter().any(|p| p.file_name().is_some_and(|n| n == o.as_str())))
+        .map(|o| prebuilt_obj_path(bundle, march, &o)).collect()
+}
+
+pub(crate) fn link_monolithic(bundle: &Bundle, out: &Path, objs: &[PathBuf], march: March, pgo: &PgoMode,
                               mut prog: Option<&mut ProgressWriter>, say: &mut Emitter) -> Result<PathBuf, Fail> {
     let exe = out.join("afterglow.exe");
     let tmp = out.join("afterglow.new.exe");
     let rsp = out.join("sa").join("build").join("converter_objs.rsp");
     let mut all = objs.to_vec();
-    all.extend(prebuilt_objs(bundle, objs));
+    all.extend(prebuilt_objs(bundle, objs, march));
     let log = out.join("converter_link.log");
     say.say(&format!("Link: {} objects ...", all.len()));
     if let Some(p) = prog.as_deref_mut() { p.linking(); }
@@ -2168,7 +2183,7 @@ pub fn run<F: FnMut(&str)>(opts: &Options, mut report: F) -> i32 {
     let link_res = if opts.game_lib {
         link_game_lib(&bundle, &out, &comp.objs, Some(&mut prog), &mut say)
     } else {
-        link_monolithic(&bundle, &out, &comp.objs, &opts.pgo, Some(&mut prog), &mut say)
+        link_monolithic(&bundle, &out, &comp.objs, opts.march, &opts.pgo, Some(&mut prog), &mut say)
     };
     let exe = match link_res {
         Ok(e) => e,
@@ -2654,7 +2669,7 @@ mod tests {
     fn the_profile_writer_replaces_the_prebuilt_one_only_when_compiled() {
         let b = tuning_bundle(&tmp_dir("pgo-prof"));
         let names = |objs: &[PathBuf]| -> Vec<String> {
-            prebuilt_objs(&b, objs).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
+            prebuilt_objs(&b, objs, March::V3).iter().map(|p| p.file_name().unwrap().to_string_lossy().into_owned()).collect()
         };
         assert_eq!(names(&[PathBuf::from("code_000.o")]), ["win_main.o", "win_prof.o"]);
         assert_eq!(names(&[PathBuf::from("code_000.o"), PathBuf::from("win_prof.o")]), ["win_main.o"]);
@@ -2689,5 +2704,41 @@ mod tests {
         assert!(!stamp_changed(Some(&now), &now));
         assert!(!stamp_changed(None, &now)); // (no stamp: not a change)
         assert!(stamp_changed(Some(&json!({"chunk": ["-O1"]})), &now));
+    }
+
+    #[test]
+    fn prebuilt_obj_path_uses_obj_v2_override_only_on_v2() {
+        let dir = tmp_dir("pre_obj");
+        let base = dir.join("prebuilt").join("obj");
+        let v2 = dir.join("prebuilt").join("obj_v2");
+        fs::create_dir_all(&base).unwrap();
+        fs::create_dir_all(&v2).unwrap();
+        fs::write(base.join("a64_rt.o"), b"v3").unwrap();
+        fs::write(base.join("hos_main.o"), b"base").unwrap();
+        fs::write(v2.join("a64_rt.o"), b"v2").unwrap();
+        let bundle = Bundle { dir: dir.clone(), manifest: json!({}) };
+        assert_eq!(prebuilt_obj_path(&bundle, March::V3, "a64_rt.o"), base.join("a64_rt.o"));
+        assert_eq!(prebuilt_obj_path(&bundle, March::V2, "a64_rt.o"), v2.join("a64_rt.o"));
+        assert_eq!(prebuilt_obj_path(&bundle, March::V2, "hos_main.o"), base.join("hos_main.o"));
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn gen_flags_downgrades_v3_and_drops_fma_on_v2() {
+        let dir = tmp_dir("gen_flags");
+        let bundle = Bundle {
+            dir: dir.clone(),
+            manifest: json!({"flags": {"gen": ["-O2", "-march=x86-64-v3", "-mfma", "-ffp-contract=off"]}}),
+        };
+        assert_eq!(gen_flags(&bundle, March::V3), vec!["-O2", "-march=x86-64-v3", "-mfma", "-ffp-contract=off"]);
+        assert_eq!(gen_flags(&bundle, March::V2), vec!["-O2", "-march=x86-64-v2", "-ffp-contract=off"]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn kernel_flags_downgrade_on_v2() {
+        let flags = vec!["-O2".to_string(), "-march=x86-64-v3".to_string(), "-ffp-contract=off".to_string()];
+        assert_eq!(march_flags(flags.clone(), March::V3), flags);
+        assert_eq!(march_flags(flags, March::V2), vec!["-O2", "-march=x86-64-v2", "-ffp-contract=off"]);
     }
 }

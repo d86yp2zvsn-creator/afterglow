@@ -1224,6 +1224,27 @@ class TestFastReleaseKnobs(unittest.TestCase):
                 continue
             self.assertIn(f'export {k}="${{{k}-{v}}}"', apprun)
 
+    def test_v2_safe_cmd(self):
+        cmd = ["clang", "-O2", "-march=x86-64-v3", "-mfma", "-ffp-contract=off", "-c", "a64_rt.c", "-o", "a64_rt.o"]
+        self.assertEqual(
+            make_bundle.v2_safe_cmd(cmd),
+            ["clang", "-O2", "-march=x86-64-v2", "-ffp-contract=off", "-c", "a64_rt.c", "-o", "a64_rt.o"],
+        )
+
+    def test_host_sig_covers_extra_v2_cmds(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "h.c")
+            put(src, b"int x;\n")
+            dep = os.path.join(d, "h.d")
+            v3 = [["clang", "-O2", "-march=x86-64-v3", "-mfma", "-MD", "-MF", dep, "-c", src, "-o", os.path.join(d, "h.o")]]
+            v2a = [["clang", "-O2", "-march=x86-64-v2", "-MD", "-MF", dep, "-c", src, "-o", os.path.join(d, "h.o")]]
+            v2b = [["clang", "-O2", "-march=x86-64-v2", "-O1", "-MD", "-MF", dep, "-c", src, "-o", os.path.join(d, "h.o")]]
+            sig_plain = make_bundle.host_sig(v3, d, None, d)
+            sig_v2a = make_bundle.host_sig(v3, d, None, d, extra_cmds=v2a)
+            sig_v2b = make_bundle.host_sig(v3, d, None, d, extra_cmds=v2b)
+            self.assertNotEqual(sig_plain, sig_v2a)
+            self.assertNotEqual(sig_v2a, sig_v2b)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -178,9 +178,10 @@ def lift_sig(host=None):
     return h.hexdigest()
 
 
-def host_sig(cmds, gen, sysroot, scratch, kernels=None):
-    """What prebuilt/obj is made from: each host command's source, flags and the headers it reads (clang -MM, so
-    ../gpu/vk too), the kernels line; machine paths become placeholders so another checkout gives the same sig"""
+def host_sig(cmds, gen, sysroot, scratch, kernels=None, extra_cmds=None):
+    """What prebuilt/obj (and prebuilt/obj_v2) is made from: each host command's source, flags and the headers it
+    reads (clang -MM, so ../gpu/vk too), the kernels line; machine paths become placeholders so another checkout gives
+    the same sig"""
     import build
     subs = [(os.environ.get(k, ""), "{%s}" % n) for k, n in
             (("AG_FFMPEG_DIR", "ffmpeg"), ("AG_OPENSSL_DIR", "openssl"), ("AG_ZSTD_SRC", "zstd"))]
@@ -193,18 +194,24 @@ def host_sig(cmds, gen, sysroot, scratch, kernels=None):
         return t.replace(os.sep, "/")
     walk = None
     h = hashlib.sha256()
-    for key, src, c in sorted((norm(c[c.index("-c") + 1]), c[c.index("-c") + 1], c) for c in cmds):
-        h.update(("%s\0%s\0" % (key, "\0".join(norm(f) for f in flags_of(c, gen, sysroot)))).encode())
-        with open(src, "rb") as f:
-            h.update(f.read())
-        # (sa/build's afterglow_version.h changes every commit and gen with the lift; <scratch>/deps headers count)
-        inc = build.include_text(c, skip=(os.path.join(scratch, "sa", "build"), gen))
-        if inc is None and walk is None:
-            walk = sha_files(files_under("host", os.path.join("third_party", "ooz"),
-                                         os.path.join("third_party", "stb"))).encode()
-        h.update(inc or walk)
+    for group in (cmds, extra_cmds or ()):
+        for key, src, c in sorted((norm(c[c.index("-c") + 1]), c[c.index("-c") + 1], c) for c in group):
+            h.update(("%s\0%s\0" % (key, "\0".join(norm(f) for f in flags_of(c, gen, sysroot)))).encode())
+            with open(src, "rb") as f:
+                h.update(f.read())
+            # (sa/build's afterglow_version.h changes every commit and gen with the lift; <scratch>/deps headers count)
+            inc = build.include_text(c, skip=(os.path.join(scratch, "sa", "build"), gen))
+            if inc is None and walk is None:
+                walk = sha_files(files_under("host", os.path.join("third_party", "ooz"),
+                                             os.path.join("third_party", "stb"))).encode()
+            h.update(inc or walk)
     h.update(json.dumps(kernels and [norm(f) for f in kernels]).encode())
     return h.hexdigest()
+
+
+def v2_safe_cmd(cmd):
+    """Downgrade any -march=x86-64-v3 / -mfma flag so prebuilt/obj_v2 overrides run on x86-64-v2 CPUs."""
+    return ["-march=x86-64-v2" if t == "-march=x86-64-v3" else t for t in cmd if t != "-mfma"]
 
 
 def files_under(*rels, exts=(".py", ".c", ".h", ".cpp", ".txt")):
@@ -734,8 +741,8 @@ def main():
     a = p.parse_args()
     if a.kernels and not (a.fast and os.path.isfile(os.path.join(a.kernels, "prepare.py"))):
         p.error("--kernels needs --fast and a folder with prepare.py")
-    for k in (*FAST_LIFT, *FAST_BUILD):   # (the runtime headers and dry-run flags match --fast, never ambient env)
-        os.environ.pop(k, None)
+    for k in (*FAST_LIFT, *FAST_BUILD, "AFTERGLOW_HOST_V3", "AFTERGLOW_CHUNK_MARCH", "A64_FPX_FMA3"):
+        os.environ.pop(k, None)   # (the runtime headers and dry-run flags match --fast, never ambient env)
     if a.fast:
         os.environ.update(FAST_LIFT)
         os.environ.update(FAST_BUILD)
@@ -784,24 +791,38 @@ def main():
         man["flags"]["prof"] = on_pc(next(c for c in cmds
                                           if c[c.index("-c") + 1].replace("\\", "/").endswith("host/win/prof.c")))
     pre_obj = os.path.join(conv, "prebuilt", "obj")
+    pre_obj_v2 = os.path.join(conv, "prebuilt", "obj_v2")
     os.makedirs(pre_obj, exist_ok=True)
-    host = []
-    for c in cmds:
-        src = c[c.index("-c") + 1]
-        if src.endswith("code_000.c"):
-            continue
-        o = os.path.join(pre_obj, os.path.basename(c[c.index("-o") + 1]))
-        c = c[:c.index("-MD")] + ["-c", src, "-o", o]
-        host.append(c)
-    with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
-        for c, res in zip(host, ex.map(lambda c: subprocess.run(c, capture_output=True, text=True,
-                                                                  creationflags=BELOW_NORMAL | NO_WINDOW), host)):
-            if res.returncode:
-                raise SystemExit("compile failed: %s\n%s" % (" ".join(c), res.stderr))
+    host_dry = [c for c in cmds if not c[c.index("-c") + 1].endswith("code_000.c")]
+    host_v2_dry = [v2_safe_cmd(c) for c in host_dry if v2_safe_cmd(c) != c]
+
+    def compile_host(dry_cmds, dst_dir):
+        jobs = []
+        for c in dry_cmds:
+            src = c[c.index("-c") + 1]
+            o = os.path.join(dst_dir, os.path.basename(c[c.index("-o") + 1]))
+            jobs.append(c[:c.index("-MD")] + ["-c", src, "-o", o])
+        with concurrent.futures.ThreadPoolExecutor(a.jobs) as ex:
+            for c, res in zip(jobs, ex.map(lambda c: subprocess.run(c, capture_output=True, text=True,
+                                                                      creationflags=BELOW_NORMAL | NO_WINDOW), jobs)):
+                if res.returncode:
+                    raise SystemExit("compile failed: %s\n%s" % (" ".join(c), res.stderr))
+        return jobs
+
+    host = compile_host(host_dry, pre_obj)
     man["prebuilt_objs"] = sorted(os.path.basename(c[-1]) for c in host)
+    if host_v2_dry:
+        if os.path.isdir(pre_obj_v2):
+            shutil.rmtree(pre_obj_v2)
+        os.makedirs(pre_obj_v2, exist_ok=True)
+        host_v2 = compile_host(host_v2_dry, pre_obj_v2)
+        assert {os.path.basename(c[-1]) for c in host_v2}.issubset(set(man["prebuilt_objs"]))
+        print("v2-safe runtime overrides: %d" % len(host_v2))
+    elif os.path.isdir(pre_obj_v2):
+        shutil.rmtree(pre_obj_v2)
     # (code_000.c is the empty stand-in chunk for the chunk flags; chunks compile on the player's PC)
-    man["host_sig"] = host_sig([c for c in cmds if not c[c.index("-c") + 1].endswith("code_000.c")], gen, sysroot,
-                               scratch, man["flags"].get("kernels"))
+    man["host_sig"] = host_sig(host_dry, gen, sysroot, scratch, man["flags"].get("kernels"),
+                               extra_cmds=host_v2_dry or None)
     print("host and runtime objects: %d" % len(host))
 
     if a.mingw:
