@@ -9,19 +9,28 @@ Without the file (or with --rechunk) the boundaries come from the sizes, as befo
 write()'s test is `size >= chunk_bytes`. chunk_bytes is a Boundaries instance: an int whose reflected comparison
 (__le__, which Python tries first for a subclass on the right) decides from the function just emitted.
 
-The functions' C is made by several processes (fork, so Linux and macOS; one process elsewhere): each emits a run of
-consecutive functions from the lifter as it stands, and write() takes the texts in its own order, as if it had made
-them. The lifter's counters (stats, unhandled, ijump, and any passed in `counters`, such as poll.stats) get each
-process's additions. The output is the one-process output, byte for byte (tests/test_parallel_emit.py).
+The functions' C is made by several processes (fork on Linux and macOS; lightweight sharded worker subprocesses on
+Windows): each emits a run of consecutive functions from the lifter as it stands, and write() takes the texts in its own
+order, as if it had made them. The lifter's counters (stats, unhandled, ijump, and any passed in `counters`, such as
+codegen.stats) get each process's additions. The output is the one-process output, byte for byte
+(tests/test_parallel_emit.py).
 """
 import bisect
 import collections
 import multiprocessing
 import os
+import pickle
+import queue
 import re
+import struct
+import subprocess
+import sys
+import tempfile
+import threading
 
-import a64_lift
-import lifted_c
+if __name__ != "__main__":
+    import a64_lift
+    import lifted_c
 
 FILE = "chunks.txt"
 
@@ -99,7 +108,30 @@ def _emit_run(es):
 
 
 def _available_gb():
-    """MemAvailable from /proc/meminfo in GB (None where there is none)"""
+    """Available physical memory in GB (Windows GlobalMemoryStatusEx, Linux /proc/meminfo, else None)"""
+    if os.name == "nt":
+        try:
+            import ctypes
+
+            class MEMORYSTATUSEX(ctypes.Structure):
+                _fields_ = [
+                    ("dwLength", ctypes.c_ulong),
+                    ("dwMemoryLoad", ctypes.c_ulong),
+                    ("ullTotalPhys", ctypes.c_ulonglong),
+                    ("ullAvailPhys", ctypes.c_ulonglong),
+                    ("ullTotalPageFile", ctypes.c_ulonglong),
+                    ("ullAvailPageFile", ctypes.c_ulonglong),
+                    ("ullTotalVirtual", ctypes.c_ulonglong),
+                    ("ullAvailVirtual", ctypes.c_ulonglong),
+                    ("ullAvailExtendedVirtual", ctypes.c_ulonglong),
+                ]
+            st = MEMORYSTATUSEX()
+            st.dwLength = ctypes.sizeof(st)
+            if ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(st)):
+                return st.ullAvailPhys / (1024 ** 3)
+        except Exception:
+            pass
+        return None
     try:
         with open("/proc/meminfo", encoding="ascii") as f:
             for line in f:
@@ -111,31 +143,289 @@ def _available_gb():
 
 
 def emit_jobs():
-    """Processes for the emit: AFTERGLOW_LIFT_JOBS, else the cores this process may use (at most 16; each holds its run's
-    texts and the pages of the lift it touches), and at most one per 2 GB of available memory: a Steam Deck (16 GB) ran
-    out with 8, and the system's out-of-memory handling stopped the lift ("lift.py stopped (signal 15): BrokenPipeError")
-    or one worker (the update then sat at "jump tables" for good). 1 where there is no fork"""
-    if "fork" not in multiprocessing.get_all_start_methods():
-        return 1
+    """Processes for the emit: AFTERGLOW_LIFT_JOBS, else the cores this process may use, bounded by available memory.
+    Linux/macOS use fork (at most 16, one per 2 GB available: a Steam Deck with 16 GB ran out with 8); Windows uses
+    sharded worker subprocesses (at most 12, leaving 3 GB headroom + 1.5 GB per worker)."""
     if os.environ.get("AFTERGLOW_LIFT_JOBS"):
         return max(1, int(os.environ["AFTERGLOW_LIFT_JOBS"]))
+    has_fork = "fork" in multiprocessing.get_all_start_methods()
     try:
         n = len(os.sched_getaffinity(0))
     except AttributeError:
         n = os.cpu_count() or 1
-    n = max(1, min(16, n))
     gb = _available_gb()
+    if has_fork:
+        n = max(1, min(16, n))
+        if gb is not None:
+            n = max(1, min(n, int(gb // 2)))
+        return n
+    n = max(1, min(12, n - 2 if n >= 4 else n))
     if gb is not None:
-        n = max(1, min(n, int(gb // 2)))
+        n = max(1, min(n, int(max(0.0, gb - 3.0) // 1.5)))
     return n
 
 
+class _ShardDict(dict):
+    """Per-batch slice of L.funcs whose membership test (`f in L.funcs`) still sees every function in the lift."""
+    __slots__ = ("_all_keys",)
+
+    def __init__(self, shard, all_keys):
+        super().__init__(shard)
+        self._all_keys = all_keys
+
+    def __contains__(self, k):
+        return k in self._all_keys
+
+
+def _read_exact(stream, n):
+    buf = bytearray()
+    while len(buf) < n:
+        chunk = stream.read(n - len(buf))
+        if not chunk:
+            return None
+        buf.extend(chunk)
+    return bytes(buf)
+
+
+def _read_frame(stream):
+    hdr = _read_exact(stream, 4)
+    if hdr is None:
+        return None
+    (size,) = struct.unpack("<I", hdr)
+    return _read_exact(stream, size)
+
+
+def _write_frame(stream, payload):
+    stream.write(struct.pack("<I", len(payload)))
+    stream.write(payload)
+    stream.flush()
+
+
+_current_lifter = None   # (set by write(): allows _emit_spawn to find L even when emit is a closure)
+
+
+def _spawn_counter_slots(L, counters):
+    """Map each counter object in `counters` to a known worker counter name, or None if an unknown counter is present."""
+    known = {id(L.stats): "stats", id(L.unhandled): "unhandled", id(L.ijump): "ijump"}
+    cg = sys.modules.get("codegen")
+    if cg is not None and hasattr(cg, "stats"):
+        known[id(cg.stats)] = "codegen"
+    slots = []
+    for c in counters:
+        name = known.get(id(c))
+        if name is None:
+            return None
+        slots.append(name)
+    return slots
+
+
+def _emit_spawn(L, emit, order, texts, counters, jobs, run=500, on_emit=None):
+    """Emit functions in parallel via lightweight sharded subprocesses (no fork required; works on Windows embedded Python)."""
+    slots = _spawn_counter_slots(L, counters)
+    if slots is None:
+        return None
+    before_pcs = set(getattr(L, "before", None) or ())
+    wrap = getattr(L, "_ag_wrap", None) or {}
+    parent_only = set()
+    for e in order:
+        if e in wrap or (before_pcs and not before_pcs.isdisjoint(L.funcs[e][0])):
+            parent_only.add(e)
+    installed = [m for m in ("insn", "lift_fixes", "seeds", "codegen") if m in sys.modules]
+    shared = {
+        "sys_path": list(sys.path),
+        "installed": installed,
+        "counter_slots": slots,
+        "all_funcs": frozenset(L.funcs),
+        "entries": L.entries,
+        "hooks": L.hooks,
+        "plt": L.plt,
+        "names": L.names if L.comments else {},
+        "comments": L.comments,
+        "no_local": L.no_local,
+        "jt": L.jt,
+        "after": getattr(L, "after", {}),
+        "devirt": getattr(L, "devirt", {}),
+        "setjmp_owner": getattr(L, "setjmp_owner", {}),
+        "v8_entry": getattr(L, "v8_entry", {}),
+        "v8_catch": getattr(L, "v8_catch", {}),
+        "_ag_eh": getattr(L, "_ag_eh", None),
+        "_ag_flag_live": getattr(L, "_ag_flag_live", None),
+        "_ag_callabi": getattr(L, "_ag_callabi", None),
+        "_ag_hle": getattr(L, "_ag_hle", None),
+    }
+
+    def _gen():
+        fd, shared_path = tempfile.mkstemp(prefix="ag_emit_", suffix=".pkl")
+        try:
+            with os.fdopen(fd, "wb") as f:
+                pickle.dump(shared, f, protocol=pickle.HIGHEST_PROTOCOL)
+        except BaseException:
+            try:
+                os.remove(shared_path)
+            except OSError:
+                pass
+            raise
+
+        batch_size = min(3000, max(run, len(order) // max(1, jobs * 4)))
+        batches = [order[i:i + batch_size] for i in range(0, len(order), batch_size)]
+        n_workers = min(jobs, len(batches))
+        cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+        procs = []
+        work_q = queue.Queue()
+        done_q = queue.Queue()
+        threads = []
+        pcr = a64_lift.pc_relative
+
+        def worker_loop(proc):
+            try:
+                while True:
+                    item = work_q.get()
+                    if item is None:
+                        break
+                    idx, payload = item
+                    _write_frame(proc.stdin, payload)
+                    resp = _read_frame(proc.stdout)
+                    if resp is None:
+                        raise EOFError("emit worker exited before replying")
+                    out, deltas = pickle.loads(resp)
+                    done_q.put((idx, out, deltas, None))
+            except BaseException as exc:
+                done_q.put((-1, None, None, exc))
+
+        def submit(idx):
+            es = batches[idx]
+            worker_es = [e for e in es if e not in parent_only]
+            if not worker_es:
+                done_q.put((idx, [], None, None))
+                return
+            batch_funcs = {}
+            batch_texts = {}
+            for e in worker_es:
+                bf = L.funcs[e]
+                batch_funcs[e] = bf
+                for pc, (k, w) in bf[0].items():
+                    if k[0] == "op":
+                        tk = (w, pc) if pcr(w) else w
+                        if tk not in batch_texts:
+                            batch_texts[tk] = texts[tk]
+            payload = pickle.dumps((worker_es, batch_funcs, batch_texts), protocol=pickle.HIGHEST_PROTOCOL)
+            work_q.put((idx, payload))
+
+        done = 0
+        emitted = 0
+        failed = False
+        try:
+            cmd = [sys.executable, os.path.abspath(__file__), "--emit-worker", shared_path]
+            for _ in range(n_workers):
+                p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                     bufsize=1 << 20, creationflags=cflags)
+                procs.append(p)
+                t = threading.Thread(target=worker_loop, args=(p,), daemon=True)
+                t.start()
+                threads.append(t)
+
+            max_in_flight = n_workers * 2
+            next_submit = 0
+            while next_submit < len(batches) and next_submit < max_in_flight:
+                submit(next_submit)
+                next_submit += 1
+
+            ready = {}
+            while done < len(batches):
+                while done not in ready:
+                    idx, out, deltas, exc = done_q.get()
+                    if exc is not None:
+                        failed = True
+                        break
+                    ready[idx] = (out, deltas)
+                if failed:
+                    print("emit: a worker process stopped (out of memory?): the last %d of %d runs are emitted in this process"
+                          % (len(batches) - done, len(batches)), flush=True)
+                    break
+                out, deltas = ready.pop(done)
+                if deltas is not None:
+                    for c, d in zip(counters, deltas):
+                        for k, v in d.items():
+                            c[k] = c.get(k, 0) + v
+                es = batches[done]
+                if next_submit < len(batches):
+                    submit(next_submit)
+                    next_submit += 1
+                done += 1
+                if parent_only and any(e in parent_only for e in es):
+                    it = iter(out)
+                    merged = [(e,) + tuple(emit(e, texts)) if e in parent_only else next(it) for e in es]
+                else:
+                    merged = out
+                emitted += len(merged)
+                if on_emit is not None:
+                    on_emit(len(merged))
+                print("emit: %d/%d functions (%.0f%%)" % (emitted, len(order), 100.0 * emitted / len(order)),
+                      flush=True)
+                yield from merged
+        finally:
+            if failed or done < len(batches):
+                for p in procs:
+                    try:
+                        p.terminate()
+                    except OSError:
+                        pass
+            for _ in procs:
+                work_q.put(None)
+            for t in threads:
+                t.join(timeout=5)
+            for p in procs:
+                for stream in (p.stdin, p.stdout):
+                    try:
+                        if stream:
+                            stream.close()
+                    except (OSError, ValueError):
+                        pass
+                try:
+                    p.wait(timeout=5)
+                except subprocess.TimeoutExpired:
+                    p.kill()
+                    p.wait()
+            try:
+                os.remove(shared_path)
+            except OSError:
+                pass
+        if failed:
+            for es in batches[done:]:
+                batch_out = [(e,) + tuple(emit(e, texts)) for e in es]
+                if on_emit is not None:
+                    on_emit(len(batch_out))
+                yield from batch_out
+
+    return _gen()
+
+
 def parallel_emit(emit, order, texts, counters, jobs, run=500, on_emit=None):
-    """(e, text, refs) for every function of order, in order, emitted by `jobs` forked processes. A worker that dies
-    (stopped for memory) ends the pool with an error instead of a wait forever (multiprocessing.Pool's imap never
-    returns then); the runs not done yet are emitted here, one process."""
+    """(e, text, refs) for every function of order, in order, emitted by `jobs` worker processes (fork on Unix,
+    sharded worker subprocesses on Windows). A worker that dies (stopped for memory) ends the pool cleanly and
+    emits the remaining runs in this process."""
     global _job
     if jobs <= 1 or len(order) < 2 * run:
+        batch = 0
+        for e in order:
+            yield (e,) + tuple(emit(e, texts))
+            batch += 1
+            if on_emit is not None and batch >= 200:
+                on_emit(batch)
+                batch = 0
+        if on_emit is not None and batch:
+            on_emit(batch)
+        return
+    if "fork" not in multiprocessing.get_all_start_methods():
+        L = getattr(emit, "__self__", None) or _current_lifter
+        if L is None:
+            cg = sys.modules.get("codegen")
+            L = getattr(cg, "_lifter", None) if cg is not None else None
+        if L is not None:
+            gen = _emit_spawn(L, emit, order, texts, counters, jobs, run=run, on_emit=on_emit)
+            if gen is not None:
+                yield from gen
+                return
         batch = 0
         for e in order:
             yield (e,) + tuple(emit(e, texts))
@@ -203,9 +493,13 @@ def write(L, gen_dir, img_dir, rechunk=False, counters=(), jobs=None, on_emit=No
             raise SystemExit("chunks: write() asked for f_%08x, the emit made %s" % (e, "f_%08x" % got[0] if got else "nothing"))
         return got[1], got[2]
     L.emit_function = emit_function
+    global _current_lifter
+    prev_lifter = _current_lifter
+    _current_lifter = L
     try:
         files = L.write(gen_dir, chunk_bytes=b)
     finally:
+        _current_lifter = prev_lifter
         del L.emit_function
         if made is not None:
             made.close()   # (the processes go now, not when the generator is collected)
@@ -227,7 +521,7 @@ def write(L, gen_dir, img_dir, rechunk=False, counters=(), jobs=None, on_emit=No
     return files
 
 
-HEAD = lifted_c.HEAD_NOTED
+HEAD = lifted_c.HEAD_NOTED if __name__ != "__main__" else None
 PART = re.compile(r"code_(\d{3})_(\d+)\.c")
 HOT_PIECE = re.compile(r"code_hot_\d+\.c")   # (nx2/split_hot.py's pieces of code_hot.c)
 # (a function's compile time grows with the square of its size: LLVM's passes over one function of tens of thousands of blocks. Fitted to
@@ -305,3 +599,75 @@ def split_big(gen_dir, files, budget=None):
             os.remove(os.path.join(gen_dir, f))
     write_costs(gen_dir, costs)
     return made
+
+
+def _worker_main(shared_path):
+    """Subprocess entry point for Windows/non-fork parallel emission (chunks.py --emit-worker <shared.pkl>)."""
+    # Keep fd 1 purely for binary framed replies; send any stray print() from module install to stderr.
+    proto_fd = os.dup(1)
+    os.dup2(2, 1)
+    sys.stdout = sys.stderr
+    proto_out = os.fdopen(proto_fd, "wb", buffering=1 << 20)
+    proto_in = sys.stdin.buffer
+    with open(shared_path, "rb") as f:
+        shared = pickle.load(f)
+    for p in reversed(shared["sys_path"]):
+        if p not in sys.path:
+            sys.path.insert(0, p)
+    import a64_lift as _a64_lift
+    mods = {}
+    for name in shared["installed"]:
+        m = __import__(name)
+        m.install()
+        mods[name] = m
+    wL = object.__new__(_a64_lift.Lifter)
+    wL.img = None
+    wL.entries = shared["entries"]
+    wL.hooks = shared["hooks"]
+    wL.plt = shared["plt"]
+    wL.names = shared["names"]
+    wL.comments = shared["comments"]
+    wL.no_local = shared["no_local"]
+    wL.jt = shared["jt"]
+    wL.after = shared["after"]
+    wL.before = {}
+    wL.devirt = shared["devirt"]
+    wL.setjmp_owner = shared["setjmp_owner"]
+    wL.v8_entry = shared["v8_entry"]
+    wL.v8_catch = shared["v8_catch"]
+    wL.stats = collections.Counter()
+    wL.unhandled = collections.Counter()
+    wL.ijump = collections.Counter()
+    if shared["_ag_eh"] is not None:
+        wL._ag_eh = shared["_ag_eh"]
+    if shared["_ag_flag_live"] is not None:
+        wL._ag_flag_live = shared["_ag_flag_live"]
+    if shared["_ag_callabi"] is not None:
+        wL._ag_callabi = shared["_ag_callabi"]
+    if shared["_ag_hle"] is not None:
+        wL._ag_hle = shared["_ag_hle"]
+    all_funcs = shared["all_funcs"]
+    cg = mods.get("codegen")
+    slot_map = {"stats": wL.stats, "unhandled": wL.unhandled, "ijump": wL.ijump}
+    if cg is not None and hasattr(cg, "stats"):
+        slot_map["codegen"] = cg.stats
+    slots = [slot_map[s] for s in shared["counter_slots"]]
+    while True:
+        raw = _read_frame(proto_in)
+        if raw is None:
+            break
+        es, batch_funcs, batch_texts = pickle.loads(raw)
+        for c in slots:
+            c.clear()
+        wL.funcs = _ShardDict(batch_funcs, all_funcs)
+        out = [(e,) + tuple(wL.emit_function(e, batch_texts)) for e in es]
+        deltas = [dict(c) for c in slots]
+        _write_frame(proto_out, pickle.dumps((out, deltas), protocol=pickle.HIGHEST_PROTOCOL))
+    proto_out.close()
+
+
+if __name__ == "__main__":
+    if len(sys.argv) == 3 and sys.argv[1] == "--emit-worker":
+        _worker_main(sys.argv[2])
+        sys.exit(0)
+    raise SystemExit("usage: chunks.py --emit-worker <shared.pkl>")
