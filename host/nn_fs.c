@@ -9,6 +9,7 @@
 #include "gparam_fx.h"
 #include "alt_files.h"
 #include <ctype.h>
+#include <errno.h>
 #include <stdio.h>
 #include <stdlib.h>
 #define WIN32_LEAN_AND_MEAN
@@ -544,16 +545,40 @@ static uint64_t read_at(Ctx *c, uint64_t id, int64_t off, uint64_t buf, uint64_t
     }
     const int away = hos_vcore_away();   /* (as OpenFile: no core held through the read) */
     hos_commit(buf, size);   /* (the kernel writes it: a page only reserved fails the read, it does not fault) */
+    BOOL ok = TRUE;
+    DWORD err = 0;
+    int en = 0;
     while (done < size) {
         OVERLAPPED ov = {0};
         int64_t o = off + (int64_t)done;
         ov.Offset = (DWORD)o;
         ov.OffsetHigh = (DWORD)(o >> 32);
         DWORD chunk = (DWORD)(size - done > 0x40000000 ? 0x40000000 : size - done), got = 0;
-        if (!ReadFile(fh->h, GP(buf + done), chunk, &got, &ov) || !got) break;
+#ifndef _WIN32
+        errno = 0;   /* (the posix ReadFile's EOF path sets no errno) */
+#endif
+        ok = ReadFile(fh->h, GP(buf + done), chunk, &got, &ov);
+        if (!ok) {
+            err = GetLastError();   /* (posix maps EFAULT and EIO both to 87: errno tells them apart) */
+#ifndef _WIN32
+            en = errno;
+#endif
+        }
+        if (!ok || !got) break;
         done += got;
     }
     if (away) hos_vcore_back();
+    LARGE_INTEGER fsz = {0};
+    static int fail_lines;
+    if (done < size && (!GetFileSizeEx(fh->h, &fsz) || off + (int64_t)done < fsz.QuadPart)
+            && __atomic_fetch_add(&fail_lines, 1, __ATOMIC_RELAXED) < 50) {
+        char why[64] = "ReadFile returned 0 bytes";
+        if (!ok) snprintf(why, sizeof why, "ReadFile failed, error %lu, errno %d", (unsigned long)err, en);
+        const uint64_t ga = buf & 0x00FFFFFFFFFFFFFFULL;   /* (the tag byte GP's A64_PTR drops) */
+        hos_log("fs: read failed: %s at %lld, %llu bytes: %llu read of %lld, %s, buf %#llx (%s the guest window)",
+                fh->path, (long long)off, (unsigned long long)size, (unsigned long long)done, (long long)fsz.QuadPart,
+                why, (unsigned long long)buf, size <= HOS_GUEST_SPACE && ga <= HOS_GUEST_SPACE - size ? "inside" : "outside");
+    }
     HOS_WRITTEN(GP(buf), (size_t)done);   /* (into guest memory: the GPU may read it) */
     if (hos_trace || fs_trace()) hos_log("fs: ReadFile(handle=%llu, path=%s, off=%lld, size=%llu) -> read=%llu",
             (unsigned long long)id, fh->path, (long long)off, (unsigned long long)size, (unsigned long long)done);

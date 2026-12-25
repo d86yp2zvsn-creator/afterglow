@@ -92,6 +92,10 @@ def save_tests(s):
     o2 = s.run("check a.bin %d 1" % N)
     expect("round trip: written, read back in the next start", "saved whole (%d bytes)" % N in o and same(o2, "check", 1) and
            "0 old copies removed" in o and not s.copies(), "not read back whole", o + o2)
+    o = s.run("inject fail-read", "check a.bin %d 1" % N, "check a.bin %d 1" % N)
+    expect("a failed read names its error and buffer (host/nn_fs.c read_at), once",
+           o.count("fs: read failed: ") == 1 and "0 read of %d, ReadFile failed, error 998, errno 0" % N in o and
+           "(inside the guest window)" in o and same(o, "check", 1), "no failure line", o)
     o = s.run("open 0 a.bin 6", "write 0 0 %d 2" % N, "close 0", "disk a.bin %d 2" % N)
     o2 = s.run("check a.bin %d 2" % N)
     expect("overwrite: the new save replaces the old whole", same(o, "disk", 2) and same(o2, "check", 2) and not s.copies(),

@@ -6,14 +6,15 @@
      delete NAME | rename FROM TO | mkdir NAME | rmtree NAME (DeleteDirectoryRecursively)
      check NAME LEN SEED (read back through nn::fs) | disk NAME LEN SEED (the file itself) | hold NAME | release
      copies (how many copies <user>\atomic holds now)
-     crash (the process dies here) | inject fail-rename|fail-move|fail-all|crash-pub|crash-flush (the next publish) */
+     crash (the process dies here) | inject fail-rename|fail-move|fail-all|crash-pub|crash-flush (the next publish)
+     inject fail-read (the next nn::fs read fails once with ERROR_NOACCESS) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <stdint.h>
 #include <windows.h>
 
 /* ---- failures put into the publish step (nn_fs.c's calls go through these) ---- */
-static int inject;   /* 1 fail-rename, 2 fail-move, 3 fail-all, 4 crash-pub, 5 crash-flush */
+static int inject;   /* 1 fail-rename, 2 fail-move, 3 fail-all, 4 crash-pub, 5 crash-flush, 6 fail-read */
 static int is_pub(HANDLE h) {
     WCHAR p[MAX_PATH];
     const DWORD n = GetFinalPathNameByHandleW(h, p, MAX_PATH, 0);
@@ -27,6 +28,10 @@ static void die(const char *why) {
 static BOOL t_WriteFile(HANDLE h, LPCVOID b, DWORD n, LPDWORD put, LPOVERLAPPED ov) {
     if (inject == 4 && is_pub(h)) { WriteFile(h, b, n / 2, put, ov); die("halfway through writing the copy out"); }
     return WriteFile(h, b, n, put, ov);
+}
+static BOOL t_ReadFile(HANDLE h, LPVOID b, DWORD n, LPDWORD got, LPOVERLAPPED ov) {
+    if (inject == 6 && ov) { inject = 0; *got = 0; SetLastError(ERROR_NOACCESS); return FALSE; }
+    return ReadFile(h, b, n, got, ov);
 }
 static BOOL t_FlushFileBuffers(HANDLE h) {
     if (inject == 5 && is_pub(h)) die("after the copy is written out, before it replaces the file");
@@ -46,12 +51,14 @@ static BOOL t_CopyFileA(LPCSTR a, LPCSTR b, BOOL f) {
     return CopyFileA(a, b, f);
 }
 #define WriteFile t_WriteFile
+#define ReadFile t_ReadFile
 #define FlushFileBuffers t_FlushFileBuffers
 #define SetFileInformationByHandle t_SetFileInformationByHandle
 #define MoveFileExA t_MoveFileExA
 #define CopyFileA t_CopyFileA
 #include "nn_fs.c"
 #undef WriteFile
+#undef ReadFile
 #undef FlushFileBuffers
 #undef CopyFileA
 
@@ -225,7 +232,7 @@ int main(int argc, char **argv) {
         } else if (!strcmp(s, "inject")) {
             const char *k = NEXT;
             inject = !strcmp(k, "fail-rename") ? 1 : !strcmp(k, "fail-move") ? 2 : !strcmp(k, "fail-all") ? 3 :
-                     !strcmp(k, "crash-pub") ? 4 : !strcmp(k, "crash-flush") ? 5 : 0;
+                     !strcmp(k, "crash-pub") ? 4 : !strcmp(k, "crash-flush") ? 5 : !strcmp(k, "fail-read") ? 6 : 0;
             if (!inject) { printf("unknown inject %s\n", k); return 2; }
         } else {
             printf("unknown step %s\n", s);
