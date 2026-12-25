@@ -48,6 +48,15 @@ typedef struct AfterglowGameApi {
     uint64_t p_hos_program_id;
     uint64_t p_hos_thread_exit_hook;
     uint64_t p_hos_thread_start_hook;
+    uint32_t p_hos_plugin_module_count;
+    const char *const *p_hos_plugin_module_name;
+    const uint64_t *p_hos_plugin_module_base;
+    const uint64_t *p_hos_plugin_module_size;
+    const uint8_t (*p_hos_plugin_module_build_id)[32];
+    uint32_t p_hos_site_count;
+    const uint64_t *p_hos_site_addr;
+    const uint32_t *p_hos_site_word;
+    unsigned char *p_hos_site_armed;
 } AfterglowGameApi;
 /* the host library's private filled-in pointer; the game library exports its table as afterglow_game_api */
 extern const AfterglowGameApi *afterglow_game_api_ptr;
@@ -96,6 +105,15 @@ static inline void f_83b95730(Ctx *A64_NOESC c) { afterglow_game_api_ptr->p_f_83
 #define hos_program_id (afterglow_game_api_ptr->p_hos_program_id)
 #define hos_thread_exit_hook (afterglow_game_api_ptr->p_hos_thread_exit_hook)
 #define hos_thread_start_hook (afterglow_game_api_ptr->p_hos_thread_start_hook)
+#define hos_plugin_module_count (afterglow_game_api_ptr->p_hos_plugin_module_count)
+#define hos_plugin_module_name (afterglow_game_api_ptr->p_hos_plugin_module_name)
+#define hos_plugin_module_base (afterglow_game_api_ptr->p_hos_plugin_module_base)
+#define hos_plugin_module_size (afterglow_game_api_ptr->p_hos_plugin_module_size)
+#define hos_plugin_module_build_id (afterglow_game_api_ptr->p_hos_plugin_module_build_id)
+#define hos_site_count (afterglow_game_api_ptr->p_hos_site_count)
+#define hos_site_addr (afterglow_game_api_ptr->p_hos_site_addr)
+#define hos_site_word (afterglow_game_api_ptr->p_hos_site_word)
+#define hos_site_armed (afterglow_game_api_ptr->p_hos_site_armed)
 #endif
 #ifdef __cplusplus
 }

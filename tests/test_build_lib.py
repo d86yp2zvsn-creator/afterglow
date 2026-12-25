@@ -2,10 +2,12 @@
 
 These are the pieces of --lib that a wrong byte can break silently: a malformed export list stops the
 launcher link, a stub that is not filtered collides with the host, and a table field the entry forgets
-is a null call at runtime. No compiler or linker runs here.
+is a null call at runtime. Only the plugin table tests compile, and only with clang on PATH.
 """
 import os
 import re
+import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -13,6 +15,8 @@ from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, os.path.join(ROOT, "scripts"))
+sys.path.insert(0, os.path.join(ROOT, "lifter"))
+import addr_hooks  # noqa: E402
 import build_lib  # noqa: E402
 
 
@@ -221,7 +225,7 @@ class TestGameEntry(unittest.TestCase):
 
     def test_every_table_field_is_initialised_and_the_entry_is_exported(self):
         fields = self.fields()
-        self.assertEqual(len(fields), 38)
+        self.assertEqual(len(fields), 47)
         with tempfile.TemporaryDirectory() as d:
             path = os.path.join(d, "afterglow_game_entry.c")
             build_lib.write_game_entry(path)
@@ -236,6 +240,81 @@ class TestGameEntry(unittest.TestCase):
         self.assertIn("return hos_main(argc, argv);", entry)
         self.assertIn("afterglow_game_api DATA", game_def)
         self.assertIn("afterglow_game_main", game_def)
+
+
+class TestPluginTables(unittest.TestCase):
+    """gen/a64_plugin.c's tables in --lib: the host reads them through the API table, never by its own definitions."""
+    GEN = os.path.join(ROOT, "host", "hos_plugin_gen.c")
+
+    def defaults(self):
+        return [l for l in open(self.GEN).read().splitlines() if l.startswith("__attribute__((weak))")]
+
+    def test_every_gen_table_is_in_the_api_and_the_entry(self):
+        names = [re.search(r"\b(hos_\w+)", l).group(1) for l in self.defaults()]
+        self.assertEqual(len(names), 9)
+        self.assertEqual(names, build_lib.PLUGIN)
+        self.assertEqual(self.defaults(), build_lib.PLUGIN_DEFAULTS)
+        api = open(os.path.join(ROOT, "host", "hos_game_api.h")).read()
+        fields = TestGameEntry.fields(self)
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "afterglow_game_entry.c")
+            build_lib.write_game_entry(path)
+            entry = open(path).read()
+        for n in names:
+            self.assertIn("p_" + n, fields, n)
+            self.assertIn("#define %s (afterglow_game_api_ptr->p_%s)" % (n, n), api, n)
+            self.assertIn("afterglow_game_api.p_%s = %s;" % (n, n), entry, n)
+
+    def cc(self, d, out, srcs, *flags):
+        clang = shutil.which("clang")
+        if not clang or not build_lib._tool(["llvm-nm", "nm"]):
+            self.skipTest("needs clang and nm")
+        gen = os.path.join(d, "gen")
+        os.makedirs(gen, exist_ok=True)
+        for h in ("a64_suyu.h", "a64_fpx.h"):   # (made by a lift; the entry needs none of them)
+            open(os.path.join(gen, h), "w").close()
+        cmd = [clang, "-O1", "-fPIC", "-I" + os.path.join(ROOT, "host"), "-I" + gen,
+               "-I" + os.path.join(ROOT, "third_party", "a64-kit", "rt"), *flags, "-o", out, *srcs]
+        r = subprocess.run(cmd, cwd=d, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        self.assertEqual(r.returncode, 0, r.stdout[-3000:])
+        return out
+
+    def game_lib(self, d, sites):
+        got = addr_hooks.Installed()
+        got.sites = sites
+        addr_hooks.write_c(d, None, {"modules": []}, got)
+        entry = os.path.join(d, "afterglow_game_entry.c")
+        build_lib.write_game_entry(entry)
+        # no -z defs: the game gen and the host stay unresolved here
+        return self.cc(d, os.path.join(d, "afterglow_game.so"), [os.path.join(d, "a64_plugin.c"), entry], "-shared")
+
+    def test_zero_site_lift_links_every_table(self):
+        with tempfile.TemporaryDirectory() as d:
+            lib = self.game_lib(d, [])
+            nm = build_lib._tool(["llvm-nm", "nm"])
+            r = subprocess.run([nm, "-u", lib], stdout=subprocess.PIPE, text=True)
+            undefined = {l.split()[-1] for l in r.stdout.splitlines() if l.strip()}
+            self.assertEqual(sorted(undefined & set(build_lib.PLUGIN)), [])
+            r = subprocess.run([nm, "--defined-only", "-P", lib], stdout=subprocess.PIPE, text=True)
+            kind = {l.split()[0]: l.split()[1] for l in r.stdout.splitlines() if l.split()[0] in build_lib.PLUGIN}
+            self.assertEqual(sorted(kind), sorted(build_lib.PLUGIN))
+            # the lift's 6 tables are strong and win; only the 3 site tables it leaves out fall back to the weak defaults
+            weak = sorted(n for n, k in kind.items() if k in "VvWw")
+            self.assertEqual(weak, ["hos_site_addr", "hos_site_armed", "hos_site_word"])
+
+    def test_host_lib_object_no_longer_clashes_with_the_game(self):
+        with tempfile.TemporaryDirectory() as d:
+            lib = self.game_lib(d, [(0x80001000, 0xd503201f, "main", 0x1000)])
+            host = self.cc(d, os.path.join(d, "monolithic.o"), [self.GEN], "-c")
+            exports = set(build_lib._nm_defined([host]))
+            self.assertEqual(sorted(exports), sorted(build_lib.PLUGIN))
+            with self.assertRaises(SystemExit) as cm:
+                build_lib.check_game_symbols(lib, exports)
+            self.assertIn("defines 9 symbol(s) exported by the host", str(cm.exception))
+            host = self.cc(d, os.path.join(d, "lib.o"), [self.GEN], "-c", "-DAFTERGLOW_GAME_LIB")
+            exports = set(build_lib._nm_defined([host]))
+            self.assertEqual(exports, set())
+            self.assertGreater(build_lib.check_game_symbols(lib, exports), 0)
 
 
 if __name__ == "__main__":

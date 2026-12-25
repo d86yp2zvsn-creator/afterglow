@@ -28,6 +28,7 @@
 #endif
 
 /* gen/a64_plugin.c (every lift; hos_plugin_gen.c has empty stand-ins for a gen without it) */
+#ifndef AFTERGLOW_GAME_LIB   /* (lib mode: hos_game_api.h reads them from the game library's table) */
 extern const uint32_t hos_plugin_module_count;
 extern const char *const hos_plugin_module_name[];
 extern const uint64_t hos_plugin_module_base[], hos_plugin_module_size[];
@@ -36,6 +37,7 @@ extern const uint32_t hos_site_count;
 extern const uint64_t hos_site_addr[];
 extern const uint32_t hos_site_word[];
 extern unsigned char hos_site_armed[];
+#endif
 
 static LichiiPlugin s_plugin;   /* the plugin's struct, copied up to the size both sides know (as Lichii) */
 static int s_loaded, s_net, s_real;
