@@ -17,7 +17,7 @@
         pkgs.rust-bin.stable.${rustVersion}.default.override { targets = [ "x86_64-pc-windows-gnu" ]; };
       python = pkgs.python3.withPackages (p: [ p.lz4 ]);
       toolchain = [ pkgs.clang pkgs.lld pkgs.llvm pkgs.pkg-config python pkgs.librsvg ];   # llvm: llvm-cxxfilt/llvm-nm/llvm-profdata; librsvg: icon
-      gameLibs = [ pkgs.SDL2 pkgs.sdl3 pkgs.ffmpeg pkgs.libopus pkgs.openssl ];   # sdl3: loaded first at run time (window icon)
+      gameLibs = [ pkgs.SDL2 pkgs.sdl3 pkgs.ffmpeg pkgs.libopus pkgs.openssl pkgs.zstd ];   # sdl3: loaded first at run time (window icon)
       buildEnv = {
         VULKAN_HEADERS_DIR = "${pkgs.vulkan-headers}";
         SPIRV_HEADERS_DIR = "${pkgs.spirv-headers}";

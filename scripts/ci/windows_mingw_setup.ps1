@@ -13,6 +13,8 @@ $pinnedDefaults = @{
     "WIN_VMA_SHA256" = "c4f6bbe6b5a45c2eb610ca9d231158e313086d5b1a40c9922cb42b597419b14e"
     "WIN_LZ4_SRC_URL" = "https://github.com/lz4/lz4/archive/refs/tags/v1.11.1.tar.gz"
     "WIN_LZ4_SRC_SHA256" = "683fed08a844ad012196381e40badf80c0bbe4962959761416d41c9e67d77ec7"
+    "WIN_ZSTD_SRC_URL" = "https://github.com/facebook/zstd/archive/refs/tags/v1.5.7.tar.gz"
+    "WIN_ZSTD_SRC_SHA256" = "37d7284556b20954e56e1ca85b80226768902e2edabd3b649e9e72c0c9012ee3"
 }
 
 function Get-ArchiveInput([string]$Name) {
@@ -72,6 +74,7 @@ $vkRoot = Join-Path $root "vulkan-headers"
 $spirvRoot = Join-Path $root "spirv-headers"
 $vmaRoot = Join-Path $root "vma"
 $lz4Root = Join-Path $root "lz4"
+$zstdRoot = Join-Path $root "zstd"
 
 Get-Archive "WIN_LLVM_MINGW_URL" "WIN_LLVM_MINGW_SHA256" $mingwRoot
 Get-Archive "WIN_SYSROOT_URL" "WIN_SYSROOT_SHA256" $sysrootRoot
@@ -79,6 +82,7 @@ Get-Archive "WIN_VULKAN_HEADERS_URL" "WIN_VULKAN_HEADERS_SHA256" $vkRoot
 Get-Archive "WIN_SPIRV_HEADERS_URL" "WIN_SPIRV_HEADERS_SHA256" $spirvRoot
 Get-Archive "WIN_VMA_URL" "WIN_VMA_SHA256" $vmaRoot
 Get-Archive "WIN_LZ4_SRC_URL" "WIN_LZ4_SRC_SHA256" $lz4Root
+Get-Archive "WIN_ZSTD_SRC_URL" "WIN_ZSTD_SRC_SHA256" $zstdRoot
 
 $mingw = Find-Dir $mingwRoot "bin\clang.exe"
 $sysroot = Find-Dir $sysrootRoot "include"
@@ -86,6 +90,7 @@ $vulkan = Find-Dir $vkRoot "include\vulkan\vulkan.h"
 $spirv = Find-Dir $spirvRoot "include\spirv\unified1\spirv.h"
 $vma = Find-Dir $vmaRoot "include\vk_mem_alloc.h"
 $lz4 = Find-Dir $lz4Root "lib\lz4.c"
+$zstd = Find-Dir $zstdRoot "lib\zstd.h"
 
 Set-BuildEnv "AFTERGLOW_MINGW" $mingw
 Set-BuildEnv "RX_WIN_SYSROOT" $sysroot
@@ -93,6 +98,7 @@ Set-BuildEnv "VULKAN_HEADERS_DIR" $vulkan
 Set-BuildEnv "SPIRV_HEADERS_DIR" $spirv
 Set-BuildEnv "VMA_DIR" $vma
 Set-BuildEnv "AG_LZ4_SRC" $lz4
+Set-BuildEnv "AG_ZSTD_SRC" $zstd
 Set-BuildEnv "RX_TARGET" "windows"
 
 $workDir = [Environment]::GetEnvironmentVariable("WORK_DIR")
