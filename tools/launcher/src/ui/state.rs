@@ -1433,7 +1433,7 @@ impl AdvKnob {
 
 pub static ADV_KNOBS: [AdvKnob; 68] = [
     AdvKnob { key: crate::fast::KEY, name: "Fast mode", on_value: "1", experimental: false, help: "Turns on the speed settings that were tested together, for a higher frame rate. A setting you change yourself keeps your value (an off override stays as KEY=0 in launcher_env.txt). Made for processors with 12 or more threads. Applies at the next start." },
-    AdvKnob { key: "HOS_RENDER_MAX_H", name: "Live 1080p / 1440p / 4K resolution", on_value: "2160", experimental: false, help: "Enables live in-game switching between 1080p, 1440p, and 4K in the Graphics menu without restarting (allocates up to 4K targets at boot, ~512 MB extra memory)." },
+    AdvKnob { key: "HOS_RENDER_MAX_H", name: "Live 1080p / 1440p / 4K resolution", on_value: "2160", experimental: false, help: "Enables live in-game switching between 1080p, 1440p, and 4K in the Graphics menu without restarting (allocates up to 4K targets at boot; +2 GB guest GPU arena, committed on first touch)." },
     AdvKnob { key: "RX_VK_PRECOMPILE", name: "Precompile shaders", on_value: "1", experimental: false, help: "Builds the noted shader programs and pipelines before the game starts, trading roughly a second at boot to avoid first-run stalls." },
     AdvKnob { key: "AG_CLOSE_ON_PLAY", name: "Close launcher after game launch", on_value: "1", experimental: false, help: "Closes this window once Play starts the game." },
     AdvKnob { key: "AG_LAUNCHER_CONSOLE", name: "Show launcher console", on_value: "1", experimental: false, help: "Opens a console window with the launcher's own messages at start (Windows only)." },
@@ -1499,7 +1499,7 @@ pub static ADV_KNOBS: [AdvKnob; 68] = [
     AdvKnob { key: "HOS_FAST_TOWLOWER", name: "Fast ASCII towlower", on_value: "1", experimental: true, help: "Answers guest towlower with a host ASCII fast path for sound/name lookups, skipping full locale case-folding rules." },
     AdvKnob { key: "HOS_FIX_A62", name: "Chapel cutscene NULL-deref guard", on_value: "5", experimental: true, help: "Takes the empty-device and skip paths on the two NULL dereferences behind the chapel cutscene crash." },
     AdvKnob { key: "HOS_FIX_C1", name: "Refcounted wrapper NULL guard", on_value: "1", experimental: true, help: "Returns empty-payload defaults (0 or 1) when slots 8-10 of a refcounted wrapper read a NULL payload." },
-    AdvKnob { key: "HOS_FIX_C8", name: "Worker NULL-child guard", on_value: "1", experimental: true, help: "Skips calls on two worker paths (f_840f37bc and f_84164300) when their child pointer is NULL." },
+    AdvKnob { key: "HOS_FIX_C8", name: "Worker NULL-child guard", on_value: "1", experimental: true, help: "Skips calls on two worker paths (f_840f37bc and f_84164300) when their child pointer is NULL. Auto-enabled when Live 1080p / 1440p / 4K resolution is active (unchecking writes HOS_FIX_C8=0)." },
 ];
 
 /// The Advanced tab's switch for an environment name.
