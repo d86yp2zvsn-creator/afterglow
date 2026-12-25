@@ -61,7 +61,7 @@ MINGW_SYS_LIBS = ["-lws2_32", "-lwinmm", "-lole32", "-lavrt", "-lbcrypt", "-lpsa
 FAST_LIFT = {"AG_LIFT_VMOVE": "1", "AG_LIFT_REGLOCALS": "1", "AG_LIFT_FLAGLOCALS": "1", "AG_LIFT_DEADFLAGS": "1",
              "AG_LIFT_DISPATCH": "hash", "AG_LIFT_HLEDIRECT": "1", "AG_LIFT_ADDRFOLD": "1", "AG_LIFT_BITOPS": "1",
              "AG_LIFT_FPX_SLOW": "1", "AG_LIFT_ORDERED_LOADS": "1", "AG_LIFT_VINT": "1", "AG_LIFT_VFMA": "1",
-             "AG_LIFT_VFDIV": "1", "AG_LIFT_DIRTYSUM": "1"}
+             "AG_LIFT_VFDIV": "1", "AG_LIFT_DIRTYSUM": "1", "AG_LIFT_FASTFP": "1", "AG_LIFT_MARKCOALESCE": "1"}
 FAST_BUILD = {"AG_LIFT_BLR_IC": "1", "AFTERGLOW_FUNC_SECTIONS": "1", "AFTERGLOW_CHUNK_CAPTURE": "1000"}
 SELFTEST_TIMEOUT = 300   # (seconds; a hung selftest must fail the bundle, not hold CI)
 

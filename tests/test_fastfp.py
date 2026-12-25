@@ -111,7 +111,7 @@ class TestFastFpPython(unittest.TestCase):
         self.assertNotIn("TAILCALL(", out2.split("#else")[0])
 
     def test_rewrite_skips_unsafe_tokens(self):
-        for tok in ("a64_svc(c, 1);", "c->fpcr = c->x[0];", "a64_cas64(c, 0, 0, 0);"):
+        for tok in ("a64_svc(c, 1);", "c->fpcr = c->x[0];", "c->x[0] = c->fpsr;", "c->fpsr = c->x[0];", "a64_cas64(c, 0, 0, 0);"):
             raw = (
                 "void f_80001010(Ctx *__restrict A64_NOESC c) {\n"
                 "    a64_vfpx_add32(c, c->vreg[0], c->vreg[1], c->vreg[2], 4);\n"
