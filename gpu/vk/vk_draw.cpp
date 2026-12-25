@@ -6079,6 +6079,9 @@ static bool is_f32_vec2plus(VkFormat f) {
     return f == VK_FORMAT_R32G32_SFLOAT || f == VK_FORMAT_R32G32B32_SFLOAT || f == VK_FORMAT_R32G32B32A32_SFLOAT;
 }
 bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d, const Targets& at, const Program& p) {
+    // Yield to RX_VK_UI_EDGE_FILL on ultrawide targets while edge fill is active so popup dimming keeps its strips.
+    float bx, by, bw, bh;
+    if (ui_edge_widen_now() && band_of(at, &bx, &by, &bw, &bh)) return false;
     // Size against the active viewport (e.g. 1920x1080 or 2560x1440 inside a 3840x2160 backing target),
     // rejecting <=1080p and non-candidate draws before abandoning parallel unit recording.
     float eff_w = std::fabs(s.viewport[0][2]), eff_h = std::fabs(s.viewport[0][3]);
@@ -6108,7 +6111,7 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
     if (xmin < -hw_bug - 0.02f || xmax > hw_bug + 0.02f || xmax <= xmin || ymax <= ymin) return false;
     const bool fullscreen = std::fabs(xmin + hw_bug) < 0.02f && std::fabs(xmax - hw_bug) < 0.02f &&
                             std::fabs(ymin + 1.0f) < 0.02f && std::fabs(ymax - 1.0f) < 0.02f;
-    // Note: RX_VK_UI_4K_SCALE and RX_VK_UI_EDGE_FILL are mutually exclusive on >1080p ultrawide (scaling the 1920px quad to the 16:9 band).
+    // Ultrawide targets with active RX_VK_UI_EDGE_FILL already returned above so ui_edge_rewrite handles them.
     if (!fullscreen) {
         // Only scale sub-rect overlay cards whose drawn aspect is actually squished by ~kx relative to their
         // sampled texture UV region; leave 1:1 center-screen prompts (interaction prompts, enemy health bars) alone.
