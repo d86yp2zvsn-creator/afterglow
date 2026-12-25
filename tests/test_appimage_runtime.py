@@ -155,6 +155,33 @@ class TestAppRunEnvironment(unittest.TestCase):
         self.assertEqual(repo, str(appdir / "usr" / "share" / "afterglow"))
         self.assertEqual(path.split(":")[0], str(appdir / "usr" / "bin"))
 
+    def test_host_v3_cpuinfo_gate(self):
+        cases = [
+            ("v3_intel", "flags\t: fpu cx16 lahf_lm popcnt ssse3 sse4_2 avx avx2 bmi1 bmi2 fma f16c movbe xsave lzcnt\n", None, "1"),
+            ("v3_amd", "flags\t: fpu cx16 lahf_lm popcnt ssse3 sse4_2 avx avx2 bmi1 bmi2 fma f16c movbe xsave abm\n", None, "1"),
+            ("v2_only", "flags\t: fpu cx16 lahf_lm popcnt ssse3 sse4_1 sse4_2 xsave\n", None, "unset"),
+            ("no_xsave", "flags\t: fpu cx16 lahf_lm popcnt ssse3 sse4_2 avx avx2 bmi1 bmi2 fma f16c movbe lzcnt\n", None, "unset"),
+            ("no_cx16", "flags\t: fpu lahf_lm popcnt ssse3 sse4_2 avx avx2 bmi1 bmi2 fma f16c movbe xsave lzcnt\n", None, "unset"),
+            ("explicit_0", "flags\t: fpu cx16 lahf_lm popcnt ssse3 sse4_2 avx avx2 bmi1 bmi2 fma f16c movbe xsave lzcnt\n", "0", "0"),
+        ]
+        for name, cpuinfo, preset, want in cases:
+            with self.subTest(name=name):
+                appdir = self._appdir("afterglow")
+                fake_cpu = appdir / "cpuinfo"
+                fake_cpu.write_text(cpuinfo, encoding="utf-8")
+                apprun = appdir / "AppRun"
+                apprun.write_text(apprun.read_text(encoding="utf-8").replace("/proc/cpuinfo", str(fake_cpu)), encoding="utf-8")
+                apprun.chmod(0o755)
+                script = appdir / "usr" / "bin" / "afterglow"
+                script.write_text('#!/bin/sh\nprintf "%s|%s\n" "${AFTERGLOW_HOST_V3-unset}" "${AFTERGLOW_TBI-unset}"\n')
+                script.chmod(0o755)
+                env = {k: v for k, v in os.environ.items() if k not in ("AFTERGLOW_HOST_V3", "AFTERGLOW_TBI") and not k.startswith("LD_")}
+                if preset is not None:
+                    env["AFTERGLOW_HOST_V3"] = preset
+                r = subprocess.run([str(apprun)], capture_output=True, text=True, env=env)
+                self.assertEqual(r.returncode, 0, r.stderr)
+                self.assertEqual(r.stdout.strip(), f"{want}|unset")
+
 
 class TestAppImagePlan(unittest.TestCase):
     """--plan lists the license files and generated SOURCE at usr/share/licenses/afterglow/."""

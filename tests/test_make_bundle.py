@@ -989,6 +989,31 @@ class TestFastReleaseKnobs(unittest.TestCase):
             if k in apprun_deferred:
                 continue
             self.assertIn(f'export {k}="${{{k}-{v}}}"', apprun)
+        # Linux AppRun must not set Windows-only AFTERGLOW_TBI=off, and must gate HOST_V3 on /proc/cpuinfo
+        self.assertNotIn("AFTERGLOW_TBI", apprun)
+        self.assertIn("/proc/cpuinfo", apprun)
+        self.assertIn("export AFTERGLOW_HOST_V3=1", apprun)
+
+    def test_v2_safe_cmd(self):
+        cmd = ["clang", "-O2", "-march=x86-64-v3", "-mfma", "-ffp-contract=off", "-c", "a64_rt.c", "-o", "a64_rt.o"]
+        self.assertEqual(
+            make_bundle.v2_safe_cmd(cmd),
+            ["clang", "-O2", "-march=x86-64-v2", "-ffp-contract=off", "-c", "a64_rt.c", "-o", "a64_rt.o"],
+        )
+
+    def test_host_sig_covers_extra_v3_cmds(self):
+        with tempfile.TemporaryDirectory() as d:
+            src = os.path.join(d, "h.c")
+            put(src, b"int x;\n")
+            dep = os.path.join(d, "h.d")
+            v2 = [["clang", "-O2", "-march=x86-64-v2", "-MD", "-MF", dep, "-c", src, "-o", os.path.join(d, "h.o")]]
+            v3a = [["clang", "-O2", "-march=x86-64-v3", "-MD", "-MF", dep, "-c", src, "-o", os.path.join(d, "h.o")]]
+            v3b = [["clang", "-O2", "-march=x86-64-v3", "-mfma", "-MD", "-MF", dep, "-c", src, "-o", os.path.join(d, "h.o")]]
+            sig_plain = make_bundle.host_sig(v2, d, None, d)
+            sig_v3a = make_bundle.host_sig(v2, d, None, d, extra_cmds=v3a)
+            sig_v3b = make_bundle.host_sig(v2, d, None, d, extra_cmds=v3b)
+            self.assertNotEqual(sig_plain, sig_v3a)
+            self.assertNotEqual(sig_v3a, sig_v3b)
 
 
 if __name__ == "__main__":
