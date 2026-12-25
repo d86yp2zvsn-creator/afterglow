@@ -19,7 +19,9 @@ sys.path[:0] = env.LIFTER_PATHS
 
 import a64_lift  # noqa: E402
 import a64_rtgen  # noqa: E402
+import chunks  # noqa: E402
 import fastfp  # noqa: E402
+import lifted_c  # noqa: E402
 import rtgen  # noqa: E402
 
 
@@ -135,6 +137,65 @@ class TestFastFpPython(unittest.TestCase):
         self.assertNotIn("A64_FFP_FZ", out)
         defs = [l for l in out.splitlines() if l.startswith("void f_80001020(") and l.rstrip().endswith("{")]
         self.assertEqual(len(defs), 1)
+
+    def test_split_big_keeps_fastfp_helper_with_wrapper(self):
+        def make_fp_fn(addr, extra_ops=0):
+            ops = ["    a64_vfpx_add32(c, c->vreg[0], c->vreg[1], c->vreg[2], 4);"] * (4 + extra_ops)
+            raw = "void f_%s(Ctx *__restrict A64_NOESC c) {\n%s\n}\n" % (addr, "\n".join(ops))
+            out, changed = fastfp.rewrite(raw, raw, 4)
+            self.assertTrue(changed, addr)
+            return out
+
+        fn0 = make_fp_fn("80001000")
+        fn1 = "void f_80001010(Ctx *__restrict A64_NOESC c) {\n    c->x[0] = c->x[1] + 1;\n}\n"
+        fn2 = make_fp_fn("80001020", extra_ops=6)
+        fn3 = (
+            "static __attribute__((noinline, cold)) void f_84927690_trace(Ctx *A64_NOESC c) { "
+            "hos_trace_plt(c, 0); TAILCALL(f_80002000); }\n"
+            "void f_84927690(Ctx *__restrict A64_NOESC c) {\n"
+            "    if (__builtin_expect(hos_plt_trace_on, 0)) TAILCALL(f_84927690_trace); TAILCALL(f_80002000);\n"
+            "}\n"
+        )
+        fn4 = make_fp_fn("80001030", extra_ops=6)
+        preamble = '#include "a64.h"\nvoid f_80002000(Ctx *A64_NOESC);\n'
+        full = preamble + fn0 + fn1 + fn2 + fn3 + fn4
+
+        # Check both LF and CRLF unit_starts detection (including a fastfp function at index 0)
+        for nl_name, text in (("lf", full), ("crlf", full.replace("\n", "\r\n"))):
+            starts = lifted_c.unit_starts(text)
+            self.assertEqual(len(starts), 5, nl_name)
+            self.assertEqual(text[:starts[0]], preamble.replace("\n", "\r\n" if nl_name == "crlf" else "\n"), nl_name)
+            self.assertTrue(text[starts[0]:].startswith("void f_80001000(Ctx *__restrict A64_NOESC c);"), nl_name)
+            self.assertTrue(text[starts[2]:].startswith("void f_80001020(Ctx *__restrict A64_NOESC c);"), nl_name)
+            self.assertTrue(text[starts[3]:].startswith("static __attribute__((noinline, cold)) void f_84927690_trace("), nl_name)
+            self.assertTrue(text[starts[4]:].startswith("void f_80001030(Ctx *__restrict A64_NOESC c);"), nl_name)
+
+        with tempfile.TemporaryDirectory() as d:
+            p0 = os.path.join(d, "code_000.c")
+            with open(p0, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write(full)
+            made = chunks.split_big(d, [p0], budget=100)
+            self.assertEqual(len(made), 4, "expected each of the 5 functions in its own part")
+            parts = [p0] + sorted(made)
+            self.assertEqual([os.path.basename(p) for p in parts],
+                             ["code_000.c", "code_000_1.c", "code_000_2.c", "code_000_3.c", "code_000_4.c"])
+            rejoined = ""
+            for idx, p in enumerate(parts):
+                with open(p, encoding="utf-8") as fh:
+                    txt = fh.read()
+                self.assertTrue(txt.startswith(preamble), p)
+                rejoined += txt if idx == 0 else txt[len(preamble):]
+                defs = set(re.findall(r"static __attribute__\(\(noinline\)\) void (a64_ffp_b_[0-9a-f]{8})\(", txt))
+                calls = set(re.findall(r"(?<!void )(a64_ffp_b_[0-9a-f]{8})\(", txt))
+                self.assertEqual(calls, defs, "helper/wrapper split mismatch in %s" % p)
+                for h in defs:
+                    addr = h.rsplit("_", 1)[1]
+                    self.assertIn("void f_%s(Ctx *__restrict A64_NOESC c) {" % addr, txt,
+                                  "orphan helper %s in %s" % (h, p))
+                if "TAILCALL(f_84927690_trace)" in txt:
+                    self.assertIn("void f_84927690_trace(", txt, "split PLT trace helper in %s" % p)
+                self.assertEqual(txt.count("#if A64_FASTFP_HOST"), txt.count("#endif"), p)
+            self.assertEqual(rejoined, full)
 
 
 _HARNESS_C = r"""
@@ -389,6 +450,24 @@ class TestFastFpCompiled(unittest.TestCase):
                 run = subprocess.run([exe], capture_output=True, text=True)
                 self.assertEqual(run.returncode, 0, "%s run failed:\n%s%s" % (tag, run.stdout, run.stderr))
                 self.assertIn(expect, run.stdout)
+
+            # Verify split_big() parts with fastfp functions compile cleanly under both v3 and v2
+            split_dir = os.path.join(d, "split")
+            os.makedirs(split_dir)
+            fp_a, _ = fastfp.rewrite(raw_fn, raw_fn, 4)
+            fp_b, _ = fastfp.rewrite(raw_fn.replace("f_80001000", "f_80001010"), raw_fn.replace("f_80001000", "f_80001010"), 4)
+            fp_c, _ = fastfp.rewrite(raw_fn.replace("f_80001000", "f_80001020"), raw_fn.replace("f_80001000", "f_80001020"), 4)
+            p0 = os.path.join(split_dir, "code_000.c")
+            with open(p0, "w", encoding="utf-8", newline="\n") as fh:
+                fh.write('#include "a64.h"\nvoid f_80002000(Ctx *A64_NOESC);\n' + fp_a + fp_b + fp_c)
+            made = chunks.split_big(split_dir, [p0], budget=100)
+            self.assertEqual(len(made), 2, "expected 3 split parts")
+            for part in [p0] + sorted(made):
+                for tag, extra in (("v3", ["-march=x86-64-v3", "-mfma"]), ("v2", ["-march=x86-64-v2"])):
+                    cmd = [clang] + toolchain.native_target() + ["-fsyntax-only", "-Werror=implicit-function-declaration",
+                                                                 "-O2", "-ffp-contract=off", "-I" + d] + extra + [part]
+                    r = subprocess.run(cmd, capture_output=True, text=True)
+                    self.assertEqual(r.returncode, 0, "split part %s (%s) failed:\n%s" % (part, tag, r.stderr))
 
 
 if __name__ == "__main__":

@@ -244,7 +244,7 @@ def fn_cost(size):
 
 def text_cost(text):
     """The estimated compile cost of a C file of lifted functions"""
-    marks = [m.start() for m in HEAD.finditer(text)] + [len(text)]
+    marks = lifted_c.unit_starts(text) + [len(text)]
     return marks[0] + sum(fn_cost(b - a) for a, b in zip(marks, marks[1:]))
 
 
@@ -275,7 +275,7 @@ def split_big(gen_dir, files, budget=None):
             continue
         with open(path, encoding="utf-8", newline="") as f:
             text = f.read()
-        marks = [h.start() for h in HEAD.finditer(text)]
+        marks = lifted_c.unit_starts(text)
         ends = marks[1:] + [len(text)]
         cost = [fn_cost(b - a) for a, b in zip(marks, ends)]
         total = sum(cost)
