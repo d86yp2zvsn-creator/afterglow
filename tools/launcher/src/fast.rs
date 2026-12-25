@@ -51,7 +51,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("RX_VK_MIRROR", "1"),
     ("RX_VK_MIRROR_TABLE", "1"),
     ("RX_VK_PARALLEL", "0"),
-    ("RX_VK_PIPE_SKIP", "0"),
     ("RX_VK_PIPE_SLOW_MS", "100"),
     ("RX_VK_POLL_COUNTER", "1"),
     ("RX_VK_PRECOMPILE", "1"),
@@ -173,5 +172,10 @@ mod tests {
         names.sort_unstable();
         names.dedup();
         assert_eq!(names.len(), list(16).len());
+    }
+
+    #[test]
+    fn fast_mode_does_not_disable_async_pipe_skip() {
+        assert!(!list(16).iter().any(|(k, _)| *k == "RX_VK_PIPE_SKIP"));
     }
 }
