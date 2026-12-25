@@ -255,7 +255,9 @@ impl OptionsView {
         let mut values = Vec::new();
         let path = crate::ini::read_path(&game);
         let mut loaded_options = None;
+        let mut loaded_render_height = None;
         if let Ok(file) = crate::ini::Ini::load(&path) {
+            loaded_render_height = file.get_int("render_height");
             let mut options = crate::options_model::Options::new();
             options.load(&file);
             for (i, row) in OPTIONS_ROWS.iter().enumerate() {
@@ -308,7 +310,7 @@ impl OptionsView {
         for knob in ADV_KNOBS.iter() {
             let on = match fast.iter().find(|(k, _)| *k == knob.key) {
                 Some((_, v)) => knob.is_active(v),
-                None => knob.is_active(&setting(knob.key)),
+                None => knob.is_active_with_ini(&setting(knob.key), loaded_render_height),
             };
             model.adopt_knob(knob.key, on);
         }

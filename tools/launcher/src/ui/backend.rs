@@ -65,6 +65,23 @@ pub struct LiveBackend {
     pub active_stop: Arc<Mutex<Option<rebuild::BuildStopper>>>,
 }
 
+/// Drop any `render_height > 1080` from `afterglow_options.ini` when the player
+/// turns off `HOS_RENDER_MAX_H`, because `host/hos_render_pct.c:hos_render_max_h()`
+/// auto-enables 4K target allocation whenever `HOS_RENDER_MAX_H` is unset and
+/// `render_height > 1080`.
+fn clear_high_render_height(game: &Path) -> Result<(), String> {
+    let read_path = crate::ini::read_path(game);
+    let mut file = crate::ini::Ini::load(&read_path)
+        .map_err(|e| format!("{} could not be read: {e}", read_path.display()))?;
+    if !file.get_int("render_height").is_some_and(|h| h > 1080) {
+        return Ok(());
+    }
+    file.remove("render_height");
+    let write_path = crate::ini::write_path(game);
+    file.save_guarded(&write_path, crate::ini::game_running(game))
+        .map_err(|e| format!("{} could not be written: {e}", write_path.display()))
+}
+
 /// Run the game's `--check-online`, and end it when it takes longer than `limit`.
 fn run_check(mut cmd: std::process::Command, limit: std::time::Duration) -> Result<String, String> {
     use std::io::Read as _;
@@ -971,6 +988,9 @@ impl LiveBackend {
             }
         }
         for (key, on) in &changes.knobs {
+            if *key == "HOS_RENDER_MAX_H" && !*on {
+                clear_high_render_height(&self.layout.game)?;
+            }
             if !self.set_knob(key, *on) {
                 return Err(format!("{key} could not be written to config/launcher_env.txt."));
             }
@@ -3243,6 +3263,43 @@ GAME_DIR=/repo/dump
         assert_eq!(crate::envfile::setting(&backend.layout, "RX_VK_PRECOMPILE"), "0");
         assert!(backend.set_knob(crate::fast::KEY, false));
         std::env::remove_var("RX_VK_PRECOMPILE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn save_launcher_turning_off_render_max_h_clears_high_ini_render_height() {
+        let dir = temp_dir("render-max-h");
+        let game = dir.join("game");
+        std::fs::create_dir_all(game.join("config")).unwrap();
+        let ini_path = crate::ini::write_path(&game);
+        std::fs::write(&ini_path, "options_version=6\nwindow_mode=1\nrender_height=2160\n").unwrap();
+        let mut args = Args::default();
+        args.root = Some(dir.to_string_lossy().into_owned());
+        args.game = Some(game.to_string_lossy().into_owned());
+        let mut backend = LiveBackend { args, ..Default::default() };
+        backend.refresh();
+        assert!(backend.set_knob("HOS_RENDER_MAX_H", true));
+
+        let off = LauncherChanges {
+            knobs: vec![("HOS_RENDER_MAX_H", false)],
+            ..Default::default()
+        };
+        backend.save_launcher(&off).unwrap();
+        assert_eq!(crate::envfile::setting(&backend.layout, "HOS_RENDER_MAX_H"), "");
+        let ini = crate::ini::Ini::load(&ini_path).unwrap();
+        assert_eq!(ini.get("render_height"), None);
+        assert_eq!(ini.get("window_mode"), Some("1"));
+
+        // A 1080p render_height is kept intact when turning the switch off.
+        std::fs::write(&ini_path, "options_version=6\nwindow_mode=1\nrender_height=1080\n").unwrap();
+        backend.save_launcher(&off).unwrap();
+        let ini = crate::ini::Ini::load(&ini_path).unwrap();
+        assert_eq!(ini.get("render_height"), Some("1080"));
+
+        // Turning off when no afterglow_options.ini exists does not create one.
+        std::fs::remove_file(&ini_path).unwrap();
+        backend.save_launcher(&off).unwrap();
+        assert!(!ini_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

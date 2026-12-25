@@ -1361,6 +1361,16 @@ impl AdvKnob {
         }
     }
 
+    /// Whether a saved `launcher_env.txt` value (or `afterglow_options.ini`'s
+    /// `render_height` when `HOS_RENDER_MAX_H` is unset, matching
+    /// `host/hos_render_pct.c:hos_render_max_h()`) activates this switch.
+    pub fn is_active_with_ini(&self, raw: &str, ini_render_height: Option<i32>) -> bool {
+        if self.key == "HOS_RENDER_MAX_H" && raw.trim().is_empty() {
+            return ini_render_height.is_some_and(|h| h > 1080 && h <= 2160);
+        }
+        self.is_active(raw)
+    }
+
     /// Whether the Advanced tab shows this switch here (the console pair is Windows only).
     pub fn visible(&self) -> bool {
         cfg!(windows) || !matches!(self.key, "AG_LAUNCHER_CONSOLE" | "AG_GAME_CONSOLE")
@@ -2774,6 +2784,14 @@ mod tests {
         assert!(!adv_knob("HOS_GX_WORKERS").unwrap().is_active("5"));
         assert!(adv_knob("HOS_GX_WORKERS").unwrap().is_active("8"));
         assert!(adv_knob("HOS_PHASE_SOUND").unwrap().is_active("89"));
+        let max_h = adv_knob("HOS_RENDER_MAX_H").unwrap();
+        assert!(!max_h.is_active_with_ini("", None));
+        assert!(!max_h.is_active_with_ini("", Some(1080)));
+        assert!(max_h.is_active_with_ini("", Some(1440)));
+        assert!(max_h.is_active_with_ini("", Some(2160)));
+        assert!(!max_h.is_active_with_ini("", Some(4320)));
+        assert!(!max_h.is_active_with_ini("0", Some(2160)));
+        assert!(max_h.is_active_with_ini("2160", None));
         // All off: a start with no launcher_env.txt sets none of them.
         let o = OptionsModel::new();
         assert!(ADV_KNOBS.iter().all(|k| !o.knob(k.key)));
