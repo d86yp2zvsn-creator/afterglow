@@ -344,7 +344,9 @@ pub fn find_layout(a: &crate::cli::Args) -> Layout {
     } else {
         l.warning = path_warning(&l);
     }
-    l.convert = can_convert && (!l.has_game() || !is_file(&l.image)); // (an unfinished conversion carries on)
+    // (an unfinished conversion carries on; a stale one converts again)
+    l.convert = can_convert
+        && (!l.has_game() || !is_file(&l.image) || !crate::converter::game_current_at(&l.tool, &l.romfs, &l.game));
     let crash_new = l.logs_dir.join("afterglow_crash.txt");
     let crash_old = l.game.join("afterglow_crash.txt");
     l.crash = if is_file(&crash_new) {

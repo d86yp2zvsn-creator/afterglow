@@ -232,7 +232,7 @@ def main():
 
     all_mods = nso.load_exefs(args.exefs)
     load_mods = [m for m in all_mods if m.name in ("main", "subsdk0", "sdk")]
-    hle, stubbed = standalone.hle_set(load_mods)
+    hle, stubbed = standalone.hle_set(load_mods, host_dir)
     print(f"Standalone HLE: {len(hle)} implemented functions, {len(stubbed)} OS-facing imports to stub")
     hle_all = hle | stubbed
 
@@ -415,9 +415,9 @@ def main():
     # Standalone runtime helpers
     start_hook, exit_hook = standalone.write_image_c(gen_dir, img, meta, args.exefs)
     print(f"Generated hos_image.c (thread hooks {start_hook:#x}, {exit_hook:#x})")
-    num_stubs = standalone.gen_stubs(gen_dir, meta)
+    num_stubs = standalone.gen_stubs(gen_dir, meta, host_dir)
     print(f"Generated a64_stubs.c ({num_stubs} OS-facing stubs)")
-    nvn = standalone.nvn_exports(img.modules)
+    nvn = standalone.nvn_exports(img.modules, host_dir)
     standalone.write_nvn_exports(gen_dir, nvn)
     print(f"Generated nvn2_exports.c ({len(nvn)} NVN exports routed to host)")
     addr_hooks.write_c(gen_dir, img, meta, hooked)

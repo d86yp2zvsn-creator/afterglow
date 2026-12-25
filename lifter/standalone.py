@@ -63,12 +63,12 @@ def os_facing(sym):
         len(parts) == 3 or (len(parts) == 4 and parts[2] == "sdk"))
 
 
-def nvn_exports(modules):
+def nvn_exports(modules, host=HOST):
     """Every NVN function the sdk defines (the console driver's C entry points): all are hooked to host/nvn2.c's
     procs (gen/nvn2_exports.c), so the driver never runs, whether the game reaches a function through
     nvnDeviceGetProcAddress or imports it (nvnNativeImageInitialize, for one)"""
     sdk = next(m for m in modules if m.name == "sdk")
-    have = {n[4:] for n in implemented()}
+    have = {n[4:] for n in implemented(host)}
     return sorted(s["name"] for s in sdk.symbols if s["defined"] and s["name"] and nvn_proc_name(s["name"])
                   and s["type"] == "func" and s["name"] not in have)
 
@@ -94,10 +94,10 @@ def write_nvn_exports(gen, names):
         open(path, "w", newline="\n").write(text)
 
 
-def hle_set(modules):
+def hle_set(modules, host=HOST):
     """(HLE'd symbols, stubbed symbols): the runtime's imp_ functions some module has, the sdk's NVN functions, and
     the OS-facing functions the game modules import that it does not define"""
-    hle = {n[4:] for n in implemented()}
+    hle = {n[4:] for n in implemented(host)}
     known = {s["name"] for m in modules for s in m.symbols if s["name"]}
     # (Afterglow's SDK functions that Afterglow's newer SDK no longer has: their HLE stays unused; a typo shows here too)
     missing = sorted(hle - known)
@@ -111,7 +111,7 @@ def hle_set(modules):
         if m.name not in ("sdk", "rtld"):   # (every game module: main and the subsdk* the exefs has)
             stubbed |= {s["name"] for s in m.symbols if not s["defined"] and s["name"] and os_facing(s["name"])
                         and kind.get(s["name"], "func") == "func"}
-    return hle | set(nvn_exports(modules)), stubbed - hle
+    return hle | set(nvn_exports(modules, host)), stubbed - hle
 
 
 def demangle(syms):
@@ -123,8 +123,8 @@ def demangle(syms):
         return {s: s for s in syms}
 
 
-def gen_stubs(gen, meta):
-    have = implemented() | {"imp_" + h["sym"] for h in meta["hooks"] if nvn_proc_name(h["sym"])}
+def gen_stubs(gen, meta, host=HOST):
+    have = implemented(host) | {"imp_" + h["sym"] for h in meta["hooks"] if nvn_proc_name(h["sym"])}
     hooks = [h for h in meta["hooks"] if h["c"] not in have]
     dm = demangle([h["sym"] for h in hooks])
     lines = ['#include "a64.h"', "void a64_unimplemented(Ctx *A64_NOESC c, const char *sym, int *seen);", ""]

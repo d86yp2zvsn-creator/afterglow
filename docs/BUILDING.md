@@ -39,7 +39,10 @@ python3 scripts/build.py
 
 Optional build knobs in `scripts/build.py` (both off by default):
 - `AFTERGLOW_JOBS_MEMCAP=1`: caps `-j` using `MemAvailable` (~1.8 GB per job) so parallel compiles do not exhaust RAM.
-- `AFTERGLOW_OBJCACHE=<dir>`: caches compiled objects by content SHA-1 across work directories.
+- `AFTERGLOW_OBJCACHE=<dir>`: caches compiled objects by content SHA-1 across work directories. Host objects are
+  keyed by content even without it, so a host file with an old mtime (packages, the AppImage) still rebuilds. The key
+  hashes every non-system header the compile reads (`clang -MM`, so `../gpu/vk/vk_api.h` too), and a header the
+  object's depfile lists that is newer than the object also rebuilds it. The cache keeps each object's depfile.
 
 Both build scripts print a progress line per compiled file, `[ 12/ 85  14% ETA 4m02s]`, weighted by source bytes (the
 25 MB chunks move it, a 40 KB host file barely does) and with an ETA from a smoothed compile rate. `--progress-json
@@ -51,9 +54,11 @@ and a run that exits nonzero (a compile error,
 `*** LINK FAILED ***`, or an early stop) leaves its last state with `"failed": true, "finished": false, "exit_code":
 <n>`. The step becomes `"link"` (no ETA, still `finished: false`) while the linker runs, and `finished` turns true only
 once it succeeded; a tree with nothing to compile still writes `"step": "link"` and ends at `"percent": 100,
-"finished": true`. `build.py --check` prints `{"compile": N, "relink": true|false, "gen_changed": true|false}` as its
-last stdout line and exits 0 without compiling or linking: `relink` is true when anything would compile, the exe is
-missing, an object is newer than it, or `<exe>.build.json` differs from what a link now would write. The scan still
+"finished": true`. `build.py --check` prints `{"compile": N, "relink": true|false, "gen_changed": true|false, "version_changed":
+true|false}` as its last stdout line and exits 0 without compiling or linking: `relink` is true when anything would
+compile, the exe is missing, an object is newer than it, or `<exe>.build.json` differs from what a link now would
+write. When the host has an HLE for an import the last lift did not hook, it prints `{"compile": 0, "relink": true,
+"gen_changed": false, "needs_lift": true}` and exits 1; the launcher then lifts before it builds. The scan still
 writes the version header and the hooked chunk copies, so pass the same `--work`/`--host` paths (the stamp records
 them) and the same `AFTERGLOW_OBJCACHE` setting as the build.
 
@@ -111,7 +116,9 @@ afterglow.exe --prepare-shaders
 
 ## Launcher
 
-`tools/launcher/` is the port's launcher, a Rust program that opens a GPUI window, or runs its command line when given CLI flags. It runs the build steps above from one window: "Convert my game" runs the converter when there is no converted game, "Play" starts it, and Build and Rebuild ask `scripts/build.py --check` what is stale, then runs only what is needed -- `scripts/lift.py`, `scripts/build_vk.py` and `scripts/build.py` -- with their `--progress-json` driving the progress bar. The command line does the same without a window: `afterglow --play`, `--convert`, `--simulate` (what a start would do; nothing is written or started), `--collect-logs`, `--build-mod <folder>`, `--botmatch on|off`.
+`tools/launcher/` is the port's launcher, a Rust program that opens a GPUI window, or runs its command line when given CLI flags. It runs the build steps above from one window: "Convert my game" runs the converter when there is no converted game or the launcher update changed its host or lift (the "done" record keeps the bundle's `host_sig` and the march), "Play" starts it, and Build and Rebuild ask `scripts/build.py --check` what is stale, then runs only what is needed -- `scripts/lift.py`, `scripts/build_vk.py` and `scripts/build.py` -- with their `--progress-json` driving the progress bar. The command line does the same without a window: `afterglow --play`, `--convert`, `--simulate` (what a start would do; nothing is written or started), `--collect-logs`, `--build-mod <folder>`, `--botmatch on|off`.
+
+A release that changes no host code does not ask for a new convert, so the converted game keeps the previous `AFTERGLOW_VERSION` in its logs and crash reports: `host_sig` leaves the version header out on purpose.
 
 Once the converted game is ready, **Prepare shaders** runs the game's `--prepare-shaders` (`@@stage`, `@@progress`, `@@done shaders` and `@@error` lines on its output): the same progress bar shows its stage and progress, with Cancel. `RX_VK_PRECOMPILE=1` in Settings > Advanced stays the per-start option (docs/OPTIONS.md).
 

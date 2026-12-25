@@ -87,6 +87,13 @@ def lifted_hooks(work):
 
 
 def check(host=os.path.join(REPO, "host"), work=WORK, hooks=True):
+    missing, unwired, unknown = report(host, work, hooks)
+    return not missing and not unwired and not unknown
+
+
+def report(host=os.path.join(REPO, "host"), work=WORK, hooks=True):
+    """Print the check; (partly implemented overloads, HLE imports the last lift did not hook, True when lifted chunks
+    have no image.json to tell). Only a lift fixes the second"""
     syms = plt_symbols(host)
     hles = host_hles(host)
     dm = demangle(syms)
@@ -111,12 +118,12 @@ def check(host=os.path.join(REPO, "host"), work=WORK, hooks=True):
             print(f"    MISSING  {dm[v]}  [{v}]")
     if not hooks:
         print("  (--runtime-only: no game chunks, the lifted hooks were not checked)")
-        return not missing
+        return missing, [], False
     gen = os.path.join(work, "sa", "gen")
     if hooked is None and os.path.isdir(gen) and any(f.startswith("code_") and f.endswith(".c") for f in os.listdir(gen)):
         print(f"Lifted hooks: {gen} has no sa/image/image.json beside it: cannot tell which host HLEs the lift "
               f"wired. Stage the image.json from the same lift (or run scripts/lift.py)")
-        return False
+        return missing, [], True
     if hooked is None:
         print("  (no sa/image/image.json: the lifted hooks were not checked)")
     else:
@@ -124,7 +131,7 @@ def check(host=os.path.join(REPO, "host"), work=WORK, hooks=True):
               f"(run scripts/lift.py)")
         for s in unwired:
             print(f"    UNWIRED  {dm[s]}  [{s}]")
-    return not missing and not unwired
+    return missing, unwired, False
 
 
 if __name__ == "__main__":

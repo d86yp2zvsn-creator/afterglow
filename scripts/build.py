@@ -8,6 +8,7 @@ import os
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import env
 import progress
@@ -76,10 +77,13 @@ def compile_file(cmd, src, obj):
 def read_depfile(depfile):
     """Parse a Makefile-style depfile written by clang -MD -MF."""
     try:
-        with open(depfile, "r") as f:
-            text = f.read()
+        with open(depfile, "r", encoding=sys.getfilesystemencoding(), errors="surrogateescape") as f:
+            return parse_deps(f.read())
     except OSError:
         return None
+
+
+def parse_deps(text):
     text = text.replace("\\\n", " ")
     sep = ": " if WIN else ":"   # (Windows: the target's drive letter has a colon of its own)
     if sep not in text:
@@ -112,14 +116,18 @@ def build_version(host_dir, gen_dir):
     return "%s gen %s" % (src, build_speed.gen_stamp(gen_dir))
 
 
-def write_version(host_dir, gen_dir, build_dir, dry_run, check=False):
-    """<build_dir>/afterglow_version.h (host/hos_version.h reads it: log line 1, LichiiHost.emulator_version), rewritten
-    only when the version changed, so hos_main.o / hos_plugin.o rebuild through their depfiles. check: no write, report
-    whether it would change (--check)"""
+def version_header(host_dir, gen_dir):
     version = build_version(host_dir, gen_dir)
-    text = '#define AFTERGLOW_VERSION "%s"\n' % version.replace("\\", "/").replace('"', "'")
-    path = os.path.join(build_dir, "afterglow_version.h")
     print("Build: version " + version)
+    return '#define AFTERGLOW_VERSION "%s"\n' % version.replace("\\", "/").replace('"', "'")
+
+
+def write_version(host_dir, gen_dir, build_dir, dry_run, check=False, text=None):
+    """<build_dir>/afterglow_version.h (host/hos_version.h reads it: log line 1, LichiiHost.emulator_version), rewritten
+    only when the version changed; host_key puts its text in hos_main.o / hos_plugin.o's keys. check: no write,
+    report whether it would change (--check)"""
+    text = text or version_header(host_dir, gen_dir)
+    path = os.path.join(build_dir, "afterglow_version.h")
     old = open(path).read() if os.path.exists(path) else None
     changed = old != text
     if not dry_run and not check:
@@ -132,10 +140,14 @@ def write_version(host_dir, gen_dir, build_dir, dry_run, check=False):
 
 def needs_build(src, obj, force=False, key=None):
     """True when obj must be recompiled: source newer, object missing, depfile missing, or any header listed in the
-    depfile missing or newer than obj. An object stamped with its key is up to date: a seeded .d names another tree."""
+    depfile missing or newer than obj. With a key it is current when the stamp matches and no depfile header that exists
+    is newer (a seeded object has no .d, or one naming another tree)."""
     if key and not force:
-        # the stamp alone decides: an object another tree left here can be newer than this source
-        return not (os.path.exists(obj) and stamp_ok(obj, key))
+        # (the depfile catches headers outside the key dirs, such as gpu/vk/vk_api.h)
+        if not (os.path.exists(obj) and stamp_ok(obj, key)):
+            return True
+        obj_mt = os.path.getmtime(obj)
+        return any(os.path.exists(d) and os.path.getmtime(d) > obj_mt for d in (read_depfile(obj + ".d") or [])[1:])
     if force or not os.path.exists(obj):
         return True
     if not os.path.exists(src) or os.path.getmtime(src) > os.path.getmtime(obj):
@@ -211,6 +223,53 @@ def object_key(src, flags, dep_dirs):
     return sha1_of(content, b"\0", flag_text(flags).encode(), b"\0", header_text(dep_dirs))
 
 
+_mm_warned = threading.Lock()   # (held once the -MM failure line is printed: one line a run)
+
+
+def include_text(cmd, skip=()):
+    """The contents of every non-system header cmd's compile reads, in include order (clang -MM), or None; headers
+    under a skip prefix are left out"""
+    flags = cmd[:cmd.index("-MD")]
+    src = cmd[cmd.index("-c") + 1]
+    try:
+        # (paths decode as open() encodes them: UTF-8 on Windows, raw bytes kept under a C locale)
+        r = subprocess.run(flags + ["-MM", src], capture_output=True, encoding=sys.getfilesystemencoding(),
+                           errors="surrogateescape")
+    except OSError as e:
+        r = subprocess.CompletedProcess(flags, 1, "", str(e))
+    deps = parse_deps(r.stdout) if r.returncode == 0 else None
+    if not deps:
+        if _mm_warned.acquire(blocking=False):
+            print(f"Host keys: -MM failed for {os.path.basename(src)}, using the include-dir walk: "
+                  f"{(r.stderr.strip().splitlines() or ['no output'])[0]}")
+        return None
+    h = hashlib.sha1(usedforsecurity=False)
+    skip = tuple(os.path.normcase(os.path.abspath(p)) for p in skip)
+    for d in (d for d in deps[1:] if not os.path.normcase(os.path.abspath(d)).startswith(skip or ("\0",))):
+        try:
+            with open(d, "rb") as f:
+                h.update(f.read() + b"\0")
+        except OSError:
+            return None
+    return h.hexdigest().encode()
+
+
+def host_key(src, flags, dep_dirs, version, cmd=None):
+    """A host object's key, cache or not: package installs keep old mtimes (1970 in the AppImage), so content decides.
+    With cmd the headers are what the compiler reads (../gpu/vk too); without, or when -MM fails, the dep_dirs walk."""
+    try:
+        with open(src, "rb") as f:
+            body = f.read()
+    except OSError:
+        return None
+    inc = include_text(cmd) if cmd else None
+    key = sha1_of(body, b"\0", flag_text(flags).encode(), b"\0", inc or header_text(dep_dirs))
+    # shortcut: --check reads the old version header, so only direct includers see a new version there; -MM covers the rest at build time
+    if key and (b'"hos_version.h"' in body or b'"afterglow_version.h"' in body):
+        key = sha1_of(key.encode(), b"\0", version.encode())
+    return key
+
+
 def job_key(src, flags, dep_dirs):
     """The key for a job when the cache is on, else None: unset means every path below is skipped."""
     return object_key(src, flags, dep_dirs) if OBJ_CACHE else None
@@ -233,16 +292,10 @@ def write_stamp(obj, key):
         f.write(key)
 
 
-def cache_put(obj, key):
-    """Copy the object into the cache under its key. Never a hard link (clang truncates -o in place, so a linked
-    entry would be corrupted by the next recompile), never a half-written name (it appears by rename)."""
-    os.makedirs(OBJ_CACHE, exist_ok=True)
-    dst = cache_path(key)
-    if os.path.exists(dst):
-        return
+def copy_by_rename(src, dst):
     tmp = dst + ".tmp%d" % os.getpid()
     try:
-        shutil.copyfile(obj, tmp)
+        shutil.copyfile(src, tmp)
         os.replace(tmp, dst)
     except BaseException:
         try:
@@ -252,34 +305,42 @@ def cache_put(obj, key):
         raise
 
 
+def cache_put(obj, key):
+    """Copy the object and its depfile into the cache under its key. Never a hard link (clang truncates -o in place, so
+    a linked entry would be corrupted by the next recompile), never a half-written name (it appears by rename)."""
+    os.makedirs(OBJ_CACHE, exist_ok=True)
+    dst = cache_path(key)
+    if os.path.exists(dst):
+        return
+    if os.path.exists(obj + ".d"):   # (the .d first: an entry whose .o exists is complete)
+        copy_by_rename(obj + ".d", dst[:-2] + ".d")
+    copy_by_rename(obj, dst)
+
+
 def cache_get(obj, key):
-    """Put the cached object in place; True when there was one."""
+    """Put the cached object and its depfile in place; True when there was one."""
     src = cache_path(key)
     if not os.path.exists(src):
         return False
-    tmp = obj + ".tmp%d" % os.getpid()
-    try:
-        shutil.copyfile(src, tmp)
-        os.replace(tmp, obj)
-    except BaseException:
-        try:
-            os.remove(tmp)
-        except OSError:
-            pass
-        raise
+    copy_by_rename(src, obj)
+    if os.path.exists(src[:-2] + ".d"):
+        copy_by_rename(src[:-2] + ".d", obj + ".d")
+    elif os.path.exists(obj + ".d"):
+        os.remove(obj + ".d")   # (a depfile of the object it replaced)
     return True
 
 
 def compile_job(cmd, src, obj, key, force=False):
     """compile_file, but a cache hit is not compiled and a compile is stored (both only when the knob is on).
     --force recompiles: seeding would hand back the very object force is asked to replace."""
-    if key and not force and cache_get(obj, key):
+    if key and OBJ_CACHE and not force and cache_get(obj, key):
         write_stamp(obj, key)
         return "seeded", src, None, 0.0
     ok, src, err, elap = compile_file(cmd, src, obj)
     if ok and key:
         write_stamp(obj, key)
-        cache_put(obj, key)
+        if OBJ_CACHE:
+            cache_put(obj, key)
     return ("compiled" if ok else "failed"), src, err, elap
 
 # ---- (T137) a chunk object carries the ENTRY_HOOKs it was compiled with ---------------------------------------
@@ -803,7 +864,11 @@ def main():
     win_mingw = win and not win_msvc
     win_any = win_msvc or win_mingw
     import overload_check
-    if not overload_check.check(args.host, args.work, hooks=not args.runtime_only):
+    missing, unwired, unknown = overload_check.report(args.host, args.work, hooks=not args.runtime_only)
+    if unwired and not missing and not unknown and args.check:   # (the launcher re-lifts on needs_lift, then builds)
+        print(json.dumps({"compile": 0, "relink": True, "gen_changed": False, "needs_lift": True}))
+        sys.exit(1)
+    if missing or unwired or unknown:
         print("Build stopped: fix the overload check above", file=sys.stderr)
         sys.exit(1)
     args.chunk_opt = args.chunk_opt.upper()
@@ -817,6 +882,7 @@ def main():
     speed.check_pgo(gen_dir)   # (AFTERGLOW_PGO_USE: a profile from another lift is refused)
     build_dir = os.path.join(args.work, "sa", "build")
     host_gen_dir = os.path.join(build_dir, "host_gen") if args.lib else ""
+    # (--check leaves host_gen as the last build wrote it: its includers' keys can lag, but gen_changed still asks for a build)
     if host_gen_dir and not (args.dry_run or args.check) and os.path.exists(os.path.join(gen_dir, "a64.h")):
         build_lib.write_host_gen(gen_dir, host_gen_dir)
     # soft CPU write watch (A64_WRITE_TRACK), default on; AFTERGLOW_WRITE_TRACK=0 builds without it in obj_<opt>
@@ -1068,7 +1134,12 @@ def main():
     host_obj_dir = os.path.join(obj_dir, "host" + speed.host_tag()) if speed.host_tag() else obj_dir
     if not (args.dry_run or args.check):
         os.makedirs(host_obj_dir, exist_ok=True)
-    version_dir, version_changed = write_version(args.host, gen_dir, build_dir, args.dry_run, args.check)
+    version = version_header(args.host, gen_dir)
+    version_dir, version_changed = write_version(args.host, gen_dir, build_dir, args.dry_run, args.check, version)
+    # (not version_dir: it is all of sa/build, and its afterglow_version.h changes every commit; host_key adds it)
+    host_dep_dirs = [gen_dir, args.host, os.path.join(args.host, "posix"),
+                     os.path.join(os.path.dirname(args.host), "third_party", "stb")] + \
+                    [d for d in (host_gen_dir, extra_host_dir) if d and os.path.isdir(d)]
     for s in host_srcs:
         base = os.path.splitext(os.path.basename(s))[0]
         if "posix" in s:
@@ -1092,9 +1163,7 @@ def main():
             "-MD", "-MF", o + ".d",
             "-c", s, "-o", o
         ]
-        all_jobs.append((cmd, s, o, job_key(s, host_flags, [
-            gen_dir, args.host, version_dir, os.path.join(args.host, "posix"),
-            os.path.join(os.path.dirname(args.host), "third_party", "stb")])))
+        all_jobs.append((cmd, s, o, (s, host_flags, host_dep_dirs, version, cmd)))
 
     # 4. C++ (the ooz decoder half): kraken.cpp carries its own main(), renamed so it does not clash
     for s_cpp in host_cpp + ooz_srcs:
@@ -1109,7 +1178,13 @@ def main():
             "-MD", "-MF", o + ".d",
             "-c", s_cpp, "-o", o
         ]
-        all_jobs.append((cmd, s_cpp, o, job_key(s_cpp, cxx + cpp_all, [ooz_dir, args.host, gen_dir])))
+        all_jobs.append((cmd, s_cpp, o, (s_cpp, cxx + cpp_all, [ooz_dir, args.host, gen_dir], version, cmd)))
+    pending = [i for i, j in enumerate(all_jobs) if isinstance(j[3], tuple)]
+    t_key = time.time()
+    with concurrent.futures.ThreadPoolExecutor(min(args.jobs, os.cpu_count() or 1)) as ex:   # (one clang -MM per source)
+        for i, k in zip(pending, ex.map(lambda i: host_key(*all_jobs[i][3]), pending)):
+            all_jobs[i] = all_jobs[i][:3] + (k,) + all_jobs[i][4:]
+    print(f"Host keys: {len(pending)} sources in {time.time() - t_key:.2f}s")
 
     if args.lib:
         # Library split: host archive first (its exports filter the game's weak stubs), then the game library.

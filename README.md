@@ -34,7 +34,7 @@ Mostly playable, still a work in progress. The game boots, reaches the title men
    If the launcher says your processor is too old, use **Convert for an older processor** instead.
 5. **Click Play.**
 
-From then on, just open the launcher and press **Play**. When a new version comes out, the launcher offers it under **Check for updates**, and if the game has to be rebuilt afterwards, the main button turns into **Rebuild**. Under Nix the launcher says updates come from Nix instead, and `nix flake update` (or `nix profile upgrade afterglow`) brings them in; `afterglow` follows the newest prerelease and switches to the stable package once one is pinned, so an existing source-build profile install moves to the AppImage wrapper on upgrade (install `.#afterglow-git` to keep the source build).
+From then on, just open the launcher and press **Play**. When a new version comes out, the launcher offers it under **Check for updates**, and if the game has to be rebuilt afterwards, the main button turns into **Rebuild**. On Windows it turns into **Convert my game** instead, with the note "the launcher was updated: convert the game again to get the fixes"; it converts for the same processor as last time. Under Nix the launcher says updates come from Nix instead, and `nix flake update` (or `nix profile upgrade afterglow`) brings them in; `afterglow` follows the newest prerelease and switches to the stable package once one is pinned, so an existing source-build profile install moves to the AppImage wrapper on upgrade (install `.#afterglow-git` to keep the source build).
 
 ## Settings and controls
 

@@ -103,15 +103,27 @@ class TestCheckWritesNothing(unittest.TestCase):
             f.write('#define AFTERGLOW_VERSION "old branch deadbeef gen 000000000000"\n')
         os.utime(self.version_header, (1000000000, 1000000000))
 
-    def _check(self):
+    def _check(self, code=0):
         env = {k: v for k, v in os.environ.items() if not k.startswith(("AFTERGLOW_", "BUILD_CHUNK_OPT"))}
         env["PYTHONDONTWRITEBYTECODE"] = "1"
         env["PATH"] = os.path.dirname(self.demangler) + os.pathsep + env.get("PATH", "")
         r = subprocess.run([sys.executable, os.path.join(ROOT, "scripts", "build.py"), "--check",
                             "--work", self.work, "--host", self.host],
                            capture_output=True, text=True, env=env, timeout=300)
-        self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr[-4000:])
+        self.assertEqual(r.returncode, code, r.stdout[-4000:] + r.stderr[-4000:])
         return json.loads(r.stdout.strip().splitlines()[-1])
+
+    def test_an_unwired_import_asks_for_a_lift(self):
+        with open(os.path.join(self.host, "main_plt_syms.h"), "w") as f:
+            f.write('static const char *const g_main_plt_syms[1] = {\n    "strlen",\n};\n')
+        with open(os.path.join(self.host, "hos_main.c"), "a") as f:
+            f.write("\nHLE(strlen) {\n}\n")
+        os.makedirs(os.path.join(self.work, "sa", "image"), exist_ok=True)
+        with open(os.path.join(self.work, "sa", "image", "image.json"), "w") as f:
+            json.dump({"hooks": []}, f)   # (the last lift hooked nothing)
+        with open(self.demangler, "w") as f:
+            f.write("#!/bin/sh\ncat\n")
+        self.assertEqual(self._check(code=1), {"compile": 0, "relink": True, "gen_changed": False, "needs_lift": True})
 
     def test_check_writes_nothing_under_work(self):
         before = snapshot(self.work)
@@ -351,6 +363,113 @@ class TestRuntimeOnlyDryRun(unittest.TestCase):
                                 "--runtime-only", "--work", tmp], capture_output=True, text=True, env=env, timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout[-4000:] + r.stderr[-4000:])
         self.assertIn("--runtime-only: no game chunks, the lifted hooks were not checked", r.stdout)
+
+
+class TestHostKey(unittest.TestCase):
+    """Host objects are keyed by content whether or not AFTERGLOW_OBJCACHE is set"""
+
+    def put(self, path, text, old=False):
+        with open(path, "w") as f:
+            f.write(text)
+        if old:
+            os.utime(path, (0, 0))   # (an AppImage stamps every file 1970)
+
+    def compile(self, src, obj, key):
+        def fake(cmd, s, o):
+            with open(o, "wb") as f:
+                f.write(b"obj")
+            return True, s, None, 0.1
+        with mock.patch.object(build, "compile_file", fake):
+            return build.compile_job(["clang"], src, obj, key)[0]
+
+    def test_old_mtime_new_content_rebuilds_without_the_cache(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(build, "OBJ_CACHE", ""):
+            src, obj = os.path.join(d, "nn_x.c"), os.path.join(d, "nn_x.o")
+            self.put(src, "int a;\n", old=True)
+            key = build.host_key(src, ["-O2"], [d], "v1")
+            self.assertTrue(build.needs_build(src, obj, key=key))
+            self.assertEqual(self.compile(src, obj, key), "compiled")
+            self.assertFalse(build.needs_build(src, obj, key=key))
+            self.put(src, "int b;\n", old=True)   # (older than the object, so mtime alone says up to date)
+            self.assertTrue(build.needs_build(src, obj, key=build.host_key(src, ["-O2"], [d], "v1")))
+            self.assertEqual(sorted(os.listdir(d)), ["nn_x.c", "nn_x.o", "nn_x.o.sha1"])   # (stamped, nothing cached)
+
+    def test_with_the_cache_a_second_build_compiles_and_seeds_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            cache = os.path.join(d, "cache")
+            src, obj = os.path.join(d, "nn_x.c"), os.path.join(d, "nn_x.o")
+            self.put(src, "int a;\n")
+            with mock.patch.object(build, "OBJ_CACHE", cache):
+                key = build.host_key(src, ["-O2"], [d], "v1")
+                self.assertEqual(self.compile(src, obj, key), "compiled")
+                self.assertEqual(os.listdir(cache), [key + ".o"])
+                self.assertFalse(build.needs_build(src, obj, key=build.host_key(src, ["-O2"], [d], "v1")))
+
+    def test_a_newer_header_outside_the_key_dirs_rebuilds(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, obj, hdr = (os.path.join(d, n) for n in ("nn_x.c", "nn_x.o", "vk_api.h"))
+            self.put(src, '#include "vk_api.h"\n')
+            self.put(hdr, "int a;\n")
+            key = build.host_key(src, ["-O2"], [], "v1")
+            self.compile(src, obj, key)
+            self.put(obj + ".d", f"{obj}: {src} {hdr}\n")
+            os.utime(hdr, (0, 0))
+            self.assertFalse(build.needs_build(src, obj, key=key))
+            os.utime(hdr, (os.path.getmtime(obj) + 10,) * 2)
+            self.assertTrue(build.needs_build(src, obj, key=key))
+
+    def test_a_seeded_object_with_a_foreign_depfile_is_current(self):
+        with tempfile.TemporaryDirectory() as d:
+            src, obj = os.path.join(d, "nn_x.c"), os.path.join(d, "nn_x.o")
+            self.put(src, "int a;\n", old=True)
+            key = build.host_key(src, ["-O2"], [d], "v1")
+            self.compile(src, obj, key)
+            self.put(obj + ".d", f"{obj}: /other/tree/nn_x.c /other/tree/vk_api.h\n")
+            self.assertFalse(build.needs_build(src, obj, key=key))
+            os.remove(obj + ".d")
+            self.assertFalse(build.needs_build(src, obj, key=key))
+
+    @unittest.skipUnless(shutil.which("clang"), "needs clang")
+    def test_a_header_reached_by_a_relative_include_changes_the_key(self):
+        with tempfile.TemporaryDirectory() as d:
+            host, vk = os.path.join(d, "host"), os.path.join(d, "gpu", "vk")
+            os.makedirs(host)
+            os.makedirs(vk)
+            src, obj, hdr = os.path.join(host, "nn_x.c"), os.path.join(host, "nn_x.o"), os.path.join(vk, "vk_api.h")
+            self.put(src, '#include "../gpu/vk/vk_api.h"\n')
+            self.put(hdr, "int a;\n")
+            cmd = ["clang", "-MD", "-MF", obj + ".d", "-c", src, "-o", obj]
+            k = lambda: build.host_key(src, ["-O2"], [host], "v1", cmd)
+            walk = build.host_key(src, ["-O2"], [host], "v1")
+            first = k()
+            self.put(hdr, "int b;\n", old=True)
+            self.assertNotEqual(k(), first)
+            self.assertEqual(build.host_key(src, ["-O2"], [host], "v1"), walk)   # (the dir walk never saw it)
+
+    def test_the_cache_keeps_the_depfile(self):
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(build, "OBJ_CACHE", os.path.join(d, "cache")):
+            src, obj = os.path.join(d, "nn_x.c"), os.path.join(d, "nn_x.o")
+            self.put(src, "int a;\n")
+            self.put(obj, "obj")
+            self.put(obj + ".d", f"{obj}: {src}\n")
+            build.cache_put(obj, "k1")
+            os.remove(obj + ".d")
+            self.assertTrue(build.cache_get(obj, "k1"))
+            self.assertEqual(build.read_depfile(obj + ".d"), [src])
+            os.remove(obj + ".d")
+            build.cache_put(obj, "k2")   # (no depfile to keep)
+            self.put(obj + ".d", "stale: x\n")
+            self.assertTrue(build.cache_get(obj, "k2"))
+            self.assertFalse(os.path.exists(obj + ".d"))
+
+    def test_the_version_keys_only_its_includers(self):
+        with tempfile.TemporaryDirectory() as d:
+            main, other = os.path.join(d, "hos_main.c"), os.path.join(d, "nn_x.c")
+            self.put(main, '#include "hos_version.h"\nint a;\n')
+            self.put(other, "int a;\n")
+            k = lambda s, v: build.host_key(s, ["-O2"], [d], v)
+            self.assertNotEqual(k(main, "v1"), k(main, "v2"))
+            self.assertEqual(k(other, "v1"), k(other, "v2"))
 
 
 if __name__ == "__main__":

@@ -205,7 +205,10 @@ pub(crate) fn convert_with_events(
     }
     crate::cli::set_dump(&dump); // (hidden in the log file)
     say(l, &format!("convert: your game: {} ({})", show(&dump), from));
-    let march = if a.march.as_deref() == Some("v2") { crate::converter::March::V2 } else { crate::converter::March::V3 };
+    let march = match a.march.as_deref() {
+        Some(m) => crate::converter::March::parse(m).unwrap_or(crate::converter::March::V3),
+        None => crate::converter::saved_march(&l.game).unwrap_or(crate::converter::March::V3),
+    };
     let jobs = a.jobs.as_deref().and_then(|s| s.parse::<usize>().ok()).filter(|n| *n > 0);
     let (ok, r) = convert_run(l, &dump, march, jobs, a, &mut on_event);
     print_only(&r.heading);

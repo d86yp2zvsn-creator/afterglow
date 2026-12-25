@@ -166,6 +166,47 @@ def sha_files(paths):
     return h.hexdigest()
 
 
+def lift_sig(host=None):
+    """What the lift reads: the lifter, its address hooks, lift.py, env.py, overload_check.py, and host's HLE names"""
+    if os.path.join(REPO, "lifter") not in sys.path:
+        sys.path.insert(0, os.path.join(REPO, "lifter"))
+    import standalone
+    files = (files_under("lifter", os.path.join("third_party", "a64-kit"), os.path.join("scripts", "hooks")) +
+             [os.path.join(REPO, "scripts", f) for f in ("lift.py", "env.py", "overload_check.py")])
+    h = hashlib.sha256(sha_files(files).encode())
+    h.update("\n".join(sorted(standalone.implemented(host or standalone.HOST))).encode())
+    return h.hexdigest()
+
+
+def host_sig(cmds, gen, sysroot, scratch, kernels=None):
+    """What prebuilt/obj is made from: each host command's source, flags and the headers it reads (clang -MM, so
+    ../gpu/vk too), the kernels line; machine paths become placeholders so another checkout gives the same sig"""
+    import build
+    subs = [(os.environ.get(k, ""), "{%s}" % n) for k, n in
+            (("AG_FFMPEG_DIR", "ffmpeg"), ("AG_OPENSSL_DIR", "openssl"), ("AG_ZSTD_SRC", "zstd"))]
+    subs += [(os.path.join(scratch, "deps"), "{deps}"), (scratch, "{out}"), (REPO, "{src}")]
+    subs = [(p, n) for p, n in subs if p]
+
+    def norm(t):
+        for p, n in subs:
+            t = t.replace(p, n)
+        return t.replace(os.sep, "/")
+    walk = None
+    h = hashlib.sha256()
+    for key, src, c in sorted((norm(c[c.index("-c") + 1]), c[c.index("-c") + 1], c) for c in cmds):
+        h.update(("%s\0%s\0" % (key, "\0".join(norm(f) for f in flags_of(c, gen, sysroot)))).encode())
+        with open(src, "rb") as f:
+            h.update(f.read())
+        # (sa/build's afterglow_version.h changes every commit and gen with the lift; <scratch>/deps headers count)
+        inc = build.include_text(c, skip=(os.path.join(scratch, "sa", "build"), gen))
+        if inc is None and walk is None:
+            walk = sha_files(files_under("host", os.path.join("third_party", "ooz"),
+                                         os.path.join("third_party", "stb"))).encode()
+        h.update(inc or walk)
+    h.update(json.dumps(kernels and [norm(f) for f in kernels]).encode())
+    return h.hexdigest()
+
+
 def files_under(*rels, exts=(".py", ".c", ".h", ".cpp", ".txt")):
     out = []
     for rel in rels:
@@ -677,6 +718,9 @@ def main():
             if res.returncode:
                 raise SystemExit("compile failed: %s\n%s" % (" ".join(c), res.stderr))
     man["prebuilt_objs"] = sorted(os.path.basename(c[-1]) for c in host)
+    # (code_000.c is the empty stand-in chunk for the chunk flags; chunks compile on the player's PC)
+    man["host_sig"] = host_sig([c for c in cmds if not c[c.index("-c") + 1].endswith("code_000.c")], gen, sysroot,
+                               scratch, man["flags"].get("kernels"))
     print("host and runtime objects: %d" % len(host))
 
     if a.mingw:
@@ -739,9 +783,7 @@ def main():
     write_source_notice(root)
     if dirty:
         print("bundle: WARNING uncommitted changes: SOURCE names HEAD, not this dirty tree")
-    lifter_files = (files_under("lifter", os.path.join("third_party", "a64-kit"), "host") +
-                    [os.path.join(REPO, "scripts", f) for f in ("lift.py", "env.py", "overload_check.py")])
-    man["lift_sig"] = sha_files(lifter_files)
+    man["lift_sig"] = lift_sig()
     kernels = os.path.join(conv, "kernels")
     if os.path.isdir(kernels):
         shutil.rmtree(kernels)

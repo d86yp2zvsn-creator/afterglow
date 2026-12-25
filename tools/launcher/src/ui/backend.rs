@@ -275,9 +275,14 @@ impl LiveBackend {
         !self.layout.tool.as_os_str().is_empty() && is_file(&self.layout.tool)
     }
 
-    fn converter_game_ready(&self) -> bool {
+    fn converter_files_ready(&self) -> bool {
         let vk = self.layout.game.join(crate::layout::vk_name());
         self.layout.has_game() && is_file(&vk) && is_file(&self.layout.image)
+    }
+
+    fn converter_game_ready(&self) -> bool {
+        let game = self.dump_path().unwrap_or_else(|| self.layout.romfs.clone());
+        self.converter_files_ready() && crate::converter::game_current_at(&self.layout.tool, &game, &self.layout.game)
     }
 
     pub fn can_play_existing(&self) -> bool {
@@ -353,7 +358,11 @@ impl LiveBackend {
                 lines.push("no build location yet: choose the native game folder".to_string());
                 return (CheckBadge::NeedsDump, lines);
             }
-            lines.push("the game has not been converted yet".to_string());
+            lines.push(if self.converter_files_ready() {
+                "the launcher was updated: convert the game again to get the fixes"
+            } else {
+                "the game has not been converted yet"
+            }.to_string());
             return (CheckBadge::NeedsLift, lines);
         }
         if let Some(paths) = self.paths.as_ref() {
@@ -389,7 +398,10 @@ impl LiveBackend {
                         "build.py --check: compile={} gen_changed={} relink={}",
                         c.compile, c.gen_changed, c.relink
                     ));
-                    if c.needs_build() {
+                    if c.needs_lift {
+                        lines.push("the host has an import the last lift did not hook: lift again".to_string());
+                        (CheckBadge::NeedsLift, lines)
+                    } else if c.needs_build() {
                         (CheckBadge::NeedsRebuild, lines)
                     } else {
                         (CheckBadge::Ready, lines)
@@ -1081,20 +1093,24 @@ impl LiveBackend {
         // A tree that looked built can still need a rebuild (a changed source or knob).
         if let Ok(check) = paths.check() {
             if !self.is_cancelled() && check.needs_build() {
-                match paths.spawn_build() {
-                    Ok(run) => {
-                        if !self.drive(run, &tx, "build.py") {
-                            if self.is_cancelled() {
-                                self.send_cancelled(&tx, "Build");
-                            } else {
-                                self.send_done(&tx, false, "Build", "build.py failed; see the log".to_string());
+                // (an unwired HLE import: the lift hooks it, then the build)
+                let steps: &[&str] = if check.needs_lift { &["lift", "build.py"] } else { &["build.py"] };
+                for &kind in steps {
+                    match if kind == "lift" { paths.spawn_lift() } else { paths.spawn_build() } {
+                        Ok(run) => {
+                            if !self.drive(run, &tx, kind) {
+                                if self.is_cancelled() {
+                                    self.send_cancelled(&tx, "Build");
+                                } else {
+                                    self.send_done(&tx, false, "Build", format!("{kind} failed; see the log"));
+                                }
+                                return;
                             }
+                        }
+                        Err(e) => {
+                            self.send_done(&tx, false, "Build", e.to_string());
                             return;
                         }
-                    }
-                    Err(e) => {
-                        self.send_done(&tx, false, "Build", e.to_string());
-                        return;
                     }
                 }
             }
@@ -3092,8 +3108,11 @@ GAME_DIR=/repo/dump
         let dump = dir.join("dump");
         std::fs::create_dir_all(dump.join("exefs")).unwrap();
         std::fs::create_dir_all(dump.join("romfs")).unwrap();
+        let mut head = [0u8; 0x100];
+        head[..4].copy_from_slice(b"NSO0");
+        head[0x40..0x48].copy_from_slice(&hex::decode(crate::converter::GAME_BUILD).unwrap());
         for m in ["main", "subsdk0", "sdk"] {
-            std::fs::write(dump.join("exefs").join(m), b"NSO0").unwrap();
+            std::fs::write(dump.join("exefs").join(m), head).unwrap();
         }
         std::fs::write(dump.join("romfs/regulation_nt.bin"), b"reg").unwrap();
         let bundle = dir.join("bundle");
@@ -3135,13 +3154,28 @@ GAME_DIR=/repo/dump
         assert_eq!(backend.check().0, CheckBadge::NeedsLift);
         assert_eq!(backend.quick_badge(), CheckBadge::NeedsLift);
 
-        // Once the converted executable exists (with no afterglow.build.json), check() is Ready.
+        // The executable alone is not enough: the state must name this bundle's lift and host objects.
         std::fs::write(game.join(crate::layout::con_name()), b"exe").unwrap();
         backend.refresh();
         backend.paths = Some(BuildPaths::new(&conv, &game));
+        let (badge, lines) = backend.check();
+        assert_eq!(badge, CheckBadge::NeedsLift);
+        assert!(lines.iter().any(|l| l == "the launcher was updated: convert the game again to get the fixes"));
+        assert!(!backend.can_play_existing());
+
+        // Once the state matches the bundle (with no afterglow.build.json), check() is Ready.
+        std::fs::write(conv.join("manifest.json"), br#"{"lift_sig":"L","host_sig":"H"}"#).unwrap();
+        let state = format!(r#"{{"lift":{{"lift":"L","main":"{0}"}},"done":{{"main":"{0}","host_sig":"H"}}}}"#,
+                            crate::converter::GAME_BUILD);
+        std::fs::write(game.join("converter_state.json"), state).unwrap();
         assert_eq!(backend.check().0, CheckBadge::Ready);
         assert_eq!(backend.quick_badge(), CheckBadge::Ready);
         assert!(backend.can_play_existing());
+
+        // A bundle with new host objects sends the player back to Convert.
+        std::fs::write(conv.join("manifest.json"), br#"{"lift_sig":"L","host_sig":"H2"}"#).unwrap();
+        assert_eq!(backend.check().0, CheckBadge::NeedsLift);
+        assert_eq!(backend.quick_badge(), CheckBadge::NeedsLift);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

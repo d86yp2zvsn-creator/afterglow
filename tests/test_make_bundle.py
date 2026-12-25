@@ -583,6 +583,68 @@ class TestMingwMainValidation(unittest.TestCase):
 
 
 
+class TestLiftSig(unittest.TestCase):
+    def test_host_edit_keeps_it_and_an_added_hle_changes_it(self):
+        with tempfile.TemporaryDirectory() as d:
+            put(os.path.join(d, "nn_x.c"), b"HLE(_ZN2nn1x3FooEv) { RET(0); }\nvoid imp_bar(Ctx *c) { }\n")
+            base = make_bundle.lift_sig(d)
+            put(os.path.join(d, "nn_x.c"), b"HLE(_ZN2nn1x3FooEv) { RET(1); }\nvoid imp_bar(Ctx *c) { RET(2); }\n")
+            put(os.path.join(d, "hos_y.c"), b"int helper(void) { return 3; }\n")
+            put(os.path.join(d, "hos.h"), b"#define X 1\n")
+            self.assertEqual(make_bundle.lift_sig(d), base)
+            put(os.path.join(d, "nn_z.c"), b"HLE(_ZN2nn1z3BazEv) { }\n")
+            self.assertNotEqual(make_bundle.lift_sig(d), base)
+
+    def test_an_address_hook_edit_changes_it(self):
+        hooks = os.path.join(make_bundle.REPO, "scripts", "hooks")
+        name = next(f for f in sorted(os.listdir(hooks)) if f.endswith(".txt"))
+        base = make_bundle.lift_sig()
+
+        def edited(path, *a, **k):
+            if os.path.basename(path) == name:
+                with open(path, "rb") as f:
+                    return io.BytesIO(f.read() + b"\n# edited\n")
+            return open(path, *a, **k)
+        with mock.patch.object(make_bundle, "open", edited, create=True):
+            self.assertNotEqual(make_bundle.lift_sig(), base)
+        self.assertEqual(make_bundle.lift_sig(), base)
+
+
+class TestHostSig(unittest.TestCase):
+    def sig(self, root, flag="-O2", src_text='#include "a.h"\n#include "../gpu/vk/vk_api.h"\n#include "v.h"\n'
+                                                '#include "opus.h"\nint a;\n',
+            hdr="#pragma once\n", vk="int vk;\n", ver="#define V 1\n", dep="int opus;\n"):
+        put(os.path.join(root, "host", "a.c"), src_text.encode())
+        put(os.path.join(root, "host", "a.h"), hdr.encode())
+        put(os.path.join(root, "gpu", "vk", "vk_api.h"), vk.encode())
+        scratch, ff = os.path.join(root, "_make"), os.path.join(root, "ff")
+        gen = os.path.join(scratch, "sa", "gen")
+        put(os.path.join(scratch, "sa", "build", "v.h"), ver.encode())   # (the generated version header: never counted)
+        put(os.path.join(scratch, "deps", "opus", "opus.h"), dep.encode())   # (the MSVC deps junction: counted)
+        cmd = ["clang", flag, "-I" + gen, "-I" + os.path.join(root, "host"), "-I" + os.path.join(ff, "include"),
+               "-I" + os.path.join(scratch, "sa", "build"),
+               "-I" + os.path.join(scratch, "deps", "opus"), "-MD", "-MF", "a.d", "-c",
+               os.path.join(root, "host", "a.c"), "-o", "a.o"]
+        with mock.patch.object(make_bundle, "REPO", root), mock.patch.dict(os.environ, {"AG_FFMPEG_DIR": ff}):
+            return make_bundle.host_sig([cmd], gen, None, scratch, ["-I{src}/host"])
+
+    def test_paths_do_not_count_and_code_flags_and_headers_do(self):
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
+            base = self.sig(d1)
+            self.assertEqual(base, self.sig(d2))
+            self.assertNotEqual(base, self.sig(d2, flag="-O3"))
+            self.assertNotEqual(base, self.sig(d2, src_text='#include "a.h"\nint b;\n'))
+            self.assertNotEqual(base, self.sig(d2, hdr="#define X 1\n"))
+
+    @unittest.skipUnless(shutil.which("clang"), "needs clang")
+    def test_a_header_outside_host_counts_and_the_scratch_version_does_not(self):
+        with tempfile.TemporaryDirectory() as d1, tempfile.TemporaryDirectory() as d2:
+            base = self.sig(d1)
+            self.assertNotEqual(base, self.sig(d2, vk="int vk2;\n"))
+            self.assertNotEqual(base, self.sig(d2, dep="int opus2;\n"))
+            self.assertEqual(base, self.sig(d2, ver="#define V 2\n"))
+
+
 class TestSelftestTimeout(unittest.TestCase):
     def test_selftest_timeout_raises_system_exit(self):
         cmd = ["afterglow.exe", "--selftest"]

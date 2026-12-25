@@ -25,10 +25,12 @@ pub struct BuildCheck {
     /// The exe is missing/stale, build.json is missing, or the gen/obj/knob
     /// stamp changed: build.py must relink even if compile is zero.
     pub relink: bool,
+    /// The host has an HLE import the last lift did not hook: only a re-lift fixes it.
+    pub needs_lift: bool,
 }
 
 impl BuildCheck {
-    pub fn needs_build(&self) -> bool { self.compile > 0 || self.relink || self.gen_changed }
+    pub fn needs_build(&self) -> bool { self.compile > 0 || self.relink || self.gen_changed || self.needs_lift }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -410,7 +412,8 @@ pub fn parse_check_output(stdout: &str) -> io::Result<BuildCheck> {
         let Some(obj) = Json::parse(line.trim()).ok() else { continue; };
         let Some(compile) = obj.number("compile") else { continue; };
         let Some(relink) = obj.bool("relink") else { continue; };
-        return Ok(BuildCheck { compile: compile.max(0.0) as usize, relink, gen_changed: obj.bool("gen_changed").unwrap_or(false) });
+        return Ok(BuildCheck { compile: compile.max(0.0) as usize, relink, gen_changed: obj.bool("gen_changed").unwrap_or(false),
+                               needs_lift: obj.bool("needs_lift").unwrap_or(false) });
     }
     Err(io::Error::new(io::ErrorKind::InvalidData, "build.py --check printed no JSON object with compile and relink"))
 }
@@ -944,9 +947,9 @@ mod tests {
     #[test]
     fn check_scan_lines_are_skipped() {
         let out = "scanning sources\n[scan] 1/2\n{\"compile\": 3, \"relink\": true}\n";
-        assert_eq!(parse_check_output(out).unwrap(), BuildCheck { compile: 3, relink: true, gen_changed: false });
+        assert_eq!(parse_check_output(out).unwrap(), BuildCheck { compile: 3, relink: true, gen_changed: false, needs_lift: false });
         let out = "{\"compile\":0,\"relink\":false}\nSuccessfully linked x\n";
-        assert_eq!(parse_check_output(out).unwrap(), BuildCheck { compile: 0, relink: false, gen_changed: false });
+        assert_eq!(parse_check_output(out).unwrap(), BuildCheck { compile: 0, relink: false, gen_changed: false, needs_lift: false });
     }
 
     #[test]
@@ -957,6 +960,13 @@ mod tests {
         let absent = parse_check_output("{\"compile\":0,\"relink\":false}").unwrap();
         assert!(!absent.gen_changed);
         assert!(!absent.needs_build());
+    }
+
+    #[test]
+    fn check_parses_needs_lift_as_a_build_need() {
+        let c = parse_check_output("Overload check: ...\n{\"compile\": 0, \"relink\": true, \"gen_changed\": false, \"needs_lift\": true}").unwrap();
+        assert!(c.needs_lift && c.needs_build());
+        assert!(!parse_check_output("{\"compile\":0,\"relink\":false}").unwrap().needs_lift);
     }
 
     #[test]
@@ -1030,8 +1040,8 @@ mod tests {
     #[test]
     fn status_combines_lift_vk_and_check() {
         assert!(BuildStatus::ready().ready);
-        assert_eq!(BuildStatus::combine(true, false, &BuildCheck { compile: 0, relink: false, gen_changed: false }), BuildStatus { needs_lift: true, needs_vk: false, needs_build: false, ready: false });
-        assert_eq!(BuildStatus::combine(false, true, &BuildCheck { compile: 2, relink: false, gen_changed: false }), BuildStatus { needs_lift: false, needs_vk: true, needs_build: true, ready: false });
+        assert_eq!(BuildStatus::combine(true, false, &BuildCheck { compile: 0, relink: false, gen_changed: false, needs_lift: false }), BuildStatus { needs_lift: true, needs_vk: false, needs_build: false, ready: false });
+        assert_eq!(BuildStatus::combine(false, true, &BuildCheck { compile: 2, relink: false, gen_changed: false, needs_lift: false }), BuildStatus { needs_lift: false, needs_vk: true, needs_build: true, ready: false });
     }
 
     #[test]

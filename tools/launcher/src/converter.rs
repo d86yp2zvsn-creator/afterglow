@@ -115,6 +115,7 @@ impl Bundle {
     }
     pub fn lift_sig(&self) -> Value { self.manifest.get("lift_sig").cloned().unwrap_or(Value::Null) }
     pub fn version(&self) -> Value { self.manifest.get("version").cloned().unwrap_or(Value::Null) }
+    pub fn host_sig(&self) -> Value { self.manifest.get("host_sig").cloned().unwrap_or(Value::Null) }
 }
 
 #[derive(Debug, Clone)]
@@ -241,7 +242,8 @@ pub fn check_segments(path: &Path, head: &[u8; 0x100]) -> Result<(), Refused> {
     Ok(())
 }
 
-pub fn check_dump(game: &Path) -> Result<Dump, Refused> {
+/// The dump's build ids from the NSO headers only; check_dump also checks romfs and unpacks every segment.
+pub fn dump_header(game: &Path) -> Result<Dump, Refused> {
     let base = find_base(game)?;
     let exefs = base.join("exefs");
     let romfs = base.join("romfs");
@@ -264,6 +266,11 @@ pub fn check_dump(game: &Path) -> Result<Dump, Refused> {
             shown, GAME_BUILD
         )));
     }
+    Ok(Dump { base, exefs, romfs, build_ids: ids })
+}
+
+pub fn check_dump(game: &Path) -> Result<Dump, Refused> {
+    let Dump { base, exefs, romfs, build_ids: ids } = dump_header(game)?;
     let romfs_ok = is_dir(&romfs) && fs::read_dir(&romfs).map(|mut r| r.next().is_some()).unwrap_or(false);
     if !romfs_ok {
         return Err(Refused(format!("{} is missing or empty: the ExeFS dump is incomplete: the dump is incomplete.", show(&romfs))));
@@ -870,6 +877,59 @@ fn lift_done(bundle: &Bundle, dump: &Dump, out: &Path, st: &State) -> bool {
     }
 }
 
+/// The converted game in out is this bundle's: the lift is current and its host objects are the bundle's (host_sig).
+/// A manifest without host_sig (made before it existed) can't tell, so only the lift counts.
+pub(crate) fn game_current(bundle: &Bundle, dump: &Dump, out: &Path) -> bool {
+    let st = load_state(out);
+    lift_done(bundle, dump, out, &st) && host_current(bundle, &st)
+        && march_of(&st).map_or(true, |m| !flags_changed(&st, &flags_stamp(bundle, m)))
+}
+
+/// The chunk and gen flags a compile for march uses: compile_all stamps them, game_current compares.
+fn flags_stamp(bundle: &Bundle, march: March) -> Value {
+    json!({"chunk": chunk_flags(bundle, march), "gen": bundle.flags("gen")})
+}
+
+/// st has a flags stamp and it differs from want (no stamp, or an empty one, is not a change).
+fn flags_changed(st: &State, want: &Value) -> bool {
+    let truthy = st.get("flags").map(|v| match v {
+        Value::Object(m) => !m.is_empty(), Value::Array(a) => !a.is_empty(), Value::String(s) => !s.is_empty(),
+        Value::Bool(b) => *b, Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0, _ => false,
+    }).unwrap_or(false);
+    truthy && st.get("flags") != Some(want)
+}
+
+fn host_current(bundle: &Bundle, st: &State) -> bool {
+    let want = bundle.host_sig();
+    want.is_null() || st.get("done").and_then(|d| d.get("host_sig")) == Some(&want)
+}
+
+/// game_current for a converter tool path and a game folder (or its romfs); false without a bundle.
+pub(crate) fn game_current_at(tool: &Path, game: &Path, out: &Path) -> bool {
+    let Some(bundle) = resolve_bundle(tool).and_then(|d| Bundle::load(&d).ok()) else { return false };
+    current_in(&bundle, game, out)
+}
+
+fn current_in(bundle: &Bundle, game: &Path, out: &Path) -> bool {
+    match dump_header(game) {
+        Ok(dump) => game_current(bundle, &dump, out),
+        Err(_) => host_current(bundle, &load_state(out)), // (no exefs beside the romfs: the lift can't be judged)
+    }
+}
+
+/// The march out was converted for: "done" records it; older conversions show it in the chunk flags stamp.
+pub(crate) fn saved_march(out: &Path) -> Option<March> {
+    march_of(&load_state(out))
+}
+
+fn march_of(st: &State) -> Option<March> {
+    if let Some(m) = st.get("done").and_then(|d| d.get("march")).and_then(Value::as_str) {
+        return March::parse(m);
+    }
+    let chunk = st.get("flags")?.get("chunk")?.as_array()?;
+    Some(if chunk.iter().any(|f| f.as_str() == Some("-march=x86-64-v2")) { March::V2 } else { March::V3 })
+}
+
 pub(crate) fn lift(bundle: &Bundle, dump: &Dump, out: &Path, st: &mut State, say: &mut Emitter) -> Result<(), Fail> {
     let sig = json!({"lift": bundle.lift_sig(), "main": dump.build_ids.get("main").cloned().unwrap_or_default()});
     if lift_done(bundle, dump, out, st) {
@@ -1196,12 +1256,8 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
     let sysroot = bundle.dir.join("sysroot");
     let chunk = chunk_flags(bundle, march);
     let gen_flags = bundle.flags("gen");
-    let flags_now = json!({"chunk": chunk.clone(), "gen": gen_flags.clone()});
-    let truthy = st.get("flags").map(|v| match v {
-        Value::Object(m) => !m.is_empty(), Value::Array(a) => !a.is_empty(), Value::String(s) => !s.is_empty(),
-        Value::Bool(b) => *b, Value::Number(n) => n.as_f64().unwrap_or(0.0) != 0.0, _ => false,
-    }).unwrap_or(false);
-    let force = truthy && st.get("flags") != Some(&flags_now);
+    let flags_now = flags_stamp(bundle, march);
+    let force = flags_changed(st, &flags_now);
 
     let host_dir = bundle.dir.join("src").join("host");
     let win_any = cfg!(windows) || bundle.is_mingw();
@@ -1935,7 +1991,8 @@ pub fn run<F: FnMut(&str)>(opts: &Options, mut report: F) -> i32 {
         Err(f) => { if let Some(m) = f.message { say.say(&m); } return f.code; }
     };
     let link_s = t0.elapsed().as_secs_f64();
-    st.set("done", json!({"exe": show(&exe), "main": main_id, "converter": bundle.version()}));
+    st.set("done", json!({"exe": show(&exe), "main": main_id, "converter": bundle.version(),
+                          "host_sig": bundle.host_sig(), "march": opts.march.as_str()}));
     st.set("steps_s", json!({"lift": lift_s, "compile": compile_s, "link": link_s}));
     let out_bytes = dir_size(&out);
     st.set("out_bytes", json!(out_bytes));
@@ -2033,6 +2090,66 @@ mod tests {
         let none = HashSet::new();
         let e = check_cpu_with(March::V2, has(&none)).unwrap_err().to_string();
         assert_eq!(e, "This processor lacks cx16, popcnt, sse4.2, ssse3, which every build needs.");
+    }
+
+    #[test]
+    fn game_current_needs_the_lift_and_the_bundles_host_sig() {
+        let root = tmp_dir("current");
+        let (game, out) = (root.join("dump"), root.join("out"));
+        fs::create_dir_all(game.join("exefs")).unwrap();
+        fs::create_dir_all(out.join("sa").join("gen")).unwrap();
+        fs::create_dir_all(out.join("sa").join("image")).unwrap();
+        fs::write(out.join("sa").join("gen").join("code_000.c"), b"").unwrap();
+        fs::write(out.join("sa").join("image").join("image.bin"), b"img").unwrap();
+        let mut head = [0u8; 0x100];
+        head[..4].copy_from_slice(b"NSO0");
+        head[0x40..0x48].copy_from_slice(&hex::decode(GAME_BUILD).unwrap());
+        for m in MODULES { fs::write(game.join("exefs").join(m), head).unwrap(); }
+        let dump = dump_header(&game).unwrap();
+        let bundle = |host: &str, version: &str| Bundle {
+            dir: root.clone(), manifest: json!({"lift_sig": "L", "host_sig": host, "version": version}),
+        };
+        let mut st = State::default();
+        st.set("lift", json!({"lift": "L", "main": GAME_BUILD}));
+        save_state(&out, &st).unwrap();
+        assert!(!game_current(&bundle("H", "a"), &dump, &out)); // (converted before host_sig: stale once)
+        st.set("done", json!({"main": GAME_BUILD, "converter": "a", "host_sig": "H", "march": "v2"}));
+        save_state(&out, &st).unwrap();
+        assert!(game_current(&bundle("H", "a"), &dump, &out));
+        assert!(game_current(&bundle("H", "b"), &dump, &out)); // a launcher-only update keeps the game
+        assert!(!game_current(&bundle("H2", "a"), &dump, &out));
+        assert!(!game_current(&Bundle { dir: root.clone(), manifest: json!({"lift_sig": "L2", "host_sig": "H"}) },
+                              &dump, &out));
+        // (an older manifest without host_sig must not loop on Convert)
+        assert!(game_current(&Bundle { dir: root.clone(), manifest: json!({"lift_sig": "L"}) }, &dump, &out));
+        assert_eq!(saved_march(&out), Some(March::V2));
+        // (same sigs, but the bundle's chunk flags are not the ones the game was compiled with)
+        let flagged = |chunk: &[&str]| Bundle { dir: root.clone(), manifest: json!({"lift_sig": "L", "host_sig": "H",
+                                                  "flags": {"chunk": chunk, "gen": ["-O2"]}}) };
+        st.set("flags", json!({"chunk": ["-O2", "-march=x86-64-v2"], "gen": ["-O2"]}));
+        save_state(&out, &st).unwrap();
+        assert!(game_current(&flagged(&["-O2", "-march=x86-64-v3", "-mfma"]), &dump, &out));
+        assert!(!game_current(&flagged(&["-O3", "-march=x86-64-v3", "-mfma"]), &dump, &out));
+        let romfs = root.join("romfs");
+        fs::create_dir_all(&romfs).unwrap();
+        assert!(dump_header(&romfs).is_err());
+        assert!(current_in(&bundle("H", "a"), &romfs, &out)); // (no exefs: host_sig alone decides)
+        assert!(!current_in(&bundle("H2", "a"), &romfs, &out));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn saved_march_falls_back_to_the_chunk_flags_stamp() {
+        let out = tmp_dir("march");
+        assert_eq!(saved_march(&out), None);
+        let mut st = State::default();
+        st.set("flags", json!({"chunk": ["-O2", "-march=x86-64-v2"], "gen": []}));
+        save_state(&out, &st).unwrap();
+        assert_eq!(saved_march(&out), Some(March::V2));
+        st.set("flags", json!({"chunk": ["-O2", "-march=x86-64-v3", "-mfma"], "gen": []}));
+        save_state(&out, &st).unwrap();
+        assert_eq!(saved_march(&out), Some(March::V3));
+        let _ = fs::remove_dir_all(&out);
     }
 
     #[test]
