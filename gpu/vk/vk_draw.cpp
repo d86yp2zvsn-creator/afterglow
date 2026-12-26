@@ -1259,7 +1259,7 @@ LibraryStore::Id library_store_id() {
 uint64_t library_key(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, int part) {
     static const bool noopt = getenv("RX_VK_NOOPT") != nullptr;
     uint64_t key = mix((uint64_t)part | (uint64_t)robust_key_part() << 8 | (uint64_t)noopt << 16 | (uint64_t)p.push << 17,
-                       part == 2 ? (uint64_t)at.samples : topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? (uint64_t)s.patch_size : 0);
+                       part == 2 ? (uint64_t)at.samples : topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? ((uint64_t)s.patch_size | (1ull << 32)) : 0);
     key = mix(key, (uint64_t)dev.sg32_stages << 32 | kLibraryState << 1 | (uint64_t)(p.mesh && mesh_optimized()));
     bool any = false;
     const auto counts = [&](const auto& l) {
@@ -1883,6 +1883,9 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
     ci.pDynamicState = &dy;
     ci.layout = p.layout;
     VkPipelineTessellationStateCreateInfo tci{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO};
+    // (NVN/OpenGL tessellation uses a lower-left domain origin; Vulkan defaults to upper-left, reversing tessellated winding)
+    VkPipelineTessellationDomainOriginStateCreateInfo tdo{VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_DOMAIN_ORIGIN_STATE_CREATE_INFO};
+    tdo.domainOrigin = VK_TESSELLATION_DOMAIN_ORIGIN_LOWER_LEFT;
     if (topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST) {
         bool has_tcs = false, has_tes = false;
         for (const Stage& st : p.stages) {
@@ -1893,6 +1896,7 @@ VkPipeline build_graphics(const Program& p, const NvnState& s, const Targets& at
             logf("vk: cannot build PATCH_LIST pipeline for %016llx: missing TCS or TES stage", (unsigned long long)p.key);
             return VK_NULL_HANDLE;
         }
+        tci.pNext = &tdo;
         tci.patchControlPoints = s.patch_size > 0 ? (uint32_t)s.patch_size : 3u;
         ci.pTessellationState = &tci;
     }
