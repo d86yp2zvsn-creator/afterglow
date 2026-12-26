@@ -70,6 +70,7 @@ def main():
                 ("verify", {"HOS_RWLOCK_WORD": "verify"}, "word")]
         for label, extra, arg in runs:
             e = {k: v for k, v in os.environ.items() if k.upper() not in ("HOS_RWLOCK_WORD", "HOS_RWLOCK_FAST")}
+            e["HOS_MUTEX_FAST"] = "0"   # (its kernel side is not in this test)
             e.update(extra)
             r = subprocess.run([exe, arg], cwd=out, env=e, capture_output=True, text=True, encoding="utf-8",
                                errors="replace", timeout=180, creationflags=subprocess.CREATE_NO_WINDOW)

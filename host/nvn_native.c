@@ -1471,11 +1471,14 @@ static volatile LONG64 copy_bytes;
 #define COPY_MAGIC 0x59504f43444d43ull   /* "CMDCOPY" */
 /* (W41 W3) deferred: the recording has a bind whose handle array is read at submit; resolve_deferred only walks those */
 typedef struct { uint64_t magic, bytes, cls; uint32_t deferred; } copy_prefix;   /* (cls: its pool class) */
-/* (RX_DEFERRED_SKIP=1) walk only a recording that bound a deferred handle array: one without has nothing to resolve.
-   Off: every submitted recording is walked, as before. */
+/* (RX_DEFERRED_SKIP, default 1) walk only a recording that bound a deferred handle array: one without has nothing to resolve.
+   0: every submitted recording is walked. */
 static int deferred_skip(void) {
     static int on = -1;
-    if (on < 0) on = getenv("RX_DEFERRED_SKIP") != NULL && atoi(getenv("RX_DEFERRED_SKIP")) != 0;
+    if (on < 0) {
+        const char *e = getenv("RX_DEFERRED_SKIP");
+        on = !e || !*e || atoi(e) != 0;
+    }
     return on;
 }
 /* released copies wait until the replay passed every submit made before their release (the replay runs behind) */

@@ -59,6 +59,7 @@ def main():
             raise SystemExit("build failed:\n" + (r.stderr + r.stdout)[-4000:])
         for switches, barred, trace in CASES:
             e = {k: v for k, v in os.environ.items() if k.upper() not in SWITCHES}
+            e["HOS_MUTEX_FAST"] = "0"   # (the hand-off rule is the host mutexes')
             e.update(switches)
             name = " ".join("%s=%s" % kv for kv in switches.items()) or "(no switches)"
             for i in range(args.repeat):

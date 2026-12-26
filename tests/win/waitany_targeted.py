@@ -73,6 +73,7 @@ def main():
         for tk, nk, fast in RUNS:
             e = {k: v for k, v in os.environ.items()
                  if k.upper() not in ("HOS_WAITANY_TARGETED", "HOS_WAITANY_NOCLEAR", "HOS_SEM_EVENT_FAST")}
+            e["HOS_MUTEX_FAST"] = "0"   # (its kernel side is not in this test)
             if tk is not None:
                 e["HOS_WAITANY_TARGETED"] = tk
             if nk is not None:

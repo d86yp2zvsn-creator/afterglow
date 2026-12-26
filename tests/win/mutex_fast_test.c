@@ -2,7 +2,7 @@
    host/nn_os_sync.c and host/hos_svc.c (the kernel side: svcArbitrateLock / ArbitrateUnlock / WaitProcessWideKeyAtomic /
    SignalProcessWideKey) linked in, the rest of the host stubbed. Each test thread is a HosThread with its own
    thread-local region and ThreadType in guest memory (TLR+0x1F8 -> ThreadType, its handle at +0x1B0), as hos_thread.c
-   sets them up. tests/win/mutex_fast.py runs it with the switch unset and 0 (off) and 1 (on), and with
+   sets them up. tests/win/mutex_fast.py runs it with the switch 0 (off) and unset or 1 (on), and with
    HOS_KERNEL_WAITADDR=1 (host/hos_kwait.h: the kernel side's blocked threads wait on a word of their own with
    WaitOnAddress after a short spin, not on an event; the thread stubs below run that header as hos_thread.c does).
 
