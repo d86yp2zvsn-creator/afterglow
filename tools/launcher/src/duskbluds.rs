@@ -150,6 +150,9 @@ pub fn update(online: &Path) -> Result<(String, bool), String> {
     if !SUPPORTED {
         return Err("The multiplayer is not available for this system.".to_string());
     }
+    if online.parent().is_some_and(crate::ini::game_running) {
+        return Err("The multiplayer was not updated: the game is running from this folder; it updates at the next start.".into());
+    }
     update_from(online, &Source::get()).map_err(|e| format!("The multiplayer was not updated: {e}."))
 }
 
@@ -207,6 +210,9 @@ fn update_from(online: &Path, src: &Source) -> Result<(String, bool), String> {
             let from = temp.join("signed-list");
             fs::create_dir_all(&temp).and_then(|_| fs::write(&from, text)).map_err(|e| format!("the files could not be written ({e})"))?;
             staged.push((TempFile(from), online.join("plugin-files.json")));
+        }
+        if online.parent().is_some_and(crate::ini::game_running) {
+            return Err("the game is running from this folder; it updates at the next start".into());
         }
         for (_, to) in &staged {
             if let Some(dir) = to.parent() {
@@ -474,6 +480,22 @@ mod tests {
         assert!(ours(crate::layout::plugin_name()));
         let s = Source { feed: FEED.to_string(), key: KEY.to_string() };
         assert!(s.checked("http://127.0.0.1:1/a").is_err() && s.checked("https://x/a").is_ok());
+    }
+
+    #[cfg(all(any(windows, target_os = "linux"), target_arch = "x86_64"))]
+    #[test]
+    fn a_running_game_stops_the_update() {
+        let d = crate::util::TestDir::new("duskbluds_running");
+        let game = d.path().to_path_buf();
+        let lock = crate::ini::write_path(&game).with_file_name(crate::ini::LOCK_NAME);
+        fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        let held = fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock).unwrap();
+        held.lock().unwrap(); // (a second handle, as the game holds it)
+        let online = game.join("online");
+        let e = update(&online).unwrap_err();
+        assert!(e.contains("the game is running"), "{e}");
+        assert!(!online.exists());
+        held.unlock().unwrap();
     }
 
     #[test]

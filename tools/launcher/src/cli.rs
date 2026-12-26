@@ -1361,7 +1361,16 @@ pub fn run_args(args: Vec<String>) -> i32 {
     }
     if a.sync_online && a.bad.is_empty() && !a.help {
         let l = find_layout(&a);
-        return run_sync_online(&l);
+        return match run_sync_online(&l) {
+            Ok(msg) => {
+                println!("{msg}");
+                0
+            }
+            Err(why) => {
+                eprintln!("online sync failed: {why}");
+                1
+            }
+        };
     }
     crate::updater::startup_cleanup();
     NO_LOG.store(a.simulate && !a.test_click, Ordering::Relaxed); // (--test-click: the log is the test's answer)
@@ -1453,7 +1462,7 @@ fn sync_pubkey(raw: &str) -> Result<String, String> {
     })
 }
 
-fn run_sync_online(l: &Layout) -> i32 {
+fn run_sync_online(l: &Layout) -> Result<String, String> {
     let dest_dir = if !l.game.as_os_str().is_empty() {
         l.game.join("online")
     } else if !l.root.as_os_str().is_empty() {
@@ -1461,13 +1470,11 @@ fn run_sync_online(l: &Layout) -> i32 {
     } else {
         PathBuf::from("online")
     };
-    let pubkey = match sync_pubkey(&env("AG_ONLINE_SYNC_PUBKEY")) {
-        Ok(t) => t,
-        Err(why) => {
-            eprintln!("online sync failed: {}", why);
-            return 1;
-        }
-    };
+    if let Some(g) = dest_dir.parent().filter(|g| crate::ini::game_running(g)) {
+        let shown = if g.as_os_str().is_empty() { Path::new(".") } else { g };
+        return Err(format!("the game is running from {}", shown.display()));
+    }
+    let pubkey = sync_pubkey(&env("AG_ONLINE_SYNC_PUBKEY"))?;
     let ca_raw = env("AG_ONLINE_SYNC_CA");
     let cfg = crate::online_sync::SyncConfig {
         server: env("AG_ONLINE_SYNC_SERVER"),
@@ -1493,23 +1500,15 @@ fn run_sync_online(l: &Layout) -> i32 {
         dest_dir,
         ..Default::default()
     };
-    match crate::online_sync::sync_channel(&cfg) {
-        Ok(rep) => {
-            println!(
-                "online sync: channel {} v{} ok (downloaded {}, up-to-date {}, removed {})",
-                rep.channel,
-                rep.version,
-                rep.downloaded.len(),
-                rep.skipped.len(),
-                rep.removed.len()
-            );
-            0
-        }
-        Err(why) => {
-            eprintln!("online sync failed: {}", why);
-            1
-        }
-    }
+    let rep = crate::online_sync::sync_channel(&cfg)?;
+    Ok(format!(
+        "online sync: channel {} v{} ok (downloaded {}, up-to-date {}, removed {})",
+        rep.channel,
+        rep.version,
+        rep.downloaded.len(),
+        rep.skipped.len(),
+        rep.removed.len()
+    ))
 }
 
 #[cfg(test)]
@@ -1730,6 +1729,20 @@ mod tests {
         assert_eq!(std::fs::read_to_string(l.logs_dir.join("afterglow_log.txt")).unwrap(), "the running game's log");
         assert!(!l.logs_dir.join("afterglow_log.1.txt").exists()); // (not rotated)
         assert!(std::fs::read_to_string(&l.log_file).unwrap().contains("already running from this game folder"));
+        drop(held);
+        std::fs::remove_dir_all(&l.root).unwrap();
+    }
+
+    #[test]
+    fn run_sync_online_refuses_when_game_running() {
+        let l = layout("sync_online_busy");
+        let lock = crate::ini::write_path(&l.game).with_file_name(crate::ini::LOCK_NAME);
+        std::fs::create_dir_all(lock.parent().unwrap()).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).write(true).create(true).truncate(false).open(&lock).unwrap();
+        held.try_lock().unwrap(); // (a second handle, as the running game holds it)
+        let e = run_sync_online(&l).unwrap_err();
+        assert!(e.contains("the game is running"), "{e}");
+        assert!(!l.game.join("online").exists());
         drop(held);
         std::fs::remove_dir_all(&l.root).unwrap();
     }

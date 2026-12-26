@@ -1312,6 +1312,10 @@ pub fn sync_channel(cfg: &SyncConfig) -> Result<SyncReport, String> {
             removed.push(rel.clone());
         }
     }
+    if let Some(g) = cfg.dest_dir.parent().filter(|g| crate::ini::game_running(g)) {
+        let shown = if g.as_os_str().is_empty() { Path::new(".") } else { g };
+        return Err(format!("the game is running from {}", shown.display()));
+    }
     apply_changes(&staged, &removals)?;
 
     Ok(SyncReport {
