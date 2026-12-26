@@ -23,6 +23,56 @@ def _read(path):
         return f.read()
 
 
+def _git_bash():
+    """POSIX bash on Windows (Git Bash); None on POSIX hosts, where AppRun runs directly."""
+    if os.name != "nt":
+        return None
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    candidates = [
+        os.path.join(program_files, "Git", "bin", "bash.exe"),
+        os.path.join(program_files, "Git", "usr", "bin", "bash.exe"),
+        r"C:\Program Files\Git\bin\bash.exe",
+        r"C:\Program Files (x86)\Git\bin\bash.exe",
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return shutil.which("bash")
+
+
+def _cygpath():
+    if os.name != "nt":
+        return None
+    program_files = os.environ.get("ProgramFiles", r"C:\Program Files")
+    candidates = [
+        os.path.join(program_files, "Git", "usr", "bin", "cygpath.exe"),
+        r"C:\Program Files\Git\usr\bin\cygpath.exe",
+        r"C:\Program Files (x86)\Git\usr\bin\cygpath.exe",
+    ]
+    for candidate in candidates:
+        if os.path.isfile(candidate):
+            return candidate
+    return shutil.which("cygpath")
+
+
+def _shell_path(path):
+    """Path as the POSIX shell (Git Bash on Windows) sees it."""
+    p = Path(path)
+    if os.name != "nt":
+        return str(p)
+    cygpath = _cygpath()
+    if cygpath:
+        try:
+            r = subprocess.run([cygpath, "-u", str(p)], capture_output=True, text=True, check=True)
+            return r.stdout.strip()
+        except (OSError, subprocess.CalledProcessError):
+            pass
+    s = str(p)
+    if len(s) >= 2 and s[1] == ":":
+        return "/" + s[0].lower() + s[2:].replace("\\", "/")
+    return s.replace("\\", "/")
+
+
 class _EnvCase(unittest.TestCase):
     def setUp(self):
         self._saved = os.environ.pop("AFTERGLOW_BUNDLE_RUNTIME", None)
@@ -49,6 +99,7 @@ class TestBuildLinuxLink(_EnvCase):
                          ["-Wl,-rpath,$ORIGIN/lib"])
         self.assertEqual(build.linux_static_libgcc(), ["-static-libgcc"])
 
+    @unittest.skipIf(os.name == "nt", "requires POSIX symlink privileges")
     def test_copy_bundled_runtime_symlinks_and_idempotence(self):
         runtime = os.path.join(self.tmp, "usrlib")
         work = os.path.join(self.tmp, "work")
@@ -129,20 +180,27 @@ class TestAppRunEnvironment(unittest.TestCase):
         env = {k: v for k, v in os.environ.items() if not k.startswith("LD_")}
         if ld_library_path is not None:
             env["LD_LIBRARY_PATH"] = ld_library_path
-        r = subprocess.run([str(appdir / "AppRun"), *args], capture_output=True, text=True, env=env)
+        if os.name == "nt":
+            bash = _git_bash()
+            if bash is None:
+                self.skipTest("requires a POSIX shell (Git Bash on Windows)")
+            cmd = [bash, (appdir / "AppRun").as_posix(), *args]
+        else:
+            cmd = [str(appdir / "AppRun"), *args]
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         return r.stdout.strip()
 
     def test_window_keeps_host_ld_library_path(self):
         appdir = self._appdir("afterglow")
-        self.assertEqual(self._run(appdir, [], None), "unset|" + str(appdir / "usr" / "bin" / "afterglow"))
-        self.assertEqual(self._run(appdir, [], "/host/lib"),
-                         "/host/lib|" + str(appdir / "usr" / "bin" / "afterglow"))
+        exe = _shell_path(appdir / "usr" / "bin" / "afterglow")
+        self.assertEqual(self._run(appdir, [], None), "unset|" + exe)
+        self.assertEqual(self._run(appdir, [], "/host/lib"), "/host/lib|" + exe)
 
     def test_cli_keeps_host_ld_library_path(self):
         appdir = self._appdir("afterglow")
         self.assertEqual(self._run(appdir, ["lift"], "/host/lib"),
-                         "/host/lib|" + str(appdir / "usr" / "bin" / "afterglow"))
+                         "/host/lib|" + _shell_path(appdir / "usr" / "bin" / "afterglow"))
 
     def test_tool_env_still_set(self):
         appdir = self._appdir("afterglow")
@@ -151,9 +209,56 @@ class TestAppRunEnvironment(unittest.TestCase):
                           '"$AFTERGLOW_PACKAGED_REPO" "$PATH"\n')
         out = self._run(appdir, [], None)
         runtime, repo, path = out.split("|", 2)
-        self.assertEqual(runtime, str(appdir / "usr" / "lib"))
-        self.assertEqual(repo, str(appdir / "usr" / "share" / "afterglow"))
-        self.assertEqual(path.split(":")[0], str(appdir / "usr" / "bin"))
+        self.assertEqual(runtime, _shell_path(appdir / "usr" / "lib"))
+        self.assertEqual(repo, _shell_path(appdir / "usr" / "share" / "afterglow"))
+        self.assertEqual(path.split(":")[0], _shell_path(appdir / "usr" / "bin"))
+
+
+class TestAppRunFastLiftDefaults(unittest.TestCase):
+    """AppRun turns AG_LIFT_FASTFP and AG_LIFT_MARKCOALESCE on by default; explicit overrides win."""
+
+    def _run(self, overrides):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        appdir = Path(tmp.name) / "AppDir"
+        (appdir / "usr" / "bin").mkdir(parents=True)
+        shutil.copy2(APPIMAGE_DIR / "AppRun", appdir / "AppRun")
+        (appdir / "AppRun").chmod(0o755)
+        script = appdir / "usr" / "bin" / "afterglow"
+        script.write_text('#!/bin/sh\nprintf "%s|%s\\n" "${AG_LIFT_FASTFP-unset}" '
+                          '"${AG_LIFT_MARKCOALESCE-unset}"\n')
+        script.chmod(0o755)
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("AG_LIFT_FASTFP", "AG_LIFT_MARKCOALESCE", "APPDIR")}
+        env.update(overrides)
+        if os.name == "nt":
+            bash = _git_bash()
+            if bash is None:
+                self.skipTest("requires a POSIX shell (Git Bash on Windows)")
+            cmd = [bash, (appdir / "AppRun").as_posix()]
+        else:
+            cmd = [str(appdir / "AppRun")]
+        r = subprocess.run(cmd, capture_output=True, text=True, env=env)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout.strip()
+
+    def test_default_on(self):
+        self.assertEqual(self._run({}), "1|1")
+
+    def test_explicit_zero_override(self):
+        self.assertEqual(self._run({"AG_LIFT_FASTFP": "0", "AG_LIFT_MARKCOALESCE": "0"}), "0|0")
+        self.assertEqual(self._run({"AG_LIFT_FASTFP": "0"}), "0|1")
+        self.assertEqual(self._run({"AG_LIFT_MARKCOALESCE": "0"}), "1|0")
+
+    def test_exports_follow_vfdiv_and_keep_following_defaults(self):
+        lines = (APPIMAGE_DIR / "AppRun").read_text().splitlines()
+        idx = lines.index('export AG_LIFT_VFDIV="${AG_LIFT_VFDIV-1}"')
+        self.assertEqual(lines[idx + 1], 'export AG_LIFT_FASTFP="${AG_LIFT_FASTFP-1}"')
+        self.assertEqual(lines[idx + 2], 'export AG_LIFT_MARKCOALESCE="${AG_LIFT_MARKCOALESCE-1}"')
+        self.assertEqual(lines[idx + 3], 'export AG_LIFT_DIRTYSUM="${AG_LIFT_DIRTYSUM-1}"')
+        self.assertEqual(lines[idx + 4], 'export AG_LIFT_BLR_IC="${AG_LIFT_BLR_IC-1}"')
+        self.assertEqual(lines[idx + 5], 'export AFTERGLOW_FUNC_SECTIONS="${AFTERGLOW_FUNC_SECTIONS-1}"')
+        self.assertEqual(lines[idx + 6], 'export AFTERGLOW_CHUNK_CAPTURE="${AFTERGLOW_CHUNK_CAPTURE-1000}"')
 
 
 class TestAppImagePlan(unittest.TestCase):
@@ -161,6 +266,9 @@ class TestAppImagePlan(unittest.TestCase):
 
     @unittest.skipUnless(shutil.which("git"), "git is not on PATH")
     def test_plan_lists_licenses_and_notices(self):
+        bash = _git_bash() or shutil.which("bash")
+        if not bash:
+            self.skipTest("requires bash")
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         root = Path(tmp.name)
@@ -186,7 +294,7 @@ class TestAppImagePlan(unittest.TestCase):
         for rel, text in files.items():
             dst = repo / rel
             dst.parent.mkdir(parents=True, exist_ok=True)
-            dst.write_text(text)
+            dst.write_text(text, newline="\n")
         subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
         subprocess.run(["git", "-C", str(repo), "add", "-A"], check=True)
         stubs = {}
@@ -201,10 +309,10 @@ class TestAppImagePlan(unittest.TestCase):
             "AFTERGLOW_SOURCE_TAG": "v0.3.7",
         })
         r = subprocess.run(
-            ["bash", str(APPIMAGE_DIR / "make_appimage.sh"), "--plan", "--skip-toolchain",
-             "--src", str(repo), "--work", str(root / "work"),
-             "--launcher", stubs["launcher"],
-             "--vk", stubs["vk.so"], "--a64emit", stubs["a64emit.so"]],
+            [bash, _shell_path(APPIMAGE_DIR / "make_appimage.sh"), "--plan", "--skip-toolchain",
+             "--src", _shell_path(repo), "--work", _shell_path(root / "work"),
+             "--launcher", _shell_path(stubs["launcher"]),
+             "--vk", _shell_path(stubs["vk.so"]), "--a64emit", _shell_path(stubs["a64emit.so"])],
             capture_output=True, text=True, env=env)
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("usr/share/licenses/afterglow/LICENSE", r.stdout)
