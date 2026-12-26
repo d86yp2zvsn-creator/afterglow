@@ -8,6 +8,7 @@
 #define strtok_r strtok_s
 #endif
 #include "pad_kgmap.h"
+#include "pad_ctx.h"
 #include "pad_lastdev.h"
 
 static int kg_env_on(const char *name) {
@@ -20,7 +21,7 @@ static int kg_env_on(const char *name) {
 }
 static int kg_map_set(void) { const char *e = getenv("HOS_PAD_KGMAP"); return e && *e; }
 static int kg_log_on(void)   { static int v = -1; if (v < 0) v = kg_env_on("HOS_PAD_KGLOG"); return v; }
-static int kg_split_on(void) { static int v = -1; if (v < 0) v = kg_env_on("HOS_PAD_SPLIT"); return v; }
+static int kg_split_on(void) { static int v = -1; if (v < 0) v = pad_split_on(); return v; }
 
 /* ---- one line per distinct (id, site) pair ---- */
 #define KG_SEEN 256

@@ -9,7 +9,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
-pub const OPTIONS_VERSION: u32 = 6;
+pub const OPTIONS_VERSION: u32 = 7;
 pub static FPS_PRESETS: [i32; 8] = [0, 30, 60, 90, 120, 144, 165, 240];
 
 pub fn clamp_fps_hz(v: i32) -> i32 {
@@ -114,7 +114,7 @@ pub static MENU_ROWS: [OptionRow; 32] = [
     OptionRow { id: "invert_mouse_vertical", tab: Tab::Controls, label: "Invert mouse vertical", ini_key: Some("invert_mouse_vertical"), kind: RowKind::Bool, default: 0, min: 0, max: 1, step: 1, knob: None },
     OptionRow { id: "invert_camera_x", tab: Tab::Controls, label: "Invert camera X", ini_key: Some("invert_camera_x"), kind: RowKind::Bool, default: 0, min: 0, max: 1, step: 1, knob: None },
     OptionRow { id: "invert_camera_y", tab: Tab::Controls, label: "Invert camera Y", ini_key: Some("invert_camera_y"), kind: RowKind::Bool, default: 0, min: 0, max: 1, step: 1, knob: None },
-    OptionRow { id: "layout_preset", tab: Tab::Controls, label: "Layout preset", ini_key: Some("layout_preset"), kind: RowKind::Enum, default: 0, min: 0, max: 3, step: 1, knob: None },
+    OptionRow { id: "menu_ab_swap", tab: Tab::Controls, label: "A/B swap in menus", ini_key: Some("menu_ab_swap"), kind: RowKind::Bool, default: 1, min: 0, max: 1, step: 1, knob: None },
     OptionRow { id: "controller_type", tab: Tab::Controls, label: "Controller type", ini_key: Some("controller_type"), kind: RowKind::Enum, default: 0, min: 0, max: 3, step: 1, knob: None },
     OptionRow { id: "controls_page", tab: Tab::Controls, label: "Controls", ini_key: None, kind: RowKind::PageLink, default: 0, min: 0, max: 0, step: 0, knob: None },
 ];
@@ -494,7 +494,12 @@ impl Options {
             }
         }
         store.set("options_version", &OPTIONS_VERSION.to_string());
+        store.remove("layout_preset");   // (the row is gone: A/B swap in menus replaced it)
         for (name, _) in PAD_BUTTONS {
+            if matches!(name, "a" | "b" | "x" | "y") {
+                store.remove(&format!("pad_{name}"));   // (A/B swap in menus owns the face buttons)
+                continue;
+            }
             store.set(&format!("pad_{name}"), &self.pad.get(name).copied().unwrap_or(-1).to_string());
         }
         for (name, _) in KEY_BUTTONS {
@@ -567,7 +572,7 @@ mod tests {
             ("controller_in_background", "Controller in background"),
             ("mouse_camera", "Mouse camera"), ("mouse_sensitivity", "Mouse sensitivity"),
             ("invert_mouse_vertical", "Invert mouse vertical"), ("invert_camera_x", "Invert camera X"),
-            ("invert_camera_y", "Invert camera Y"), ("layout_preset", "Layout preset"),
+            ("invert_camera_y", "Invert camera Y"), ("menu_ab_swap", "A/B swap in menus"),
             ("controller_type", "Controller type"),
         ];
         for (key, label) in expected {
@@ -693,7 +698,7 @@ assert_eq!(o.get_i32("fps_limit"), Some(60));
         assert!(out.contains("display_mode=1920x1080"));
         assert!(out.contains("# a comment"));
         assert!(out.contains("render_pct=80"));
-        assert!(out.contains("options_version=6"));
+        assert!(out.contains("options_version=7"));
     }
 
     #[test]
@@ -716,7 +721,7 @@ assert_eq!(o.get_i32("fps_limit"), Some(60));
         o.set_i32("ultrawide", -1);
         o.save(&mut ini);
         assert!(!ini.to_ini().contains("ultrawide="));
-        assert!(ini.to_ini().contains("options_version=6"));
+        assert!(ini.to_ini().contains("options_version=7"));
     }
 
     #[test]
@@ -751,20 +756,34 @@ assert_eq!(o.get_i32("fps_limit"), Some(60));
         o.load(&ini);
         assert_eq!(o.pad("a"), Some(-1));
         assert_eq!(o.key("a"), Some([65, 66]));
-        assert_eq!(o.pad("b"), Some(0));
         assert_eq!(o.pad("zr"), Some(16));
         o.set_pad("b", 12);
         o.set_pad("zr", 16);
         o.set_key("b", 300, 4);
         o.save(&mut ini);
         let out = ini.to_ini();
-        assert!(out.contains("pad_a=-1"));
-        assert!(out.contains("pad_b=12"));
-        assert!(out.contains("pad_zr=16"));
-        assert!(out.contains("key_b=0,4"));
-        assert!(out.contains("pad_zzz=3")); // unknown binding-like key preserved
-        assert!(out.contains("key_zzz=1,2"));
-        assert!(out.contains("key_a=65,66"));
+        assert!(!out.contains("pad_a="), "{out}"); // the face buttons' pad_a..pad_y lines are dropped
+        assert!(!out.contains("pad_b="), "{out}");
+        assert!(out.contains("pad_zr=16"), "{out}");
+        assert!(out.contains("key_b=0,4"), "{out}");
+        assert!(out.contains("pad_zzz=3"), "{out}"); // unknown binding-like key preserved
+        assert!(out.contains("key_zzz=1,2"), "{out}");
+        assert!(out.contains("key_a=65,66"), "{out}");
+    }
+
+    #[test]
+    fn menu_ab_swap_defaults_on_and_saves_plainly() {
+        let mut ini = VecIni::parse("options_version=6\nlayout_preset=1\n");
+        let mut o = Options::new();
+        o.load(&ini);
+        assert_eq!(o.get_i32("menu_ab_swap"), Some(1));
+        o.save(&mut ini);
+        assert!(ini.to_ini().contains("menu_ab_swap=1\n"), "{}", ini.to_ini());
+        assert!(ini.to_ini().contains("options_version=7\n"), "{}", ini.to_ini());
+        assert!(!ini.to_ini().contains("layout_preset="), "{}", ini.to_ini());
+        assert!(o.set_i32("menu_ab_swap", 0));
+        o.save(&mut ini);
+        assert!(ini.to_ini().contains("menu_ab_swap=0\n"), "{}", ini.to_ini());
     }
 
     #[test]
@@ -814,7 +833,7 @@ assert_eq!(o.get_i32("fps_limit"), Some(60));
         assert!(text.contains("window_mode=2"), "{text}");
         assert!(!text.contains("window_mode=0"), "{text}");
         assert!(text.contains("b=2"));
-        assert!(text.contains("options_version=6"));
+        assert!(text.contains("options_version=7"));
         // A duplicate written earlier is collapsed by the shared Ini::set.
         ini.set("window_mode", "0");
         ini.set("window_mode", "2");

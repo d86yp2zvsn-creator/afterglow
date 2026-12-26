@@ -864,16 +864,16 @@ mod tests {
     #[test]
     fn the_ini_sets_the_controls_and_the_camera_inversion() {
         let _k = one();
-        std::env::set_var("AG_PADTEST_XINPUT", "0x1000");
+        std::env::set_var("AG_PADTEST_XINPUT", "0x0100");
         std::env::set_var("HOS_NO_SDL", "1");
         let dir = crate::util::TestDir::new("padcheck_ini");
-        crate::util::write_text(&dir.join(ini::FILE_NAME), "options_version=5\npad_b=-1\ninvert_camera_y=1\n");
+        crate::util::write_text(&dir.join(ini::FILE_NAME), "options_version=5\npad_l=-1\ninvert_camera_y=1\n");
         let mut c = Check::new(dir.path(), quiet());
-        assert_eq!(c.opts.from_file, 1); // (only pad_b= is a control line)
-        assert_eq!(c.opts.pad[1], -1);
+        assert_eq!(c.opts.from_file, 1); // (only pad_l= is a control line)
+        assert_eq!(c.opts.pad[6], -1);
         assert_eq!(INV_Y.load(Ordering::Relaxed), 1);
         let r = c.read_all();
-        assert_eq!(r.pad_sw[0], 0, "the bottom button is unbound: {}", sw_list(r.pad_sw[0]));
+        assert_eq!(r.pad_sw[0], 0, "the left shoulder button is unbound: {}", sw_list(r.pad_sw[0]));
         std::env::remove_var("AG_PADTEST_XINPUT");
         std::env::remove_var("HOS_NO_SDL");
     }
@@ -916,5 +916,29 @@ mod tests {
         assert!(sdl_names().is_empty());
         std::env::remove_var("AG_PADTEST_XINPUT");
         std::env::remove_var("HOS_NO_SDL");
+    }
+
+    #[test]
+    fn hid_binds_read_owns_the_face_positions() {
+        let _k = one();
+        let dir = crate::util::TestDir::new("padcheck_face_reset");
+        let path = dir.join(ini::FILE_NAME);
+        let cpath = CString::new(path.to_string_lossy().as_bytes()).unwrap();
+        let load = |text: &str| {
+            crate::util::write_text(&path, text);
+            let mut pad = [0i32; KEY_N];
+            let mut key = [[0i32; 2]; KEY_N];
+            hid_binds_default(&mut pad, &mut key);
+            hid_binds_read(&cpath, &mut pad, &mut key);
+            pad
+        };
+        assert_eq!(load("options_version=7\npad_l=1\n")[6], 9, "pad_l=1 restores L's default");
+        let p = load("options_version=7\npad_l=1\npad_r=9\n");
+        assert_eq!((p[6], p[7]), (-1, 9), "pad_r holds L's default");
+        let p = load("options_version=7\npad_a=9\npad_l=1\n");
+        assert_eq!((p[0], p[6]), (1, 9), "face row resets, L default free");
+        assert_eq!(load("options_version=7\npad_l=-1\n")[6], -1, "intentional -1 stays");
+        let p = load("options_version=7\npad_a=0\npad_b=1\n");
+        assert_eq!(&p[0..4], &[1, 0, 3, 2], "face rows reset to defaults");
     }
 }

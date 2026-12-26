@@ -435,12 +435,12 @@ def part_pads(launcher_dir, base, work):
               "pad check: XInput 0 connected, SDL: off (HOS_NO_SDL)", "pad check: press B (XInput 0: bottom button)",
               "pad check: left stick moved (XInput 0)", "pad check: press A (key E)", "pad check: press D-pad left (key 1)",
               "pad check: closed; 3 press(es) seen")
-    # (the player's controls from afterglow_options.ini: G is A, E nothing, A / B by label; Enter with Alt is no Plus, Tab is)
-    put(os.path.join(game, "config", "afterglow_options.ini"), b"options_version=3\nkey_a=71,0\npad_a=0\npad_b=1\n")
-    opts = base_env({"HOS_NO_SDL": "1", "AG_PADTEST_XINPUT": "2000", "AG_PADTEST_KEYS": "G,E,0x0D,0x12"})
+    # (the player's controls from afterglow_options.ini: G is A, E nothing; L/R swapped to the shoulders; Enter with Alt is no Plus, Tab is)
+    put(os.path.join(game, "config", "afterglow_options.ini"), b"options_version=3\nkey_a=71,0\npad_l=10\npad_r=9\n")
+    opts = base_env({"HOS_NO_SDL": "1", "AG_PADTEST_XINPUT": "200", "AG_PADTEST_KEYS": "G,E,0x0D,0x12"})
     check_run(["--test-controller", "--test-click", "--seconds", "1"], opts, "pads: the controls of afterglow_options.ini",
               "pad check: controls from afterglow_options.ini", "pad check: press A (key G)",
-              "pad check: press B (XInput 0: right button)", "pad check: closed; 2 press(es) seen",
+              "pad check: press L (XInput 0: right shoulder)", "pad check: closed; 2 press(es) seen",
               absent=("press A (key E)", "press Plus"))
     opts["AG_PADTEST_KEYS"] = "0x09"
     check_run(["--test-controller", "--test-click", "--seconds", "1"], opts, "pads: Tab is Plus", "pad check: press Plus (key Tab)")

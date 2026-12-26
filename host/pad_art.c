@@ -5,6 +5,7 @@
 #include "gparam_fx.h"
 #include "dcx_block_serve.h"
 #include "pad_art.h"
+#include "pad_ctx.h"
 #include "pad_kbm.h"
 #include "../gpu/vk/vk_api.h"   /* (HOS_PAD_FAMILY_*: which pad the -/+ prompts are drawn for) */
 #include <stdio.h>
@@ -239,7 +240,7 @@ static int pad_env_on(const char *name) {
 /* HOS_PAD_ART decides on its own when set; otherwise the product knob HOS_PAD_SPLIT turns the picture on too. */
 static int pad_on(void) {
     static int on = -1;
-    if (on < 0) on = getenv("HOS_PAD_ART") ? pad_env_on("HOS_PAD_ART") : pad_env_on("HOS_PAD_SPLIT");
+    if (on < 0) on = getenv("HOS_PAD_ART") ? pad_env_on("HOS_PAD_ART") : pad_split_on();
     return on;
 }
 
@@ -649,7 +650,7 @@ out:
 static int pad_trig_on(void) {
     static int on = -1;
     /* HOS_PAD_ART_TRIG decides on its own when set; otherwise it follows HOS_PAD_SPLIT (ART alone keeps triggers off). */
-    if (on < 0) on = getenv("HOS_PAD_ART_TRIG") ? pad_env_on("HOS_PAD_ART_TRIG") : pad_env_on("HOS_PAD_SPLIT");
+    if (on < 0) on = getenv("HOS_PAD_ART_TRIG") ? pad_env_on("HOS_PAD_ART_TRIG") : pad_split_on();
     return on;
 }
 
@@ -865,7 +866,7 @@ static int pad_start_on(void) {
     if (on < 0) {
         const char *e = getenv("HOS_PAD_ART_START");
         /* (IN104) unset: the prompts follow HOS_PAD_SPLIT, which already redraws the guide's other keycaps; 0 opts out. */
-        on = e ? pad_env_on("HOS_PAD_ART_START") : pad_env_on("HOS_PAD_SPLIT");
+        on = e ? pad_env_on("HOS_PAD_ART_START") : pad_split_on();
     }
     return on;
 }

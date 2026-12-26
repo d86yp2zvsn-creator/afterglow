@@ -18,7 +18,7 @@ pub fn read_path(game: &Path) -> PathBuf {
     }
     cfg
 }
-pub const OPTIONS_VERSION: i32 = 6;
+pub const OPTIONS_VERSION: i32 = 7;
 
 /// Numeric keys the launcher may set, with the range the game accepts (options_map.md).
 pub const KEYS: &[(&str, i32, i32)] = &[
@@ -29,7 +29,7 @@ pub const KEYS: &[(&str, i32, i32)] = &[
     ("fx_ca", 0, 1), ("fx_dof", 0, 1), ("fx_motion_blur", 0, 1), ("fps_counter", 0, 1), ("game_speed", 0, 1),
     ("controller_in_background", 0, 1), ("mouse_camera", 0, 1), ("mouse_sensitivity", 10, 500),
     ("invert_mouse_vertical", 0, 1), ("invert_camera_x", 0, 1), ("invert_camera_y", 0, 1),
-    ("layout_preset", 0, 3), ("controller_type", 0, 3), ("kbm_prompts", 0, 1), ("display_backend", 0, 2),
+    ("menu_ab_swap", 0, 1), ("controller_type", 0, 3), ("kbm_prompts", 0, 1), ("display_backend", 0, 2),
 ];
 
 /// The lock the running game holds for its whole life (host/hos_main.c game_lock), beside the options ini.
@@ -154,7 +154,7 @@ impl Ini {
         }
     }
 
-    /// The file's text: options_version=6 always, every other line as it was.
+    /// The file's text: options_version=7 always, every other line as it was.
     pub fn render(&mut self) -> String {
         self.set("options_version", &OPTIONS_VERSION.to_string());
         let mut out = String::new();
@@ -203,7 +203,7 @@ impl Ini {
 mod tests {
     use super::*;
 
-    const GAME: &str = "quality_preset=0\nwindow_mode=0\nultrawide=1\noptions_version=6\nkbm_prompts=1\nsome_future_key=abc\npad_a=1\nkey_a=13,0\n";
+    const GAME: &str = "quality_preset=0\nwindow_mode=0\nultrawide=1\noptions_version=7\nkbm_prompts=1\nsome_future_key=abc\npad_a=1\nkey_a=13,0\n";
 
     #[test]
     fn round_trip_keeps_kbm_prompts_and_unknown_keys() {
@@ -218,7 +218,7 @@ mod tests {
         let mut ini = Ini::parse("a=1\nwindow_mode=0\nb=2\nwindow_mode=1\n");
         assert_eq!(ini.get_int("window_mode"), Some(1)); // last wins
         ini.set_int("window_mode", 2).unwrap();
-        assert_eq!(ini.render(), "a=1\nb=2\nwindow_mode=2\noptions_version=6\n");
+        assert_eq!(ini.render(), "a=1\nb=2\nwindow_mode=2\noptions_version=7\n");
     }
 
     #[test]
@@ -232,7 +232,7 @@ mod tests {
     }
 
     #[test]
-    fn version_always_6_and_ranges_checked() {
+    fn version_always_7_and_ranges_checked() {
         let mut ini = Ini::parse("options_version=3\n");
         assert!(ini.set_int("frame_generation", 1).is_err());
         assert!(ini.set_int("fps_limit", 501).is_err());
@@ -242,7 +242,7 @@ mod tests {
         assert_eq!(ini.get("display_backend"), Some("2"));
         ini.remove("display_backend");
         ini.set_int("fps_limit", 75).unwrap();
-        assert_eq!(ini.render(), "options_version=6\nfps_limit=75\n");
+        assert_eq!(ini.render(), "options_version=7\nfps_limit=75\n");
     }
 
     #[test]

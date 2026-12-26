@@ -34,7 +34,7 @@ struct Options {
     int mouse_invert = 0; // the mouse's up and down swapped
     int invert_cam_x = 0; // right-stick camera horizontal inversion: 0 normal, 1 inverted
     int invert_cam_y = 0; // right-stick camera vertical inversion: 0 normal, 1 inverted
-    int pad_layout = 0;   // 0 Nintendo (default), 1 Xbox / PC, 2 Swap Face Buttons, 3 Custom
+    int menu_ab_swap = 1; // A/B swap in menus: 1 On (default), 0 Off (host/pad_ctx.c, key guide, launcher)
     int pad_glyphs = 1;   // (U13) the menu's button hints as the game draws them: 0 the plain ring, 1 ring + disc + mark (HOS_PAD_GLYPHS=0 turns it off)
     int pad_type = 0;     // (U13) which pad those marks are for: 0 Auto (the controller's own family), 1 Xbox, 2 PlayStation, 3 Switch
     int robust = 0;       // bounds-checked buffer access: 0 Auto (on), 1 Off, 2 On (gpu/vk/vk_main.cpp; RX_VK_ROBUST)

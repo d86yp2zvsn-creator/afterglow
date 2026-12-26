@@ -43,7 +43,7 @@ static int nm_log_knob(void) {
 
 static int nm_remap_knob(void) {
     static int v = -1;
-    if (v < 0) v = nm_env_on("HOS_PAD_SPLIT") && nm_env_set("HOS_PAD_KGMAP");
+    if (v < 0) v = pad_split_on() && nm_env_set("HOS_PAD_KGMAP");
     return v && !pad_kbm_live();
 }
 

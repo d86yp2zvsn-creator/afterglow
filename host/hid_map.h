@@ -78,6 +78,24 @@ static inline int hid_binds_read(FILE *f, volatile LONG *pad, volatile LONG (*ke
             if (!taken && !key[mouse_to[m][0]][1]) key[mouse_to[m][0]][1] = mouse_to[m][1];
         }
     }
+    /* A/B swap in menus owns the face buttons: face rows go back to defaults, and a face position on another
+       row goes to -1, or its default only when no other row holds that position */
+    {   unsigned reset = 0;
+        for (int i = 0; i < HOS_SW_N; i++) {
+            if (i <= HOS_SW_Y) { InterlockedExchange(&pad[i], hid_pad_default[i]); continue; }
+            if (pad[i] >= HOS_PAD_SOUTH && pad[i] <= HOS_PAD_NORTH) {
+                InterlockedExchange(&pad[i], -1);
+                reset |= 1u << i;
+            }
+        }
+        for (int i = HOS_SW_Y + 1; i < HOS_SW_N; i++) {
+            int free_pos = 1;
+            if (!(reset & (1u << i))) continue;
+            for (int j = 0; j < HOS_SW_N; j++)
+                if (j != i && pad[j] == hid_pad_default[i]) free_pos = 0;
+            if (free_pos) InterlockedExchange(&pad[i], hid_pad_default[i]);
+        }
+    }
     return changed;
 }
 

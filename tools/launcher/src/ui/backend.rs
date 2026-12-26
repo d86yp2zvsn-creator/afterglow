@@ -2529,13 +2529,13 @@ mod tests {
         std::env::set_var("AG_PADTEST_XINPUT", "off");
         std::env::set_var("HOS_NO_SDL", "1");
         let dir = crate::util::TestDir::new("backend-live-pads");
-        crate::util::write_text(&dir.join(crate::ini::FILE_NAME), "options_version=5\npad_b=-1\n");
+        crate::util::write_text(&dir.join(crate::ini::FILE_NAME), "options_version=5\npad_l=-1\n");
         let mut layout = Layout::default();
         layout.game = dir.to_path_buf();
         let mut pads = LivePads::new(&layout);
         let snap = pads.snapshot();
         assert!(pads.owns_log(), "LivePads writes the check's lines itself");
-        assert!(pads.from_file(), "afterglow_options.ini sets pad_b=");
+        assert!(pads.from_file(), "afterglow_options.ini sets pad_l=");
         assert_eq!(snap.sdl, "SDL: off (HOS_NO_SDL)");
         assert!(!snap.summary().contains(", )."), "{}", snap.summary());
         assert_eq!(snap.pad_names(), Vec::<String>::new());

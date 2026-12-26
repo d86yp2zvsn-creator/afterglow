@@ -91,7 +91,7 @@ pub fn gpu_items(names: Option<&[String]>) -> Vec<ChoiceItem> {
 }
 
 pub fn pad_choice_items() -> Vec<ChoiceItem> {
-    PAD_INPUTS.iter().map(|&(v, label)| ChoiceItem::new(v, label)).collect()
+    PAD_INPUTS.iter().filter(|&&(v, _)| !(0..=3).contains(&v)).map(|&(v, label)| ChoiceItem::new(v, label)).collect()
 }
 
 pub fn key_choice_items(current_vk: i32) -> Vec<ChoiceItem> {
@@ -648,7 +648,7 @@ impl OptionsView {
         }
         let pad_items = pad_choice_items();
         for i in 0..CONTROL_ROWS.len() {
-            let pad_sel = if i < 16 {
+            let pad_sel = if (4..16).contains(&i) {
                 let items = pad_items.clone();
                 let selected = self.model.pad_binding(i).and_then(|v| binding_pos(&items, v));
                 let state = cx.new(|cx| SelectState::new(SearchableVec::new(items), selected.map(IndexPath::new), window, cx));
@@ -745,6 +745,10 @@ impl OptionsView {
             for (k, v) in &outcome.bindings {
                 file.set(k, v);
             }
+            // Legacy face-button pad remapping and layout preset are gone: drop stale lines.
+            for k in ["pad_a", "pad_b", "pad_x", "pad_y", "layout_preset"] {
+                file.remove(k);
+            }
             for (k, v) in &outcome.direct {
                 match v {
                     Some(v) => file.set(k, v),
@@ -761,6 +765,11 @@ impl OptionsView {
         if outcome.ini.iter().any(|c| c.key == "fps_limit") {
             let _ = crate::envfile::forget(&self.backend.layout, "HOS_VSYNC_HZ");
             std::env::remove_var("HOS_VSYNC_HZ");
+        }
+        // A stale HOS_PAD_SPLIT would override menu_ab_swap: drop it once menu_ab_swap is saved.
+        if outcome.ini.iter().any(|c| c.key == "menu_ab_swap") {
+            let _ = crate::envfile::forget(&self.backend.layout, "HOS_PAD_SPLIT");
+            std::env::remove_var("HOS_PAD_SPLIT");
         }
         // The launcher's own files: Bot Match, the online package, the switches.
         let launcher = &outcome.launcher;
@@ -1767,11 +1776,12 @@ mod tests {
     #[test]
     fn controls_dropdown_items_cover_pad_inputs_and_custom_vk() {
         let pads = pad_choice_items();
-        assert_eq!(pads.len(), 18);
+        assert_eq!(pads.len(), 14);
         assert_eq!(pads[0].value, -1);
         assert_eq!(pads[0].label.as_ref(), "None");
-        assert_eq!(pads[17].value, 16);
-        assert_eq!(pads[17].label.as_ref(), "R2 / RT");
+        assert_eq!(pads[1].value, 4);
+        assert_eq!(pads[13].value, 16);
+        assert_eq!(pads[13].label.as_ref(), "R2 / RT");
 
         let standard = key_choice_items(69);
         assert_eq!(standard[0].value, 0);

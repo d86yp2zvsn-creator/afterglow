@@ -1350,7 +1350,6 @@ const HANDHELD: &[&str] = &["Off (restart)", "On (restart)"];
 const ULTRAWIDE: &[&str] = &["Auto", "Off (16:9, restart)", "Wide UI (restart)", "16:9 UI (restart)"];
 const ROBUST: &[&str] = &["Auto", "Off", "On"];
 const MOUSECAM: &[&str] = &["As the stick", "Native"];
-const PAD_LAYOUT: &[&str] = &["Nintendo (Def)", "Xbox / PC", "Swap Face", "Custom"];
 const PAD_TYPE: &[&str] = &["Auto", "Xbox / PC", "PlayStation", "Switch"];
 
 /// Whether a row is shown on this platform: the display backend selector is Linux-only.
@@ -1402,7 +1401,7 @@ pub const OPTIONS_ROWS: [OptionsRow; 32] = [
     OptionsRow { tab: OptionsTab::Controls, name: "Invert mouse vertical", key: "invert_mouse_vertical", kind: RowKind::Choice(ONOFF), lo: 0, hi: 1, step: 1, help: "Swaps up and down for the mouse: moving it forward tilts the camera down.", needs: None, default: 0 },
     OptionsRow { tab: OptionsTab::Controls, name: "Invert camera X", key: "invert_camera_x", kind: RowKind::Choice(ONOFF), lo: 0, hi: 1, step: 1, help: "Inverts horizontal look (left/right) on the right analog stick.", needs: None, default: 0 },
     OptionsRow { tab: OptionsTab::Controls, name: "Invert camera Y", key: "invert_camera_y", kind: RowKind::Choice(ONOFF), lo: 0, hi: 1, step: 1, help: "Inverts vertical look (up/down) on the right analog stick.", needs: None, default: 0 },
-    OptionsRow { tab: OptionsTab::Controls, name: "Layout preset", key: "layout_preset", kind: RowKind::Choice(PAD_LAYOUT), lo: 0, hi: 3, step: 1, help: "Nintendo (default Switch order), Xbox / PC (A for action/talk), or Swap Face. Individual bindings switch this to Custom.", needs: None, default: 0 },
+    OptionsRow { tab: OptionsTab::Controls, name: "A/B swap in menus", key: "menu_ab_swap", kind: RowKind::Choice(ONOFF), lo: 0, hi: 1, step: 1, help: "Swaps Confirm (A) and Cancel (B) in menus only. X, Y, and all gameplay buttons stay in Switch positions, and button prompts switch to Xbox style (with Switch selected, -/+ stay Switch). Off uses Nintendo positions everywhere. Use the game's own settings to remap buttons. Applies after a restart.", needs: None, default: 1 },
     OptionsRow { tab: OptionsTab::Controls, name: "Controller type", key: "controller_type", kind: RowKind::Choice(PAD_TYPE), lo: 0, hi: 3, step: 1, help: "Which pad the button hints are drawn for. Auto follows the controller: an Xbox pad's letters, a PlayStation's shapes, a Switch's letters where that pad puts them. Pick a family by hand to see another pad's marks.", needs: None, default: 0 },
     OptionsRow { tab: OptionsTab::Controls, name: "Controls", key: "", kind: RowKind::Page, lo: 0, hi: 0, step: 1, help: "Opens the Controls page.", needs: None, default: 0 },
 ];
@@ -1606,10 +1605,10 @@ pub struct ControlRow {
 
 /// All 24 controls in the game's Controls page order (16 pad + key, 8 key-only).
 pub static CONTROL_ROWS: [ControlRow; 24] = [
-    ControlRow { name: "A", key: "a", pad_key: Some("pad_a"), key_key: "key_a", default_pad: Some(1), default_keys: [69, 0] },
-    ControlRow { name: "B", key: "b", pad_key: Some("pad_b"), key_key: "key_b", default_pad: Some(0), default_keys: [16, 0] },
-    ControlRow { name: "X", key: "x", pad_key: Some("pad_x"), key_key: "key_x", default_pad: Some(3), default_keys: [32, 0] },
-    ControlRow { name: "Y", key: "y", pad_key: Some("pad_y"), key_key: "key_y", default_pad: Some(2), default_keys: [1, 0] },
+    ControlRow { name: "A", key: "a", pad_key: None, key_key: "key_a", default_pad: None, default_keys: [69, 0] },
+    ControlRow { name: "B", key: "b", pad_key: None, key_key: "key_b", default_pad: None, default_keys: [16, 0] },
+    ControlRow { name: "X", key: "x", pad_key: None, key_key: "key_x", default_pad: None, default_keys: [32, 0] },
+    ControlRow { name: "Y", key: "y", pad_key: None, key_key: "key_y", default_pad: None, default_keys: [1, 0] },
     ControlRow { name: "L", key: "l", pad_key: Some("pad_l"), key_key: "key_l", default_pad: Some(9), default_keys: [81, 0] },
     ControlRow { name: "R", key: "r", pad_key: Some("pad_r"), key_key: "key_r", default_pad: Some(10), default_keys: [82, 0] },
     ControlRow { name: "ZL", key: "zl", pad_key: Some("pad_zl"), key_key: "key_zl", default_pad: Some(15), default_keys: [90, 2] },
@@ -1689,25 +1688,6 @@ fn default_key_bindings() -> [[i32; 2]; 24] {
         out[i] = r.default_keys;
     }
     out
-}
-
-fn detect_pad_layout(pad: &[i32; 16]) -> i32 {
-    match [pad[0], pad[1], pad[2], pad[3]] {
-        [1, 0, 3, 2] => 0,
-        [0, 1, 2, 3] => 1,
-        [0, 1, 3, 2] => 2,
-        _ => 3,
-    }
-}
-
-fn apply_pad_layout(pad: &mut [i32; 16], layout: i32) {
-    let face = match layout {
-        0 => [1, 0, 3, 2],
-        1 => [0, 1, 2, 3],
-        2 => [0, 1, 3, 2],
-        _ => return,
-    };
-    pad[0..4].copy_from_slice(&face);
 }
 
 /// Direct online's texts: ini key, row name, help. The order is also `--check-online`'s.
@@ -1882,8 +1862,6 @@ impl OptionsModel {
         self.values[i] = v;
         if row.key == "quality_preset" {
             self.apply_preset(v);
-        } else if row.key == "layout_preset" && (0..=2).contains(&v) {
-            apply_pad_layout(&mut self.pad, v);
         } else if !self.cascade && row.tab == OptionsTab::Graphics {
             self.values[0] = 0; // a manual Graphics change is Custom
         }
@@ -2172,32 +2150,34 @@ impl OptionsModel {
 
     /// Adopt loaded control bindings without marking them unsaved.
     pub fn adopt_controls(&mut self, options: &crate::options_model::Options) {
-        let mut any_face_pad = false;
+        let mut reset = [false; 16];
         for (i, row) in CONTROL_ROWS.iter().enumerate() {
             if i < 16 {
-                if options.pad_was_present(row.key) {
-                    if i < 4 { any_face_pad = true; }
+                if i >= 4 && options.pad_was_present(row.key) {
                     self.pad[i] = options.pad(row.key).unwrap_or(-1).clamp(-1, 16);
+                    if (0..=3).contains(&self.pad[i]) {
+                        self.pad[i] = -1;
+                        reset[i] = true;
+                    }
                 } else {
                     self.pad[i] = row.default_pad.unwrap_or(-1);
                 }
             }
             self.keys[i] = options.key(row.key).unwrap_or(row.default_keys);
         }
-        if let Some(li) = Self::index_of("Layout preset") {
-            if any_face_pad {
-                self.values[li] = detect_pad_layout(&self.pad);
-            } else if (0..=2).contains(&self.values[li]) {
-                apply_pad_layout(&mut self.pad, self.values[li]);
+        for i in 4..16 {
+            if !reset[i] { continue; }
+            let Some(def) = CONTROL_ROWS[i].default_pad else { continue; };
+            if !(0..16).any(|j| j != i && self.pad[j] == def) {
+                self.pad[i] = def;
             }
-            self.saved[li] = self.values[li];
         }
         self.saved_pad = self.pad;
         self.saved_keys = self.keys;
     }
 
     pub fn pad_binding(&self, index: usize) -> Option<i32> {
-        (index < 16).then(|| self.pad[index])
+        (4..16).contains(&index).then(|| self.pad[index])   // (A, B, X and Y have no gamepad column any more)
     }
 
     pub fn key_binding(&self, index: usize) -> [i32; 2] {
@@ -2205,13 +2185,10 @@ impl OptionsModel {
     }
 
     pub fn set_pad_binding(&mut self, index: usize, value: i32) -> bool {
-        if index >= 16 { return false; }
+        if !(4..16).contains(&index) || (0..=3).contains(&value) { return false; }   // (A, B, X and Y are A/B swap in menus' own)
         let v = if value < 0 { -1 } else { value.min(16) };
         if self.pad[index] == v { return false; }
         self.pad[index] = v;
-        if let Some(li) = Self::index_of("Layout preset") {
-            self.values[li] = detect_pad_layout(&self.pad);
-        }
         true
     }
 
@@ -2226,15 +2203,9 @@ impl OptionsModel {
     pub fn reset_controls(&mut self) -> bool {
         let def_pad = default_pad_bindings();
         let def_keys = default_key_bindings();
-        let mut changed = self.pad != def_pad || self.keys != def_keys;
+        let changed = self.pad != def_pad || self.keys != def_keys;
         self.pad = def_pad;
         self.keys = def_keys;
-        if let Some(li) = Self::index_of("Layout preset") {
-            if self.values[li] != 0 {
-                self.values[li] = 0;
-                changed = true;
-            }
-        }
         changed
     }
 
@@ -3042,7 +3013,7 @@ mod tests {
             ("Sharpness", 0, 100, 10),
             ("Ultrawide", -1, 2, 1),
             ("Mouse sensitivity", 10, 500, 10),
-            ("Layout preset", 0, 3, 1),
+            ("A/B swap in menus", 0, 1, 1),
             ("Controller type", 0, 3, 1),
         ] {
             let r = row(name);
@@ -3107,13 +3078,14 @@ mod tests {
     }
 
     #[test]
-    fn the_editor_draws_eleven_switches_and_seventeen_dropdowns() {
+    fn the_editor_draws_twelve_switches_and_sixteen_dropdowns() {
         let switches: Vec<&str> = OPTIONS_ROWS.iter().filter(|r| is_switch(r)).map(|r| r.name).collect();
         let dropdowns = OPTIONS_ROWS.iter().filter(|r| is_dropdown(r)).count();
         let sliders = OPTIONS_ROWS.iter().filter(|r| matches!(r.kind, RowKind::Percent | RowKind::Scale)).count();
         let pages = OPTIONS_ROWS.iter().filter(|r| r.kind == RowKind::Page).count();
-        assert_eq!(switches.len(), 11, "{switches:?}");
-        assert_eq!(dropdowns, 17);
+        assert_eq!(switches.len(), 12, "{switches:?}");
+        assert_eq!(dropdowns, 16);
+        assert!(switches.contains(&"A/B swap in menus"));
         assert_eq!(sliders, 3);
         assert_eq!(pages, 1);
         assert_eq!(switches.len() + dropdowns + sliders + pages, OPTIONS_ROWS.len());
@@ -3381,7 +3353,9 @@ mod tests {
     fn control_rows_match_options_model_and_save_binding_changes() {
         assert_eq!(CONTROL_ROWS.len(), crate::options_model::KEY_BUTTON_COUNT);
         for (i, row) in CONTROL_ROWS.iter().enumerate() {
-            if i < 16 {
+            if i < 4 {
+                assert!(row.default_pad.is_none() && row.pad_key.is_none(), "{}", row.name);
+            } else if i < 16 {
                 let (_, def_pad) = crate::options_model::PAD_BUTTONS.iter().find(|(k, _)| *k == row.key).expect("pad");
                 assert_eq!(row.default_pad, Some(*def_pad));
                 assert_eq!(row.pad_key.unwrap(), format!("pad_{}", row.key));
@@ -3394,27 +3368,37 @@ mod tests {
         }
 
         let mut o = OptionsModel::new();
-        assert!(o.set("Layout preset", 1)); // Xbox / PC moves A/B/X/Y
-        assert_eq!(o.pad_binding(0), Some(0));
-        assert_eq!(o.pad_binding(1), Some(1));
+        assert_eq!(o.value("A/B swap in menus"), Some(1)); // On by default
+        assert!(is_switch(&OPTIONS_ROWS[OptionsModel::index_of("A/B swap in menus").unwrap()]));
+        assert!(o.set("A/B swap in menus", 0));
         assert!(o.is_dirty());
         let saved = o.save().unwrap();
-        assert!(saved.bindings.iter().any(|(k, v)| *k == "pad_a" && v == "0"));
+        assert_eq!(saved.ini, vec![IniChange { key: "menu_ab_swap", value: 0, remove: false }]);
         assert!(!o.is_dirty());
 
-        // Customizing a face pad input updates Layout preset to Custom (3).
-        assert!(o.set_pad_binding(0, 16));
-        assert_eq!(o.value("Layout preset"), Some(3));
+        // The face buttons' gamepad column is gone; their keys (E, Shift, Space, LMB) stay editable.
+        assert!(!o.set_pad_binding(0, 16));
+        for v in 0..=3 { assert!(!o.set_pad_binding(4, v), "{v}"); }
+        assert_eq!(o.pad_binding(0), None);
+        assert!(o.set_key_binding(0, 1, 0x26));
         assert!(o.set_key_binding(16, 1, 0x26)); // Move forward secondary = Up
+        assert!(o.set_pad_binding(4, 12)); // L still binds a gamepad input
         let saved = o.save().unwrap();
-        assert!(saved.bindings.contains(&("pad_a", "16".to_string())));
-        assert!(saved.bindings.contains(&("key_move_up", "87,38".to_string())));
+        assert_eq!(
+            saved.bindings,
+            vec![("key_a", "69,38".to_string()), ("pad_l", "12".to_string()), ("key_move_up", "87,38".to_string())]
+        );
+        for k in ["pad_a", "pad_b", "pad_x", "pad_y"] {
+            assert!(!saved.bindings.iter().any(|(key, _)| *key == k), "{k}");
+        }
 
-        // Reset to defaults restores defaults and marks dirty until saved.
+        // Reset to defaults clears the face pad inputs and restores the keys.
+        assert!(o.set("A/B swap in menus", 1));
         assert!(o.reset_controls());
-        assert_eq!(o.pad_binding(0), Some(1));
+        assert_eq!(o.pad_binding(0), None);
+        assert_eq!(o.pad_binding(4), Some(9));
+        assert_eq!(o.key_binding(0), [69, 0]);
         assert_eq!(o.key_binding(16), [87, 0]);
-        assert_eq!(o.value("Layout preset"), Some(0));
         assert!(o.is_dirty());
     }
 
@@ -3659,5 +3643,20 @@ mod tests {
         // A failed run keeps its bar on screen and lets the button work again.
         assert!(m.primary_enabled());
         assert!(m.can_prepare_shaders());
+    }
+
+    #[test]
+    fn adopt_controls_mirrors_the_face_position_reset() {
+        let adopt = |text: &str| {
+            let mut opts = crate::options_model::Options::new();
+            opts.load(&crate::options_model::VecIni::parse(text));
+            let mut m = OptionsModel::new();
+            m.adopt_controls(&opts);
+            m
+        };
+        assert_eq!(adopt("options_version=7\npad_l=1\n").pad_binding(4), Some(9));
+        let m = adopt("options_version=7\npad_l=1\npad_r=9\n");
+        assert_eq!((m.pad_binding(4), m.pad_binding(5)), (Some(-1), Some(9)));
+        assert_eq!(adopt("options_version=7\npad_l=-1\n").pad_binding(4), Some(-1));
     }
 }

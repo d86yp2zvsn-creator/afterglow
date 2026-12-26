@@ -1,8 +1,9 @@
-/* pad_ctx.c: HOS_PAD_SPLIT=1 -- one pad, two contexts (pad_ctx.h): the menu latch comes from the pad getter
-   0x84788ae8's ask cycle, the A/B glyph flip from 0x80989414's arg3 bit 0; refused beside an ini pad_x or IN10. */
+/* pad_ctx.c: A/B swap in menus -- one pad, two contexts (pad_ctx.h): the menu latch comes from the pad getter
+   0x84788ae8's ask cycle, the A/B glyph flip from 0x80989414's arg3 bit 0; refused beside IN10. */
 #include "pad_ctx.h"
 #include "pad_lastdev.h"
 #include "hos.h"
+#include "hos_paths.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <windows.h>   /* LONG64 */
@@ -11,7 +12,7 @@
 extern volatile LONG64 hos_present_count;
 
 /* the four face buttons: guest HOS_SW_A/B/X/Y (0..3) */
-static const signed char pc_label[HOS_SW_Y + 1]  = { HOS_PAD_SOUTH, HOS_PAD_EAST, HOS_PAD_WEST, HOS_PAD_NORTH };
+static const signed char pc_label[HOS_SW_Y + 1]  = { HOS_PAD_SOUTH, HOS_PAD_EAST, HOS_PAD_NORTH, HOS_PAD_WEST };
 static const signed char pc_switch[HOS_SW_Y + 1] = { HOS_PAD_EAST, HOS_PAD_SOUTH, HOS_PAD_NORTH, HOS_PAD_WEST };
 
 static int pc_state = -1;     /* -1 undecided, 0 off, 1 on */
@@ -34,7 +35,19 @@ static int pc_env_int(const char *name) {
     const long n = strtol(e, &end, 0);
     return end && !*end && n != 0;
 }
-static int pc_wanted(void) { return pc_env_int("HOS_PAD_SPLIT"); }
+/* HOS_PAD_SPLIT when non-empty, else the ini's menu_ab_swap (default On); the one switch every pad knob reads */
+int pad_split_on(void) {
+    static int v = -1;
+    if (v >= 0) return v;
+    const char *e = getenv("HOS_PAD_SPLIT");
+    const int want = e && *e ? pc_env_int("HOS_PAD_SPLIT") : hos_ini_option("menu_ab_swap", 1) != 0;
+    if (want && (pc_env_int("HOS_PAD_MENU_SWAP") || pc_env_int("HOS_GLYPH_SWAP"))) {
+        hos_log("pad_ctx: A/B swap in menus refused: HOS_PAD_MENU_SWAP/HOS_GLYPH_SWAP are set, and this knob owns"
+                " both halves (the menu mask and the gameplay glyphs)");
+        return v = 0;
+    }
+    return v = want;
+}
 
 static void pc_decide(void) {
     int v = 1;
@@ -42,19 +55,14 @@ static void pc_decide(void) {
         const char *e = getenv("HOS_PAD_SPLIT_LOG");
         pc_log = !(e && *e == '0');
     }
-    if (!pc_wanted()) {
+    if (!pad_split_on()) {
         v = 0;
     } else if (pc_ini_pad) {
-        hos_log("pad_ctx: HOS_PAD_SPLIT=1 refused: afterglow_options.ini binds one of the four face buttons (pad_a,"
-                " pad_b, pad_x, pad_y), and this knob owns those itself; remove those four lines (or the knob)");
-        v = 0;
-    } else if (pc_env_int("HOS_PAD_MENU_SWAP") || pc_env_int("HOS_GLYPH_SWAP")) {
-        hos_log("pad_ctx: HOS_PAD_SPLIT=1 refused: HOS_PAD_MENU_SWAP/HOS_GLYPH_SWAP are set, and this knob owns both"
-                " halves (the menu mask and the gameplay glyphs)");
-        v = 0;
+        hos_log("pad_ctx: ignoring afterglow_options.ini's legacy pad_a..pad_y lines: A/B swap in menus owns the"
+                " four face buttons");
     }
     if (v)
-        hos_log("pad_ctx: on: menus A(south) B(east) X(west) Y(north) by the printed label, gameplay A(east)"
+        hos_log("pad_ctx: on: menus A(south) B(east) by the printed label, X(north) Y(west) and gameplay A(east)"
                 " B(south) X(north) Y(west) by the Switch position, gameplay glyphs flipped to name the printed button");
     pc_state = v;
 }

@@ -494,7 +494,7 @@ static void binds_load(void) {
         fclose(f);
     }
     if (changed) hos_log("hid: %d controls from afterglow_options.ini", changed);
-    pad_ctx_ini_done();   /* (HOS_PAD_SPLIT: decides on/off here, once the ini's pad_* lines are known) */
+    pad_ctx_ini_done();   /* (A/B swap in menus: decides on/off here, once the ini's pad_* lines are known) */
     InterlockedExchange(&state, 2);
 }
 int hos_binding(int set, int button, int slot) {
@@ -516,6 +516,8 @@ void hos_bind(int set, int button, int slot, int code) {
     if (button >= (set == HOS_BIND_PAD ? HOS_SW_N : HOS_KEY_N) || slot < 0 || slot > 1) return;
     if (set == HOS_BIND_PAD) {
         if (slot || code < -1 || code >= HOS_PAD_N) return;
+        /* A/B swap in menus owns the face buttons and their positions: neither is bindable */
+        if (button <= HOS_SW_Y || (code >= HOS_PAD_SOUTH && code <= HOS_PAD_NORTH)) return;
         const LONG old = pad_bind[button];
         for (int i = 0; i < HOS_SW_N; i++)
             if (i != button && code >= 0 && pad_bind[i] == code) InterlockedExchange(&pad_bind[i], old);

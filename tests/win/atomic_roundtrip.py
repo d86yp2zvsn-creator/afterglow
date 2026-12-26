@@ -257,7 +257,7 @@ class Options:
             if os.path.exists(p):
                 os.remove(p)
         os.makedirs(os.path.dirname(self.ini), exist_ok=True)
-        open(self.ini, "wb").write(b"pad_a=3\nkey_a=65,0\n")
+        open(self.ini, "wb").write(b"pad_l=3\nkey_a=65,0\n")
         self.run("load", "set mouse_sensitivity 150", "save")
         return self.read()
 
@@ -266,7 +266,7 @@ def options_tests(p):
     print("HOS_OPTIONS_ATOMIC=1 (gpu/vk/vk_menu.cpp), game folder %s:" % p.dir)
     old = p.fresh()
     o = p.run("load", "get mouse_sensitivity")
-    expect("round trip: saved, read back in the next start", "mouse_sensitivity=150" in o and b"pad_a=3\n" in old and
+    expect("round trip: saved, read back in the next start", "mouse_sensitivity=150" in o and b"pad_l=3\n" in old and
            b"key_a=65,0\n" in old and b"options_version=" in old and not p.tmp(), "not read back", o + old.decode())
     o = p.run("load", "save")
     expect("the new file is on the disk before it replaces the old one (a power cut leaves one of the two whole)",
@@ -278,7 +278,7 @@ def options_tests(p):
     o = p.run("load", "set mouse_sensitivity 175", "save")
     new = p.read()
     expect("the next save after that crash writes over the .tmp left behind", b"mouse_sensitivity=175\n" in new and
-           b"pad_a=3\n" in new and not p.tmp(), "not saved", o + new.decode())
+           b"pad_l=3\n" in new and not p.tmp(), "not saved", o + new.decode())
     old = p.fresh()
     o = p.run("load", "set mouse_sensitivity 175", "crash-at-rename", "save", crash=True)
     expect("crash after writing, before the rename: the old options stay whole", "the process dies" in o and p.read() == old,
@@ -296,7 +296,7 @@ def options_tests(p):
     o2 = p.run("load", "get mouse_sensitivity", atomic=False)
     cut = p.read()
     expect("control, HOS_OPTIONS_ATOMIC off: the same crash cuts the file (the controls' lines and later options lost)",
-           cut != old and b"pad_a=3" not in cut and "mouse_sensitivity=100" in o2, "the control was not damaged", o + o2)
+           cut != old and b"pad_l=3" not in cut and "mouse_sensitivity=100" in o2, "the control was not damaged", o + o2)
 
 
 def main():

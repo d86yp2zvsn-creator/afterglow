@@ -193,7 +193,6 @@ const char* tx_gpu(int v) {
     if (v != gpu_device_at_start) strncat(buf, " (restart)", sizeof buf - strlen(buf) - 1);
     return buf;
 }
-const char* tx_pad_layout(int v);
 const char* tx_pad_type(int v);
 const char* tx_robust(int v) {
     // (M4b) a device with VK_EXT_pipeline_robustness: the row applies while the game runs (RX_VK_LIVE_ROBUST=0 restarts)
@@ -371,8 +370,10 @@ Row rows[48 + kPlugRows] = {   // (the last kPlugRows are the plugin's: plug_loa
      "Inverts horizontal look (left/right) on the right analog stick."},
     {TAB_CONTROLS, "Invert camera Y", &opts.invert_cam_y, 0, 1, 1, tx_onoff,
      "Inverts vertical look (up/down) on the right analog stick."},
-    {TAB_CONTROLS, "Layout preset", &opts.pad_layout, 0, 3, 1, tx_pad_layout,
-     "Nintendo (default Switch order), Xbox / PC (A for action/talk), or Swap Face. Individual bindings switch this to Custom."},
+    {TAB_CONTROLS, "A/B swap in menus", &opts.menu_ab_swap, 0, 1, 1, tx_onoff,
+     "Swaps Confirm (A) and Cancel (B) in menus only. X, Y, and all gameplay buttons stay in Switch positions, and button prompts "
+     "switch to Xbox style (with Switch selected, -/+ stay Switch). Off uses Nintendo positions everywhere. Use the game's own "
+     "settings to remap buttons. Applies after a restart.", "menu_ab_swap"},
     {TAB_CONTROLS, "Controller type", &opts.pad_type, 0, 3, 1, tx_pad_type,
      "Which pad the button hints are drawn for. Auto follows the controller: an Xbox pad's letters, a PlayStation's shapes, "
      "a Switch's letters where that pad puts them. Pick a family by hand to see another pad's marks."},
@@ -488,10 +489,6 @@ const char* const bind_names[HOS_KEY_N] = {"a", "b", "x", "y", "ls", "rs", "l", 
                                            "left", "up", "right", "down", "move_up", "move_down", "move_left",
                                            "move_right", "cam_up", "cam_down", "cam_left", "cam_right"};
 bool can_bind() { return host && host->binding && host->bind && host->pad_raw; }
-const char* tx_pad_layout(int v) {
-    static const char* t[] = {"Nintendo (Def)", "Xbox / PC", "Swap Face", "Custom"};
-    return t[std::min(std::max(v, 0), 3)];
-}
 int pad_family_now(void);   /* (U13) below, beside the glyphs: the pad the prompts are drawn for */
 const char* tx_pad_type(int v) {
     static const char* t[] = {"Xbox / PC", "PlayStation", "Switch"};
@@ -501,36 +498,6 @@ const char* tx_pad_type(int v) {
     snprintf(b, sizeof b, "Auto (%s)", f == HOS_PAD_FAMILY_PLAYSTATION ? "PlayStation"
                                   : f == HOS_PAD_FAMILY_SWITCH ? "Switch" : "Xbox");
     return b;
-}
-void apply_pad_layout(int layout) {
-    if (!can_bind()) return;
-    if (layout == 0) { // Nintendo (Default: Bottom=B, Right=A, Top=X, Left=Y)
-        host->bind(HOS_BIND_PAD, HOS_SW_A, 0, HOS_PAD_EAST);
-        host->bind(HOS_BIND_PAD, HOS_SW_B, 0, HOS_PAD_SOUTH);
-        host->bind(HOS_BIND_PAD, HOS_SW_X, 0, HOS_PAD_NORTH);
-        host->bind(HOS_BIND_PAD, HOS_SW_Y, 0, HOS_PAD_WEST);
-    } else if (layout == 1) { // Xbox / PC Standard (Bottom=A, Right=B, Left=X, Top=Y)
-        host->bind(HOS_BIND_PAD, HOS_SW_A, 0, HOS_PAD_SOUTH);
-        host->bind(HOS_BIND_PAD, HOS_SW_B, 0, HOS_PAD_EAST);
-        host->bind(HOS_BIND_PAD, HOS_SW_X, 0, HOS_PAD_WEST);
-        host->bind(HOS_BIND_PAD, HOS_SW_Y, 0, HOS_PAD_NORTH);
-    } else if (layout == 2) { // Swap Face Buttons (Bottom=A, Right=B, Top=X, Left=Y)
-        host->bind(HOS_BIND_PAD, HOS_SW_A, 0, HOS_PAD_SOUTH);
-        host->bind(HOS_BIND_PAD, HOS_SW_B, 0, HOS_PAD_EAST);
-        host->bind(HOS_BIND_PAD, HOS_SW_X, 0, HOS_PAD_NORTH);
-        host->bind(HOS_BIND_PAD, HOS_SW_Y, 0, HOS_PAD_WEST);
-    }
-}
-int detect_pad_layout() {
-    if (!can_bind()) return opts.pad_layout;
-    const int a = host->binding(HOS_BIND_PAD, HOS_SW_A, 0);
-    const int b = host->binding(HOS_BIND_PAD, HOS_SW_B, 0);
-    const int x = host->binding(HOS_BIND_PAD, HOS_SW_X, 0);
-    const int y = host->binding(HOS_BIND_PAD, HOS_SW_Y, 0);
-    if (a == HOS_PAD_EAST && b == HOS_PAD_SOUTH && x == HOS_PAD_NORTH && y == HOS_PAD_WEST) return 0;
-    if (a == HOS_PAD_SOUTH && b == HOS_PAD_EAST && x == HOS_PAD_WEST && y == HOS_PAD_NORTH) return 1;
-    if (a == HOS_PAD_SOUTH && b == HOS_PAD_EAST && x == HOS_PAD_NORTH && y == HOS_PAD_WEST) return 2;
-    return 3;
 }
 // (afterglow) the rows that only exist under a knob: a hidden row sits in no tab, so the ini never sees it
 /// (T86) on by default: the knob's row is off only when it is set non-empty to 0 (HOS_...=0)
@@ -629,7 +596,8 @@ bool sync_to_disk(FILE* f) {
 }
 // A key this save() writes itself; any other line of the ini (knob-hidden rows, kbm_prompts, a launcher's) is kept
 bool save_owns(const char* key) {
-    if (!strcmp(key, "options_version") || !strcmp(key, "render_scale") || !strcmp(key, "fps_limit")) return true;
+    if (!strcmp(key, "options_version") || !strcmp(key, "render_scale") || !strcmp(key, "fps_limit") ||
+        !strcmp(key, "layout_preset")) return true;
     if (can_bind() && (!strncmp(key, "pad_", 4) || !strncmp(key, "key_", 4))) return true;
     if (!strcmp(key, "display_mode")) return display_mode_count() > 0 && disp_mode_known && opt_default_on("HOS_DISPLAY_MODES");
     for (const Row& r : rows)
@@ -672,10 +640,10 @@ void save() {
         }
         // (2: game_speed below 2 was only ever the old default, see menu_init; 3: the mouse's buttons are bindings, see
         // host/nn_hid.c binds_load)
-        fprintf(f, "options_version=6\n");
+        fprintf(f, "options_version=7\n");
         fputs(kept.c_str(), f);
-        for (int i = 0; i < HOS_KEY_N && can_bind(); i++) {   // (the keys-only controls, HOS_KEY_*, have no pad_ line)
-            if (i < HOS_SW_N) fprintf(f, "pad_%s=%d\n", bind_names[i], host->binding(HOS_BIND_PAD, i, 0));
+        for (int i = 0; i < HOS_KEY_N && can_bind(); i++) {   // (pad_a..pad_y are not saved: A/B swap in menus owns them)
+            if (i >= 4 && i < HOS_SW_N) fprintf(f, "pad_%s=%d\n", bind_names[i], host->binding(HOS_BIND_PAD, i, 0));
             fprintf(f, "key_%s=%d,%d\n", bind_names[i], host->binding(HOS_BIND_KEY, i, 0), host->binding(HOS_BIND_KEY, i, 1));
         }
         const bool whole = fflush(f) == 0 && !ferror(f) && (!options_atomic() || sync_to_disk(f));
@@ -890,12 +858,7 @@ void set_row(Row& r, int v, int dir, bool keep = true) {
     const int before = r.value ? *r.value : 0;   // (M4b: the row's value as it was, for the log line at the end)
     if (r.value == &opts.display_mode) r.hi = std::max(display_mode_count() - 1, 0);   /* (the mode list can arrive late) */
     if (r.value == &opts.framegen && v == 1) v = dir > 0 ? 2 : 0;   // (off, 2x ... 8x)
-    if (r.value == &opts.pad_layout) {
-        if (v > 2) v = dir > 0 ? 0 : 2;
-        if (v < 0) v = 2;
-        *r.value = v;
-        apply_pad_layout(*r.value);
-    } else if (r.value == &opts.preset) {
+    if (r.value == &opts.preset) {
         *r.value = v > r.hi ? r.lo : v < r.lo ? r.hi : v;
         apply_preset(*r.value);
     } else if (r.value == &opts.fps_limit) {
@@ -920,7 +883,8 @@ void set_row(Row& r, int v, int dir, bool keep = true) {
             if (r.value != &opts.window_mode && r.value != &opts.window_size && r.value != &opts.present_mode &&
                 r.value != &opts.show_fps && r.value != &opts.gpu_device &&
                 r.value != &opts.invert_cam_x && r.value != &opts.invert_cam_y && r.value != &opts.mouse_native &&
-                r.value != &opts.mouse_sens && r.value != &opts.mouse_invert && r.value != &online_on) {   // (the controls are not the preset's)
+                r.value != &opts.mouse_sens && r.value != &opts.mouse_invert && r.value != &opts.menu_ab_swap &&
+                r.value != &online_on) {   // (the controls are not the preset's)
                 opts.preset = 0; // Custom
                 sync_preset_budgets(0);
             }
@@ -965,7 +929,9 @@ const Control controls[] = {{HOS_SW_A, "A"}, {HOS_SW_B, "B"}, {HOS_SW_X, "X"}, {
                             {HOS_KEY_CAM_DOWN, "Camera down"}, {HOS_KEY_CAM_LEFT, "Camera left"},
                             {HOS_KEY_CAM_RIGHT, "Camera right"}};
 constexpr int kControls = sizeof controls / sizeof controls[0];   // (then "Reset to defaults")
-bool keys_only(int i) { return i < kControls && controls[i].button >= HOS_SW_N; }   // (no gamepad input for those)
+bool keys_only(int i) {   // (no gamepad input for the keys-only rows or the face buttons: A/B swap owns those)
+    return i < kControls && (controls[i].button <= HOS_SW_Y || controls[i].button >= HOS_SW_N);
+}
 const char* pad_name(int p) {
     static const char* t[HOS_PAD_N] = {"Bottom button", "Right button", "Left button", "Top button", "Select / Back",
                                        "Home", "Start", "Left stick press", "Right stick press", "L1 / LB", "R1 / RB",
@@ -1360,15 +1326,10 @@ int pad_family_now(void) {
     const int f = host && host->version >= 14 && host->pad_family ? host->pad_family() : HOS_PAD_FAMILY_UNKNOWN;
     return f ? f : HOS_PAD_FAMILY_XBOX;
 }
-/// Where the hint's guest button sits on the pad: the binding when there is one, else the layout preset's own numbers
-/// (apply_pad_layout: a headless run has no bindings, and its prompts must still show the preset it was given).
+/// Where the overlay's own buttons sit on the pad: it reads SOUTH for Confirm/Change (A) and EAST for Close/Back (B).
 int pad_position(int sw) {
-    if (can_bind()) return host->binding(HOS_BIND_PAD, sw, 0);
-    static const int nintendo[4] = {HOS_PAD_EAST, HOS_PAD_SOUTH, HOS_PAD_NORTH, HOS_PAD_WEST};   /* A B X Y */
-    static const int xbox[4] = {HOS_PAD_SOUTH, HOS_PAD_EAST, HOS_PAD_WEST, HOS_PAD_NORTH};
-    static const int swap[4] = {HOS_PAD_SOUTH, HOS_PAD_EAST, HOS_PAD_NORTH, HOS_PAD_WEST};
-    const int* t = opts.pad_layout == 0 ? nintendo : opts.pad_layout == 2 ? swap : xbox;
-    return t[sw >= 0 && sw <= 3 ? sw : 0];
+    static const int own[4] = {HOS_PAD_SOUTH, HOS_PAD_EAST, HOS_PAD_NORTH, HOS_PAD_WEST};   /* A B X Y */
+    return own[sw >= 0 && sw <= 3 ? sw : 0];
 }
 /// The marks: 0-3 are the letters A B X Y, 4-7 the PlayStation shapes
 enum { GLYPH_CROSS = 4, GLYPH_CIRCLE, GLYPH_SQUARE, GLYPH_TRIANGLE };
@@ -2531,23 +2492,23 @@ void menu_tick() {
         page = 0, listening = 0;
         // (the layout row shows the controls as they are: host/nn_hid.c keeps them, the ini's pad_ lines, and a saved
         // layout is not applied over them at start)
-        if (open_now.load()) opts.pad_layout = detect_pad_layout(), online_from_ini(), check_forget(), plug_page = 0, plug_load();
+        if (open_now.load()) online_from_ini(), check_forget(), plug_page = 0, plug_load();
         logf("menu: %s (%s)", open_now.load() ? "opened" : "closed", chord_now ? "pad MINUS+PLUS" : pad(HOS_PAD_GUIDE) ? "pad HOME" : "key");
     }
     if (open_now.load() && press[15] && !edit_row) press[5] = true;   // (Home closes, as the hint line says: it never opens the menu)
     if (open_now.load() && page == 1) {   // (afterglow) the Controls page
         if (!can_bind()) page = 0;
         else if (listening) {
-            if (press[5] || prof_now() > listen_end) listening = 0, changed = true;   // (Esc, or nothing for a while)
+            if (press[5] || (listening == 1 && (pad_press & (1u << HOS_PAD_EAST))) || prof_now() > listen_end)
+                listening = 0, changed = true;   // (Esc/East, or nothing for a while)
             else if (listening == 1) {
                 const uint32_t btn_mask = ((1u << HOS_PAD_N) - 1u) & ~(1u << HOS_PAD_GUIDE);
                 if (!listen_armed) listen_armed = (raw & btn_mask) == 0;
-                else if (const uint32_t p = pad_press & btn_mask) {
+                else if (const uint32_t p = pad_press & btn_mask & ~0xFu) {
                     int bit = 0;
                     while (!(p >> bit & 1)) bit++;
                     host->bind(HOS_BIND_PAD, controls[csel].button, 0, bit);
                     listening = 0, changed = true;
-                    opts.pad_layout = detect_pad_layout();
                     save();
                 }
             } else {
@@ -2575,7 +2536,8 @@ void menu_tick() {
                     if (hit.part == menu_hit::kCtlCell && !keys_only(csel) && ccol != hit.side) ccol = hit.side, changed = true;
                 }
                 if (ptr.pressed & HOS_MOUSE_LEFT) {
-                    if (hit.part == menu_hit::kCtlCell || (hit.part == menu_hit::kCtlRow && hit.index == kControls))
+                    if ((hit.part == menu_hit::kCtlCell && (!keys_only(csel) || hit.side == 1)) ||
+                        (hit.part == menu_hit::kCtlRow && hit.index == kControls))
                         press[7] = true;   // (as Enter)
                 }
                 if (ptr.pressed & HOS_MOUSE_RIGHT) press[5] = true;
@@ -2589,7 +2551,6 @@ void menu_tick() {
             if (press[7]) {
                 if (csel == kControls) {
                     host->bind(HOS_BIND_PAD, -1, 0, 0);
-                    opts.pad_layout = 0;
                     save();
                 }
                 else listening = ccol ? 2 : 1, listen_armed = false, listen_end = prof_now() + 6000000000LL;
@@ -2598,7 +2559,6 @@ void menu_tick() {
             if ((press[8] || press[9]) && csel < kControls) {
                 if (ccol == 0) {
                     host->bind(HOS_BIND_PAD, controls[csel].button, 0, -1);
-                    opts.pad_layout = detect_pad_layout();
                 }
                 else for (int k = 0; k < 2; k++) host->bind(HOS_BIND_KEY, controls[csel].button, k, 0);
                 changed = true;
