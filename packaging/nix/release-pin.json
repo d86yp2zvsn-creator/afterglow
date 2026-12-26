@@ -1,13 +1,13 @@
 {
   "prerelease": {
-    "version": "0.0.0-a8de426",
-    "tag": "v0.0.0-a8de426",
+    "version": "0.0.0-49bd912",
+    "tag": "v0.0.0-49bd912",
     "channel": "prerelease",
-    "commit": "a8de426c0570971a5963909eb8181707d4025756",
-    "published": "2026-12-26T02:49:11Z",
+    "commit": "49bd912f29d09e43bafdbbc9971402a14208d8e0",
+    "published": "2026-12-26T03:06:54Z",
     "appimage": {
-      "url": "https://git.duskbluds.com/Afterglow/afterglow/releases/download/v0.0.0-a8de426/afterglow-0.0.0-a8de426-linux-x86_64.AppImage",
-      "sha256": "254b482b7383e8349c56a12edd55180fd8b706f91ce38f027caf116e439734ad"
+      "url": "https://git.duskbluds.com/Afterglow/afterglow/releases/download/v0.0.0-49bd912/afterglow-0.0.0-49bd912-linux-x86_64.AppImage",
+      "sha256": "b8deb4253426aa6f0bf9c5143c0000945a7af0968cbad639a468fc890c1446b6"
     }
   },
   "stable": null
