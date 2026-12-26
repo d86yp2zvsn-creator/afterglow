@@ -56,6 +56,7 @@ RUNTIME_ONLY = {
     "RX_VK_IR": "the IR dumped, and a workgroup log line: a dump",
     "RX_VK_LOG_BRX": "one log line in the branch table tracker",
     "RX_VK_NO_PROGRAM_CACHE": "the cache is not opened at all (disk_init), so no stamp and no modules from it",
+    "RX_VK_NO_STAGE_STORE": "whether programs are put together from --prepare-shaders' stages, the same modules",
     "RX_VK_PICK_BIND_GEN": "which program a draw picks, not what the programs are",
     "RX_VK_STATE_LIST_TESS": "whether the state list makes tessellated pipelines ahead of play (state_list_prepare), not what they are",
     "RX_VK_PTR_DIAG": "the pointer pass's counts, printed and reset per translation: a dump",

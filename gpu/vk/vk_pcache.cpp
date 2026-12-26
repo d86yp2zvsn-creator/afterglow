@@ -31,6 +31,7 @@ namespace agvk {
 
 VkPipelineCache pcache = VK_NULL_HANDLE;
 std::string pcache_path;
+std::atomic<bool> pcache_write_failed{false};
 std::atomic<int64_t> pcache_built_since_save{0};   // (pipelines built into pcache; only the old save, RX_VK_PIPECACHE_SAVE=0, resets it)
 
 namespace {
@@ -125,6 +126,7 @@ void save_locked(const char* why) {
         return;
     }
     const DWORD err = pcache_write_file(pcache_path, tmp_path(), data.data(), data.size());
+    pcache_write_failed = err != 0;
     if (err) {
         if (told++ < 3) logf("vk: pipeline cache not saved (%s): error %lu writing it; the file on disk stays", why, err);
     } else {

@@ -159,3 +159,38 @@ Windows release has both, and on Linux they come with the `llvm` and `libclang-r
 
 - `HOS_PGO_WRITE=<s>`: seconds between two saves of a recording game (30 by default).
 - `LLVM_PROFILE_FILE=<path>`: where it saves them (the launcher sets `<game>/pgo/pgo-%p.profraw`; `%p` is the process id).
+
+## Preparing shaders
+
+```sh
+$WORK_DIR/afterglow --prepare-shaders --romfs $GAME_DIR/romfs
+```
+
+makes the game's shaders before the game starts, once, on this PC and from its own dump: nothing of the game's shaders ships with Afterglow. The launcher's **Prepare shaders** runs the same. The arguments go in any order. It has three stages, and then the pipelines noted in earlier play:
+
+1. *Scanning game shaders* reads every archive in `<romfs>/shader` (DCX with DFLT or KRAK data) into `afterglow_shaders.bin`: each different shader once, and which ones the game's own files put together.
+2. *Translating shaders* writes their Vulkan code to `afterglow_stages.bin` and `afterglow_programs.bin`, and builds the compute pipelines.
+3. *Warming GPU pipelines* has the driver compile each program's two shader libraries (`VK_EXT_graphics_pipeline_library`) into `afterglow_libraries.bin`. In play the libraries of each program the game loads are read back on threads of their own, a new pipeline is linked from them in a fraction of a millisecond, and the full build that replaces it runs behind. A library that is not there is never compiled where a draw waits.
+
+On an RTX 4060 with an i5-13400F the network test's 83,941 programs took about 19 minutes, nearly all of it in the third stage, with 1.8 GB of memory at most and 3.5 GB of disk (libraries 2.0 GB, stages 1.0 GB, the scan 0.3 GB). A second run finds everything there and takes 4 seconds. A stopped run goes on where it was, at the next **Prepare shaders**: Play never waits for it. A run that cannot write what it makes (a full disk) ends with `@@error`, exit code 2 and `partial=1` in `afterglow_prepared.txt`, and the launcher shows `Needs update`. An update of Afterglow translates again but keeps the libraries whose shaders came out the same; another GPU driver version starts them over.
+
+NVIDIA's driver packs what it gives out with a dictionary it makes on each PC and keeps in its own shader cache only; once that is cleared, nothing in `afterglow_libraries.bin` can be read. So from the first preparation on, that cache is the folder `afterglow_driver_cache` beside the libraries (`__GL_SHADER_DISK_CACHE_PATH`, unless it is set already): keep the two together. When the driver no longer takes the libraries, the game says so in its log, the launcher shows `Needs update`, and the next run makes them again.
+
+A GPU without `VK_KHR_pipeline_binary` keeps the libraries in its driver's own cache, as many as that holds, and one without fast-linking pipeline libraries leaves the third stage out: the first two still help there.
+
+A driver that crashes on a shader does so once more at most: what was being built is in `afterglow_prepared.bin.warming` until it is done, and what was in there at two crashes is left out from then on (`afterglow_prepared.bin.skip`, until the driver changes).
+
+- `RX_VK_NO_WARM_LIBRARIES=1`: leaves the third stage out (Settings > Advanced, "Prepare shaders without the GPU driver"). `RX_VK_NO_WARM=1` leaves out the compute pipelines as well.
+- `RX_VK_WARM_STALL_S=<s>`: a library the driver has not finished in that time is left out, and another thread goes on (180 by default; 0 waits).
+- `RX_VK_PRECOMPILE_WORKERS=<n>`: threads for the second and third stage (by default half the CPUs, and all but two).
+- `RX_VK_PREPARE_AGAIN=1`: does the translation again.
+- `RX_VK_GPL=0`: draws do not link the prepared libraries; `=1` links whatever the preparation left, or what the driver's cache holds. By default they are linked once a preparation is there for this driver and translator.
+- `RX_VK_LIBRARIES_AHEAD=0`: reads a library back only when a draw needs it (2 to 3 ms each on the RTX 4060).
+- `RX_VK_DRIVER_CACHE_HERE=0`: leaves the driver's cache where it always is.
+- `RX_VK_PREPARE_AT_START=1`: with `RX_VK_PRECOMPILE=1`, a start makes the translation itself before the game when a scan is there and it is not done. Off by default.
+- `RX_VK_PIPELINE_BINARY=0`, `=1`: whether `VK_KHR_pipeline_binary` is used. By default only by a preparation and once `afterglow_libraries.bin` is there.
+- `RX_VK_BIN_FULL_LIST=1`: hands NVIDIA's driver every binary of a library, its dictionary too (2 MB copied into each); other drivers always get them all.
+- `RX_VK_WARM_STANDIN=1`: a pipeline whose program was not prepared is first built without the driver's optimizer, on a thread before the others, and replaced by the full build. Off by default: on NVIDIA that build takes 280-320 ms where the full one takes 335-450.
+- `RX_VK_NO_STAGE_STORE=1`: ignores `afterglow_stages.bin` in play.
+- `RX_VK_COMPUTE_LOCAL_MEM=1`: reads compute shader per-thread local memory size from the NVN control section (`+0x68`). Off by default.
+- `RX_VK_COMPUTED_HANDLE_CANONICAL=1`: canonicalizes shader-computed texture/image handles in `canonical_answer()` so bound descriptors do not spawn duplicate variants. Off by default.

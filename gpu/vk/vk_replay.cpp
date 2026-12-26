@@ -6264,6 +6264,7 @@ void fill_replay_table(AgVkRenderer& t) {
     t.guest_imported = memory_guest_imported;
     t.nvn_vmap_changing = vmap_changing;
     t.nvn_texture_created = texture_created_of;
+    t.nvn_program_set = program_ahead;
 }
 
 std::atomic<bool> par_active{false};

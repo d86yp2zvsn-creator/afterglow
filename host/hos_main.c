@@ -615,6 +615,54 @@ static int game_lock(void) {
     return held ? LOCK_HELD : opened ? LOCK_BUSY : LOCK_UNOPENABLE;
 }
 
+/* (afterglow) --prepare-shaders: every shader of the RomFS made ready, with no game. No --romfs: the folder beside the executable */
+static int prepare_shaders(void) {
+    static char beside[MAX_PATH + 8];
+    if (!hos_romfs_dir) {
+        const DWORD n = hos_game_path_a(beside, MAX_PATH);
+        char *slash = n ? strrchr(beside, SEP) : NULL;
+        if (slash && (size_t)(slash - beside) + 7 < sizeof beside) {
+            strcpy(slash + 1, "romfs");
+            if (GetFileAttributesA(beside) != INVALID_FILE_ATTRIBUTES) hos_romfs_dir = beside;
+        }
+    }
+    int rx_prepare_shaders(const char *romfs);
+    const int r = rx_prepare_shaders(hos_romfs_dir);
+    if (r == 1) return printf("@@done shaders\n"), 0;
+    if (r == 2) return 2;   /* (the renderer said why) */
+    printf("@@error no usable Vulkan here: the game prepares its shaders at its first start\n");
+    return 3;
+}
+
+/* Set __GL_SHADER_DISK_CACHE_PATH before SDL/Vulkan loads so NVIDIA's shader cache matches afterglow_libraries.bin. */
+static void hos_driver_cache_init(int argc, char **argv) {
+    static const char *const name = "__GL_SHADER_DISK_CACHE_PATH";
+    const char *e = getenv("RX_VK_DRIVER_CACHE_HERE");
+    if ((e && !atoi(e)) || getenv(name)) return;
+    int prep = getenv("AFTERGLOW_PREPARE_ONLY") != NULL;
+    for (int i = 1; i < argc && !prep; i++)
+        if (!strcmp(argv[i], "--prepare-shaders")) prep = 1;
+    char dir[MAX_PATH + 32];
+    const DWORD n = hos_game_path_a(dir, MAX_PATH);
+    char *slash = (n && n < MAX_PATH) ? strrchr(dir, SEP) : NULL;
+    if (!slash) return;
+    slash[1] = 0;
+    if (!prep) {
+        char libs[MAX_PATH + 48];
+        if ((size_t)snprintf(libs, sizeof libs, "%safterglow_libraries.bin", dir) >= sizeof libs) return;
+        if (GetFileAttributesA(libs) == INVALID_FILE_ATTRIBUTES) return;
+    }
+    if ((size_t)(slash + 1 - dir) + 23 >= sizeof dir) return;
+    strcpy(slash + 1, "afterglow_driver_cache");
+    CreateDirectoryA(dir, NULL);
+#ifdef _WIN32
+    SetEnvironmentVariableA(name, dir);
+    _putenv_s(name, dir);
+#else
+    setenv(name, dir, 0);
+#endif
+}
+
 static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow.env first) */
 #ifdef _WIN32
     {   // (the whole process, not only the window's thread: the renderer asks the window's size from its own, and on a 4K screen at 150%
@@ -625,26 +673,15 @@ static int game_main(int argc, char **argv) {   /* (main, below, loads afterglow
     }
 #endif
     const char *image = NULL;
+    int prepare = 0;   /* (after the loop: --romfs may stand on either side of it) */
     for (int i = 1; i < argc; i++) {
         if (!strcmp(argv[i], "--romfs") && i + 1 < argc) hos_romfs_dir = argv[++i];
         else if (!strcmp(argv[i], "--user") && i + 1 < argc) hos_user_dir = argv[++i];
         else if (!strcmp(argv[i], "--trace")) hos_trace = 1;
-        else if (!strcmp(argv[i], "--prepare-shaders")) {   /* (afterglow) a build's last step: no game */
-#ifdef _WIN32
-            _putenv("AFTERGLOW_PREPARE_ONLY=1");
-#else
-            setenv("AFTERGLOW_PREPARE_ONLY", "1", 1);
-#endif
-            int rx_prepare_shaders(void);
-            if (rx_prepare_shaders()) {
-                printf("@@done shaders\n");
-                return 0;
-            }
-            printf("@@error no usable Vulkan here: the game prepares its shaders at its first start\n");
-            return 3;
-        }
+        else if (!strcmp(argv[i], "--prepare-shaders")) prepare = 1;
         else if (!image) image = argv[i];
     }
+    if (prepare) return prepare_shaders();
     if (!hos_online_real()) hos_local_server_init();
     { const char *fo = getenv("HOS_FORCE_ONLINE"); hos_log("hos: HOS_FORCE_ONLINE=%s (effective=%d)", fo ? fo : "(unset)", hos_force_online()); }
     static char beside_image[MAX_PATH], beside_romfs[MAX_PATH], beside_user[MAX_PATH];
@@ -989,6 +1026,7 @@ int main(int argc, char **argv) {
     int hos_display_init(void);
     void hos_display_loop(void);
     load_afterglow_env();
+    hos_driver_cache_init(argc, argv);
     if (argc == 6 && !strcmp(argv[1], "--check-online")) {   /* (the launcher's Check server: no window, no game) */
         char msg[256];
         const int ok = hos_online_check(argv[2], argv[3], argv[4], argv[5], msg, sizeof msg);

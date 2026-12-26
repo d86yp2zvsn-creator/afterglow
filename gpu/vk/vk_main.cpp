@@ -19,6 +19,7 @@
 #include "vk_menu.h"
 #include "vk_plugin_ui.h"
 #include "vk_present_rules.h"
+#include "shader_archive.h"
 
 namespace vkx {
 #define VKX_DEFINE(f) PFN_##f f;
@@ -301,6 +302,8 @@ void robust_poll() {
 
 namespace {   // (M4b) ... and back in, the file's own helpers continue (the same unnamed namespace)
 
+bool prepare_only() { return getenv("AFTERGLOW_PREPARE_ONLY") != nullptr; }
+
 bool create_device() {
     uint32_t n = 0;
     vkEnumerateDeviceExtensionProperties(dev.physical, nullptr, &n, nullptr);
@@ -318,6 +321,13 @@ bool create_device() {
     if (dev.external_memory_fd) optional(VK_EXT_EXTERNAL_MEMORY_DMA_BUF_EXTENSION_NAME, dev.dma_buf_import);
     optional(VK_KHR_PIPELINE_LIBRARY_EXTENSION_NAME, dev.pipeline_library);
     if (dev.pipeline_library) optional(VK_EXT_GRAPHICS_PIPELINE_LIBRARY_EXTENSION_NAME, dev.graphics_pipeline_library);
+    // (only to make the prepared libraries or to read them: a player who prepares nothing has the device as it was. RX_VK_PIPELINE_BINARY=1, 0)
+    const char* const binaries = getenv("RX_VK_PIPELINE_BINARY");
+    if ((binaries ? atoi(binaries) != 0 : prepare_only() || library_store_there()) && dev.graphics_pipeline_library &&
+        has_extension(exts, VK_KHR_MAINTENANCE_5_EXTENSION_NAME)) {
+        optional(VK_KHR_PIPELINE_BINARY_EXTENSION_NAME, dev.pipeline_binary);
+        if (dev.pipeline_binary) want.push_back(VK_KHR_MAINTENANCE_5_EXTENSION_NAME);
+    }
     optional(VK_EXT_CUSTOM_BORDER_COLOR_EXTENSION_NAME, dev.custom_border_color);
     optional(VK_EXT_EXTENDED_DYNAMIC_STATE_3_EXTENSION_NAME, dev.dynamic_state3);
     optional(VK_EXT_DEPTH_CLIP_CONTROL_EXTENSION_NAME, dev.depth_clip_control);
@@ -386,6 +396,9 @@ bool create_device() {
     VkPhysicalDeviceVertexAttributeDivisorFeaturesEXT vdiv{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VERTEX_ATTRIBUTE_DIVISOR_FEATURES_EXT};
     if (dev.vertex_divisor) *tail = &vdiv, tail = &vdiv.pNext;
     if (dev.graphics_pipeline_library) *tail = &gpl, tail = &gpl.pNext;
+    VkPhysicalDevicePipelineBinaryFeaturesKHR binary{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_FEATURES_KHR};
+    VkPhysicalDeviceMaintenance5FeaturesKHR m5{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_MAINTENANCE_5_FEATURES_KHR};
+    if (dev.pipeline_binary) binary.pNext = &m5, *tail = &binary, tail = &m5.pNext;
     VkPhysicalDeviceFaultFeaturesEXT fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
     if (dev.device_fault) *tail = &fault, tail = &fault.pNext;
     VkPhysicalDeviceImage2DViewOf3DFeaturesEXT v2d3d{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_IMAGE_2D_VIEW_OF_3D_FEATURES_EXT};
@@ -455,6 +468,7 @@ bool create_device() {
         vkGetPhysicalDeviceProperties2(dev.physical, &p2);
         dev.graphics_pipeline_library = lp.graphicsPipelineLibraryFastLinking != VK_FALSE;
     }
+    dev.pipeline_binary = dev.pipeline_binary && dev.graphics_pipeline_library && binary.pipelineBinaries && m5.maintenance5;
     dev.eds3_polygon = dev.dynamic_state3 && eds3.extendedDynamicState3PolygonMode;
     dev.eds3_clamp = dev.dynamic_state3 && eds3.extendedDynamicState3DepthClampEnable;
     dev.eds3_blend = dev.dynamic_state3 && eds3.extendedDynamicState3ColorBlendEnable &&
@@ -467,10 +481,12 @@ bool create_device() {
         // default to 64 where they like, and the networks' output came out as coloured noise (Hookshot issues 10 and 14)
         VkPhysicalDeviceSubgroupSizeControlProperties sc{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_SIZE_CONTROL_PROPERTIES};
         VkPhysicalDeviceSubgroupProperties sg{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SUBGROUP_PROPERTIES};
-        sg.pNext = &sc;
+        VkPhysicalDeviceDriverProperties dp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DRIVER_PROPERTIES};
+        sg.pNext = &sc, sc.pNext = &dp;
         VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
         p2.pNext = &sg;
         vkGetPhysicalDeviceProperties2(dev.physical, &p2);
+        dev.nvidia_driver = dev.props.vendorID == 0x10DE && dp.driverID == VK_DRIVER_ID_NVIDIA_PROPRIETARY;
         const bool pin = f13.subgroupSizeControl && sc.minSubgroupSize <= 32 && sc.maxSubgroupSize >= 32 && !getenv("RX_VK_NO_SUBGROUP_PIN");
         dev.sg32_stages = pin ? sc.requiredSubgroupSizeStages : 0;
         logf("vk: subgroups: default %u lanes, %u-%u, pinned to 32 on stages %#x", sg.subgroupSize, sc.minSubgroupSize, sc.maxSubgroupSize,
@@ -499,6 +515,16 @@ bool create_device() {
     dev.sparse_buffers = (families[dev.queue_family].queueFlags & VK_QUEUE_SPARSE_BINDING_BIT) && f.features.sparseBinding;
     VkDeviceCreateInfo ci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
     ci.pNext = &f;
+    // (--prepare-shaders keeps what it builds itself: the driver would write all of it to its own cache as well, a gigabyte on NVIDIA)
+    VkDevicePipelineBinaryInternalCacheControlKHR own{VK_STRUCTURE_TYPE_DEVICE_PIPELINE_BINARY_INTERNAL_CACHE_CONTROL_KHR};
+    if (dev.pipeline_binary && prepare_only()) {
+        VkPhysicalDevicePipelineBinaryPropertiesKHR bp{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PIPELINE_BINARY_PROPERTIES_KHR};
+        VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
+        p2.pNext = &bp;
+        vkGetPhysicalDeviceProperties2(dev.physical, &p2);
+        own.disableInternalCache = VK_TRUE, own.pNext = &f;
+        if (bp.pipelineBinaryInternalCacheControl) ci.pNext = &own, dev.driver_cache_off = true;
+    }
     ci.queueCreateInfoCount = 1;
     ci.pQueueCreateInfos = &q;
     ci.enabledExtensionCount = (uint32_t)want.size();
@@ -684,38 +710,80 @@ HWND main_window = nullptr;
 // (afterglow) afterglow --prepare-shaders (a builder, after a build): the same work with no game, its progress as
 // "@@progress" lines on stdout. A skip there leaves afterglow_prepare_skipped beside the game: its own starts then
 // leave the work out too (what was not prepared is built when first drawn), until a --prepare-shaders run ends it
-bool prepare_only() { return getenv("AFTERGLOW_PREPARE_ONLY") != nullptr; }
+bool prepare_refused = false;   // (started_up has said why on stdout)
 std::string skipped_path() {
     char exe[MAX_PATH];
     const DWORD n = game_module_path(exe, MAX_PATH);
     std::string path(exe, n);
     return path.substr(0, path.find_last_of("\\/") + 1) + "afterglow_prepare_skipped";
 }
+/// (afterglow) --prepare-shaders' first step: the player's own archives read into afterglow_shaders.bin (shader_archive.h), once for each
+/// set of archives. False: there are no shaders to prepare, and why
+bool prepare_seed(std::string* why) {
+    const char* romfs = getenv("AFTERGLOW_PREPARE_ROMFS");
+    if (!romfs || !*romfs) return true;   // (no game folder: the seed that is there, if any)
+    printf("@@stage scan Scanning game shaders\n@@progress 0.000\n");
+    fflush(stdout);
+    const auto t0 = std::chrono::steady_clock::now();
+    const SeedBuild b = seed_build(romfs, seed_path(), getenv("RX_VK_PREPARE_AGAIN") != nullptr, [](size_t done, size_t total) {
+        printf("@@progress %.3f\n", total ? (double)done / (double)total : 1.0);
+        fflush(stdout);
+        return true;
+    });
+    const double s = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+    if (b.kept) logf("vk: seed: %s is of these archives already", seed_path().c_str());
+    else if (b.ok)
+        logf("vk: seed: %zu shaders in %zu archives, %zu of them different (%zu not readable), %zu programs, %zu of them compute, in %.1f s",
+             b.shaders, b.archives, b.stages, b.refused, b.programs, b.computes, s);
+    else *why = b.error, logf("vk: seed: not made: %s", b.error.c_str());
+    return b.ok;
+}
 bool started_up() {
     if (const char* e = getenv("RX_VK_START_DELAY")) Sleep((DWORD)atoi(e) * 1000);   // (diagnosis: a long start, as the first one is)
     if (!replay_start()) return false;
     if (prepare_only()) {
-        // (three parts: the programs, the pipelines the notes predict, then those they name; most of the time is the first)
-        static int part;
+        static size_t last_progress = ~(size_t)0;
+        const auto stage = [](const char* name, const char* words) {
+            last_progress = ~(size_t)0;
+            printf("@@stage %s %s\n@@progress 0.000\n", name, words);
+            fflush(stdout);
+        };
         const auto progress = [](size_t done, size_t total) {
-            static size_t last = ~(size_t)0;
-            if (!total) return;
-            static const size_t from[3] = {0, 700, 900}, span[3] = {700, 200, 100};
-            const size_t at = from[part] + done * span[part] / total;
-            if (at == last) return;
-            last = at;
+            const size_t at = total ? done * 1000 / total : 0;
+            if (!total || at == last_progress) return;
+            last_progress = at;
             printf("@@progress %.3f\n", at / 1000.0);
             fflush(stdout);
         };
-        printf("@@stage shaders Preparing shaders\n");
-        fflush(stdout);
-        part = 0;
-        const bool prepared = prepare_run(progress, false);
-        part = 1;
-        if (prepared) predict_run(progress);
-        part = 2;
+        const auto refuse = [](const std::string& why) {
+            logf("vk: the shaders are not prepared: %s", why.c_str());
+            printf("@@error %s\n", why.c_str());
+            fflush(stdout);
+            return prepare_refused = true;
+        };
+        std::string why;
+        if (!prepare_seed(&why)) return refuse(why);
+        const uint64_t archives = seed_file_stamp(seed_path());
+        prepared_mark(archives, 0, false);   // (not whole until the end; libraries=0 until warm_run starts)
+        stage("translate", "Translating shaders");
+        const Prepared prepared = prepare_run(progress, false);
+        if (prepared == Prepared::Failed) return refuse("the translated shaders could not be made or written: is the disk full?");
+        if (gpl_usable()) prepared_mark(archives, 1, false);
+        stage("warm", "Warming GPU pipelines");
+        const int libraries = warm_run(progress);
+        if (libraries == kWarmFailed) {
+            prepared_mark(archives, 0, false);
+            return refuse("the GPU driver's shader libraries could not be made or written: is the disk full?");
+        }
+        if (prepared == Prepared::Made && !dev.driver_cache_off) {   // (they are for the driver's own cache alone)
+            stage("predict", "Warming predicted pipelines");
+            predict_run(progress);
+        }
+        stage("noted", "Warming pipelines met in play");
         precompile_run(progress);
         pipeline_cache_save(true);
+        if (pcache_write_failed) return refuse("the pipeline cache could not be written: is the disk full?");
+        if (!prepared_mark(archives, libraries, true)) return refuse("afterglow_prepared.txt could not be written: is the disk full?");
         remove(skipped_path().c_str());
         return true;
     }
@@ -756,7 +824,9 @@ bool started_up() {
             WriteFile(console, line, (DWORD)n, &wrote, nullptr);
         };
         const bool update = prepare_is_update();   // (an update: what the notes name now, the rest in play)
-        if (!update && prepare_run(progress, false)) predict_run(progress);
+        // (the seed a cancelled --prepare-shaders left does not hold up Play: that run goes on with it, or RX_VK_PREPARE_AT_START=1)
+        const char* const at_start = getenv("RX_VK_PREPARE_AT_START");
+        if (!update && at_start && atoi(at_start) && prepare_run(progress, false) == Prepared::Made) predict_run(progress);
         if (update) state_list_run();
         precompile_run(progress);
         if (update) prepare_background();
@@ -782,7 +852,7 @@ int start(void* hwnd) {
         }
         dev.swap_format = VK_FORMAT_R8G8B8A8_UNORM;
         logf("vk: no window: presents render offscreen (%ux%u)", dev.swap_extent.width, dev.swap_extent.height);
-        return started_up() ? 1 : 0;
+        return started_up() ? prepare_refused ? 2 : 1 : 0;
     }
 #ifdef _WIN32
     VkWin32SurfaceCreateInfoKHR si{VK_STRUCTURE_TYPE_WIN32_SURFACE_CREATE_INFO_KHR};
@@ -867,6 +937,7 @@ const AgVkRenderer* agvk_init(const AgVkHost* h) {
     using namespace agvk;
     if (!h || h->version != AGVK_API_VERSION) return nullptr;
     host = h;
+    driver_cache_here();
     if (!load_global()) {
         logf("vk: vulkan-1.dll not found");
         return nullptr;

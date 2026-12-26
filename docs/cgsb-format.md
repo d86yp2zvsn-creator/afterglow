@@ -35,6 +35,24 @@ The binary the NVN2 driver consumes is section 1 (control) plus section 0 (code 
 them as `<name>.ctl` and `<name>.code`, which `gpu/vk/tests/shader_pipeline_test.cpp` and `gpu/shadertool.cpp`
 read. `<name>.bin` holds the instructions alone (after the 128-byte header for graphics stages, up to +0x38).
 
+## Which stages go together
+
+`gpu/vk/shader_archive.cpp` reads every `*.shaderbnd.dcx` and `*.shaderbdlebnd.dcx` of `romfs/shader` (DCX DFLT or KRAK around
+BND4; a `.shaderbdlebnd` holds one BND4 for each material). No file names the programs, so they are put together from what the
+archives do show:
+
+- An archive of single shaders: a vertex shader goes with every fragment shader that reads only what it writes (the generic
+  attribute masks in the two program headers). Tessellation and mesh stages go by the words of their names as well.
+- A material bundle: its entries are in pass order, each pass its vertex shaders (with their tessellation stages) and then its
+  fragment shaders. A pass with no fragment shader takes the shared one its name says.
+- A full-screen vertex shader goes with the fragment shaders of any archive whose interface is the same.
+
+Checked against the programs of played sessions (stage keys, `afterglow_programs.bin`): 747 of 752 are among the 83,941 pairs. The
+other five need no pair either: the renderer's stage store holds each stage alone and puts a program together when a draw asks.
+
+A KRAK file of these archives restarts its window every 256 KiB (block flag 0x80); a decoder that keeps one window for the whole
+file refuses the second block.
+
 ## Comparison with Hookshot
 
 Hookshot (8b2e1d3b, `gpu/render/rx_shader.cpp` line 957 comment, `gpu/vk/vk_shader.cpp` `control_end` and

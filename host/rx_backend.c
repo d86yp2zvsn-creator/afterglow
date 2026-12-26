@@ -365,10 +365,18 @@ int rx_start(void *hwnd) {
     return ok;
 }
 /* (afterglow) afterglow --prepare-shaders: the Vulkan back end started with no window and no game, which prepares
-   every shader in its start (gpu/vk/vk_main.cpp started_up) and is then let go. 0 when there is no usable Vulkan */
-int rx_prepare_shaders(void) {
+   every shader of romfs (NULL: those of the last time) in its start (gpu/vk/vk_main.cpp started_up). 0: no usable Vulkan,
+   2: no shaders to prepare, said on stdout */
+int rx_prepare_shaders(const char *romfs) {
+#ifdef _WIN32
+    _putenv_s("AFTERGLOW_PREPARE_ONLY", "1");
+    _putenv_s("AFTERGLOW_PREPARE_ROMFS", romfs ? romfs : "");
+#else
+    setenv("AFTERGLOW_PREPARE_ONLY", "1", 1);
+    setenv("AFTERGLOW_PREPARE_ROMFS", romfs ? romfs : "", 1);
+#endif
     const AgVkRenderer *r = load_vulkan("afterglow_vk.dll", NULL);
-    return r && r->start(NULL);
+    return r ? r->start(NULL) : 0;
 }
 void rx_resize(int width, int height) { vk ? vk->resize(width, height) : wgr_resize(width, height); }
 /* (RX_VK_EXIT_IDLE: the window closed mid-frame; the Vulkan back end stops taking work and waits, bounded) */
@@ -490,6 +498,11 @@ void rx_nvn_program_released(const nvn_prog *p) {
     const int64_t t0 = rx_slow_begin();
     vk ? vk->nvn_program_released(p) : wgr_nvn_program_released(p);
     rx_slow_end("a program release (ProgramFinalize, or SetShaders again)", t0);
+}
+void rx_nvn_program_set(const nvn_prog *p) {
+    const int64_t t0 = rx_slow_begin();
+    if (vk && vk->nvn_program_set) vk->nvn_program_set(p);
+    rx_slow_end("a program's shaders set (ProgramSetShaders)", t0);
 }
 void rx_nvn_read_texels(const nvn_tex *t, unsigned level, unsigned layer0, const NVNcopyRegion *r, uint8_t *dst,
                         size_t row, size_t img) {

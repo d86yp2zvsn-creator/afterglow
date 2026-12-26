@@ -80,6 +80,9 @@ struct Device {
          sparse_buffers = false, // (sparse-bound buffers on the queue: a pool imported as several dma-bufs)
          view_2d_of_3d = false, // (VK_EXT_image_2d_view_of_3d: a 3D texture a 2D sample instruction reads)
          coop_matrix = false,   // (VK_KHR_cooperative_matrix with its feature)
+         pipeline_binary = false, // (VK_KHR_pipeline_binary: compiled shader libraries, kept in afterglow_libraries.bin)
+         driver_cache_off = false, // (--prepare-shaders: the driver keeps nothing itself, so nothing is built for its cache alone)
+         nvidia_driver = false, // (NVIDIA's own driver, not Mesa's NVK)
          native_mma = false;    // (HMMA on it: the cooperative matrix test passed, vk_coopmat.cpp)
     bool pipeline_robustness = false;   // (M4b) VK_EXT_pipeline_robustness: each pipeline states its own bounds-checking
     bool eds3_polygon = false, eds3_clamp = false, eds3_blend = false, eds3_a2c = false;
@@ -396,7 +399,20 @@ bool create_swapchain(uint32_t width, uint32_t height);
 bool replay_start();                          // vk_replay.cpp
 bool precompile_wanted();                     // vk_draw.cpp
 void precompile_run(void (*progress)(size_t done, size_t total));
-bool prepare_run(void (*progress)(size_t done, size_t total), bool background);
+std::string seed_path();
+std::string translation_settings();   // (vk_shader.cpp: afterglow_shaders.bin, beside the game)
+enum class Prepared { Made, Already, Failed };   // (Failed: no seed, or what was made could not be written)
+Prepared prepare_run(void (*progress)(size_t done, size_t total), bool background);
+void driver_cache_here();   // (before the driver is loaded)
+bool library_store_there();
+constexpr int kWarmFailed = -2;   // (warm_run: the store does not open or no longer takes what is made)
+bool gpl_usable();
+int warm_run(void (*progress)(size_t done, size_t total));   // (after prepare_run: the graphics stage libraries, for the driver's cache)
+bool prepared_mark(uint64_t archives, int libraries, bool whole);
+void program_ahead(const nvn_prog* p);   // (the game made this program: its shader libraries read back before a draw needs them)
+constexpr int kStaleOther = 1, kStaleUnread = 2;   // (another driver or translator, until a start fits again; libraries it does not take)
+void prepared_stale(int why);   // (0: no longer)
+int prepared_libraries();
 bool prepare_is_update();
 void prepare_background();
 void state_list_run();                        // (an update: the state list's pipelines noted before precompile_run)

@@ -223,6 +223,7 @@ impl LauncherView {
                 self.model.bot_match = crate::cli::botmatch_on(&self.backend.layout, &mut from);
                 let _ = from;
             }
+            Event::ShaderStage(label) => self.model.shader_stage(label),
             Event::OpenPads => self.handle(ActionRequest::TestPads, window, cx),
             Event::Tune(action) => self.handle(ActionRequest::Tune(action), window, cx),
             Event::Done { ok, heading, detail } => {
@@ -244,7 +245,8 @@ impl LauncherView {
                     self.model.notice_path = None;
                     if ok {
                         self.model.progress = None;
-                        self.model.notice = "Conversion complete".to_string();
+                        self.model.preload = crate::prepare::status(&self.backend.layout);
+                        self.model.notice = self.model.conversion_notice().to_string();
                         self.model.log.push(self.model.notice.clone());
                         self.start_check();
                     } else {
@@ -544,6 +546,7 @@ impl LauncherView {
         }
         self.model.missing_work = self.model.dump_check.is_good() && !self.model.work_check.is_good();
         self.model.can_play = self.backend.can_play_existing();
+        self.model.preload = crate::prepare::status(&self.backend.layout);
     }
 
     fn log_folder_verdict(&mut self, kind: &str, check: &FolderCheck) {
@@ -987,20 +990,26 @@ impl LauncherView {
             primary.w_full().into_any_element()
         };
         let prepare_ready = self.model.can_prepare_shaders();
+        let offered = self.model.preload_offered();
+        let preload = format!("Shaders: {}", self.model.preload.label());
         v_flex()
             .gap_1()
             .child(action_bar)
             .child(
-                gpui_component::h_flex().gap_2().items_center().child(
-                    Button::new("prepare-shaders")
-                        .label("Prepare shaders")
-                        .small()
-                        .ghost()
-                        .disabled(!prepare_ready)
-                        .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
-                            this.handle(ActionRequest::PrepareShaders, window, cx);
-                        })),
-                ),
+                gpui_component::h_flex()
+                    .gap_2()
+                    .items_center()
+                    .child(
+                        Button::new("prepare-shaders")
+                            .label("Prepare shaders")
+                            .small()
+                            .map(|b| if offered { b.outline() } else { b.ghost() })
+                            .disabled(!prepare_ready)
+                            .on_click(cx.listener(|this, _: &ClickEvent, window, cx| {
+                                this.handle(ActionRequest::PrepareShaders, window, cx);
+                            })),
+                    )
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(preload)),
             )
             .when(!notice.is_empty(), |this| {
                 if let Some(path) = self.model.notice_path.clone() {
