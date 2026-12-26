@@ -997,8 +997,8 @@ thread_local bool g_nvn2_global_group_this{false};
 /// RX_VK_GLOBAL_INLINE_MAX global loads (48; 0: no limit). Off. The call was 2.3 of 2.9 ms of the lighting pass 5421f85f)
 thread_local bool g_nvn2_global_inline_this{false};
 thread_local u32 g_nvn2_global_inline_max{48};
-/// (RX_VK_GLOBAL_INLINE_HOT=<key prefix>[,...]|1: a stage over the limit gets only the cached-page test inline, the
-/// helper called on a miss; off, not measured)
+/// (RX_VK_GLOBAL_INLINE_HOT, on unless =0, <key prefix>[,...]: those programs alone: a stage of at most 96 global loads
+/// without the whole helpers inline gets only the cached-page test inline, the helper called on a miss)
 thread_local bool g_nvn2_global_hot_this{false};
 /// (what the emitter did for the program's stages, for vk_shader.cpp's log: global loads, stages inlined, stages hot)
 thread_local u32 g_nvn2_global_sites{0};

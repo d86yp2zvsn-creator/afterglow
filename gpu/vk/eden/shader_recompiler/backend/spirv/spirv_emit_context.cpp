@@ -1388,7 +1388,10 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info, IR::Program& pro
     }
     const bool inline_all{Optimization::g_nvn2_global_inline_this &&
                           (Optimization::g_nvn2_global_inline_max == 0 || load_sites <= Optimization::g_nvn2_global_inline_max)};
-    const bool inline_hot{!inline_all && Optimization::g_nvn2_global_hot_this && dedup};
+    // (the cached test inline too costs the driver's compiler: the culling programs, up to 512 loads each, took up to nine times as
+    // long with it. No fragment stage of the game has more than 68)
+    static constexpr u32 most_hot_sites{96};
+    const bool inline_hot{!inline_all && Optimization::g_nvn2_global_hot_this && dedup && load_sites <= most_hot_sites};
     Optimization::g_nvn2_global_sites += load_sites;
     Optimization::g_nvn2_global_inlined += inline_all && load_sites ? 1U : 0U;
     Optimization::g_nvn2_global_hot += inline_hot && load_sites ? 1U : 0U;
@@ -1396,7 +1399,8 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info, IR::Program& pro
                                                            : spv::FunctionControlMask::DontInline};
     // (hookshot) the helpers below are DontInline: inlined at each of a culling program's hundreds of global accesses, with EvilOOT's
     // fuller buffer search, NVIDIA's compiler took 41 s on 53caac5f and the driver reset. Lichii PR 408 found the same (161 s for 68 programs)
-    const auto define_load{[&](DefPtr ssbo_member, Id element_pointer, Id type, u32 shift) {
+    // (full: the helper itself; what is returned is what an access calls, with RX_VK_GLOBAL_INLINE_HOT the cached test before it)
+    const auto define_load{[&](DefPtr ssbo_member, Id element_pointer, Id type, u32 shift, Id& full) {
         const Id function_type{TypeFunction(type, U64)};
         const Id func_id{OpFunction(type, load_control, function_type)};
         const Id addr{OpFunctionParameter(U64)};
@@ -1428,6 +1432,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info, IR::Program& pro
         if (!page_first) guest_lookup(addr, 1U << shift, page_value);
         OpReturnValue(ConstantNull(type));
         OpFunctionEnd();
+        full = func_id;
         if (!inline_hot) {
             return func_id;
         }
@@ -1467,20 +1472,23 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info, IR::Program& pro
         OpFunctionEnd();
         return func_id;
     }};
+    Id full_load_u32{};
+    Id full_load_u32x2{};
+    Id full_load_u32x4{};
     const auto define{
-        [&](DefPtr ssbo_member, const StorageTypeDefinition& type_def, Id type, size_t size) {
+        [&](DefPtr ssbo_member, const StorageTypeDefinition& type_def, Id type, size_t size, Id& full) {
             const Id element_type{type_def.element};
             const u32 shift{static_cast<u32>(std::countr_zero(size))};
-            const Id load_func{define_load(ssbo_member, element_type, type, shift)};
+            const Id load_func{define_load(ssbo_member, element_type, type, shift, full)};
             const Id write_func{define_write(ssbo_member, element_type, type, shift)};
             return std::make_pair(load_func, write_func);
         }};
     std::tie(load_global_func_u32, write_global_func_u32) =
-        define(&StorageDefinitions::U32, storage_types.U32, U32[1], sizeof(u32));
+        define(&StorageDefinitions::U32, storage_types.U32, U32[1], sizeof(u32), full_load_u32);
     std::tie(load_global_func_u32x2, write_global_func_u32x2) =
-        define(&StorageDefinitions::U32x2, storage_types.U32x2, U32[2], sizeof(u32[2]));
+        define(&StorageDefinitions::U32x2, storage_types.U32x2, U32[2], sizeof(u32[2]), full_load_u32x2);
     std::tie(load_global_func_u32x4, write_global_func_u32x4) =
-        define(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], sizeof(u32[4]));
+        define(&StorageDefinitions::U32x4, storage_types.U32x4, U32[4], sizeof(u32[4]), full_load_u32x4);
     // (afterglow, RX_VK_GLOBAL_GROUP) Loads of one block whose addresses are one base pointer plus constants (a light's fields)
     // each paid the helper's call and cache test. One call a group: where the whole span lies in one 4 KB page and that page
     // is the cached one (the word helper is called once on the span's first word to make it so), every member is read as the
@@ -1531,7 +1539,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info, IR::Program& pro
         }};
         const auto type_of{[&](u32 size) { return size == 4 ? U32[1] : size == 8 ? U32[2] : U32[4]; }};
         const auto func_of{[&](u32 size) {
-            return size == 4 ? load_global_func_u32 : size == 8 ? load_global_func_u32x2 : load_global_func_u32x4;
+            return size == 4 ? full_load_u32 : size == 8 ? full_load_u32x2 : full_load_u32x4;
         }};
         std::map<std::vector<std::pair<s64, u32>>, std::pair<Id, Id>> shapes;   // (offsets from the first member, sizes)
         const auto close{[&](std::vector<Open>& open) {
@@ -1553,8 +1561,15 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info, IR::Program& pro
                         types.push_back(type_of(size));
                     }
                     const Id struct_type{TypeStruct(std::span<const Id>(types.data(), types.size()))};
-                    const Id func{OpFunction(struct_type, inline_hot ? spv::FunctionControlMask::MaskNone : load_control,
-                                             TypeFunction(struct_type, U64))};
+                    const auto return_cached{[&](Id page_offset) {   // (every member from the cached page)
+                        const Id base{OpIAdd(U64, OpLoad(U64, last_device_page), page_offset)};
+                        std::vector<Id> values;
+                        for (const auto& [d, size] : shape) {
+                            values.push_back(psb_load(type_of(size), OpIAdd(U64, base, Constant(U64, static_cast<u64>(d - first))), 4U));
+                        }
+                        OpReturnValue(OpCompositeConstruct(struct_type, std::span<const Id>(values.data(), values.size())));
+                    }};
+                    Id func{OpFunction(struct_type, load_control, TypeFunction(struct_type, U64))};
                     const Id addr{OpFunctionParameter(U64)};
                     AddLabel();
                     const Id lo{OpIAdd(U64, addr, Constant(U64, static_cast<u64>(first)))};
@@ -1574,28 +1589,43 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info, IR::Program& pro
                     OpSelectionMerge(primed_label, spv::SelectionControlMask::MaskNone);
                     OpBranchConditional(cold, prime_label, primed_label);
                     AddLabel(prime_label);
-                    OpFunctionCall(U32[1], load_global_func_u32, lo);   // (fills the cache where the table maps the page)
+                    OpFunctionCall(U32[1], full_load_u32, lo);   // (fills the cache where the table maps the page)
                     OpBranch(primed_label);
                     AddLabel(primed_label);
                     const Id hot{OpIEqual(U1, OpLoad(U64, last_guest_page), page_base)};
                     OpSelectionMerge(out_label, spv::SelectionControlMask::MaskNone);
                     OpBranchConditional(hot, fast_label, out_label);
                     AddLabel(fast_label);
-                    const Id base{OpIAdd(U64, OpLoad(U64, last_device_page), page_offset)};
-                    std::vector<Id> values;
-                    for (const auto& [d, size] : shape) {
-                        values.push_back(psb_load(type_of(size), OpIAdd(U64, base, Constant(U64, static_cast<u64>(d - first))), 4U));
-                    }
-                    OpReturnValue(OpCompositeConstruct(struct_type, std::span<const Id>(values.data(), values.size())));
+                    return_cached(page_offset);
                     AddLabel(out_label);
                     OpBranch(slow_label);
                     AddLabel(slow_label);
-                    values.clear();
+                    std::vector<Id> values;
                     for (const auto& [d, size] : shape) {
                         values.push_back(OpFunctionCall(type_of(size), func_of(size), OpIAdd(U64, addr, Constant(U64, static_cast<u64>(d)))));
                     }
                     OpReturnValue(OpCompositeConstruct(struct_type, std::span<const Id>(values.data(), values.size())));
                     OpFunctionEnd();
+                    if (inline_hot) {   // (as a single load's: the cached test inline, the group's own function on a miss)
+                        const Id hot_id{OpFunction(struct_type, spv::FunctionControlMask::MaskNone, TypeFunction(struct_type, U64))};
+                        const Id hot_addr{OpFunctionParameter(U64)};
+                        AddLabel();
+                        const Id hot_lo{OpIAdd(U64, hot_addr, Constant(U64, static_cast<u64>(first)))};
+                        const Id hot_offset{OpBitwiseAnd(U64, hot_lo, Constant(U64, u64{0xfff}))};
+                        const Id hot_page{OpBitwiseAnd(U64, hot_lo, Constant(U64, ~u64{0xfff}))};
+                        const Id hot_fits{OpULessThanEqual(U1, hot_offset, Constant(U64, u64{0x1000} - span))};
+                        const Id hit{OpLogicalAnd(U1, hot_fits, OpIEqual(U1, hot_page, OpLoad(U64, last_guest_page)))};
+                        const Id hit_label{OpLabel()};
+                        const Id miss_label{OpLabel()};
+                        OpSelectionMerge(miss_label, spv::SelectionControlMask::MaskNone);
+                        OpBranchConditional(hit, hit_label, miss_label);
+                        AddLabel(hit_label);
+                        return_cached(hot_offset);
+                        AddLabel(miss_label);
+                        OpReturnValue(OpFunctionCall(struct_type, func, hot_addr));
+                        OpFunctionEnd();
+                        func = hot_id;
+                    }
                     it = shapes.emplace(shape, std::make_pair(func, struct_type)).first;
                 }
                 const u32 index{static_cast<u32>(global_load_groups.size())};

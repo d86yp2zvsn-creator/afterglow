@@ -1482,7 +1482,7 @@ struct ProgramTranslationKnobs {
         Shader::Optimization::g_nvn2_global_inline_this = knob_matches("RX_VK_GLOBAL_INLINE", false);
         static const uint32_t inline_max = getenv("RX_VK_GLOBAL_INLINE_MAX") ? (uint32_t)atoi(getenv("RX_VK_GLOBAL_INLINE_MAX")) : 48u;
         Shader::Optimization::g_nvn2_global_inline_max = inline_max;
-        Shader::Optimization::g_nvn2_global_hot_this = lookup_dedup && knob_matches("RX_VK_GLOBAL_INLINE_HOT", false);
+        Shader::Optimization::g_nvn2_global_hot_this = lookup_dedup && knob_matches("RX_VK_GLOBAL_INLINE_HOT", true);
         Shader::Optimization::g_nvn2_global_sites = 0;
         Shader::Optimization::g_nvn2_global_inlined = 0;
         Shader::Optimization::g_nvn2_global_hot = 0;
@@ -1502,7 +1502,7 @@ struct ProgramTranslationKnobs {
         if ((Shader::Optimization::g_nvn2_global_inline_this || Shader::Optimization::g_nvn2_global_hot_this) &&
             Shader::Optimization::g_nvn2_global_sites && program_line(told_loads, "global loads inline"))
             logf("vk: program %016llx: %u global loads, %u stage(s) with the helpers inline, %u with the cached test inline "
-                 "(RX_VK_GLOBAL_INLINE, limit %u)", (unsigned long long)key_, Shader::Optimization::g_nvn2_global_sites,
+                 "(RX_VK_GLOBAL_INLINE, limit %u; RX_VK_GLOBAL_INLINE_HOT)", (unsigned long long)key_, Shader::Optimization::g_nvn2_global_sites,
                  Shader::Optimization::g_nvn2_global_inlined, Shader::Optimization::g_nvn2_global_hot,
                  Shader::Optimization::g_nvn2_global_inline_max);
         if (Shader::Optimization::g_nvn2_depth_less && program_line(told_depth, "RX_VK_DEPTH_LESS"))
