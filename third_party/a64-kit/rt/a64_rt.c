@@ -25,6 +25,25 @@ extern const A64Fn a64_fn_ptr[];
    binary search over every function: each slot is one 64-bit word (address << 32 | the function's offset from a64_lookup), written and read
    whole, so threads racing on a slot see an old entry or a new one, never a mix. */
 static uint64_t lookup_cache[1 << 18];
+
+/* Bumped (release) by a64_lookup_invalidate() when the function or host-call table is re-registered; the thread-local
+   cache below checks it on every lookup and drops its entries on a change. */
+static uint64_t a64_lookup_gen = 1;
+void a64_lookup_invalidate(void);
+
+#if defined(_MSC_VER)
+#define A64_TLS __declspec(thread)
+#else
+#define A64_TLS _Thread_local
+#endif
+#define A64_TCACHE_N 256
+typedef struct { uint32_t addr; A64Fn fn; } A64TCacheEntry;
+static A64_TLS A64TCacheEntry a64_tcache[A64_TCACHE_N];
+static A64_TLS uint64_t a64_tcache_gen;
+
+#if defined(A64_RT_TEST)
+int a64_rt_test_fn_slot_calls;
+#endif
 /* A slot's low 32 bits are a signed int32 offset from a64_lookup (bit 0 clear) or a64_lookup_host (bit 0 set).
    Only 16-byte-aligned functions are cached, so bit 0 is free; A64_NO_FN ends in 0xF and cannot collide. */
 #define A64_NO_FN 0x7FFFFFFF   /* a cached slot's value when the address has no function */
@@ -36,6 +55,9 @@ static uint64_t lookup_cache[1 << 18];
 A64_WEAK A64Fn a64_lookup_host(uint64_t addr) { (void)addr; return NULL; }
 
 static int a64_fn_slot(A64Fn f, uint32_t *out) {
+#if defined(A64_RT_TEST)
+    a64_rt_test_fn_slot_calls++;
+#endif
     intptr_t delta = (intptr_t)f - (intptr_t)&a64_lookup;
     if (delta == (int32_t)delta && !((uintptr_t)delta & 15) && (uint32_t)(int32_t)delta != A64_NO_FN) {
         *out = (uint32_t)(int32_t)delta;
@@ -52,11 +74,22 @@ static int a64_fn_slot(A64Fn f, uint32_t *out) {
 A64Fn a64_lookup(uint64_t addr) {
     if (addr >> 32 || !addr) return NULL;
     uint32_t a = (uint32_t)addr, lo = 0, hi = a64_fn_count;
+    const uint64_t gen = __atomic_load_n(&a64_lookup_gen, __ATOMIC_ACQUIRE);
+    if (a64_tcache_gen != gen) {
+        memset(a64_tcache, 0, sizeof a64_tcache);
+        a64_tcache_gen = gen;
+    }
+    const uint32_t tci = ((a >> 2) ^ (a >> 11)) & (A64_TCACHE_N - 1);
+    if (a64_tcache[tci].addr == a && a64_tcache[tci].fn) return a64_tcache[tci].fn;
     uint64_t *slot = &lookup_cache[(a >> 2 ^ a >> 20) & 0x3FFFF];
     const uint64_t e = __atomic_load_n(slot, __ATOMIC_RELAXED);
     if ((uint32_t)(e >> 32) == a) {
         const uint32_t c = (uint32_t)e;
-        return c == A64_NO_FN ? NULL : A64_FN_FROM_SLOT(c);
+        if (c == A64_NO_FN) return NULL;
+        const A64Fn f = A64_FN_FROM_SLOT(c);
+        a64_tcache[tci].addr = a;
+        a64_tcache[tci].fn = f;
+        return f;
     }
     while (lo < hi) {
         uint32_t mid = (lo + hi) >> 1;
@@ -64,19 +97,29 @@ A64Fn a64_lookup(uint64_t addr) {
         else hi = mid;
     }
     if (lo < a64_fn_count && a64_fn_addr[lo] == a) {
+        const A64Fn f = a64_fn_ptr[lo];
         uint32_t c;
-        if (a64_fn_slot(a64_fn_ptr[lo], &c)) __atomic_store_n(slot, (uint64_t)a << 32 | c, __ATOMIC_RELAXED);
-        return a64_fn_ptr[lo];
+        if (a64_fn_slot(f, &c)) __atomic_store_n(slot, (uint64_t)a << 32 | c, __ATOMIC_RELAXED);
+        a64_tcache[tci].addr = a;
+        a64_tcache[tci].fn = f;
+        return f;
     }
     A64Fn h = a64_lookup_host(addr);
     if (h) {
         uint32_t c;
         if (a64_fn_slot(h, &c)) __atomic_store_n(slot, (uint64_t)a << 32 | c, __ATOMIC_RELAXED);
+        a64_tcache[tci].addr = a;
+        a64_tcache[tci].fn = h;
         return h;
     }
     /* (remembered too: calls into the OS layer's other host calls searched the whole table each time) */
     __atomic_store_n(slot, (uint64_t)a << 32 | (uint32_t)A64_NO_FN, __ATOMIC_RELAXED);
     return NULL;
+}
+
+void a64_lookup_invalidate(void) {
+    for (uint32_t i = 0; i < (1u << 18); i++) __atomic_store_n(&lookup_cache[i], 0, __ATOMIC_RELAXED);
+    __atomic_add_fetch(&a64_lookup_gen, 1, __ATOMIC_RELEASE);
 }
 
 /* Called when a thread cannot continue (trap, missing function). The OS layer decides what that means. */
@@ -267,11 +310,13 @@ static void site_call(Ctx *c, uint64_t target, uint64_t *site, int call, const c
         a64_on_trap(c, target, 0, why);
         return;
     }
-    uint32_t slotv;
-    if (a64_fn_slot(f, &slotv)) {   /* (the first free slot of the two; a full site keeps its first two targets) */
-        const uint64_t entry = target << 32 | slotv;
-        if (!__atomic_load_n(&site[0], __ATOMIC_RELAXED)) __atomic_store_n(&site[0], entry, __ATOMIC_RELAXED);
-        else if (!e) __atomic_store_n(&site[1], entry, __ATOMIC_RELAXED);
+    if (!e || !__atomic_load_n(&site[0], __ATOMIC_RELAXED)) {   /* (a full site needs no slot value) */
+        uint32_t slotv;
+        if (a64_fn_slot(f, &slotv)) {   /* (the first free slot of the two; a full site keeps its first two targets) */
+            const uint64_t entry = target << 32 | slotv;
+            if (!__atomic_load_n(&site[0], __ATOMIC_RELAXED)) __atomic_store_n(&site[0], entry, __ATOMIC_RELAXED);
+            else if (!e) __atomic_store_n(&site[1], entry, __ATOMIC_RELAXED);
+        }
     }
     f(c);
 }
