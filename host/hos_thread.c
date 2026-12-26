@@ -940,7 +940,93 @@ static const NameSpec *match_name_spec(const NameSpec *s, int n, const char *nam
         if (strcmp(s[i].pat, "*") ? strstr(name, s[i].pat) != NULL : 1) return &s[i];
     return NULL;
 }
-/* The last physical core (its logical processors' mask), kept for the Vulkan back end's replay thread (gpu/vk
+/* The physical cores: each one's logical processors and its class, the highest being the performance cores of a hybrid
+   processor (all the same on a uniform one) */
+typedef struct { uint64_t mask; int cls; } CoreInfo;
+#ifdef __linux__
+static long sys_long(const char *fmt, int cpu) {   /* (-1: not there) */
+    char p[128];
+    snprintf(p, sizeof p, fmt, cpu);
+    FILE *f = fopen(p, "r");
+    long v = -1;
+    if (f) {
+        if (fscanf(f, "%ld", &v) != 1) v = -1;
+        fclose(f);
+    }
+    return v;
+}
+static uint64_t sys_cpu_list(const char *path) {   /* ("0-15,17": the first 64) */
+    FILE *f = fopen(path, "r");
+    uint64_t mask = 0;
+    int a, b;
+    if (!f) return 0;
+    while (fscanf(f, "%d", &a) == 1) {
+        int c = fgetc(f);
+        b = a;
+        if (c == '-') {
+            if (fscanf(f, "%d", &b) != 1) break;
+            c = fgetc(f);
+        }
+        for (int i = a; i >= 0 && i <= b && i < 64; i++) mask |= 1ull << i;
+        if (c != ',') break;
+    }
+    fclose(f);
+    return mask;
+}
+/* The first source that tells the cores apart: the kernel's list of an Intel hybrid's P-cores, capacity, top frequency,
+   SMT siblings. A core within 10 % of the best counts as one of them (a uniform processor's favoured cores differ by less) */
+static void cores_classify(CoreInfo *c, int n) {
+    const uint64_t p = sys_cpu_list("/sys/devices/cpu_core/cpus");
+    for (int src = 0; src < 4; src++) {
+        long v[64], best = 0;
+        int known = 1, differ = 0;
+        for (int i = 0; i < n; i++) {
+            const int cpu = __builtin_ctzll(c[i].mask);
+            v[i] = src == 0 ? (p ? (c[i].mask & p) != 0 : -1)
+                 : src == 1 ? sys_long("/sys/devices/system/cpu/cpu%d/cpu_capacity", cpu)
+                 : src == 2 ? sys_long("/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu)
+                            : __builtin_popcountll(c[i].mask);
+            if (v[i] < 0) known = 0;
+            if (v[i] > best) best = v[i];
+        }
+        for (int i = 0; i < n && known; i++) differ |= v[i] < best - best / 10;
+        if (!differ) continue;
+        for (int i = 0; i < n; i++) c[i].cls = v[i] >= best - best / 10;
+        return;
+    }
+}
+#endif
+static int cores_read(CoreInfo out[64]) {
+    int n = 0;
+#ifdef _WIN32
+    DWORD size = 0;
+    PROCESSOR_NUMBER here;
+    GetCurrentProcessorNumberEx(&here);   /* (affinity masks are within one group of 64: this thread's) */
+    GetLogicalProcessorInformationEx(RelationProcessorCore, NULL, &size);
+    char *buf = size ? (char *)malloc(size) : NULL;
+    if (buf && GetLogicalProcessorInformationEx(RelationProcessorCore, (SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *)(void *)buf, &size))
+        for (DWORD at = 0; at < size && n < 64;) {
+            const SYSTEM_LOGICAL_PROCESSOR_INFORMATION_EX *e = (const void *)(buf + at);
+            if (!e->Size) break;
+            if (e->Relationship == RelationProcessorCore && e->Processor.GroupMask[0].Group == here.Group)
+                out[n].mask = (uint64_t)e->Processor.GroupMask[0].Mask, out[n++].cls = e->Processor.EfficiencyClass;
+            at += e->Size;
+        }
+    free(buf);
+    if (n) return n;
+#endif
+    SYSTEM_LOGICAL_PROCESSOR_INFORMATION info[256];
+    DWORD len = sizeof info;
+    if (!GetLogicalProcessorInformation(info, &len)) return 0;
+    for (DWORD i = 0; i < len / sizeof info[0] && n < 64; i++)
+        if (info[i].Relationship == RelationProcessorCore && info[i].ProcessorMask)
+            out[n].mask = (uint64_t)info[i].ProcessorMask, out[n++].cls = 0;
+#ifdef __linux__
+    cores_classify(out, n);
+#endif
+    return n;
+}
+/* The last physical core (its logical processors' mask; a P-core on a hybrid processor), kept for the Vulkan back end's replay thread (gpu/vk
    vk_replay.cpp pins it there): the game's threads run on the others. The replay is on the frame's critical path
    (MKW waits for the last frame's GPU work before it submits the next), and on a core shared with game threads
    it ran ~1.7x slower than alone. Only on machines with 8+ logical processors when RX_VK_ASYNC or
@@ -957,17 +1043,14 @@ uint64_t hos_reserved_cpus(void) {
         const int has_worker = (as && atoi(as) != 0) || (sw && atoi(sw) != 0);
         if (!has_worker) return mask;
     }
-    SYSTEM_LOGICAL_PROCESSOR_INFORMATION info[256];
-    DWORD len = sizeof info;
-    if (!GetLogicalProcessorInformation(info, &len)) return mask;
-    int logical = 0;
-    uint64_t last = 0;
-    for (DWORD i = 0; i < len / sizeof info[0]; i++)
-        if (info[i].Relationship == RelationProcessorCore) {
-            logical += __builtin_popcountll((uint64_t)info[i].ProcessorMask);
-            if ((uint64_t)info[i].ProcessorMask > last) last = (uint64_t)info[i].ProcessorMask;
-        }
-    if (logical >= 8) mask = last;
+    CoreInfo cores[64];
+    const int n = cores_read(cores);
+    int logical = 0, best = 0;
+    for (int i = 0; i < n; i++) {
+        logical += __builtin_popcountll(cores[i].mask);
+        if (cores[i].cls > cores[best].cls || (cores[i].cls == cores[best].cls && cores[i].mask > cores[best].mask)) best = i;
+    }
+    if (logical >= 8) mask = cores[best].mask;
     return mask;
 }
 

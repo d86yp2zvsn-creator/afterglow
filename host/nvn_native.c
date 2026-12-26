@@ -98,7 +98,9 @@ static struct nvn_vmap *vmaps, *dead_vmaps;
 static SRWLOCK vmap_lock = SRWLOCK_INIT;
 static volatile LONG vmap_gen = 1;           /* bumped when a map is added or removed */
 static volatile LONG vpage_gen = 1;          /* bumped by every virtual page (re)mapping too (the renderer's caches) */
-uint32_t nvn_vmap_generation(void) { return (uint32_t)vpage_gen + (uint32_t)vmap_gen; }
+uint32_t nvn_vmap_generation(void) {
+    return (uint32_t)__atomic_load_n(&vpage_gen, __ATOMIC_ACQUIRE) + (uint32_t)__atomic_load_n(&vmap_gen, __ATOMIC_ACQUIRE);
+}
 static uint64_t next_vbase = VBASE;
 int nvn_gpu_vmaps(AgVkVmap *out, int max) {
     int n = 0;
@@ -111,16 +113,33 @@ int nvn_gpu_vmaps(AgVkVmap *out, int max) {
 }
 
 static struct nvn_vmap *vmap_find(uint64_t gpu) {
-    static _Thread_local struct nvn_vmap *last;
-    static _Thread_local LONG last_gen;
-    struct nvn_vmap *m = last;
-    if (m && last_gen == vmap_gen && gpu >= m->gpu && gpu < m->gpu + m->size) return m;
+    /* the thread's last four pools, of one generation of the list: the last hit first, a miss takes the oldest's place */
+    static _Thread_local struct nvn_vmap *kept[4];
+    static _Thread_local LONG kept_gen;
+    static _Thread_local unsigned hit, oldest;
+    const LONG gen = __atomic_load_n(&vmap_gen, __ATOMIC_ACQUIRE);
+    if (kept_gen == gen)
+        for (unsigned k = 0; k < 4; k++) {
+            const unsigned i = (hit + k) & 3;
+            struct nvn_vmap *m = kept[i];
+            if (m && gpu >= m->gpu && gpu < m->gpu + m->size) {
+                hit = i;
+                return m;
+            }
+        }
     AcquireSRWLockShared(&vmap_lock);
-    for (m = vmaps; m; m = m->next)
-        if (gpu >= m->gpu && gpu < m->gpu + m->size) break;
-    last_gen = vmap_gen;
+    struct nvn_vmap *m = vmaps;
+    while (m && !(gpu >= m->gpu && gpu < m->gpu + m->size)) m = m->next;
+    const LONG now = __atomic_load_n(&vmap_gen, __ATOMIC_ACQUIRE);   /* (changed only under the exclusive lock) */
     ReleaseSRWLockShared(&vmap_lock);
-    last = m;
+    if (kept_gen != now) {
+        memset(kept, 0, sizeof kept);
+        kept_gen = now, oldest = 0;
+    }
+    if (m) {
+        kept[hit = oldest] = m;
+        oldest = (oldest + 1) & 3;
+    }
     return m;
 }
 static void vmap_runs(struct nvn_vmap *m) {   /* (vmap_lock held exclusively) */
@@ -1191,6 +1210,16 @@ NV(nvnSyncWait) {
     if (rx_nvn_wait(s->fence, 0)) { RET(NVN_SYNC_WAIT_RESULT_ALREADY_SIGNALED); return; }
     static int block = -1;   /* HOS_NVN_SYNC_BLOCK=1 (experiment): a poll waits for the GPU */
     if (block < 0) block = getenv("HOS_NVN_SYNC_BLOCK") != NULL;
+    if (!U64(1) && !block) {   /* (a poll: answered above, not asked again; still counted) */
+        const int gave = hos_vcores_on() && hos_vcore_away();   /* (a guest loop of polls lets the core's other threads run) */
+        const int64_t t0 = hos_now_ns();
+        hos_ws_begin("nvnSyncWait (GPU)", 0);
+        hos_ws_end();
+        wait_note(1, t0);
+        if (gave) hos_vcore_back();
+        RET(NVN_SYNC_WAIT_RESULT_TIMEOUT_EXPIRED);
+        return;
+    }
     const int away = hos_vcore_away();
     const int64_t t0 = hos_now_ns();
     hos_ws_begin("nvnSyncWait (GPU)", 0);
@@ -1430,6 +1459,7 @@ NV(nvnCommandBufferAddCommandMemory) {
    4 KiB page a 2 MiB range walked ~500 buckets under the exclusive lock the recording threads also take
    (totk-pc-recomp dc69797: 1.4.3 field walk 72-77 -> 78-80 fps with 64 KiB blocks). HOS_NVN_REC_SHIFT=12: by page. */
 typedef struct rec_node { uint64_t ctl; uint8_t *copy; struct rec_node *next; int marked; } rec_node;
+static rec_node *rec_free;   /* (under copy_lock) released nodes, for the next recordings: at most the live peak */
 #define REC_BUCKETS 65536u
 static rec_node **rec_buckets;
 static size_t ncopies;
@@ -1464,6 +1494,10 @@ static void free_dead_copies(void) {   /* (copy_lock held) */
         }
     }
 }
+static void rec_node_put(rec_node *n) {   /* (copy_lock held) */
+    n->next = rec_free;
+    rec_free = n;
+}
 static void release_copies(uint64_t lo, uint64_t hi) {
     if (hi <= lo || !rec_buckets) return;
     const uint64_t after = rx_nvn_pushed() + held_count();   /* (held submits name them too) */
@@ -1490,7 +1524,7 @@ static void release_copies(uint64_t lo, uint64_t hi) {
             dead[ndead].after = after;
             ndead++;
             *pn = n->next;
-            free(n);
+            rec_node_put(n);
             ncopies--;
         }
     }
@@ -1532,7 +1566,7 @@ static void sweep_overwritten_copies(void) {   /* (copy_lock held) */
             dead[ndead].after = after;
             ndead++;
             *pn = n->next;
-            free(n);
+            rec_node_put(n);
             ncopies--;
             swept++;
         }
@@ -1621,16 +1655,19 @@ NV(nvnCommandBufferEndRecording) {
     /* the copy is tied to the control memory position the console driver's descriptor would take */
     const uint64_t at = o->ctl + (o->ctl_used < o->ctl_size ? o->ctl_used : 0);
     o->ctl_used += 64;
-    rec_node *n = (rec_node *)malloc(sizeof *n);
-    n->ctl = o->ctl ? at : ~0ull;
-    n->copy = copy;
-    n->marked = 0;
+    int marked = 0;
     if (o->ctl && o->ctl_used <= o->ctl_size) {   /* (the mark in the descriptor's place: see sweep_overwritten_copies) */
         const uint64_t mark[2] = {COPY_MARK, (uint64_t)(uintptr_t)copy};
         memcpy(GP(at), mark, sizeof mark);
-        n->marked = 1;
+        marked = 1;
     }
     AcquireSRWLockExclusive(&copy_lock);
+    rec_node *n = rec_free;
+    if (n) rec_free = n->next;
+    else if (!(n = (rec_node *)malloc(sizeof *n))) die("recording node");
+    n->ctl = o->ctl ? at : ~0ull;
+    n->copy = copy;
+    n->marked = marked;
     if (!rec_buckets) {
         const char *e = getenv("HOS_NVN_REC_SHIFT");
         if (e && atoi(e) >= 12 && atoi(e) <= 24) rec_shift = (unsigned)atoi(e);

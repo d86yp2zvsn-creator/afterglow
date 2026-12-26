@@ -91,6 +91,33 @@ void hos_mark_written(const void *p, size_t n);
 static void host_log(const char *line) { hos_log("%s", line); }
 #if defined(A64_WRITE_TRACK) && !defined(__EMSCRIPTEN__)
 int hos_gpu_guest_ranges(uint64_t (*out)[2], int max);
+/* The page lists handed out: a header with the capacity before the pages, and one freed list kept per thread for its next
+   scan (~92 malloc / free pairs a frame). A scan takes the kept list, so a nested one gets its own; a list freed on
+   another thread is kept there. */
+#define PAGE_LIST_KEEP 65536u   /* (entries: a longer list goes back to the heap) */
+typedef struct { _Alignas(16) size_t cap; } PageListHead;
+static _Thread_local uint32_t *tl_recycled;
+static _Thread_local size_t tl_recycled_cap;
+static uint32_t *page_list_sized(uint32_t *old, size_t cap) {
+    PageListHead *h = realloc(old ? (PageListHead *)(void *)old - 1 : NULL, sizeof *h + cap * sizeof *old);
+    if (!h) hos_fatal(NULL, "write watch: no memory for %zu written pages", cap);
+    h->cap = cap;
+    return (uint32_t *)(void *)(h + 1);
+}
+static uint32_t *page_list_take(size_t *cap) {
+    uint32_t *p = tl_recycled;
+    if (!p) return page_list_sized(NULL, *cap = 4096);
+    tl_recycled = NULL;
+    *cap = tl_recycled_cap;
+    return p;
+}
+static void page_list_give(uint32_t *p) {
+    if (!p) return;
+    PageListHead *h = (PageListHead *)(void *)p - 1;
+    if (h->cap > PAGE_LIST_KEEP || (tl_recycled && tl_recycled_cap >= h->cap)) { free(h); return; }
+    if (tl_recycled) free((PageListHead *)(void *)tl_recycled - 1);
+    tl_recycled = p, tl_recycled_cap = h->cap;
+}
 /* The soft write watch's marks (rt/a64.h A64_MARK, hos_mark_written) over the GPU-visible ranges, read and cleared:
    the Vulkan back end's own collection (gpu/render's rx_collect_written works only with the WebGPU renderer started).
    One consumer: with Vulkan the WebGPU renderer never runs. */
@@ -113,15 +140,25 @@ static void take_pages(uint64_t p, uint64_t p1, uint32_t **out, size_t *n, size_
             }
         }
         if (__atomic_load_n(&a64_dirty[p], __ATOMIC_RELAXED) && __atomic_exchange_n(&a64_dirty[p], 0, __ATOMIC_ACQUIRE)) {
-            if (*n == *cap) *out = realloc(*out, (*cap *= 2) * sizeof **out);
+            if (*n == *cap) *out = page_list_sized(*out, *cap *= 2);
             (*out)[(*n)++] = (uint32_t)p;
         }
         p++;
     }
 }
+#ifdef A64_DIRTY_SUM
+/* one group of 64 pages of a scan of [p0, p1), by its summary mark */
+static void take_group(uint64_t g, uint64_t p0, uint64_t p1, uint32_t **out, size_t *n, size_t *cap) {
+    const uint64_t a = g << 6 > p0 ? g << 6 : p0, b = (g + 1) << 6 < p1 ? (g + 1) << 6 : p1;
+    if (!__atomic_load_n(&a64_dirty_sum[g], __ATOMIC_RELAXED)) return;
+    if (a == g << 6 && a > p0 && b == (g + 1) << 6) __atomic_exchange_n(&a64_dirty_sum[g], 0, __ATOMIC_ACQUIRE);
+    else __atomic_thread_fence(__ATOMIC_ACQUIRE);
+    take_pages(a > p0 ? a - 1 : a, b, out, n, cap);
+}
+#endif
 static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **pages) {
-    size_t n = 0, cap = 4096;
-    uint32_t *out = malloc(cap * sizeof *out);
+    size_t n = 0, cap;
+    uint32_t *out = page_list_take(&cap);
     for (int r = 0; r < nranges; r++) {
         const uint64_t lo = ranges[r][0], hi = ranges[r][1] < hos_guest_size() ? ranges[r][1] : hos_guest_size();
         uint64_t p1 = (hi + 4095) >> 12;
@@ -130,13 +167,25 @@ static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **p
         /* (lift knob AG_LIFT_DIRTYSUM: a group of 64 pages without its summary mark has no page marked, but a store's
            first page may end the group before the one marked. A mark is cleared only by a scan of all 65 pages it may
            stand for; otherwise it stays for the range that covers the rest) */
-        const uint64_t p0 = lo >> 12;
-        for (uint64_t g = p0 >> 6; g << 6 < p1; g++) {
-            const uint64_t a = g << 6 > p0 ? g << 6 : p0, b = (g + 1) << 6 < p1 ? (g + 1) << 6 : p1;
-            if (!__atomic_load_n(&a64_dirty_sum[g], __ATOMIC_RELAXED)) continue;
-            if (a == g << 6 && a > p0 && b == (g + 1) << 6) __atomic_exchange_n(&a64_dirty_sum[g], 0, __ATOMIC_ACQUIRE);
-            else __atomic_thread_fence(__ATOMIC_ACQUIRE);
-            take_pages(a > p0 ? a - 1 : a, b, &out, &n, &cap);
+        const uint64_t p0 = lo >> 12, g1 = (p1 + 63) >> 6;
+        for (uint64_t g = p0 >> 6; g < g1;) {
+            if (g + 32 <= g1) {   /* (32 groups at a time while none is marked: 8 MB) */
+                uint64_t w[4];
+                memcpy(w, &a64_dirty_sum[g], 32);
+                if (!(w[0] | w[1] | w[2] | w[3])) {
+                    g += 32;
+                    continue;
+                }
+            }
+            if (g + 8 <= g1) {   /* (then eight; take_group reads each marked byte again, with its ordering) */
+                uint64_t w;
+                memcpy(&w, &a64_dirty_sum[g], 8);
+                for (; w; w &= ~(0xFFull << (__builtin_ctzll(w) & ~7)))
+                    take_group(g + (__builtin_ctzll(w) >> 3), p0, p1, &out, &n, &cap);
+                g += 8;
+                continue;
+            }
+            take_group(g++, p0, p1, &out, &n, &cap);
         }
         if (!(p1 & 63) && p1 > p0 && p1 < A64_DIRTY_PAGES && __atomic_load_n(&a64_dirty_sum[p1 >> 6], __ATOMIC_ACQUIRE))
             take_pages(p1 - 1, p1, &out, &n, &cap);   /* (the range's last page, when it ends a group) */
@@ -166,6 +215,7 @@ static int64_t host_collect_in(const uint64_t (*ranges)[2], int n, uint32_t **pa
     hos_marks_scan(ranges, n, 0);
     return collect_in(ranges, n, pages);
 }
+static void host_free_pages(uint32_t *pages) { page_list_give(pages); }
 #else
 static int64_t host_collect(uint32_t **pages) {
     int64_t n = -1;
@@ -173,8 +223,8 @@ static int64_t host_collect(uint32_t **pages) {
     return n;
 }
 static int64_t host_collect_in(const uint64_t (*ranges)[2], int n, uint32_t **pages) { (void)ranges, (void)n; *pages = 0; return 0; }
-#endif
 static void host_free_pages(uint32_t *pages) { free(pages); }
+#endif
 static void host_mark_written(const void *p, uint64_t n) {
 #if defined(A64_WRITE_TRACK) && !defined(__EMSCRIPTEN__)
     hos_mark_written(p, (size_t)n);

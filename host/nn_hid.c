@@ -57,12 +57,12 @@ static __thread int real_keys_off;   /* (HOS_INPUT_KEYS=1 where the script alone
 static volatile LONG keys_once = -1, keys_epoch = 1;
 static volatile LONG key_seen[256];   /* (the epoch it was asked in) * 2 + down */
 static int key_down(int vk) {
-    const LONG e = keys_epoch;
-    if (keys_once <= 0 || vk < 0 || vk > 255) return (GetAsyncKeyState(vk) & 0x8000) != 0;
-    const LONG s = key_seen[vk];
+    const LONG e = __atomic_load_n(&keys_epoch, __ATOMIC_ACQUIRE);
+    if (__atomic_load_n(&keys_once, __ATOMIC_RELAXED) <= 0 || vk < 0 || vk > 255) return (GetAsyncKeyState(vk) & 0x8000) != 0;
+    const LONG s = __atomic_load_n(&key_seen[vk], __ATOMIC_ACQUIRE);
     if ((s >> 1) == e) return s & 1;
     const int down = (GetAsyncKeyState(vk) & 0x8000) != 0;
-    key_seen[vk] = e * 2 + down;
+    __atomic_store_n(&key_seen[vk], e * 2 + down, __ATOMIC_RELEASE);
     return down;
 }
 static int key(int vk) {
@@ -762,16 +762,20 @@ static void script_keys(uint64_t *buttons, int32_t stick[4]) {
 
 static void keys_frame(void) {
     static volatile LONG64 frame = -1, at;
-    if (keys_once < 0) {
+    LONG once = __atomic_load_n(&keys_once, __ATOMIC_RELAXED);
+    if (once < 0) {
         const char *e = getenv("HOS_KEYS_ONCE");
-        keys_once = e && atoi(e) != 0;
-        if (keys_once) hos_log("hid: key states once a frame (HOS_KEYS_ONCE)");
+        once = e && atoi(e) != 0;
+        if (once) hos_log("hid: key states once a frame (HOS_KEYS_ONCE)");
+        __atomic_store_n(&keys_once, once, __ATOMIC_RELAXED);
     }
-    if (!keys_once) return;
-    const LONG64 f = hos_present_count, now = hos_now_ns();
-    if (f == frame && now - at < 8000000) return;
-    frame = f, at = now;
-    keys_epoch = (keys_epoch + 1) & 0x3fffffff;
+    if (!once) return;
+    const LONG64 f = __atomic_load_n(&hos_present_count, __ATOMIC_ACQUIRE), now = hos_now_ns();
+    if (f == __atomic_load_n(&frame, __ATOMIC_RELAXED) && now - __atomic_load_n(&at, __ATOMIC_RELAXED) < 8000000) return;
+    __atomic_store_n(&frame, f, __ATOMIC_RELAXED);
+    __atomic_store_n(&at, now, __ATOMIC_RELAXED);
+    const LONG next = (__atomic_load_n(&keys_epoch, __ATOMIC_RELAXED) + 1) & 0x3fffffff;
+    __atomic_store_n(&keys_epoch, next ? next : 1, __ATOMIC_RELEASE);   /* (never 0: a key never asked reads as epoch 0) */
 }
 static void read_pads_gated(uint64_t *buttons, int32_t stick[4], uint64_t s_raw, int *after_menu) {
     uint64_t pb = 0;
