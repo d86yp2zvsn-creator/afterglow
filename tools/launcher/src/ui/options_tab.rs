@@ -310,9 +310,11 @@ impl OptionsView {
         model.adopt_nix_managed(crate::updater::nix_managed_now());
         let fast = crate::fast::settings(&backend.layout);
         for knob in ADV_KNOBS.iter() {
+            let raw = setting(knob.key);
             let on = match fast.iter().find(|(k, _)| *k == knob.key) {
                 Some((_, v)) => knob.is_active(v),
-                None => knob.is_active_with_ini(&setting(knob.key), loaded_render_height),
+                None if knob.key == "HOS_FIX_C8" && raw.trim().is_empty() => model.knob("HOS_RENDER_MAX_H"),
+                None => knob.is_active_with_ini(&raw, loaded_render_height),
             };
             model.adopt_knob(knob.key, on);
         }
@@ -1476,6 +1478,12 @@ impl OptionsView {
             .disabled(self.model.running)
             .on_change(cx.listener(move |this, checked: &bool, window, cx| {
                 if this.model.set_knob(knob.key, *checked) {
+                    if knob.key == "HOS_RENDER_MAX_H"
+                        && crate::envfile::setting(&this.backend.layout, "HOS_FIX_C8").trim().is_empty()
+                        && !this.model.knob_changes().iter().any(|(k, _)| *k == "HOS_FIX_C8")
+                    {
+                        this.model.adopt_knob("HOS_FIX_C8", *checked);
+                    }
                     this.sync_controls(window, cx, true);
                 }
                 cx.notify();

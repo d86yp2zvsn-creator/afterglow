@@ -989,10 +989,24 @@ impl LiveBackend {
     /// when the switch is on, its line removed when it is off. False: the file
     /// could not be written.
     pub fn set_knob(&self, key: &str, on: bool) -> bool {
+        self.set_knob_with_pending(key, on, None)
+    }
+
+    fn set_knob_with_pending(&self, key: &str, on: bool, pending_render_max_h: Option<bool>) -> bool {
         match adv_knob(key) {
             Some(knob) if on => crate::envfile::remember(&self.layout, knob.key, knob.on_value),
             Some(knob) => {
-                if crate::fast::active(&self.layout) && crate::fast::includes(knob.key) {
+                let auto_c8 = knob.key == "HOS_FIX_C8" && match pending_render_max_h {
+                    Some(active) => active,
+                    None => {
+                        let raw = crate::envfile::setting(&self.layout, "HOS_RENDER_MAX_H");
+                        let ini_h = crate::ini::Ini::load(&crate::ini::read_path(&self.layout.game))
+                            .ok()
+                            .and_then(|file| file.get_int("render_height"));
+                        adv_knob("HOS_RENDER_MAX_H").is_some_and(|k| k.is_active_with_ini(&raw, ini_h))
+                    }
+                };
+                if (crate::fast::active(&self.layout) && crate::fast::includes(knob.key)) || auto_c8 {
                     let ok = crate::envfile::remember(&self.layout, knob.key, "0");
                     if ok {
                         std::env::set_var(knob.key, "0");
@@ -1116,11 +1130,12 @@ impl LiveBackend {
                 return Err("AG_UPDATE_CHANNEL could not be written to config/launcher_env.txt.".to_string());
             }
         }
+        let pending_max_h = changes.knobs.iter().rev().find(|(k, _)| *k == "HOS_RENDER_MAX_H").map(|(_, on)| *on);
         for (key, on) in &changes.knobs {
             if *key == "HOS_RENDER_MAX_H" && !*on {
                 clear_high_render_height(&self.layout.game)?;
             }
-            if !self.set_knob(key, *on) {
+            if !self.set_knob_with_pending(key, *on, pending_max_h) {
                 return Err(format!("{key} could not be written to config/launcher_env.txt."));
             }
         }
@@ -3436,6 +3451,34 @@ GAME_DIR=/repo/dump
         std::fs::remove_file(&ini_path).unwrap();
         backend.save_launcher(&off).unwrap();
         assert!(!ini_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn set_knob_off_c8_under_render_max_h_writes_zero() {
+        let dir = temp_dir("c8-under-render-max-h");
+        let game = dir.join("game");
+        std::fs::create_dir_all(game.join("config")).unwrap();
+        let mut args = Args::default();
+        args.root = Some(dir.to_string_lossy().into_owned());
+        args.game = Some(game.to_string_lossy().into_owned());
+        let mut backend = LiveBackend { args, ..Default::default() };
+        backend.refresh();
+        assert!(backend.set_knob("HOS_RENDER_MAX_H", true));
+        assert!(backend.set_knob("HOS_FIX_C8", false));
+        assert_eq!(crate::envfile::setting(&backend.layout, "HOS_FIX_C8"), "0");
+        assert!(backend.set_knob("HOS_RENDER_MAX_H", false));
+        assert!(backend.set_knob("HOS_FIX_C8", false));
+        assert_eq!(crate::envfile::setting(&backend.layout, "HOS_FIX_C8"), "");
+        // Order independence in save_launcher: HOS_FIX_C8 before HOS_RENDER_MAX_H still writes 0.
+        let both = crate::ui::state::LauncherChanges {
+            knobs: vec![("HOS_FIX_C8", false), ("HOS_RENDER_MAX_H", true)],
+            ..Default::default()
+        };
+        backend.save_launcher(&both).unwrap();
+        assert_eq!(crate::envfile::setting(&backend.layout, "HOS_RENDER_MAX_H"), "2160");
+        assert_eq!(crate::envfile::setting(&backend.layout, "HOS_FIX_C8"), "0");
+        std::env::remove_var("HOS_FIX_C8");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
