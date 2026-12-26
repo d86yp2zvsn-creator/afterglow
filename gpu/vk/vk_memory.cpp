@@ -449,9 +449,9 @@ bool import_pool(uint64_t lo, uint64_t hi, Pool& p) {
     return true;
 }
 
-// (RX_VK_MIRROR_TABLE=1: page table points at a mirrored pool's mirror instead of stale guest memory; off by default)
+// (the page table points at a mirrored pool's mirror, not at stale guest memory. RX_VK_MIRROR_TABLE=0: at guest memory)
 bool mirror_table_on() {
-    static const bool on = [] { const char* e = getenv("RX_VK_MIRROR_TABLE"); return e && atoi(e) != 0; }();
+    static const bool on = [] { const char* e = getenv("RX_VK_MIRROR_TABLE"); return !e || atoi(e) != 0; }();
     return on;
 }
 VkDeviceAddress pool_table_address(const Pool& p) {
@@ -1264,14 +1264,14 @@ thread_local SubmittedPage submitted_page;
 static thread_local bool submitted_from_capture = false;
 bool memory_last_read_from_capture() { return submitted_from_capture; }
 
-// RX_VK_SUBMITTED_PAGE_CACHE (off by default): memory_read_as_submitted keeps 32 pages a thread, not one, so a draw
+// RX_VK_SUBMITTED_PAGE_CACHE (2 by default, 0: off): memory_read_as_submitted keeps 32 pages a thread, not one, so a draw
 // that reads two or three pages in turn does not take pools_mu and copy 4 KB at each change of page. The entries are
 // copies, not pointers into the captures' buffers: a retired buffer goes straight to the next capture or is destroyed.
 // 1: an entry holds while its page's write generation and the capture view are the ones it was made at (the rule of
 // the one-page cache). 2: the view is not asked; an entry of a capture's bytes holds while the page's generation is
 // that capture's and the capture is kept (cap_min_gen), one of guest memory while the page's generation is unchanged.
 static int submitted_cache_mode() {
-    static const int v = getenv("RX_VK_SUBMITTED_PAGE_CACHE") ? atoi(getenv("RX_VK_SUBMITTED_PAGE_CACHE")) : 0;
+    static const int v = getenv("RX_VK_SUBMITTED_PAGE_CACHE") ? atoi(getenv("RX_VK_SUBMITTED_PAGE_CACHE")) : 2;
     return v;
 }
 constexpr size_t kSubmittedPages = 32;

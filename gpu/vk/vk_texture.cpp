@@ -314,8 +314,8 @@ Staging staging(uint64_t n, uint64_t align = 256) {
 // ---- (RX_VK_TEX_POOL) the CPU transforms' own worker group ----
 // The recording thread un-swizzles one dirty run of a big level on up to 8 threads (below) and gathers a big sparse
 // storage's pages on up to 6 (guest_bytes), each created and joined per run: a 12-level texture whose pages are all
-// dirty made and destroyed up to 96 OS threads between two draws, each with a stack commit. With RX_VK_TEX_POOL=1
-// those parts run on a group that outlives the runs, so a recording allocates a thread once and never again.
+// dirty made and destroyed up to 96 OS threads between two draws, each with a stack commit (RX_VK_TEX_POOL=0: still so).
+// Those parts run on a group that outlives the runs, so a recording allocates a thread once and never again.
 // A group of its own, not jobs_push's (that one is shared with shader translation and pipeline builds, which a 100 ms
 // transform would starve); below normal priority, as its workers are, and a part that throws is counted anyway so the
 // caller cannot wait for it forever. part(0) stays on the caller, so a one-part run is today's path byte for byte,
@@ -341,7 +341,7 @@ struct TexPool {
 TexPool tex_pool;
 std::mutex tex_pool_run_mu;   // (one run at a time: a parallel replay's segments may each ask)
 bool tex_pool_on() {
-    static const bool on = getenv("RX_VK_TEX_POOL") && atoi(getenv("RX_VK_TEX_POOL")) != 0;
+    static const bool on = !getenv("RX_VK_TEX_POOL") || atoi(getenv("RX_VK_TEX_POOL")) != 0;
     return on;
 }
 void TexPool::worker() {
@@ -382,7 +382,7 @@ void tex_pool_run(unsigned n, const std::function<void(unsigned)>& part) {
     if (const unsigned want = std::min(n, most); p.threads.size() + 1 < want) {   // (grown to the widest run asked for so far, not left at the first's)
         while (p.threads.size() + 1 < want) p.threads.emplace_back([&p] { p.worker(); });
         p.n = want;
-        logf("vk: texture transform pool: %u threads (RX_VK_TEX_POOL=1)", p.n);
+        logf("vk: texture transform pool: %u threads (RX_VK_TEX_POOL=0: none kept)", p.n);
     }
     p.part = &part, p.parts = n, p.next = 1, p.left = n - 1;
     p.work_cv.notify_all();
@@ -2278,7 +2278,7 @@ struct BarrierSite {
 constexpr uint32_t kBarrierSites = 256;
 BarrierSite barrier_sites[kBarrierSites];
 std::mutex barrier_sites_mu;
-// (RX_VK_BARRIER_FASTPATH=1) The sites this thread called last, cheapest first: the measured ones repeat in long runs, so the
+// (RX_VK_BARRIER_FASTPATH) The sites this thread called last, cheapest first: the measured ones repeat in long runs, so the
 // hash and the open-addressed probe are skipped. Off, the cache is not read or written.
 struct SiteHit {
     BarrierSite* site = nullptr;
@@ -2316,12 +2316,12 @@ BarrierSite* barrier_site(const char* why, const std::source_location& at) {
     return found;   // (null: the table full, the totals still count it)
 }
 } // namespace
-// (RX_VK_BARRIER_FASTPATH=1) The thread's own work count (vk_work.h) and the switch. Defined apart from work_epoch's line so
+// (RX_VK_BARRIER_FASTPATH) The thread's own work count (vk_work.h) and the switch. Defined apart from work_epoch's line so
 // the diagnostic patch's counters there stay a separate hunk.
 thread_local uint64_t work_epoch_tl = 0;
 bool barrier_fastpath_on = [] {
-    const char* e = getenv("RX_VK_BARRIER_FASTPATH");
-    return e && atoi(e) != 0;
+    const char* e = getenv("RX_VK_BARRIER_FASTPATH");   // (on by default, 0: off)
+    return !e || atoi(e) != 0;
 }();
 bool unit_barrier_dedupe_on = [] {   // (RX_VK_UNITS_BARRIER_DEDUPE=1, off by default: vk_work.h)
     const char* e = getenv("RX_VK_UNITS_BARRIER_DEDUPE");
@@ -3515,7 +3515,7 @@ void texture_describe_written(uint64_t lo, uint64_t size, std::string& out) {
 
 bool texture_gpu_written_in(uint64_t lo, uint64_t size) {
     const uint64_t hi = lo + size;
-    static const bool vw_fast = getenv("RX_VK_VW_FAST") && atoi(getenv("RX_VK_VW_FAST")) != 0;
+    static const bool vw_fast = !getenv("RX_VK_VW_FAST") || atoi(getenv("RX_VK_VW_FAST")) != 0;
     if (vw_fast) {
         const uint64_t s1 = vw_seq.load(std::memory_order_acquire);
         if ((s1 & 1) == 0) {
