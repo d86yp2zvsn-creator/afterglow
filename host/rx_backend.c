@@ -176,6 +176,9 @@ static int64_t collect_in_buf(const uint64_t (*ranges)[2], int nranges, uint32_t
     *capp = cap;
     return (int64_t)n;
 }
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((unused))
+#endif
 static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **pages) {
     size_t cap = 4096;
     uint32_t *out = malloc(cap * sizeof *out);
@@ -205,7 +208,8 @@ static int64_t host_collect_in(const uint64_t (*ranges)[2], int n, uint32_t **pa
 }
 /* One freed page list kept per thread for its next scan (~92 malloc / free pairs a frame). Buffers remain plain
    malloc/realloc pointers so callers and standalone tests can always free() them directly; nested scans or lists
-   freed on another thread fall back cleanly to free(). */
+   freed on another thread fall back cleanly to free(). If a page list is freed on another thread, free(p) is safe
+   and recycling on the scanning thread stops until out is reused (no stale capacity). */
 #define PAGE_LIST_KEEP 65536u   /* (entries: a longer list goes back to the heap) */
 static _Thread_local uint32_t *tl_recycled;
 static _Thread_local size_t tl_recycled_cap;
@@ -224,7 +228,7 @@ static int64_t collect_in_recycled(const uint64_t (*ranges)[2], int nranges, uin
         if (!out) hos_fatal(NULL, "write watch: no memory for %zu written pages", cap);
     }
     const int64_t n = collect_in_buf(ranges, nranges, &out, &cap);
-    if (track) tl_active = out, tl_active_cap = cap;
+    if (track || out == tl_active) tl_active = out, tl_active_cap = cap;
     *pages = out;
     return n;
 }

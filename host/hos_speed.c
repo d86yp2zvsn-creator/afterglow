@@ -1,4 +1,4 @@
-/* Fast paths for hot guest library calls. Each is on unless its knob is set to something other than 1, and needs a lift with
+/* Fast paths for hot guest library calls. Each is on by default (0: off) and needs a lift with
    scripts/hooks/speed.txt (lift.py --hooks, or AG_LIFT_HOOKS), which puts it in front of the lifted body. */
 #include "hos.h"
 #include <stdlib.h>
@@ -12,7 +12,7 @@ int hos_towlower_ascii(Ctx *A64_NOESC c) {
     int on = __atomic_load_n(&fast_towlower, __ATOMIC_RELAXED);
     if (__builtin_expect(on < 0, 0)) {
         const char *v = getenv("HOS_FAST_TOWLOWER");
-        int want = v ? strcmp(v, "1") == 0 : 1, was = -1;
+        int want = !v || !*v || atoi(v) != 0, was = -1;
         if (__atomic_compare_exchange_n(&fast_towlower, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
             hos_log("speed: towlower answers ASCII on the host (HOS_FAST_TOWLOWER=1)");
         on = want;
@@ -31,7 +31,7 @@ static int memops_on(void) {
     int on = __atomic_load_n(&fast_memops, __ATOMIC_RELAXED);
     if (__builtin_expect(on < 0, 0)) {
         const char *v = getenv("HOS_FAST_MEMOPS");
-        int want = v ? strcmp(v, "1") == 0 : 1, was = -1;
+        int want = !v || !*v || atoi(v) != 0, was = -1;
         if (__atomic_compare_exchange_n(&fast_memops, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
             hos_log("speed: memcpy / memset run on the host (HOS_FAST_MEMOPS=1)");
         on = want;

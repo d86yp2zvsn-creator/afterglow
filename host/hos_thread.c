@@ -1032,25 +1032,31 @@ static int cores_read(CoreInfo out[64]) {
    it ran ~1.7x slower than alone. Only on machines with 8+ logical processors when RX_VK_ASYNC or
    RX_VK_SUBMIT_WORKER is enabled (unless HOS_RESERVE_CORE is set explicitly; =0 disables). */
 uint64_t hos_reserved_cpus(void) {
-    static uint64_t mask = ~0ull;
-    if (mask != ~0ull) return mask;
-    mask = 0;
+    static uint64_t cached_mask = ~0ull;
+    const uint64_t cached = __atomic_load_n(&cached_mask, __ATOMIC_ACQUIRE);
+    if (cached != ~0ull) return cached;
+    uint64_t mask = 0;
     const char *rc = getenv("HOS_RESERVE_CORE");
     if (rc) {
-        if (!atoi(rc)) return mask;
+        if (!atoi(rc)) goto done;
     } else {
         const char *as = getenv("RX_VK_ASYNC"), *sw = getenv("RX_VK_SUBMIT_WORKER");
         const int has_worker = (as && atoi(as) != 0) || (sw && atoi(sw) != 0);
-        if (!has_worker) return mask;
+        if (!has_worker) goto done;
     }
     CoreInfo cores[64];
     const int n = cores_read(cores);
-    int logical = 0, best = 0;
+    int logical = 0, best = 0, last = 0, top = 0;
     for (int i = 0; i < n; i++) {
         logical += __builtin_popcountll(cores[i].mask);
         if (cores[i].cls > cores[best].cls || (cores[i].cls == cores[best].cls && cores[i].mask > cores[best].mask)) best = i;
+        if (cores[i].mask > cores[last].mask) last = i;
     }
-    if (logical >= 8) mask = cores[best].mask;
+    for (int i = 0; i < n; i++) top += cores[i].cls == cores[best].cls;
+    /* (a low-end hybrid's 2 P-cores would lose half their class to the replay: keep the last core there) */
+    if (logical >= 8) mask = top >= 4 ? cores[best].mask : cores[last].mask;
+done:
+    __atomic_store_n(&cached_mask, mask, __ATOMIC_RELEASE);
     return mask;
 }
 
