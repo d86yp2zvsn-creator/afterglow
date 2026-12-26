@@ -1,9 +1,9 @@
-"""HOS_FAST_TOWLOWER (host/hos_speed.c) without the game: copies the lifted sdk towlower out of a lift's sa\\gen into the work
-folder, builds tests/win/towlower_fast_test.c with it and host/hos_speed.c, maps the lift's guest image read-only and checks
-that the hooked function returns what the lifted one does (every input up to 0x3ffff and a sample of the rest, knob on and
-off) and that lookups over the owner's romfs names, done the way Wwise does them, find the same entries. Also checks that
-scripts/hooks/speed.txt names the function the game's towlower import goes to. The copies (lifted C, names) stay in the
-work folder and are deleted at the end.
+"""HOS_FAST_TOWLOWER (host/hos_speed.c) without the game: copies the lifted sdk towlower out of a lift's sa\\gen into a
+temporary folder, builds tests/win/towlower_fast_test.c with it and host/hos_speed.c, maps the lift's guest image
+read-only and checks that the hooked function returns what the lifted one does (every input up to 0x3ffff and a sample of
+the rest, knob on (unset, 1) and off (0, yes)) and that lookups over the owner's romfs names, done the way Wwise does
+them, find the same entries. Also checks that scripts/hooks/speed.txt names the function the game's towlower import goes
+to. The copies (lifted C, names) stay in the temporary folder, which is deleted at the end; the work folder is only read.
 
   tests\\win\\towlower_fast.cmd [--work <folder>] [--full]   (--full: every 32-bit input, slower)
 """
@@ -14,6 +14,7 @@ import re
 import shutil
 import subprocess
 import sys
+import tempfile
 import types
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -51,13 +52,14 @@ def towlower_target(gen):
             break
     if addr is None:
         raise SystemExit("no towlower import stub (hos_trace_plt(c, %d)) in %s" % (idx, gen))
-    head = "void f_%08x(Ctx *__restrict A64_NOESC c) {" % addr
-    for f in files:
-        text = open(os.path.join(gen, f), encoding="utf-8", errors="replace").read()
-        at = text.find("\n" + head)
-        if at >= 0:
-            end = text.find("\n}\n", at)
-            return addr, text[at + 1:end + 3]
+    for tail in ("_lifted", ""):   # (a lift with the hooks: the body is f_<addr>_lifted, f_<addr> its wrapper)
+        head = "void f_%08x%s(Ctx *__restrict A64_NOESC c) {" % (addr, tail)
+        for f in files:
+            text = open(os.path.join(gen, f), encoding="utf-8", errors="replace").read()
+            at = text.find("\n" + head)
+            if at >= 0:
+                end = text.find("\n}\n", at)
+                return addr, text[at + 1:end + 3].replace(head, head.replace(tail + "(", "(", 1), 1)
     raise SystemExit("f_%08x is not defined in %s" % (addr, gen))
 
 
@@ -110,13 +112,11 @@ def main():
     p = argparse.ArgumentParser()
     p.add_argument("--work", default=env.WORK_DIR, help="a lift's work folder (sa\\gen, sa\\image)")
     p.add_argument("--full", action="store_true", help="every 32-bit input")
-    p.add_argument("--keep", action="store_true", help="keep the copies in <work>\\towlower_fast")
+    p.add_argument("--keep", action="store_true", help="keep the temporary folder")
     args = p.parse_args()
     gen = os.path.join(args.work, "sa", "gen")
     image = os.path.join(args.work, "sa", "image")
-    out = os.path.join(args.work, "towlower_fast")
-    shutil.rmtree(out, ignore_errors=True)
-    os.makedirs(out)
+    out = tempfile.mkdtemp(prefix="towlower_fast_")
     try:
         addr, text = towlower_target(gen)
         calls = sorted(set(re.findall(r"\bf_([0-9a-f]{8})\(c\)", text)))
@@ -141,7 +141,7 @@ def main():
             e = {k: v for k, v in os.environ.items() if k.upper() != "HOS_FAST_TOWLOWER"}
             if knob is not None:
                 e["HOS_FAST_TOWLOWER"] = knob
-            on = knob == "1"
+            on = knob in (None, "1")
             run = [exe, os.path.join(image, "image.bin"), str(meta["base"]), os.path.join(out, "table.txt"),
                    os.path.join(out, "probes.txt" if on else "probes_quick.txt"), "on" if on else "off"] + \
                 (["full"] if args.full and on else [])
