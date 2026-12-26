@@ -194,5 +194,5 @@ A driver that crashes on a shader does so once more at most: what was being buil
 - `RX_VK_BIN_FULL_LIST=1`: hands NVIDIA's driver every binary of a library, its dictionary too (2 MB copied into each); other drivers always get them all.
 - `RX_VK_WARM_STANDIN=1`: a pipeline whose program was not prepared is first built without the driver's optimizer, on a thread before the others, and replaced by the full build. Off by default: on NVIDIA that build takes 280-320 ms where the full one takes 335-450.
 - `RX_VK_NO_STAGE_STORE=1`: ignores `afterglow_stages.bin` in play.
-- `RX_VK_COMPUTE_LOCAL_MEM=1`: reads compute shader per-thread local memory size from the NVN control section (`+0x68`). Off by default.
+- `RX_VK_COMPUTE_LOCAL_MEM=0`: disables reading compute shader per-thread local memory size from the NVN control section (`+0x68`). On by default.
 - `RX_VK_COMPUTED_HANDLE_CANONICAL=1`: canonicalizes shader-computed texture/image handles in `canonical_answer()` so bound descriptors do not spawn duplicate variants. Off by default.
