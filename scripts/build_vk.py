@@ -4,6 +4,7 @@ import argparse
 import concurrent.futures
 import hashlib
 import os
+import platform
 import re
 import shutil
 import subprocess
@@ -80,6 +81,112 @@ def parse_args():
     return p.parse_args()
 
 MAC = sys.platform == "darwin"   # (Apple silicon: Homebrew's Vulkan headers and loader, MoltenVK)
+
+X86_64_MACHINES = ("amd64", "x86_64", "x86-64")
+
+
+def env_flag_enabled(name, default, env=None):
+    """Boolean environment knob: unset/empty keeps default; 0/off/false/no turn it off."""
+    env = os.environ if env is None else env
+    raw = env.get(name)
+    if raw is None or not raw.strip():
+        return default
+    value = raw.strip().lower()
+    if value in ("0", "off", "false", "no"):
+        return False
+    if value in ("1", "on", "true", "yes"):
+        return True
+    return default
+
+
+def resolve_vk_arch(env=None, mac=None, machine=None):
+    """AFTERGLOW_VK_ARCH: x86-64-v2 baseline on x86-64 Windows/Linux; never -march on macOS or
+    non-x86-64 hosts unless explicitly overridden; empty/none/off omits -march."""
+    env = os.environ if env is None else env
+    mac = MAC if mac is None else mac
+    if mac:
+        return ""
+    if "AFTERGLOW_VK_ARCH" in env:
+        raw = (env.get("AFTERGLOW_VK_ARCH") or "").strip()
+        if raw.lower() in ("", "none", "off"):
+            return ""
+        return raw
+    if machine is None:
+        machine = platform.machine()
+    if (machine or "").strip().lower() in X86_64_MACHINES:
+        return "x86-64-v2"
+    return ""
+
+
+def platform_kind(win_msvc, win_mingw, mac):
+    """Linker/toolchain family: msvc (lld-link), mingw (clang++ -fuse-ld=lld), macos (ld64), linux (ELF lld)."""
+    return "msvc" if win_msvc else "mingw" if win_mingw else "macos" if mac else "linux"
+
+
+def linux_lto_supported(compiler="clang++", which=None):
+    """Linux ThinLTO needs a clang driver (for -flto=thin) and lld (the build links with -fuse-ld=lld)."""
+    which = shutil.which if which is None else which
+    path = which(compiler) or compiler
+    names = (os.path.basename(path), os.path.basename(os.path.realpath(path)))
+    if not any("clang" in name.lower() for name in names):
+        return False
+    return bool(which("ld.lld") or which("lld"))
+
+
+def resolve_vk_lto(static=False, kind="linux", env=None, compiler="clang++", which=None):
+    """AFTERGLOW_VK_LTO: ThinLTO on by default for shared builds, always off for --static; on Linux it is
+    skipped cleanly when the compiler is not clang or the linker is not lld."""
+    env = os.environ if env is None else env
+    if static:
+        return False
+    if not env_flag_enabled("AFTERGLOW_VK_LTO", True, env):
+        return False
+    if kind == "linux":
+        return linux_lto_supported(compiler, which)
+    return True
+
+
+def lto_compile_flags(use_lto):
+    """Compile (and clang-driver link) flag for ThinLTO."""
+    return ["-flto=thin"] if use_lto else []
+
+
+def lto_cache_dir(work):
+    """ThinLTO cache directory inside the build tree."""
+    return os.path.join(work, "vk_build", "lto_cache")
+
+
+def lto_link_flags(kind, cache_dir, jobs, use_lto=True):
+    """Linker flags for ThinLTO: a cache inside the build dir and backend jobs capped by --jobs."""
+    if not use_lto:
+        return []
+    jobs = max(1, int(jobs or 1))
+    if kind == "msvc":      # (lld-link)
+        return ["/lldltocache:" + cache_dir, "/opt:lldltojobs=%d" % jobs]
+    if kind in ("mingw", "linux"):   # (clang++ -fuse-ld=lld: COFF MinGW driver / ELF driver)
+        return ["-Wl,--thinlto-cache-dir=" + cache_dir, "-Wl,--thinlto-jobs=%d" % jobs]
+    if kind == "macos":     # (Apple ld64: no --thinlto-jobs)
+        return ["-Wl,-cache_path_lto," + cache_dir]
+    raise ValueError("unknown toolchain kind: %r" % (kind,))
+
+
+def post_stamp_flags(stamp, repo, pgo_gen=False, pgo_use="", vk_arch="", use_lto=False):
+    """Flags appended after translator_stamp() is computed: none may enter the shader stamp."""
+    flags = ["-DAFTERGLOW_SHADER_STAMP=0x%016xull" % stamp, version_flag(repo)]
+    if pgo_gen:
+        flags += ["-fprofile-instr-generate", "-DAFTERGLOW_VK_PGO_FLUSH"]
+    elif pgo_use:
+        flags += ["-fprofile-use=%s" % pgo_use]
+    if vk_arch:
+        flags.append("-march=" + vk_arch)
+    flags += lto_compile_flags(use_lto)
+    return flags
+
+
+def flags_stamp_value(pgo_gen=False, pgo_use="", vk_arch="", static=False, lto=False):
+    """Object-cache key: every knob that changes emitted objects (LTO bitcode vs native must never mix)."""
+    return (f"pgo_gen={int(pgo_gen)}\npgo_use={pgo_use}\nvk_arch={vk_arch}\narch={vk_arch}\n"
+            f"lto={int(lto)}\nstatic={int(static)}\n")
 
 
 def get_win_paths():
@@ -338,29 +445,36 @@ def main():
         stamp = int(args.stamp, 0)
     else:
         print(f"shader stamp 0x{stamp:016x} (the translator's {stamp_files} sources, {stamp_bytes} bytes, and its flags)")
-    cxx_flags.append(f"-DAFTERGLOW_SHADER_STAMP=0x{stamp:016x}ull")
-    cxx_flags.append(version_flag(args.repo))   # (the build's name, which the menu's header prints; not in the stamp)
     pgo_gen = os.environ.get("AFTERGLOW_VK_PGO_GEN") == "1"
     pgo_use = os.environ.get("AFTERGLOW_VK_PGO_USE") or ""
     if pgo_gen:
         if args.static:
             sys.exit("error: AFTERGLOW_VK_PGO_GEN=1 is not supported with --static (no DLL link step for profile runtime)")
-        cxx_flags += ["-fprofile-instr-generate", "-DAFTERGLOW_VK_PGO_FLUSH"]
         print("VK PGO: INSTRUMENTED (AFTERGLOW_VK_PGO_GEN=1)")
     elif pgo_use:
         if not os.path.isfile(pgo_use):
             sys.exit(f"error: AFTERGLOW_VK_PGO_USE profile not found: {pgo_use}")
-        cxx_flags += [f"-fprofile-use={pgo_use}"]
         print(f"VK PGO: OPTIMIZED ({pgo_use})")
-    vk_arch = os.environ.get("AFTERGLOW_VK_ARCH") or ""
+    kind = platform_kind(win_msvc, win_mingw, MAC)
+    vk_arch = resolve_vk_arch()
+    use_lto = resolve_vk_lto(args.static, kind, compiler="clang++")
+    # (stamp/version/PGO/arch/LTO are appended only after translator_stamp() ran: none enter the shader stamp)
+    cxx_flags += post_stamp_flags(stamp, args.repo, pgo_gen=pgo_gen, pgo_use=pgo_use,
+                                  vk_arch=vk_arch, use_lto=use_lto)
     if vk_arch:
-        cxx_flags.append(f"-march={vk_arch}")
         print(f"VK ARCH: -march={vk_arch}")
+    if use_lto:
+        print(f"VK LTO: thin (cache {lto_cache_dir(args.work)})")
+    else:
+        reason = "--static" if args.static else ("needs clang and lld" if kind == "linux" else "AFTERGLOW_VK_LTO")
+        print(f"VK LTO: off ({reason})")
     print("afterglow " + version_flag(args.repo).split('"')[1])
 
     c_flags = [
         "clang", "-O2", "-g0", "-fPIC", "-D_GNU_SOURCE", "-Wno-everything",
         *(["-D_DARWIN_C_SOURCE"] if MAC else []),
+        *(["-march=" + vk_arch] if vk_arch else []),
+        *lto_compile_flags(use_lto),
         "-ffile-prefix-map=" + os.path.abspath(args.repo) + "=src",
         "-I" + os.path.join(args.repo, "host", "posix"),
         "-I" + os.path.join(args.repo, "third_party", "stb"),
@@ -381,7 +495,8 @@ def main():
         all_jobs.append((cmd, s, obj))
 
     flags_stamp_path = os.path.join(obj_dir, "flags.stamp")
-    flags_stamp_val = f"pgo_gen={int(pgo_gen)}\npgo_use={pgo_use}\nvk_arch={vk_arch}\nstatic={int(args.static)}\n"
+    flags_stamp_val = flags_stamp_value(pgo_gen=pgo_gen, pgo_use=pgo_use, vk_arch=vk_arch,
+                                        static=args.static, lto=use_lto)
     prev_flags_stamp = open(flags_stamp_path).read() if os.path.isfile(flags_stamp_path) else ""
     force_build = args.force or (prev_flags_stamp != flags_stamp_val)
 
@@ -433,10 +548,15 @@ def main():
     rsp = os.path.join(args.work, "vk_build", "vk_objs.rsp")
     with open(rsp, "w") as f:
         f.write(rsp_text(all_objs, bool(toolchain.mingw())))
+    lto_cache = lto_cache_dir(args.work)
+    if use_lto:
+        os.makedirs(lto_cache, exist_ok=True)
+    lto_flags = lto_link_flags(kind, lto_cache, args.jobs, use_lto)
 
     if win_msvc:   # (the objects name their runtime libraries themselves; vcvars' LIB finds them; agvk_init is the one export)
         link_cmd = [
             "lld-link", "/nologo", "/dll", "/machine:x64", "/opt:ref", "/opt:icf", "/incremental:no",
+            *lto_flags,
             "/implib:" + os.path.join(args.work, "vk_build", "afterglow_vk.lib"),
             "/map:" + os.path.join(args.work, "afterglow_vk.map"),   # (RX_VK_HANG_DUMP's offsets to functions)
             "@" + rsp,
@@ -455,7 +575,9 @@ def main():
                 link_cmd.append("clang_rt.profile-x86_64.lib")
     elif win_mingw:
         link_cmd = [win_cxx, "-shared"] + win_target + [
+            *lto_compile_flags(use_lto),
             "-fuse-ld=lld", "-Wl,--gc-sections",
+            *lto_flags,
             "-static",   # (libc++, libunwind and winpthread inside the DLL: no toolchain DLLs beside the game)
             *(["-fprofile-instr-generate"] if pgo_gen else []),
             "@" + rsp,
@@ -466,6 +588,8 @@ def main():
         loader_lib = os.path.join(vk_loader, "lib")
         link_cmd = [
             "clang++", "-dynamiclib", "-Wl,-dead_strip", "-undefined", "dynamic_lookup",
+            *lto_compile_flags(use_lto),
+            *lto_flags,
             *(["-fprofile-instr-generate"] if pgo_gen else []),
             "-Wl,-rpath," + loader_lib,
             "-L" + loader_lib,
@@ -477,6 +601,8 @@ def main():
         loader_lib = os.path.join(vk_loader, "lib")
         link_cmd = [
             "clang++", "-fuse-ld=lld", "-shared",
+            *lto_compile_flags(use_lto),
+            *lto_flags,
             *(["-fprofile-instr-generate"] if pgo_gen else []),
             "-Wl,-Bsymbolic", "-Wl,--gc-sections",
             "-static-libstdc++", "-static-libgcc",
