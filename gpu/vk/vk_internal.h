@@ -344,6 +344,7 @@ void memory_note_readback(uint64_t guest, uint64_t size);   // (PR 430) a CPU re
 bool memory_rb_refresh(VkCommandBuffer up);
 /// (vk_replay.cpp) The GPU's progress on the recordings' timeline, and a wait for it to reach v
 uint64_t vk_timeline_completed();
+uint64_t vk_timeline_completed_seen();   // (the highest value read so far, no call into the driver: maybe behind)
 /// (vk_memory.cpp) The newest value any thread is recording
 uint64_t memory_newest_recording();
 void vk_timeline_wait(uint64_t v);
@@ -430,7 +431,7 @@ enum ProfPhase { PROF_SUBMIT, PROF_PRESENT, PROF_DRAW, PROF_DESC, PROF_TEXGET, P
                  PROF_BARRIER,   // (RX_VK_BARRIER_DIAG=1: the game's barrier ops and full_barrier; vk_texture.cpp)
                  PROF_COUNT };
 extern int64_t prof_ns[PROF_COUNT];
-extern thread_local int64_t* tl_prof;   // (RX_VK_UNITS_COUNTERS=1: a unit's own sums, added to prof_ns at its end)
+extern thread_local int64_t* tl_prof;   // (RX_VK_UNITS_COUNTERS=1: a unit's own sums, added to prof_ticks at its end)
 extern const char* const prof_names[PROF_COUNT];   // (vk_main.cpp: the log lines' names)
 /// Nanoseconds from a performance-counter reading. An integer number of nanoseconds per tick is a multiply, so a
 /// reading past 2^53 does not lose its low bits the way the double divide does.
@@ -442,10 +443,10 @@ inline int64_t perf_ticks_to_ns(int64_t ticks, int64_t freq) {
 }
 // A cheap nanosecond clock for the per-phase replay timers. Ten QueryPerformanceCounter reads a draw were ~4% of
 // the GPU thread (gpu/render/rx_internal.h). The hot path reads the invariant TSC; the counter calibrates the scale once.
-inline int64_t prof_now() {
+struct ProfScale { double ns_per; bool ok; };   // (ok: the TSC runs, at so many ns a tick)
+inline const ProfScale& prof_scale() {
 #if defined(AFTERGLOW_RDTSC)
-    struct Scale { double ns_per; bool ok; };
-    static const Scale scale = [] {
+    static const ProfScale scale = [] {
         LARGE_INTEGER f, a, b;
         QueryPerformanceFrequency(&f);
         const uint64_t c0 = AFTERGLOW_RDTSC();
@@ -455,26 +456,46 @@ inline int64_t prof_now() {
         const uint64_t c1 = AFTERGLOW_RDTSC();
         QueryPerformanceCounter(&b);
         const int64_t dns = perf_ticks_to_ns(b.QuadPart - a.QuadPart, f.QuadPart);
-        Scale s;
+        ProfScale s;
         s.ok = c1 > c0 && dns > 0 && sink > 0;
         s.ns_per = s.ok ? (double)dns / (double)(c1 - c0) : 0.0;
         return s;
     }();
-    if (scale.ok) return (int64_t)((double)AFTERGLOW_RDTSC() * scale.ns_per);
+#else
+    static const ProfScale scale{0.0, false};
+#endif
+    return scale;
+}
+inline int64_t prof_now() {
+#if defined(AFTERGLOW_RDTSC)
+    if (const ProfScale& scale = prof_scale(); scale.ok) return (int64_t)((double)AFTERGLOW_RDTSC() * scale.ns_per);
 #endif
     LARGE_INTEGER t;
     QueryPerformanceCounter(&t);
     static const int64_t freq = [] { LARGE_INTEGER f; QueryPerformanceFrequency(&f); return f.QuadPart; }();
     return perf_ticks_to_ns(t.QuadPart, freq);
 }
+/// The clock as it is read: ticks, made nanoseconds only where they are reported (nanoseconds without a TSC scale)
+inline int64_t prof_ticks_now() {
+#if defined(AFTERGLOW_RDTSC)
+    if (prof_scale().ok) return (int64_t)AFTERGLOW_RDTSC();
+#endif
+    return prof_now();
+}
+inline int64_t prof_ticks[PROF_COUNT];   // (the scopes' sums; prof_ns has what is measured in nanoseconds: the waits, the barriers)
+/// A phase's nanoseconds so far
+inline int64_t prof_phase_ns(int p) {
+    const ProfScale& s = prof_scale();
+    return prof_ns[p] + (s.ok ? (int64_t)((double)prof_ticks[p] * s.ns_per) : prof_ticks[p]);
+}
 struct ProfScope {
     int phase;
     int64_t t0;
-    explicit ProfScope(int p) : phase(p), t0(tl_unit && unit_flat() ? INT64_MIN : prof_now()) {}
+    explicit ProfScope(int p) : phase(p), t0(tl_unit && unit_flat() ? INT64_MIN : prof_ticks_now()) {}
     ~ProfScope() {
         if (t0 == INT64_MIN) return;   // (RX_VK_UNITS_FLAT: ten clock reads a draw; a unit's whole time is kept by its thread)
         int64_t* const own = tl_prof;
-        (own ? own : prof_ns)[phase] += prof_now() - t0;
+        (own ? own : prof_ticks)[phase] += prof_ticks_now() - t0;
     }
 };
 // (RX_VK_BARRIER_DIAG=1) PROF_BARRIER around the barrier paths. Off, no clock is read. A game barrier that calls

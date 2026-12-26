@@ -177,6 +177,24 @@ struct KeyHash {
 };
 std::unordered_map<Key, std::unique_ptr<Texture>, KeyHash> textures;
 std::unordered_multimap<uint64_t, Texture*> by_gpu;
+// The textures with gpu_written or vw_listed set, in no order: what texture_flush_to_guest looks through, not all of them.
+// (the place of each in the list beside it. Both change with `textures`, on the same threads and under the same lock)
+std::vector<Texture*> tracked_vw_textures;
+std::unordered_map<const Texture*, size_t> tracked_at;
+void tracked_drop(const Texture* t) {
+    const auto it = tracked_at.find(t);
+    if (it == tracked_at.end()) return;
+    Texture* const last = tracked_vw_textures.back();
+    tracked_vw_textures[it->second] = last;
+    tracked_at[last] = it->second;
+    tracked_vw_textures.pop_back();
+    tracked_at.erase(t);
+}
+/// (after a change of gpu_written or vw_listed)
+void tracked_sync(Texture* t) {
+    if (!t->gpu_written && !t->vw_listed) return tracked_drop(t);
+    if (tracked_at.emplace(t, tracked_vw_textures.size()).second) tracked_vw_textures.push_back(t);
+}
 uint64_t frame_no = 1;
 uint64_t total_bytes = 0;
 
@@ -296,8 +314,8 @@ Staging staging(uint64_t n, uint64_t align = 256) {
 // ---- (RX_VK_TEX_POOL) the CPU transforms' own worker group ----
 // The recording thread un-swizzles one dirty run of a big level on up to 8 threads (below) and gathers a big sparse
 // storage's pages on up to 6 (guest_bytes), each created and joined per run: a 12-level texture whose pages are all
-// dirty made and destroyed up to 96 OS threads between two draws, each with a stack commit. With RX_VK_TEX_POOL=1
-// those parts run on a group that outlives the runs, so a recording allocates a thread once and never again.
+// dirty made and destroyed up to 96 OS threads between two draws, each with a stack commit (RX_VK_TEX_POOL=0: still so).
+// Those parts run on a group that outlives the runs, so a recording allocates a thread once and never again.
 // A group of its own, not jobs_push's (that one is shared with shader translation and pipeline builds, which a 100 ms
 // transform would starve); below normal priority, as its workers are, and a part that throws is counted anyway so the
 // caller cannot wait for it forever. part(0) stays on the caller, so a one-part run is today's path byte for byte,
@@ -320,10 +338,12 @@ struct TexPool {
     }
     void worker();
 };
-TexPool tex_pool;
+// (leaked on purpose: ExitProcess kills the workers before static destructors run, so a static TexPool would hang in
+// ~TexPool joining threads that are gone)
+TexPool& tex_pool = *new TexPool;
 std::mutex tex_pool_run_mu;   // (one run at a time: a parallel replay's segments may each ask)
 bool tex_pool_on() {
-    static const bool on = getenv("RX_VK_TEX_POOL") && atoi(getenv("RX_VK_TEX_POOL")) != 0;
+    static const bool on = !getenv("RX_VK_TEX_POOL") || atoi(getenv("RX_VK_TEX_POOL")) != 0;
     return on;
 }
 void TexPool::worker() {
@@ -361,10 +381,10 @@ void tex_pool_run(unsigned n, const std::function<void(unsigned)>& part) {
     std::lock_guard run(tex_pool_run_mu);
     TexPool& p = tex_pool;
     std::unique_lock lk(p.mu);
-    if (p.threads.empty()) {
-        p.n = std::min(n, most);
-        for (unsigned i = 1; i < p.n; i++) p.threads.emplace_back([&p] { p.worker(); });
-        logf("vk: texture transform pool: %u threads (RX_VK_TEX_POOL=1)", p.n);
+    if (const unsigned want = std::min(n, most); p.threads.size() + 1 < want) {   // (grown to the widest run asked for so far, not left at the first's)
+        while (p.threads.size() + 1 < want) p.threads.emplace_back([&p] { p.worker(); });
+        p.n = want;
+        logf("vk: texture transform pool: %u threads (RX_VK_TEX_POOL=0: none kept)", p.n);
     }
     p.part = &part, p.parts = n, p.next = 1, p.left = n - 1;
     p.work_cv.notify_all();
@@ -1871,6 +1891,7 @@ void destroy_later(Texture& tex) {
 void vw_forget(const Texture& t);   // (below: a destroyed texture leaves the list of GPU-written ones)
 void forget_gpu(Texture* tex) {
     vw_forget(*tex);
+    tracked_drop(tex);
     auto [a, b] = by_gpu.equal_range(tex->gpu);
     for (auto it = a; it != b; ++it)
         if (it->second == tex) {
@@ -2259,7 +2280,7 @@ struct BarrierSite {
 constexpr uint32_t kBarrierSites = 256;
 BarrierSite barrier_sites[kBarrierSites];
 std::mutex barrier_sites_mu;
-// (RX_VK_BARRIER_FASTPATH=1) The sites this thread called last, cheapest first: the measured ones repeat in long runs, so the
+// (RX_VK_BARRIER_FASTPATH) The sites this thread called last, cheapest first: the measured ones repeat in long runs, so the
 // hash and the open-addressed probe are skipped. Off, the cache is not read or written.
 struct SiteHit {
     BarrierSite* site = nullptr;
@@ -2297,12 +2318,12 @@ BarrierSite* barrier_site(const char* why, const std::source_location& at) {
     return found;   // (null: the table full, the totals still count it)
 }
 } // namespace
-// (RX_VK_BARRIER_FASTPATH=1) The thread's own work count (vk_work.h) and the switch. Defined apart from work_epoch's line so
+// (RX_VK_BARRIER_FASTPATH) The thread's own work count (vk_work.h) and the switch. Defined apart from work_epoch's line so
 // the diagnostic patch's counters there stay a separate hunk.
 thread_local uint64_t work_epoch_tl = 0;
 bool barrier_fastpath_on = [] {
-    const char* e = getenv("RX_VK_BARRIER_FASTPATH");
-    return e && atoi(e) != 0;
+    const char* e = getenv("RX_VK_BARRIER_FASTPATH");   // (on by default, 0: off)
+    return !e || atoi(e) != 0;
 }();
 bool unit_barrier_dedupe_on = [] {   // (RX_VK_UNITS_BARRIER_DEDUPE=1, off by default: vk_work.h)
     const char* e = getenv("RX_VK_UNITS_BARRIER_DEDUPE");
@@ -3020,7 +3041,7 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
         }
         tex->uploaded = true;
         tex->upload_gen = gen;
-        tex->gpu_written = false;
+        if (tex->gpu_written) tex->gpu_written = false, tracked_sync(tex);
         tex->released = false;
     } else {
         tex->uploaded = true;   // (not retried every draw; a write to its memory tries again)
@@ -3496,7 +3517,7 @@ void texture_describe_written(uint64_t lo, uint64_t size, std::string& out) {
 
 bool texture_gpu_written_in(uint64_t lo, uint64_t size) {
     const uint64_t hi = lo + size;
-    static const bool vw_fast = getenv("RX_VK_VW_FAST") && atoi(getenv("RX_VK_VW_FAST")) != 0;
+    static const bool vw_fast = !getenv("RX_VK_VW_FAST") || atoi(getenv("RX_VK_VW_FAST")) != 0;
     if (vw_fast) {
         const uint64_t s1 = vw_seq.load(std::memory_order_acquire);
         if ((s1 & 1) == 0) {
@@ -3534,11 +3555,17 @@ int texture_flush_to_guest(uint64_t lo, uint64_t size, bool own_small) {
     const uint64_t hi = lo + size;
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<Texture*> todo;
-    for (auto& kv : textures) {
-        Texture* t = kv.second.get();
-        if (t->gpu >= hi || t->gpu + t->guest_size <= lo) continue;
-        t->vw_listed = false;
-        if (t->gpu_written && flushable(*t)) todo.push_back(t);
+    for (size_t i = 0; i < tracked_vw_textures.size();) {   // (the others are neither listed nor written)
+        Texture* const t = tracked_vw_textures[i];
+        if (t->gpu < hi && t->gpu + t->guest_size > lo) {
+            t->vw_listed = false;
+            if (!t->gpu_written) {
+                tracked_drop(t);   // (the last one took its place: looked at next)
+                continue;
+            }
+            if (flushable(*t)) todo.push_back(t);
+        }
+        i++;
     }
     {
         std::lock_guard lk(vw_mu);
@@ -3562,7 +3589,7 @@ int texture_flush_to_guest(uint64_t lo, uint64_t size, bool own_small) {
         }
         if (t->gpu < lo || t->gpu + t->guest_size > hi) continue;   // (a part of it: the rest is still only in the image)
         // (its memory is its content now: CPU writes to it count again, and an image made over it uploads it)
-        t->gpu_written = false;
+        t->gpu_written = false, tracked_sync(t);
         t->uploaded = true;
         t->upload_gen = memory_generation();
         watch_tex(t, "written back into its memory");
@@ -3626,7 +3653,7 @@ int texture_flush_for_cpu(const nvn_tex* nt, bool flush, bool read) {
         return -1;
     }
     // (its memory is its content now, as texture_flush_to_guest leaves one)
-    t->gpu_written = false;
+    t->gpu_written = false, tracked_sync(t);
     t->uploaded = true;
     t->upload_gen = memory_generation();
     watch_tex(t, read ? "written back into its memory (a CPU read of it follows)"
@@ -3826,7 +3853,7 @@ int texture_flush_from_ring(const nvn_tex* nt) {
                  (unsigned long long)t->gpu);
         return -1;
     }
-    t->gpu_written = false;
+    t->gpu_written = false, tracked_sync(t);
     t->uploaded = true;
     t->upload_gen = memory_generation();
     watch_tex(t, "written back into its memory (from its copy in the ring)");
@@ -3915,6 +3942,7 @@ void texture_written(Texture* tex) {
                  tex->id, (unsigned long long)tex->gpu, tex->width, tex->height, tex->layers, tex->nvn_format,
                  (unsigned long long)tl_seg, (unsigned long long)tex->upload_seg, (long long)n);
     }
+    const bool tracked = tex->gpu_written || tex->vw_listed;
     vw_note(*tex);
     tex->only_cleared = false;
     if (tex->sparse && !tex->gpu_written) {
@@ -3925,6 +3953,7 @@ void texture_written(Texture* tex) {
     if (!tex->gpu_written || tex->released) tex->first_written = frame_no;
     tex->last_written = frame_no;
     tex->gpu_written = true;
+    if (!tracked) tracked_sync(tex);
     tex->gpu_gen = memory_generation();
     tex->released = false;
     tex->uploaded = true;
@@ -4792,7 +4821,7 @@ void texture_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, cons
         const uint64_t guest = host->gpu_guest(t->gpu);
         if (guest) memory_stamp(guest, t->L.size);
         auto [a, b] = by_gpu.equal_range(t->gpu);
-        for (auto it = a; it != b; ++it) it->second->gpu_written = false, it->second->checked_epoch = 0;
+        for (auto it = a; it != b; ++it) it->second->gpu_written = false, it->second->checked_epoch = 0, tracked_sync(it->second);
     }
 }
 

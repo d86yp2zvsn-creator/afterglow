@@ -73,6 +73,15 @@ void unit_slot_issued(int id, const nvn_tex& t, const nvn_view* v);
 void unit_slot_applied(int id);
 uint32_t texture_slot_version(int id);
 
+/// Which values the state replayed holds, kept beside NvnState (the pipeline notes store that struct as it is): a number is
+/// given out once on a thread, so the same number is the same state. dyn: what the dynamic state is made from, pipe: what
+/// a pipeline is, vb: the vertex buffers and their strides (vk_draw.cpp skips the compare of what they cover)
+struct StateGens {
+    uint64_t dyn_gen = 1, pipe_gen = 1, vb_gen = 1;
+};
+extern thread_local StateGens* cur_state_gens;            // (vk_replay.cpp: the innermost replay()'s on this thread; null: none)
+extern thread_local const NvnState* cur_state_gens_of;    // (the state they stand for: no other's)
+
 /// One word of a driver constant bank (c0 / c2) as the NVN driver lays it out for the bound state
 uint32_t driver_bank_word(const NvnState& s, int bank, int stage, uint32_t offset);
 /// The first n bytes of a driver bank (what driver_bank_word gives, in one pass)

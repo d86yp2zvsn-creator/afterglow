@@ -31,14 +31,20 @@ struct PushCache {
 struct SampledSeen {
     static constexpr uint32_t kSlots = 256;
     const void* slot[kSlots]{};
+    uint32_t tag[kSlots]{};   /* a slot is taken while its tag is gen */
+    uint32_t gen = 1;
 
-    void reset() { for (auto& s : slot) s = nullptr; }
+    void reset() {
+        if (++gen) return;
+        std::memset(tag, 0, sizeof tag);   /* (gen wrapped: a tag from 2^32 resets ago would read as taken) */
+        gen = 1;
+    }
     /* 1: new, 0: already here, -1: table full (the caller keeps its linear check) */
     int add(const void* p) {
         const size_t mask = kSlots - 1;
         size_t i = ((uintptr_t)p >> 4) & mask;
         for (uint32_t n = 0; n < kSlots; n++, i = (i + 1) & mask) {
-            if (!slot[i]) { slot[i] = p; return 1; }
+            if (tag[i] != gen) { slot[i] = p, tag[i] = gen; return 1; }
             if (slot[i] == p) return 0;
         }
         return -1;
