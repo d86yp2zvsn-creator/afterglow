@@ -196,6 +196,11 @@ static void host_watch_guest_writes(uint64_t guest, uint64_t size) { hos_watch_g
 static float host_aspect_ratio(void) { return hos_aspect_ratio; }
 int hos_mouse_pointer(AgVkPointer *out);   /* display.c, posix/display_sdl.c */
 int hos_typed_char(void);                  /* posix/display_sdl.c */
+int hos_swkbd_pending(void);               /* nn_swkbd.c */
+int hos_swkbd_request(char *initial, size_t initial_cap, char *header, size_t header_cap,
+                      char *sub, size_t sub_cap, char *guide, size_t guide_cap, int *len_max, int *len_min, int *keyboard);
+void hos_swkbd_finish(int seq, int result, const char *text);
+void hos_swkbd_style(int seq, int keyboard);
 
 #ifdef _WIN32
 static unsigned char menu_key_press[256];
@@ -230,6 +235,7 @@ static const AgVkHost vk_host = {
     host_movie_active,   /* (U7) a movie is playing: see hos_movie_file_active (nn_fs.c) */
     hos_pad_family,      /* (U13) the Insert menu's prompts: which pad the player holds (pad_sdl.c) */
     hos_typed_char, hos_online_check, host_game_path,
+    hos_swkbd_pending, hos_swkbd_request, hos_swkbd_finish, hos_swkbd_style,
 };
 
 static const AgVkRenderer *vk;   /* the Vulkan back end, when it was chosen and started */

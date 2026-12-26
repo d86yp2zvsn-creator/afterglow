@@ -77,6 +77,7 @@ static int input_keys_on(void) {
 
 /* ---- pad_lastdev.h: the device the player used last (on by default; HOS_PAD_KBM=0 or kbm_prompts=0 turns it off), set on edges only ---- */
 static volatile LONG lastdev_v, lastdev_g;
+int hos_swkbd_on(void);   /* nn_swkbd.c */
 int pad_kbm_prompts(void) {
     static int v = -1;
     if (v < 0) v = getenv("HOS_PAD_KBM") ? atoi(getenv("HOS_PAD_KBM")) != 0 : hos_ini_option("kbm_prompts", 1) != 0;
@@ -115,6 +116,21 @@ int pad_lastdev(void) {
     return forced ? forced : (int)lastdev_v;
 }
 uint32_t pad_lastdev_gen(void) { return (uint32_t)lastdev_g; }
+
+static volatile LONG xinput_pads;   /* connected XInput pads at the last pads_read */
+/* SDL and XInput can both count one pad; callers only test > 0 */
+int hos_pads_present(void) {
+    int hos_sdl_pad_count(void);
+    return hos_sdl_pad_count() + (int)xinput_pads;
+}
+
+/* Whether a controller is attached and is the player's last device: nn::swkbd's host overlay uses the
+   controller grid only then, and otherwise the text box. */
+int hos_pad_attached(void) {
+    if (hos_pads_present() <= 0) return 0;
+    if (pad_kbm_prompts() && pad_lastdev() == PAD_LASTDEV_KBM) return 0;
+    return 1;
+}
 
 int hos_mouse_take(int32_t *dx, int32_t *dy);   /* display.c */
 
@@ -563,17 +579,32 @@ static uint32_t script_to_pad_raw(uint64_t sb, const int32_t ss[4]) {
 }
 
 static volatile LONG pad_raw_now;   /* the gamepads' inputs at the last read, 1 << HOS_PAD_* */
+static volatile LONG scripted_pad_raw;   /* the scripted press last read; pads_read keeps it in pad_raw_now */
+static volatile LONG64 scripted_pad_until_ns;   /* how long the scripted press stays in pad_raw_now while the game reads no input */
 uint32_t hos_pad_raw(void) { return (uint32_t)pad_raw_now; }
+/* While ShowKeyboard waits, the game calls no read_input(), so its wait loop runs this read for menu_tick.
+   pads_read's statics and SDL state take one reader at a time. */
+static SRWLOCK pads_lk = SRWLOCK_INIT;
+
+/* nn::swkbd sets this after its overlay closes: the button that closed it (DONE/CANCEL) must not reach the
+   game on the first read_input() after WaitThread returns. read_input() folds it into after_menu. */
+static volatile LONG pad_eat_until_release, keys_eat_until_release;
+void hos_pad_eat_until_release(void) {
+    InterlockedExchange(&pad_eat_until_release, 1);
+    InterlockedExchange(&keys_eat_until_release, 1);
+}
 
 static void pads_read(uint64_t *buttons, int32_t stick[4]) {
     static int64_t next_read, retry[XUSER_MAX_COUNT];
     static int was_connected[XUSER_MAX_COUNT];
     static uint64_t cached_buttons;
     static int32_t cached_stick[4];
+    AcquireSRWLockExclusive(&pads_lk);
     const int64_t now = hos_now_ns();
     if (now < next_read) {
         *buttons |= cached_buttons;
         stick_max(stick, cached_stick);
+        ReleaseSRWLockExclusive(&pads_lk);
         return;
     }
     next_read = now + 2000000;
@@ -613,7 +644,14 @@ static void pads_read(uint64_t *buttons, int32_t stick[4]) {
         hid_xinput_read(&xs.Gamepad, rx_option(16, 0), rx_option(17, 0), &raw, v);
         stick_max(s, v);
     }
-    InterlockedExchange(&pad_raw_now, (LONG)((uint32_t)raw | stick_menu_bits(s)));
+    {
+        LONG n = 0;
+        for (int p = 0; p < XUSER_MAX_COUNT; p++) n += was_connected[p] != 0;
+        InterlockedExchange(&xinput_pads, n);
+    }
+    const uint32_t sr = now < (int64_t)InterlockedCompareExchange64(&scripted_pad_until_ns, 0, 0)
+                        ? (uint32_t)scripted_pad_raw : 0;
+    InterlockedExchange(&pad_raw_now, (LONG)((uint32_t)raw | stick_menu_bits(s) | sr));
     if (pad_kbm_prompts()) {
         static uint64_t pprev;
         if (pad_edge(raw, s, &pprev)) lastdev_pad();
@@ -627,12 +665,53 @@ static void pads_read(uint64_t *buttons, int32_t stick[4]) {
     memcpy(cached_stick, s, sizeof s);
     *buttons |= b;
     stick_max(stick, s);
+    ReleaseSRWLockExclusive(&pads_lk);
 }
 
 /* Whether the controllers count while another window is in front: HOS_INPUT_BACKGROUND=1 or 0 decides when it is set,
    otherwise the Insert menu's "Controller in background" row */
 static int pads_in_background(const char *env, int menu) {
     return env ? atoi(env) != 0 : menu != 0;
+}
+/* (HOS_INPUT_SCRIPT_BACKGROUND set: scripted input counts while the game is in the background; logged once) */
+static int scripted_bg_on(void) {
+    static volatile LONG v = -1;
+    LONG prev = InterlockedCompareExchange(&v, 0, 0);
+    if (prev < 0) {
+        const LONG on = getenv("HOS_INPUT_SCRIPT_BACKGROUND") != NULL;
+        prev = InterlockedCompareExchange(&v, on, -1);
+        if (prev == -1) {
+            if (on) hos_log("hid: scripted input runs with the game in the background (HOS_INPUT_SCRIPT_BACKGROUND)");
+            return on;
+        }
+    }
+    return prev != 0;
+}
+/* 0: HOS_INPUT_BACKGROUND unset, 1: =0, 2: !=0; read once, atomically published */
+static int bg_pads_on(void) {
+    static volatile LONG v = -1;
+    LONG val = InterlockedCompareExchange(&v, 0, 0);
+    if (val < 0) {
+        const char *env = getenv("HOS_INPUT_BACKGROUND");
+        const LONG nv = env == NULL ? 0 : (atoi(env) != 0 ? 2 : 1);
+        const LONG prev = InterlockedCompareExchange(&v, nv, -1);
+        val = prev == -1 ? nv : prev;
+    }
+    return pads_in_background(val == 0 ? NULL : val == 2 ? "1" : "0", rx_option(4, 0));
+}
+
+/* poll the pads from a thread that is not the game's: nn::swkbd's WaitThread. pads_read updates pad_raw_now
+   (and lastdev_pad) and throttles itself to one read per 2 ms. */
+void hos_pad_poll_raw(void) {
+    if (!game_in_front() && !scripted_bg_on() && !bg_pads_on()) {
+        const uint32_t sr = hos_now_ns() < (int64_t)InterlockedCompareExchange64(&scripted_pad_until_ns, 0, 0)
+                            ? (uint32_t)InterlockedCompareExchange(&scripted_pad_raw, 0, 0) : 0;
+        InterlockedExchange(&pad_raw_now, (LONG)sr);
+        return;
+    }
+    uint64_t b = 0;
+    int32_t st[4] = {0};
+    pads_read(&b, st);
 }
 
 #ifndef VK_XBUTTON1
@@ -694,6 +773,15 @@ static void keys_frame(void) {
     frame = f, at = now;
     keys_epoch = (keys_epoch + 1) & 0x3fffffff;
 }
+static void read_pads_gated(uint64_t *buttons, int32_t stick[4], uint64_t s_raw, int *after_menu) {
+    uint64_t pb = 0;
+    int32_t ps[4] = {0};
+    pads_read(&pb, ps);
+    if (s_raw) InterlockedOr(&pad_raw_now, (LONG)s_raw);
+    if (rx_option(1, 0)) *after_menu = 1;
+    else if (*after_menu && !pad_raw_now) *after_menu = 0;
+    if (!*after_menu) { *buttons |= pb; stick_max(stick, ps); }
+}
 static void read_input(uint64_t *buttons, int32_t stick[4]) {
     keys_frame();
     *buttons = 0;
@@ -707,14 +795,21 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
         if (vk_fresh) lastdev_set(PAD_LASTDEV_KBM);
     }
     const uint32_t s_raw = script_to_pad_raw(sb, ss);
+    if (s_raw && hos_swkbd_on()) {   /* (HOS_SWKBD: the OSK reads the script through pad_raw_now) */
+        InterlockedExchange(&scripted_pad_raw, (LONG)s_raw);
+        InterlockedExchange64(&scripted_pad_until_ns, (LONG64)(hos_now_ns() + 50000000LL));
+    } else {
+        InterlockedExchange(&scripted_pad_raw, 0);
+    }
     static int64_t scr_solo_since;
     static int scr_chord_sup;
     uint64_t s_filt = s_raw;
     chord_filter(&s_filt, hos_now_ns(), &scr_solo_since, &scr_chord_sup);
     if (!(s_filt & (1ULL << HOS_PAD_BACK))) sb &= ~(1ULL << B_MINUS);
     if (!(s_filt & (1ULL << HOS_PAD_START))) sb &= ~(1ULL << B_PLUS);
-    static int scr_after_menu;
-    if (rx_option(1, 0)) scr_after_menu = 1;
+    static int scr_after_menu, after_menu;
+    const int eat_pad = InterlockedExchange(&pad_eat_until_release, 0) != 0;
+    if (rx_option(1, 0) || eat_pad) scr_after_menu = after_menu = 1;
     else if (scr_after_menu && !s_raw) scr_after_menu = 0;
     if (!scr_after_menu) { *buttons |= sb; stick_max(stick, ss); }
     /* A scripted run (a test) takes no input from the player's devices until 5 s after its last press (a variable
@@ -729,42 +824,26 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
         if (input_keys_on()) script_keys(buttons, stick);
         return;
     }
-    /* (afterglow, issue 389) A scripted press (HOS_INPUT_SCRIPT, HOS_INPUT_LIVE) is the test's own, not the
-       player's: it counts with the game's window behind another one, so a test run can drive the game on one
-       monitor while the player works in the front window. HOS_INPUT_BACKGROUND still decides the pads. */
-    static int scripted_background = -1;
-    if (scripted_background < 0) {
-        scripted_background = getenv("HOS_INPUT_SCRIPT_BACKGROUND") != NULL;
-        if (scripted_background) hos_log("hid: scripted input runs with the game in the background (HOS_INPUT_SCRIPT_BACKGROUND)");
-    }
-    if (!game_in_front() && !scripted_background) {   /* (the pads alone, when the player asked for them behind other windows) */
-        static const char *env;
-        static int looked;
-        if (!looked) looked = 1, env = getenv("HOS_INPUT_BACKGROUND");
-        if (pads_in_background(env, rx_option(4, 0))) pads_read(buttons, stick);
+    /* The pads alone run behind another window when asked for (HOS_INPUT_BACKGROUND or the menu's row);
+       the keyboard and mouse stay with the front window. */
+    if (!game_in_front() && !scripted_bg_on()) {
+        if (bg_pads_on()) read_pads_gated(buttons, stick, s_raw, &after_menu);
         else InterlockedExchange(&pad_raw_now, (LONG)s_raw);
         if (input_keys_on()) script_keys(buttons, stick);
         return;
     }
-    {   /* (afterglow) while the Insert menu is open the pads are its own, as the keyboard is (key()), and after it
-           closed until they are let go (the press that closed it never reaches the game) */
-        uint64_t pb = 0;
-        int32_t ps[4] = {0};
-        pads_read(&pb, ps);
-        if (s_raw) InterlockedOr(&pad_raw_now, (LONG)s_raw);
-        static int after_menu;
-        if (rx_option(1, 0)) after_menu = 1;
-        else if (after_menu && !pad_raw_now) after_menu = 0;
-        if (!after_menu) {
-            *buttons |= pb;
-            stick_max(stick, ps);
-        }
-    }
+    /* (afterglow) while the Insert menu is open the pads are its own, as the keyboard is (key()), and after it
+       closed until they are let go (the press that closed it never reaches the game) */
+    read_pads_gated(buttons, stick, s_raw, &after_menu);
     binds_load();   /* (the keys: hid_key_default's, or afterglow_options.ini's; the mouse's buttons once its capture is known) */
+    /* the keys too stay out of the game after a menu or the OSK closed until they are let go (Enter is PLUS) */
+    static int keys_after_menu;
+    const int menu_now = rx_option(1, 0);
+    if ((menu_now && hos_swkbd_on()) || InterlockedExchange(&keys_eat_until_release, 0)) keys_after_menu = 1;
     uint64_t kb = 0;   /* (the keys' and the mouse's buttons, for pad_lastdev) */
     for (int i = 0; i < HOS_SW_N; i++)
         if (bound_down(i, 0)) kb |= 1ULL << i;
-    *buttons |= kb;
+    if (!keys_after_menu) *buttons |= kb;
     int32_t mouse[4] = {0};
     /* the mouse's motion: the camera itself (mouse_native.c) with the menu's Mouse camera on Native, else the right
        stick; also the stick while no camera has been found (mouse_native.c gives the motion back) */
@@ -788,10 +867,24 @@ static void read_input(uint64_t *buttons, int32_t stick[4]) {
     if (captured)
         for (int i = 0; i < HOS_SW_N; i++)
             if (bound_down(i, 1)) kb |= 1ULL << i;
-    *buttons |= kb;
     int32_t keys[4];
     move_keys(keys, captured);
-    stick_max(stick, keys);
+    if (keys_after_menu && !menu_now) {
+        static int held_logged, lines;
+        if (!kb && !keys[0] && !keys[1] && !keys[2] && !keys[3]) {
+            keys_after_menu = 0;
+            if (held_logged && lines++ < 16) hos_log("hid: held-over keys released");
+            held_logged = 0;
+        } else if (!held_logged && lines < 16) {
+            lines++, held_logged = 1;
+            hos_log("hid: keys held over from a menu or the on-screen keyboard (0x%llx) kept from the game until released",
+                    (unsigned long long)kb);
+        }
+    }
+    if (!keys_after_menu) {
+        *buttons |= kb;
+        stick_max(stick, keys);
+    }
     if (pad_kbm_prompts()) {   /* shortcut: the native mouse camera's motion is not counted, only the stick path's */
         static uint64_t kprev;
         for (int k = 0; k < 4; k++)

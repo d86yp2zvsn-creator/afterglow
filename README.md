@@ -43,6 +43,8 @@ From then on, just open the launcher and press **Play**. When a new version come
 
 Controllers and keyboard plus mouse both work, and the on-screen button prompts follow whichever you used last.
 
+When the game asks you to type text, `HOS_SWKBD=1` opens an on-screen keyboard instead of the fallback name: a key grid on a controller, a text box on keyboard and mouse; see [the options page](docs/OPTIONS.md#running).
+
 Ultrawide monitors are picked up automatically. If the HUD or menus look wrong, try the other options in the **Ultrawide** row.
 
 ## Online play

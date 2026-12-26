@@ -206,6 +206,14 @@ int hos_sdl_pads(uint64_t *buttons, int32_t stick[4]) {
     return n;
 }
 
+/* the number of open controllers: shares state_lock with the pad thread (and nn_hid.c/nn_swkbd.c read it) */
+int hos_sdl_pad_count(void) {
+    AcquireSRWLockShared(&state_lock);
+    const int n = state_count;
+    ReleaseSRWLockShared(&state_lock);
+    return n;
+}
+
 /* (U13) the first open controller's family (HOS_PAD_FAMILY_*), 0 with none: the Insert menu's button prompts draw the
    mark of the button the player's thumb presses, which for a Nintendo pad is not the letter the game's hint names. */
 int hos_pad_family(void) {

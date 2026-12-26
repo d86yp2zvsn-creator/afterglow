@@ -35,6 +35,7 @@
 // bytes itself); by path, because host/posix is not on the Windows include list (its windows.h is the shim)
 #include "../../host/posix/menu_font_serif.h"
 #endif
+#include "../../host/swkbd_text.h"
 
 #ifdef _WIN32
 #define NOMINMAX
@@ -434,6 +435,7 @@ int tab_row_to_global(int t, int local_idx) {
 }
 
 std::atomic<bool> open_now{false};
+std::atomic<bool> swkbd_ui{false};   // the software keyboard overlay owns the screen and input
 bool menu_refresh = false;
 // (a value too long for its row, a GPU's name: the selected row's slides through it, a character a step, resting at
 // each end; the other rows end it with "...". paint_menu says how far it can slide, menu_tick moves it)
@@ -2039,7 +2041,9 @@ void menu_set_gpu_count(int count) {
     gpu_device_at_start = opts.gpu_device;
 }
 
-bool menu_is_open() { return open_now.load(std::memory_order_relaxed) || plugin_overlay_takes_input(); }
+bool menu_is_open() {
+    return open_now.load(std::memory_order_relaxed) || swkbd_ui.load(std::memory_order_relaxed) || plugin_overlay_takes_input();
+}
 
 void menu_note_frame(bool game_frame) {
     shown_frames.fetch_add(1, std::memory_order_relaxed);
@@ -2095,8 +2099,288 @@ void menu_option_set(int id, int value) {
     save();
 }
 
+// ---- the software keyboard overlay: 6 columns x 7 rows (A-Z, 0-9, SPACE, BACK, DONE, CANCEL, SHIFT) ----
+constexpr int kSwkbdCols = 6, kSwkbdRows = 7;
+static const char* const kSwkbdKeys[kSwkbdRows][kSwkbdCols] = {
+    {"A", "B", "C", "D", "E", "F"},
+    {"G", "H", "I", "J", "K", "L"},
+    {"M", "N", "O", "P", "Q", "R"},
+    {"S", "T", "U", "V", "W", "X"},
+    {"Y", "Z", "0", "1", "2", "3"},
+    {"4", "5", "6", "7", "8", "9"},
+    {"SPACE", "BACK", "DONE", "CANCEL", "SHIFT", ""},
+};
+static int swkbd_sel = 0, swkbd_seq_seen = 0;
+static bool swkbd_shift = false;   // false: uppercase labels (the grid's default), true: lowercase letters
+static std::string swkbd_text, swkbd_header, swkbd_sub, swkbd_guide;
+static bool swkbd_redraw = false;
+static int swkbd_max = 0, swkbd_min = 0;   // the game's length limits, in UTF-16 units
+static bool swkbd_refused = false;   // DONE was pressed below the minimum: the field says so until the text changes
+static bool swkbd_kbd = false;   // a text box for keyboard players; the first pad press turns it into the grid
+
+static size_t swkbd_units(const std::string& t) { return swkbd_utf8_units(t.c_str()); }
+// UTF-8 text through GDI: the real one reads TextOutA in the ANSI code page
+static void text_out(HDC dc, int x, int y, const std::string& t) {
+#ifdef _WIN32
+    wchar_t w[512];
+    const int n = MultiByteToWideChar(CP_UTF8, 0, t.data(), (int)t.size(), w, 512);
+    TextOutW(dc, x, y, w, n);
+#else
+    TextOutA(dc, x, y, t.c_str(), (int)t.size());
+#endif
+}
+
+static void paint_swkbd(HDC dc, uint32_t w, uint32_t h, int s) {
+    vgrad(dc, 0, 0, (int)w, (int)h, kPanelTop, kPanelBottom);
+    SetBkMode(dc, TRANSPARENT);
+    HFONT title = font(22 * s, FW_SEMIBOLD, true), body = font(16 * s, FW_NORMAL), meta = font(14 * s, FW_NORMAL);
+    HGDIOBJ old = SelectObject(dc, title);
+    vgrad(dc, 0, 0, (int)w, 36 * s, kTitleTop, kTitleBottom);
+    fill(dc, 0, 34 * s, (int)w, 2 * s, kRuleWarm);
+    SetTextColor(dc, kTextWarm);
+    const char* heading = "Text Entry";
+    TextOutA(dc, 16 * s, 7 * s, heading, (int)strlen(heading));
+    SelectObject(dc, meta);
+    SetTextColor(dc, kTextMuted);
+    if (!swkbd_header.empty()) {
+        text_out(dc, 16 * s, 39 * s, swkbd_header.substr(0, swkbd_utf8_fit(swkbd_header.c_str(), 72)));
+    }
+    if (!swkbd_sub.empty()) {
+        text_out(dc, 16 * s, 55 * s, swkbd_sub.substr(0, swkbd_utf8_fit(swkbd_sub.c_str(), 72)));
+    }
+    if (!swkbd_guide.empty() && swkbd_text.empty()) {
+        text_out(dc, 16 * s, 71 * s, swkbd_guide.substr(0, swkbd_utf8_fit(swkbd_guide.c_str(), 84)));
+    }
+    // the text field
+    const int fy = 90 * s, fh = 30 * s;
+    fill(dc, 16 * s, fy, (int)w - 32 * s, fh, kFieldFill);
+    frame(dc, 16 * s, fy, (int)w - 32 * s, fh, std::max(1, s), kFieldEdge);
+    SelectObject(dc, body);
+    SetTextColor(dc, kTextWarm);
+    std::string shown = swkbd_text.size() > 56 ? swkbd_text.substr(swkbd_utf8_fit(swkbd_text.c_str(), swkbd_text.size() - 56)) : swkbd_text;
+    if (shown.empty()) shown = "(empty)";
+    text_out(dc, 24 * s, fy + 7 * s, shown);
+    {   // the count against the limit, or why DONE did nothing
+        char note[64];
+        const int need = std::max(swkbd_min, 1);
+        if (swkbd_refused) snprintf(note, sizeof note, "at least %d character%s", need, need == 1 ? "" : "s");
+        else snprintf(note, sizeof note, "%zu/%d", swkbd_units(swkbd_text), swkbd_max);
+        SIZE nz{};
+        GetTextExtentPoint32A(dc, note, (int)strlen(note), &nz);
+        SetTextColor(dc, swkbd_refused ? kAmber : kTextMuted);
+        TextOutA(dc, (int)w - 24 * s - nz.cx, fy + 7 * s, note, (int)strlen(note));
+    }
+    if (swkbd_kbd) {
+        SelectObject(dc, body);
+        SetTextColor(dc, kTextMuted);
+        const char* hint = "Enter confirm   Esc cancel";
+        TextOutA(dc, 16 * s, 126 * s, hint, (int)strlen(hint));
+        SelectObject(dc, old);
+        DeleteObject(meta);
+        DeleteObject(title);
+        DeleteObject(body);
+        return;
+    }
+    // the key grid
+    const int gap = 6 * s, grid_y = 128 * s;
+    const int cw = ((int)w - 32 * s - (kSwkbdCols - 1) * gap) / kSwkbdCols, ch = 42 * s;
+    HFONT key_font = font(15 * s, FW_NORMAL);
+    SelectObject(dc, key_font);
+    for (int r = 0; r < kSwkbdRows; r++) {
+        for (int c = 0; c < kSwkbdCols; c++) {
+            const char* k = kSwkbdKeys[r][c];
+            if (!k || !*k) continue;
+            char lower[2] = {0};
+            const char* label = k;
+            if (swkbd_shift && k[0] >= 'A' && k[0] <= 'Z' && !k[1]) {
+                lower[0] = (char)(k[0] - 'A' + 'a');
+                label = lower;
+            }
+            const int x = 16 * s + c * (cw + gap), y = grid_y + r * (ch + 4 * s);
+            const bool sel = r * kSwkbdCols + c == swkbd_sel;
+            vgrad3(dc, x, y, cw, ch, sel ? kSelTop : kBarTop, sel ? kSelMid : kBarMid, sel ? kSelBot : kBarBot);
+            frame(dc, x, y, cw, ch, std::max(1, s), sel ? kAmber : kBarEdge);
+            SetTextColor(dc, sel ? kTextWarm : RGB(214, 202, 190));
+            SIZE sz{};
+            GetTextExtentPoint32A(dc, label, (int)strlen(label), &sz);
+            TextOutA(dc, x + (cw - sz.cx) / 2, y + (ch - sz.cy) / 2, label, (int)strlen(label));
+        }
+    }
+    SelectObject(dc, body);
+    SetTextColor(dc, kTextMuted);
+    // the physical buttons swkbd_tick reads, named for the pad's family
+    static const char* const shape[4] = {"Cross", "Circle", "Square", "Triangle"};
+    const int fam = pad_family_now();
+    auto face = [&](int pos) -> std::string {
+        const int mk = pad_glyph_mark(fam, pos);
+        return mk < GLYPH_CROSS ? std::string(1, (char)('A' + mk)) : shape[mk - GLYPH_CROSS];
+    };
+    const bool ps = fam == HOS_PAD_FAMILY_PLAYSTATION, sw = fam == HOS_PAD_FAMILY_SWITCH;
+    const std::string hint = "D-pad/stick move   " + face(HOS_PAD_SOUTH) + " select   " + face(HOS_PAD_EAST) + " backspace   " +
+                             (ps ? "Options" : sw ? "+" : "Menu") + " submit   " + (ps ? "Share/Create" : sw ? "-" : "View") + " cancel";
+    TextOutA(dc, 16 * s, 464 * s, hint.c_str(), (int)hint.size());
+    SelectObject(dc, old);
+    DeleteObject(meta);
+    DeleteObject(key_font);
+    DeleteObject(title);
+    DeleteObject(body);
+}
+static void redraw_swkbd(int s) {
+    gdi_draw(menu_bmp, 640u * s, (swkbd_kbd ? 148u : 500u) * s, paint_swkbd, s);
+}
+
+static void swkbd_backspace() {
+    if (!swkbd_text.empty()) swkbd_text.resize(swkbd_utf8_fit(swkbd_text.c_str(), swkbd_text.size() - 1));
+}
+
+static void swkbd_hide(void) {
+    swkbd_ui = false;
+    swkbd_seq_seen = 0;
+    swkbd_shift = false;
+    swkbd_redraw = false;
+    if (app_window()) PostMessageA(app_window(), WM_APP + 9, plugin_overlay_takes_input(), 0);   // (a plugin text box keeps its input)
+    if (app_window()) PostMessageA(app_window(), WM_APP + 8, plugin_overlay_takes_input(), 0);
+}
+static void swkbd_complete(int result) {
+    if (host && host->swkbd_finish) host->swkbd_finish(swkbd_seq_seen, result, result == 0 ? swkbd_text.c_str() : "");
+    logf("swkbd: overlay %s (%zu bytes)", result ? "cancel" : "submit", swkbd_text.size());
+    swkbd_hide();
+}
+
+// appends a code point at a time while it fits the game's limit (and the host's 1000-byte copy)
+static void swkbd_append(const std::string& add) {
+    static int logged;
+    size_t dropped = 0, units = swkbd_units(swkbd_text);
+    for (size_t i = 0; i < add.size();) {
+        uint32_t cp;
+        const size_t len = swkbd_utf8_next((const unsigned char*)add.c_str() + i, &cp), u = cp >= 0x10000 ? 2 : 1;
+        if (units + u <= (size_t)swkbd_max && swkbd_text.size() + len <= 1000) swkbd_text.append(add, i, len), units += u;
+        else dropped++;
+        i += len;
+    }
+    if (dropped && logged++ < 8) logf("swkbd: input clamped at max length %d (%zu dropped)", swkbd_max, dropped);
+    swkbd_refused = false;
+}
+
+// DONE and START: refused below the minimum (empty is always below)
+static bool swkbd_submit() {
+    const size_t n = swkbd_units(swkbd_text);
+    const int need = std::max(swkbd_min, 1);
+    if (n >= (size_t)need) return swkbd_complete(0), true;
+    static int logged;
+    if (logged++ < 8) logf("swkbd: DONE refused: %zu characters, at least %d needed", n, need);
+    swkbd_refused = true;
+    return false;
+}
+
+// the Insert menu's close: a typed FPS value is kept, and the next open starts on the options page
+static void menu_close(const char* why) {
+    fps_commit_buf(true), fps_drop = false;
+    open_now = false;
+    page = 0, listening = 0;
+    logf("menu: closed (%s)", why);
+}
+
+static void swkbd_poll_host() {
+    if (!host || !host->swkbd_pending) return;
+    const int seq = host->swkbd_pending();
+    if (!seq) {
+        if (swkbd_ui.load()) swkbd_hide();
+        return;
+    }
+    if (seq == swkbd_seq_seen) return;
+    if (!host->swkbd_request) return;
+    char init[1024] = {0}, hdr[512] = {0}, sub[512] = {0}, guide[1024] = {0};
+    int len_max = 0, len_min = 0, keyboard = 0;
+    const int got = host->swkbd_request(init, sizeof init, hdr, sizeof hdr, sub, sizeof sub, guide, sizeof guide, &len_max, &len_min, &keyboard);
+    if (got != seq) return;   // (the request timed out or was unplugged before we read it)
+    swkbd_seq_seen = seq;
+    swkbd_max = len_max, swkbd_min = len_min;
+    swkbd_kbd = keyboard != 0;
+    swkbd_text.clear();
+    swkbd_append(init);
+    swkbd_header = hdr;
+    swkbd_sub = sub;
+    swkbd_guide = guide;
+    swkbd_sel = 0;
+    swkbd_shift = false;
+    edit_end(false);
+    edit_text.clear();
+    if (open_now.load()) menu_close("swkbd");
+    swkbd_ui = true;
+    swkbd_redraw = true;
+    typed_chars();
+    if (app_window()) PostMessageA(app_window(), WM_APP + 9, 1, 0);
+    if (app_window()) PostMessageA(app_window(), WM_APP + 8, 1, 0);
+    logf("swkbd: overlay open (request %d, %s)", seq, swkbd_kbd ? "text box" : "grid");
+}
+
+
+static void swkbd_tick(int scale, bool mine, const bool press[17], uint32_t pad_press) {
+    if (swkbd_redraw) {
+        swkbd_redraw = false;
+        redraw_swkbd(scale);
+        return;
+    }
+    bool changed = false;
+    if (mine) {
+        const std::string chars = typed_chars();
+        if (!chars.empty()) {
+            swkbd_append(chars);
+            changed = true;
+        }
+    }
+    if (swkbd_kbd && pad_press) {   // (a stick past the menu threshold counts too, as it does for the prompts)
+        swkbd_kbd = false;
+        if (host && host->swkbd_style) host->swkbd_style(swkbd_seq_seen, 0);
+        logf("swkbd: pad press, text box -> grid");
+        redraw_swkbd(scale);
+        return;
+    }
+    int r = swkbd_sel / kSwkbdCols, c = swkbd_sel % kSwkbdCols;
+    if (!swkbd_kbd) {
+        if (press[1] && r > 0) r--, changed = true;
+        if (press[2] && r < kSwkbdRows - 1) r++, changed = true;
+        if (press[3] && c > 0) c--, changed = true;
+        if (press[4] && c < kSwkbdCols - 1) c++, changed = true;
+    }
+    if (r == kSwkbdRows - 1 && c > 4) c = 4;
+    swkbd_sel = r * kSwkbdCols + c;
+    if (press[8] || press[9] || (pad_press & (1u << HOS_PAD_EAST))) {
+        swkbd_backspace();
+        swkbd_refused = false;
+        changed = true;
+    }
+    if (press[7] || (pad_press & (1u << HOS_PAD_START))) {
+        if (swkbd_submit()) return;
+        changed = true;
+    }
+    if (press[5] || (pad_press & (1u << HOS_PAD_BACK))) {
+        swkbd_complete(0x29F);
+        return;
+    }
+    if (pad_press & (1u << HOS_PAD_SOUTH)) {
+        const char* k = kSwkbdKeys[r][c];
+        if (k && *k) {
+            if (!strcmp(k, "SPACE")) swkbd_append(" "), changed = true;
+            else if (!strcmp(k, "BACK")) swkbd_backspace(), swkbd_refused = false, changed = true;
+            else if (!strcmp(k, "DONE")) { if (swkbd_submit()) return; changed = true; }
+            else if (!strcmp(k, "CANCEL")) { swkbd_complete(0x29F); return; }
+            else if (!strcmp(k, "SHIFT")) { swkbd_shift = !swkbd_shift; changed = true; }
+            else if (k[0] >= 'A' && k[0] <= 'Z' && !k[1]) {
+                const char one[2] = {swkbd_shift ? (char)(k[0] - 'A' + 'a') : k[0], 0};
+                swkbd_append(one);
+                changed = true;
+            } else swkbd_append(k), changed = true;
+        }
+    }
+    if (changed) redraw_swkbd(scale);
+}
+
+static void fps_tick(int scale);
 void menu_tick() {
     fullscreen_tick();
+    swkbd_poll_host();
     enum { K_N = 17 };
     static bool held[K_N];
     static const int keys[K_N] = {VK_INSERT, VK_UP, VK_DOWN, VK_LEFT, VK_RIGHT, VK_ESCAPE, VK_F1,   // (F1: for keyboards without Insert)
@@ -2122,7 +2406,8 @@ void menu_tick() {
     // (afterglow) the gamepads, by position: Home, or Select and Start together, as Insert; the D-pad as the arrows,
     // the bottom face button as Enter, the right one as Esc (not while a binding waits for its button)
     static uint32_t pad_held = 0;
-    const uint32_t raw = host && host->pad_raw ? host->pad_raw() : 0, pad_press = raw & ~pad_held;
+    const uint32_t raw = host && host->pad_raw ? host->pad_raw() : 0;
+    uint32_t pad_press = raw & ~pad_held;
     // (M1) which input drew the menu last: the hint line shows the pad's buttons after a pad press, the keys' names otherwise
     bool key_press = false;
     for (int i = 0; i < K_N; i++) key_press = key_press || press[i];
@@ -2158,20 +2443,27 @@ void menu_tick() {
         last_poll = t;
         if (stalled && gap_logged++ < 8) logf("vk: menu: %.0f ms since the last poll, held keys restart", (double)gap / 1e6);
         for (int i = 1; i <= 4; i++) {
-            const bool down = held[i] || (open_now.load() && listening != 1 && ((raw >> pads[i] & 1) || (raw >> lstick[i] & 1)));
+            const bool down = held[i] || ((open_now.load() || swkbd_ui.load()) && listening != 1 && ((raw >> pads[i] & 1) || (raw >> lstick[i] & 1)));
             if (!down) { held_since[i] = 0; continue; }
             if (stalled && held_since[i]) { held_since[i] = t, next_repeat[i] = t + 350000000LL; continue; }
             if (!held_since[i]) { held_since[i] = t, next_repeat[i] = t + 350000000LL; continue; }
-            if (t >= next_repeat[i] && open_now.load() && listening == 0) {
+            if (t >= next_repeat[i] && (open_now.load() || swkbd_ui.load()) && listening == 0) {
                 press[i] = true;
                 next_repeat[i] = t + (t - held_since[i] > 1500000000LL ? 33000000LL : 83000000LL);
             }
         }
     }
-    if (open_now.load() && listening != 1) {
+    if ((open_now.load() || swkbd_ui.load()) && listening != 1) {
         press[1] |= pad(HOS_PAD_UP) || pad(24), press[2] |= pad(HOS_PAD_DOWN) || pad(25);
         press[3] |= pad(HOS_PAD_LEFT) || pad(26), press[4] |= pad(HOS_PAD_RIGHT) || pad(27);
+    }
+    if (open_now.load() && listening != 1) {
         press[5] |= pad(HOS_PAD_EAST), press[7] |= pad(HOS_PAD_SOUTH);
+    }
+    if (swkbd_ui.load()) {
+        swkbd_tick(scale_of(dev.swap_extent.height), mine, press, pad_press);
+        fps_tick(scale_of(dev.swap_extent.height));
+        return;
     }
     {   // RX_VK_MENU_SCRIPT (test runs, which never have the focus): timed menu keys,
         // "<seconds>:<INS|F1|UP|DOWN|LEFT|RIGHT|ESC|ENTER|Q|E|TAB|PGUP|PGDN|HOME|END>,..."
@@ -2469,11 +2761,7 @@ void menu_tick() {
             }
         }
         if (press[5] && !press[15] && cur_tab == TAB_PLUGIN && plug_page) plug_open(plug_parent), press[5] = false, changed = true;
-        if (press[5]) {   // (Esc, and Home through press[5]: the log names the key that closed it)
-            fps_commit_buf(true), fps_drop = false;
-            open_now = false;
-            logf("menu: closed (%s)", pad(HOS_PAD_EAST) ? "pad B" : press[15] ? "home" : "esc");
-        }
+        if (press[5]) menu_close(pad(HOS_PAD_EAST) ? "pad B" : press[15] ? "home" : "esc");   // (Esc, and Home through press[5])
         // (the tabs: LB and RB, Q and E, or Tab)
         if (tab_left || tab_right || press[1] || press[2]) fps_commit_buf(true), fps_drop = false;
         if (tab_left) cur_tab = (cur_tab + tabs_shown() - 1) % tabs_shown(), changed = true;
@@ -2535,6 +2823,10 @@ void menu_tick() {
             PostMessageA(app_window(), WM_APP + 8, (WPARAM)free, 0);
         }
     }
+    fps_tick(scale);
+}
+
+static void fps_tick(int scale) {
     if (opts.show_fps) {
         static int64_t next = 0, last_game = 0, last_shown = 0;
         const int64_t now = prof_now();
@@ -2568,7 +2860,7 @@ void menu_record(VkCommandBuffer cmd, VkImage dst, int slot, uint32_t w, uint32_
         if (fw) copy_over(cmd, dst, fps_bmp, ups[dst_rgba ? 1 : 0][1][slot], (int)w - (int)fw - (int)(12 * cur_scale), (int)(10 * cur_scale), w, h,
                           dst_rgba);
     }
-    if (open_now.load(std::memory_order_relaxed)) {
+    if (open_now.load(std::memory_order_relaxed) || swkbd_ui.load(std::memory_order_relaxed)) {
         std::unique_lock lk(bmp_mu);
         const uint32_t mw = menu_bmp.w, mh = menu_bmp.h;
         lk.unlock();

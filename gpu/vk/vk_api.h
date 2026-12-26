@@ -15,7 +15,7 @@
 extern "C" {
 #endif
 
-#define AGVK_API_VERSION 18
+#define AGVK_API_VERSION 19
 
 /* (afterglow) Besides the table below, the DLL looks up by name in the executable's exports (not part of the version):
    int hos_nvn_pool_list(uint64_t *addr, uint64_t *size, uint32_t *flags, int max): the live NVN memory pools with guest
@@ -126,6 +126,13 @@ typedef struct AgVkHost {
     int (*online_check)(const char *door, const char *ca, const char *console, const char *pass, char *msg, size_t size);
     /* the game folder's path as host/hos_paths.h's hos_game_path_a answers it (the game library's, under the loader) */
     uint32_t (*game_path)(char *buf, uint32_t size);
+    /* host/nn_swkbd.c: pending gives the waiting request id or 0; request copies its UTF-8 texts, UTF-16 limits and style (1 text box);
+       finish(seq, 0 submit or 0x29F cancel, UTF-8 text) completes it, ignored once seq is no longer the waiting one */
+    int (*swkbd_pending)(void);
+    int (*swkbd_request)(char *initial, size_t initial_cap, char *header, size_t header_cap,
+                         char *sub, size_t sub_cap, char *guide, size_t guide_cap, int *len_max, int *len_min, int *keyboard);
+    void (*swkbd_finish)(int seq, int result, const char *text);
+    void (*swkbd_style)(int seq, int keyboard);   /* the style the overlay shows now (box -> grid on a pad press) */
 } AgVkHost;
 
 /* what the back end gives the executable: the rx_* functions (gpu/render/rx_nvn.h, rx_core) */

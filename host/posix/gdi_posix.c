@@ -14,6 +14,7 @@
 #include "stb_truetype.h"
 #include "menu_font_serif.h"   /* (M1d) EB Garamond, the menu's serif, as bytes: no file beside the game, no install */
 #include "../hos_paths.h"   /* hos_game_module */
+#include "../swkbd_text.h"
 
 enum { G_DC = 0x47444301, G_BITMAP, G_FONT, G_BRUSH };
 typedef struct { int type; } GObj;
@@ -215,20 +216,30 @@ int SetTextCharacterExtra(HDC hdc, int extra) {
 
 /* ---- text ---- */
 static float scale_of(Face *face, const GFont *f) { return stbtt_ScaleForMappingEmToPixels(&face->info, (float)(f ? f->px : 16)); }
+static size_t gdi_utf8_next(const char *s, int i, int n, uint32_t *cp) {
+    unsigned char b[5] = {0};
+    const int avail = n - i;
+    if (avail > 0) memcpy(b, s + i, (size_t)(avail < 4 ? avail : 4));
+    return swkbd_utf8_next(b, cp);
+}
 static int text_width(const GFont *f, LPCSTR s, int n, int extra) {
     float w = 0;
-    for (int i = 0; i < n; i++) {
-        const int cp = (unsigned char)s[i];
-        Face *face = face_for(f, cp);
-        if (!face) continue;
-        const float sc = scale_of(face, f);
-        int adv, lsb;
-        stbtt_GetCodepointHMetrics(&face->info, cp, &adv, &lsb);
-        w += adv * sc + extra;
-        if (i + 1 < n) {   /* (kerned only within one face: a serif letter against a fallback glyph is not kerned) */
-            const int nx = (unsigned char)s[i + 1];
-            if (face_for(f, nx) == face) w += sc * stbtt_GetCodepointKernAdvance(&face->info, cp, nx);
+    for (int i = 0; i < n;) {
+        uint32_t cp;
+        const size_t len = gdi_utf8_next(s, i, n, &cp);
+        Face *face = face_for(f, (int)cp);
+        if (face) {
+            const float sc = scale_of(face, f);
+            int adv, lsb;
+            stbtt_GetCodepointHMetrics(&face->info, (int)cp, &adv, &lsb);
+            w += adv * sc + extra;
+            if (i + (int)len < n) {   /* (kerned only within one face: a serif letter against a fallback glyph is not kerned) */
+                uint32_t nx;
+                gdi_utf8_next(s, i + (int)len, n, &nx);
+                if (face_for(f, (int)nx) == face) w += sc * stbtt_GetCodepointKernAdvance(&face->info, (int)cp, (int)nx);
+            }
         }
+        i += (int)len;
     }
     return (int)ceilf(w);
 }
@@ -257,19 +268,20 @@ BOOL TextOutA(HDC hdc, int x, int y, LPCSTR s, int n) {
     const int aa = !d->font || d->font->aa;
     const uint32_t tr = d->text & 0xFF, tg = d->text >> 8 & 0xFF, tb = d->text >> 16 & 0xFF;
     float pen = (float)x;
-    for (int i = 0; i < n; i++) {
-        const int cp = (unsigned char)s[i];
-        Face *fa = face_for(d->font, cp);   /* (M1d: per codepoint: the serif when it has the glyph, else the sans) */
-        if (!fa) continue;
+    for (int i = 0; i < n;) {
+        uint32_t cp;
+        const size_t len = gdi_utf8_next(s, i, n, &cp);
+        Face *fa = face_for(d->font, (int)cp);   /* (M1d: per codepoint: the serif when it has the glyph, else the sans) */
+        if (!fa) { i += (int)len; continue; }
         const float sc = scale_of(fa, d->font);
         int adv, lsb, x0, y0, x1, y1;
-        stbtt_GetCodepointHMetrics(&fa->info, cp, &adv, &lsb);
+        stbtt_GetCodepointHMetrics(&fa->info, (int)cp, &adv, &lsb);
         const float sub = pen - floorf(pen);
-        stbtt_GetCodepointBitmapBoxSubpixel(&fa->info, cp, sc, sc, sub, 0, &x0, &y0, &x1, &y1);
+        stbtt_GetCodepointBitmapBoxSubpixel(&fa->info, (int)cp, sc, sc, sub, 0, &x0, &y0, &x1, &y1);
         const int gw = x1 - x0, gh = y1 - y0;
         if (gw > 0 && gh > 0) {
             unsigned char *g = (unsigned char *)malloc((size_t)gw * gh);
-            stbtt_MakeCodepointBitmapSubpixel(&fa->info, g, gw, gh, gw, sc, sc, sub, 0, cp);
+            stbtt_MakeCodepointBitmapSubpixel(&fa->info, g, gw, gh, gw, sc, sc, sub, 0, (int)cp);
             const int ox = (int)floorf(pen) + x0, oy = baseline + y0;
             for (int yy = 0; yy < gh; yy++) {
                 const int py = oy + yy;
@@ -289,10 +301,12 @@ BOOL TextOutA(HDC hdc, int x, int y, LPCSTR s, int n) {
             free(g);
         }
         pen += adv * sc + d->extra;   /* (SetTextCharacterExtra: the extra space after every character, as GDI's) */
-        if (i + 1 < n) {
-            const int nx = (unsigned char)s[i + 1];
-            if (face_for(d->font, nx) == fa) pen += sc * stbtt_GetCodepointKernAdvance(&fa->info, cp, nx);
+        if (i + (int)len < n) {
+            uint32_t nx;
+            gdi_utf8_next(s, i + (int)len, n, &nx);
+            if (face_for(d->font, (int)nx) == fa) pen += sc * stbtt_GetCodepointKernAdvance(&fa->info, (int)cp, (int)nx);
         }
+        i += (int)len;
     }
     return TRUE;
 }
