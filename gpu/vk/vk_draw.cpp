@@ -6079,8 +6079,8 @@ static bool is_f32_vec2plus(VkFormat f) {
     return f == VK_FORMAT_R32G32_SFLOAT || f == VK_FORMAT_R32G32B32_SFLOAT || f == VK_FORMAT_R32G32B32A32_SFLOAT;
 }
 bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d, const Targets& at, const Program& p) {
-    // Size against the active viewport (e.g. 1920x1080 or 2560x1440 inside a 3840x2160 backing target),
-    // rejecting <=1080p and non-candidate draws before abandoning parallel unit recording.
+    // Size against the active viewport (e.g. 1920x1080 or 2560x1440 inside a 3840x2160 backing target);
+    // every read and stream allocation below is tl_unit-safe (matching ui_edge_rewrite), so RX_VK_UNITS stays parallel.
     float eff_w = std::fabs(s.viewport[0][2]), eff_h = std::fabs(s.viewport[0][3]);
     if (eff_w <= 0.0f || eff_h <= 0.0f) eff_w = (float)at.width, eff_h = (float)at.height;
     if (eff_w <= 1920.0f || eff_h <= 1080.0f) return false;
@@ -6093,7 +6093,6 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
     const uint32_t s0 = a0.stream & 15, o0 = a0.offset & 0x3FFF;
     const uint32_t stride = s0 < 15 ? s.vstream[s0].stride : 0;
     if (s0 >= 15 || !s.vbuf[s0].address || stride < o0 + 8 || !is_f32_vec2plus(vertex_format(a0.fmt))) return false;
-    if (tl_unit) throw UnitAbandon{};
     const uint32_t n = (uint32_t)d.count;
     thread_local std::vector<uint8_t> raw;
     raw.resize((size_t)n * stride);
@@ -6115,12 +6114,13 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
     uint32_t su = 0, ou = 0, stru = 0;
     float kw = 1.0f;
     thread_local std::vector<uint8_t> rawu;
-    if (fullscreen && ui_edge_widen_now() && eff_w > target_16_9 + 1.0f) {
+    const bool want_widen = fullscreen && ui_edge_widen_now() && eff_w > target_16_9 + 1.0f;
+    if (want_widen) {
         for (uint32_t j = 1; j < s.nvattr && j < 16; j++) {
             const nvn_va_st aj = *reinterpret_cast<const nvn_va_st*>(&s.vattr[j]);
             const uint32_t sj = aj.stream & 15, oj = aj.offset & 0x3FFF;
             const uint32_t stj = sj < 15 ? s.vstream[sj].stride : 0;
-            if (sj >= 15 || !s.vbuf[sj].address || oj + 8 > stj || !is_f32_vec2plus(vertex_format(aj.fmt))) continue;
+            if (sj >= 15 || !s.vbuf[sj].address || oj + 8 > stj || format_kind(vertex_format(aj.fmt)) != 0) continue;
             rawu.resize((size_t)n * stj);
             if (!memory_read_as_submitted(s.vbuf[sj].address + (uint64_t)d.first * stj, rawu.data(), rawu.size())) continue;
             float lo = 1e9f, hi = -1e9f;
@@ -6143,7 +6143,14 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
                 widen_u = true, su = s0, ou = oq, stru = stride;
                 break;
             }
-        if (widen_u) kw = eff_w / target_16_9;
+        if (widen_u) {
+            kw = eff_w / target_16_9;
+        } else {
+            static std::atomic<int> logged_no_u{0};
+            if (logged_no_u.fetch_add(1, std::memory_order_relaxed) < 6)
+                logf("vk: ui 4k scale %016llx: ultrawide edge fill skipped (no 0..1 u attribute; nvattr %u stride %u)",
+                     (unsigned long long)p.key, s.nvattr, stride);
+        }
     }
     if (!fullscreen) {
         // Only scale sub-rect overlay cards whose drawn aspect is actually squished by ~kx relative to their
@@ -6259,13 +6266,14 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
     } else {
         vkCmdDraw(cmd, n, 1, 0, 0);
     }
-    static int logged_4k;
-    static uint32_t logged_vw, logged_vh;
-    static bool logged_widen;
+    static std::atomic<int> logged_4k{0};
+    static std::atomic<uint64_t> logged_sig{0};
     const uint32_t ivw = (uint32_t)(eff_w + 0.5f), ivh = (uint32_t)(eff_h + 0.5f);
-    if (logged_4k < 4 || (logged_4k < 16 && (ivw != logged_vw || ivh != logged_vh || widen_u != logged_widen))) {
-        logged_4k++;
-        logged_vw = ivw, logged_vh = ivh, logged_widen = widen_u;
+    const uint64_t sig = ((uint64_t)ivw << 33) | ((uint64_t)ivh << 1) | (uint64_t)widen_u;
+    const int nlog = logged_4k.load(std::memory_order_relaxed);
+    if (nlog < 4 || (nlog < 16 && logged_sig.load(std::memory_order_relaxed) != sig)) {
+        logged_4k.fetch_add(1, std::memory_order_relaxed);
+        logged_sig.store(sig, std::memory_order_relaxed);
         logf("vk: ui 4k scale %016llx: %u verts x %.4f..%.4f -> x%g%s (viewport %ux%u, target %ux%u)",
              (unsigned long long)p.key, n, xmin, xmax, sx, widen_u ? " +edge" : "", ivw, ivh, at.width, at.height);
     }
