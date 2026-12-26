@@ -177,6 +177,24 @@ struct KeyHash {
 };
 std::unordered_map<Key, std::unique_ptr<Texture>, KeyHash> textures;
 std::unordered_multimap<uint64_t, Texture*> by_gpu;
+// The textures with gpu_written or vw_listed set, in no order: what texture_flush_to_guest looks through, not all of them.
+// (the place of each in the list beside it. Both change with `textures`, on the same threads and under the same lock)
+std::vector<Texture*> tracked_vw_textures;
+std::unordered_map<const Texture*, size_t> tracked_at;
+void tracked_drop(const Texture* t) {
+    const auto it = tracked_at.find(t);
+    if (it == tracked_at.end()) return;
+    Texture* const last = tracked_vw_textures.back();
+    tracked_vw_textures[it->second] = last;
+    tracked_at[last] = it->second;
+    tracked_vw_textures.pop_back();
+    tracked_at.erase(t);
+}
+/// (after a change of gpu_written or vw_listed)
+void tracked_sync(Texture* t) {
+    if (!t->gpu_written && !t->vw_listed) return tracked_drop(t);
+    if (tracked_at.emplace(t, tracked_vw_textures.size()).second) tracked_vw_textures.push_back(t);
+}
 uint64_t frame_no = 1;
 uint64_t total_bytes = 0;
 
@@ -361,9 +379,9 @@ void tex_pool_run(unsigned n, const std::function<void(unsigned)>& part) {
     std::lock_guard run(tex_pool_run_mu);
     TexPool& p = tex_pool;
     std::unique_lock lk(p.mu);
-    if (p.threads.empty()) {
-        p.n = std::min(n, most);
-        for (unsigned i = 1; i < p.n; i++) p.threads.emplace_back([&p] { p.worker(); });
+    if (const unsigned want = std::min(n, most); p.threads.size() + 1 < want) {   // (grown to the widest run asked for so far, not left at the first's)
+        while (p.threads.size() + 1 < want) p.threads.emplace_back([&p] { p.worker(); });
+        p.n = want;
         logf("vk: texture transform pool: %u threads (RX_VK_TEX_POOL=1)", p.n);
     }
     p.part = &part, p.parts = n, p.next = 1, p.left = n - 1;
@@ -1871,6 +1889,7 @@ void destroy_later(Texture& tex) {
 void vw_forget(const Texture& t);   // (below: a destroyed texture leaves the list of GPU-written ones)
 void forget_gpu(Texture* tex) {
     vw_forget(*tex);
+    tracked_drop(tex);
     auto [a, b] = by_gpu.equal_range(tex->gpu);
     for (auto it = a; it != b; ++it)
         if (it->second == tex) {
@@ -3020,7 +3039,7 @@ Texture* texture_touch(Texture* tex, bool for_sampling) {
         }
         tex->uploaded = true;
         tex->upload_gen = gen;
-        tex->gpu_written = false;
+        if (tex->gpu_written) tex->gpu_written = false, tracked_sync(tex);
         tex->released = false;
     } else {
         tex->uploaded = true;   // (not retried every draw; a write to its memory tries again)
@@ -3534,11 +3553,17 @@ int texture_flush_to_guest(uint64_t lo, uint64_t size, bool own_small) {
     const uint64_t hi = lo + size;
     const auto t0 = std::chrono::steady_clock::now();
     std::vector<Texture*> todo;
-    for (auto& kv : textures) {
-        Texture* t = kv.second.get();
-        if (t->gpu >= hi || t->gpu + t->guest_size <= lo) continue;
-        t->vw_listed = false;
-        if (t->gpu_written && flushable(*t)) todo.push_back(t);
+    for (size_t i = 0; i < tracked_vw_textures.size();) {   // (the others are neither listed nor written)
+        Texture* const t = tracked_vw_textures[i];
+        if (t->gpu < hi && t->gpu + t->guest_size > lo) {
+            t->vw_listed = false;
+            if (!t->gpu_written) {
+                tracked_drop(t);   // (the last one took its place: looked at next)
+                continue;
+            }
+            if (flushable(*t)) todo.push_back(t);
+        }
+        i++;
     }
     {
         std::lock_guard lk(vw_mu);
@@ -3562,7 +3587,7 @@ int texture_flush_to_guest(uint64_t lo, uint64_t size, bool own_small) {
         }
         if (t->gpu < lo || t->gpu + t->guest_size > hi) continue;   // (a part of it: the rest is still only in the image)
         // (its memory is its content now: CPU writes to it count again, and an image made over it uploads it)
-        t->gpu_written = false;
+        t->gpu_written = false, tracked_sync(t);
         t->uploaded = true;
         t->upload_gen = memory_generation();
         watch_tex(t, "written back into its memory");
@@ -3626,7 +3651,7 @@ int texture_flush_for_cpu(const nvn_tex* nt, bool flush, bool read) {
         return -1;
     }
     // (its memory is its content now, as texture_flush_to_guest leaves one)
-    t->gpu_written = false;
+    t->gpu_written = false, tracked_sync(t);
     t->uploaded = true;
     t->upload_gen = memory_generation();
     watch_tex(t, read ? "written back into its memory (a CPU read of it follows)"
@@ -3826,7 +3851,7 @@ int texture_flush_from_ring(const nvn_tex* nt) {
                  (unsigned long long)t->gpu);
         return -1;
     }
-    t->gpu_written = false;
+    t->gpu_written = false, tracked_sync(t);
     t->uploaded = true;
     t->upload_gen = memory_generation();
     watch_tex(t, "written back into its memory (from its copy in the ring)");
@@ -3915,6 +3940,7 @@ void texture_written(Texture* tex) {
                  tex->id, (unsigned long long)tex->gpu, tex->width, tex->height, tex->layers, tex->nvn_format,
                  (unsigned long long)tl_seg, (unsigned long long)tex->upload_seg, (long long)n);
     }
+    const bool tracked = tex->gpu_written || tex->vw_listed;
     vw_note(*tex);
     tex->only_cleared = false;
     if (tex->sparse && !tex->gpu_written) {
@@ -3925,6 +3951,7 @@ void texture_written(Texture* tex) {
     if (!tex->gpu_written || tex->released) tex->first_written = frame_no;
     tex->last_written = frame_no;
     tex->gpu_written = true;
+    if (!tracked) tracked_sync(tex);
     tex->gpu_gen = memory_generation();
     tex->released = false;
     tex->uploaded = true;
@@ -4792,7 +4819,7 @@ void texture_read_texels(const nvn_tex* t, unsigned level, unsigned layer0, cons
         const uint64_t guest = host->gpu_guest(t->gpu);
         if (guest) memory_stamp(guest, t->L.size);
         auto [a, b] = by_gpu.equal_range(t->gpu);
-        for (auto it = a; it != b; ++it) it->second->gpu_written = false, it->second->checked_epoch = 0;
+        for (auto it = a; it != b; ++it) it->second->gpu_written = false, it->second->checked_epoch = 0, tracked_sync(it->second);
     }
 }
 
