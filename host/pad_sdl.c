@@ -24,12 +24,13 @@ enum { BTN_A, BTN_B, BTN_X, BTN_Y, BTN_BACK, BTN_GUIDE, BTN_START, BTN_LSTICK, B
 enum { AX_LX, AX_LY, AX_RX, AX_RY, AX_LT, AX_RT };
 
 #define MAX_PADS 8
-static struct { void *gc; int32_t id; int family; uint16_t rumble_lo, rumble_hi; int64_t rumble_ns; } pads[MAX_PADS];
+static struct { void *gc; int32_t id; int family; char name[64]; uint16_t rumble_lo, rumble_hi; int64_t rumble_ns; } pads[MAX_PADS];
 static SRWLOCK state_lock = SRWLOCK_INIT;
 static uint64_t state_buttons;
 static int32_t state_stick[4];
 static int state_count;
 static int state_family;   /* (U13) the first open controller's HOS_PAD_FAMILY_*, 0 with none */
+static char state_names[MAX_PADS][64];   /* (the open controllers' names, in the order state_count counts them) */
 static volatile LONG rumble_low, rumble_high;   /* 0..65535, set by the vibration HLE */
 
 static int32_t stick_value(int16_t v, int flip) {
@@ -101,6 +102,7 @@ static void pads_poll(void) {
                 pads[slot].gc = gc;
                 pads[slot].id = hos_sdl_pad_id(gc);
                 pads[slot].family = hos_sdl_pad_family(gc);
+                snprintf(pads[slot].name, sizeof pads[slot].name, "%s", hos_sdl_pad_name(gc));
                 pads[slot].rumble_lo = pads[slot].rumble_hi = 0;
                 pads[slot].rumble_ns = 0;
                 /* (U13) the family is what the Insert menu draws its button prompts for: say which it saw, once */
@@ -113,11 +115,12 @@ static void pads_poll(void) {
         uint64_t b = 0;
         int32_t s[4] = {0};
         int count = 0;
+        char names[MAX_PADS][64];
         const uint16_t lo = (uint16_t)rumble_low, hi = (uint16_t)rumble_high;
         for (int i = 0; i < MAX_PADS; i++) {
             void *gc = pads[i].gc;
             if (!gc) continue;
-            count++;
+            memcpy(names[count++], pads[i].name, sizeof names[0]);
             for (int k = BTN_A; k <= BTN_RIGHT; k++)   /* (SDL3's gamepad buttons are in SDL2's order) */
                 if (hos_sdl_pad_button(gc, k)) b |= 1ULL << k;
             if (hos_sdl_pad_axis(gc, AX_LT) > 8000) b |= 1ULL << HOS_PAD_LTRIGGER;
@@ -143,6 +146,7 @@ static void pads_poll(void) {
         memcpy(state_stick, s, sizeof s);
         state_count = count;
         state_family = family;
+        if (count > 0) memcpy(state_names, names, sizeof names[0] * (size_t)count);
         ReleaseSRWLockExclusive(&state_lock);
 }
 
@@ -209,6 +213,16 @@ int hos_pad_family(void) {
     const int f = state_family;
     ReleaseSRWLockShared(&state_lock);
     return f;
+}
+
+/* the open controllers' names into out[0..max), as hos_sdl_pads counts them; returns how many */
+int hos_sdl_pad_names(char (*out)[64], int max) {
+    if (max <= 0) return 0;
+    AcquireSRWLockShared(&state_lock);
+    const int n = state_count < max ? state_count : max;
+    if (n > 0) memcpy(out, state_names, sizeof state_names[0] * (size_t)n);
+    ReleaseSRWLockShared(&state_lock);
+    return n;
 }
 
 /* (IN104) start the controllers as soon as the window exists: the guest's first npad read comes after the Insert

@@ -1,6 +1,6 @@
 //! (afterglow) "Test my controller" backend built directly on host SDL and hid_map rules:
 //! host/hid_map.h (the controls from afterglow_options.ini, XInput) and host/pad_sdl.c + host/hos_sdl.c (SDL, from the game
-//! folder's SDL3.dll), built in with pad_shim.h + hid_ffi.c. What the check shows is what the game reads.
+//! folder's SDL3.dll), from the host library, with hid_ffi.c. What the check shows is what the game reads.
 //!
 //! The log gets "pad check: XInput 0 connected, SDL: 1 controller(s) (<name>)" and the first presses.
 //! Test knobs (off by default): AG_PADTEST_XINPUT=off (XInput not read) or <buttons hex>[,lx,ly,rx,ry,lt,rt] (a scripted
@@ -78,6 +78,7 @@ extern "C" {
     fn ag_hid_bind_name(i: c_int) -> *const c_char;
     fn ag_pad_start_sdl(game_dir: *const c_char);
     fn hos_sdl_pads(buttons: *mut u64, stick: *mut i32) -> c_int; // (host/pad_sdl.c)
+    fn hos_sdl_pad_names(out: *mut [c_char; 64], max: c_int) -> c_int; // (host/pad_sdl.c)
     fn hos_sdl_init(subsystems: u32) -> c_int; // (host/hos_sdl.c)
 }
 
@@ -130,11 +131,7 @@ fn sdl_pads(buttons: &mut u64, stick: &mut [i32; 4]) -> c_int {
 // SAFETY: no pointers; the value is the SDL subsystem mask.
 fn sdl_init(subsystems: u32) -> c_int { unsafe { hos_sdl_init(subsystems) } }
 
-// ---- what host/pad_sdl.c and host/hos_sdl.c take from the game's host (pad_shim.h) ----
-static LINES: Mutex<Vec<String>> = Mutex::new(Vec::new()); // (their log lines, from SDL's thread: the poll passes them on)
-static SDL_NAMES: Mutex<Vec<String>> = Mutex::new(Vec::new()); // (the controllers SDL opened, from those lines)
-static SDL_SAID: AtomicBool = AtomicBool::new(false); // (SDL started, or said why not)
-static SDL_READY: AtomicBool = AtomicBool::new(false);
+// ---- what host/pad_sdl.c and host/hos_sdl.c take from the launcher ----
 static INV_X: AtomicI32 = AtomicI32::new(0);
 static INV_Y: AtomicI32 = AtomicI32::new(0);
 static BACKGROUND: AtomicI32 = AtomicI32::new(0);
@@ -147,58 +144,6 @@ pub(crate) static PAD_ENV: Mutex<()> = Mutex::new(()); // (the tests set the pro
 fn now_ns() -> i64 {
     static T0: OnceLock<Instant> = OnceLock::new();
     T0.get_or_init(Instant::now).elapsed().as_nanos() as i64
-}
-
-/// # Safety
-/// `line` is null or a valid NUL-terminated string for the duration of the call.
-#[no_mangle]
-pub unsafe extern "C" fn ag_pad_log(line: *const c_char) {
-    if line.is_null() {
-        return;
-    }
-    // SAFETY: the C logger passes a valid NUL-terminated line for the call.
-    let s = unsafe { CStr::from_ptr(line) }.to_string_lossy().into_owned();
-    if let Ok(mut names) = SDL_NAMES.lock() {
-        let quoted = s.find('"');
-        let opened = s.rfind("\" connected (SDL)");
-        let closed = s.rfind("\" disconnected (SDL)");
-        if let Some(q) = quoted {
-            if opened.is_some_and(|e| e > q) {
-                names.push(s[q + 1..opened.unwrap()].to_string());
-            } else if let Some(d) = closed {
-                if d > q {
-                    let name = &s[q + 1..d];
-                    if let Some(i) = names.iter().position(|n| n == name) {
-                        names.remove(i);
-                    }
-                }
-            }
-        }
-    }
-    if s.contains("controller support ready") {
-        SDL_READY.store(true, Ordering::Relaxed);
-    }
-    if s.contains("controller support ready") || s.contains("could not start") || s.contains("no SDL") {
-        SDL_SAID.store(true, Ordering::Relaxed);
-    }
-    if let Ok(mut lines) = LINES.lock() {
-        lines.push(s);
-    }
-}
-
-#[no_mangle]
-pub extern "C" fn ag_pad_now_ns() -> i64 {
-    now_ns()
-}
-
-#[no_mangle]
-pub extern "C" fn ag_pad_option(id: c_int, otherwise: c_int) -> c_int {
-    match id {
-        16 => INV_X.load(Ordering::Relaxed),  // (Invert camera X)
-        17 => INV_Y.load(Ordering::Relaxed),  // (Invert camera Y)
-        4 => BACKGROUND.load(Ordering::Relaxed), // (Controller in background)
-        _ => otherwise,
-    }
 }
 
 #[no_mangle]
@@ -470,14 +415,6 @@ impl Check {
         (self.say)(s);
     }
 
-    /// Forwards SDL log lines into diagnostics output.
-    fn pass_lines(&self) {
-        let lines = LINES.lock().map(|mut l| std::mem::take(&mut *l)).unwrap_or_default();
-        for s in lines {
-            self.say(&format!("pad check: {}", s));
-        }
-    }
-
     fn note_press(&mut self, what: String) {
         self.presses += 1;
         self.last.insert(0, what.clone());
@@ -621,11 +558,16 @@ impl Check {
 
     /// SDL's part of the summary ("SDL: 1 controller(s) (DualSense)", "SDL: off (HOS_NO_SDL)").
     pub fn sdl_summary(&self, r: &Reading) -> String {
+        self.sdl_summary_with(r, &sdl_names())
+    }
+
+    pub fn sdl_summary_with(&self, r: &Reading, names: &[String]) -> String {
         if self.sdl != Sdl::Running {
             return format!("SDL: {}", self.sdl_why);
         }
         let mut s = format!("SDL: {} controller(s)", r.sdl_n);
-        let n = sdl_names().join("; ");
+        let take = names.len().min(r.sdl_n.max(0) as usize);
+        let n = names[..take].join("; ");
         if !n.is_empty() {
             s += &format!(" ({})", n);
         }
@@ -677,7 +619,6 @@ impl Check {
     /// Executes one headless poll cycle without a GUI window.
     pub fn poll(&mut self) -> Reading {
         let r = self.read_all();
-        self.pass_lines();
         self.log_changes(&r);
         r
     }
@@ -773,7 +714,6 @@ impl Check {
     pub fn run_hidden(&mut self, seconds: f64) -> usize {
         let t0 = Instant::now();
         let r = self.read_all();
-        self.pass_lines();
         self.say(&format!("pad check: {}", self.summary(&r, true)));
         self.prev.connected = r.connected; // (the pads found now are in the summary; their presses still count)
         self.log_changes(&r);
@@ -784,15 +724,17 @@ impl Check {
             std::thread::sleep(Duration::from_millis(30));
             self.poll();
         }
-        self.pass_lines();
         self.say(&format!("pad check: closed; {} press(es) seen", self.presses));
         self.presses
     }
 }
 
-/// The controllers SDL opened in this process, by name (the window lists them as SDL's).
+/// The controllers SDL has open, by name, in the order host/pad_sdl.c counts them (the window lists them as SDL's).
 pub fn sdl_names() -> Vec<String> {
-    SDL_NAMES.lock().map(|n| n.clone()).unwrap_or_default()
+    let mut buf = [[0 as c_char; 64]; 8];
+    // SAFETY: C writes at most `max` NUL-terminated names into the buffers and returns how many.
+    let n = unsafe { hos_sdl_pad_names(buf.as_mut_ptr(), buf.len() as c_int) }.clamp(0, buf.len() as c_int) as usize;
+    buf[..n].iter().map(|b| unsafe { CStr::from_ptr(b.as_ptr()) }.to_string_lossy().into_owned()).collect()
 }
 
 /// SDL from the game's folder (the game loads it from beside itself, else from the system: hos_sdl.c load_one).
@@ -800,7 +742,6 @@ fn start_sdl(game: &Path) -> (Sdl, String) {
     if !env_text("HOS_NO_SDL").is_empty() {
         return (Sdl::Off, "off (HOS_NO_SDL)".to_string());
     }
-    let already_said = SDL_SAID.load(Ordering::Relaxed); // (a second open in this process: SDL says it once)
     if let Ok(dir) = CString::new(game.to_string_lossy().as_bytes()) {
         pad_start_sdl(&dir);
     }
@@ -808,7 +749,7 @@ fn start_sdl(game: &Path) -> (Sdl, String) {
     let mut st = [0i32; 4];
     sdl_pads(&mut b, &mut st); // (starts SDL's thread; its first scan opens the controllers there are)
     let ready = sdl_init(0x2000) != 0; // (HOS_SDL_GAMEPAD)
-    if ready && !already_said {
+    if ready {
         std::thread::sleep(Duration::from_millis(150)); // (the first scan and poll)
     }
     if ready {
@@ -930,7 +871,7 @@ mod tests {
         let mut c = Check::new(dir.path(), quiet());
         assert_eq!(c.opts.from_file, 1); // (only pad_b= is a control line)
         assert_eq!(c.opts.pad[1], -1);
-        assert_eq!(ag_pad_option(17, 0), 1);
+        assert_eq!(INV_Y.load(Ordering::Relaxed), 1);
         let r = c.read_all();
         assert_eq!(r.pad_sw[0], 0, "the bottom button is unbound: {}", sw_list(r.pad_sw[0]));
         std::env::remove_var("AG_PADTEST_XINPUT");
@@ -964,19 +905,15 @@ mod tests {
         let mut r = Reading::default();
         assert_eq!(c.sdl_summary(&r), "SDL: off (HOS_NO_SDL)");
         assert!(c.summary(&r, false).ends_with("SDL: off (HOS_NO_SDL))."), "{}", c.summary(&r, false));
-        let saved = sdl_names();
-        if let Ok(mut n) = SDL_NAMES.lock() {
-            *n = vec!["DualSense".to_string(), "Xbox One Wireless".to_string()];
-        }
-        assert_eq!(sdl_names(), vec!["DualSense".to_string(), "Xbox One Wireless".to_string()]);
+        let names = ["DualSense".to_string(), "Xbox One Wireless".to_string()];
         c.sdl = Sdl::Running;
         c.sdl_why = String::new();
         r.sdl_n = 2;
-        assert_eq!(c.sdl_summary(&r), "SDL: 2 controller(s) (DualSense; Xbox One Wireless)");
-        if let Ok(mut n) = SDL_NAMES.lock() {
-            *n = saved.clone();
-        }
-        assert_eq!(sdl_names(), saved);
+        assert_eq!(c.sdl_summary_with(&r, &names), "SDL: 2 controller(s) (DualSense; Xbox One Wireless)");
+        assert_eq!(c.sdl_summary_with(&r, &[]), "SDL: 2 controller(s)");
+        r.sdl_n = 0;
+        assert_eq!(c.sdl_summary_with(&r, &names), "SDL: 0 controller(s)");
+        assert!(sdl_names().is_empty());
         std::env::remove_var("AG_PADTEST_XINPUT");
         std::env::remove_var("HOS_NO_SDL");
     }

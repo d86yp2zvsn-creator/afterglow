@@ -425,7 +425,6 @@ def part_pads(launcher_dir, base, work):
         shutil.copyfile(sdl, os.path.join(game, "SDL3.dll"))
         check_run(["--test-controller", "--test-click", "--seconds", "1"], base_env(dict(SDL_NONE, AG_PADTEST_XINPUT="off")),
                   "pads: the game folder's SDL3 started through the game's pad_sdl.c, no controller -> \"no controller found\"",
-                  "pad check: sdl: SDL3", "pad check: hid: SDL controller support ready",
                   "pad check: no controller found (XInput: none, SDL: 0 controller(s))", "pad check: closed; 0 press(es) seen")
         os.remove(os.path.join(game, "SDL3.dll"))
     else:

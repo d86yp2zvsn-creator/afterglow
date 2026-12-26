@@ -2005,9 +2005,10 @@ impl PadsBackend for LivePads {
         for p in 0..4 {
             if r.connected & (1 << p) != 0 { xinput.push(p as u8); }
         }
+        let raw_names = if r.sdl_n > 0 { crate::padcheck::sdl_names() } else { Vec::new() };
         let sdl_pads = if r.sdl_n > 0 {
             let n = r.sdl_n as usize;
-            let mut names = crate::padcheck::sdl_names();
+            let mut names = raw_names.clone();
             if names.len() < n {
                 names.extend((names.len()..n).map(|i| format!("SDL pad {i}")));
             }
@@ -2019,7 +2020,7 @@ impl PadsBackend for LivePads {
         PadSnapshot {
             xinput,
             sdl_pads,
-            sdl: self.check.sdl_summary(&r),
+            sdl: self.check.sdl_summary_with(&r, &raw_names),
             buttons: if r.all_sw == 0 {
                 Vec::new()
             } else {
