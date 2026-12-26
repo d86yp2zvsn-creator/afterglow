@@ -6298,6 +6298,44 @@ static bool ui_4k_scale_enabled() {
 static bool is_f32_vec2plus(VkFormat f) {
     return f == VK_FORMAT_R32G32_SFLOAT || f == VK_FORMAT_R32G32B32_SFLOAT || f == VK_FORMAT_R32G32B32A32_SFLOAT;
 }
+static bool is_f32_attr(VkFormat f) {
+    return f == VK_FORMAT_R32_SFLOAT || is_f32_vec2plus(f);
+}
+static uint32_t vattr_byte_size(VkFormat f) {
+    switch (f) {
+    case VK_FORMAT_R8_UNORM: case VK_FORMAT_R8_SNORM: case VK_FORMAT_R8_UINT: case VK_FORMAT_R8_SINT:
+        return 1;
+    case VK_FORMAT_R16_SFLOAT: case VK_FORMAT_R16_UNORM: case VK_FORMAT_R16_SNORM:
+    case VK_FORMAT_R16_UINT: case VK_FORMAT_R16_SINT:
+    case VK_FORMAT_R8G8_UNORM: case VK_FORMAT_R8G8_SNORM: case VK_FORMAT_R8G8_UINT: case VK_FORMAT_R8G8_SINT:
+        return 2;
+    case VK_FORMAT_R8G8B8_UNORM: case VK_FORMAT_R8G8B8_SNORM: case VK_FORMAT_R8G8B8_UINT: case VK_FORMAT_R8G8B8_SINT:
+        return 3;
+    case VK_FORMAT_R16G16B16_SFLOAT: case VK_FORMAT_R16G16B16_UNORM: case VK_FORMAT_R16G16B16_SNORM:
+    case VK_FORMAT_R16G16B16_UINT: case VK_FORMAT_R16G16B16_SINT:
+        return 6;
+    case VK_FORMAT_R32G32_SFLOAT: case VK_FORMAT_R32G32_UINT: case VK_FORMAT_R32G32_SINT:
+    case VK_FORMAT_R16G16B16A16_SFLOAT: case VK_FORMAT_R16G16B16A16_UNORM: case VK_FORMAT_R16G16B16A16_SNORM:
+    case VK_FORMAT_R16G16B16A16_UINT: case VK_FORMAT_R16G16B16A16_SINT:
+        return 8;
+    case VK_FORMAT_R32G32B32_SFLOAT: case VK_FORMAT_R32G32B32_UINT: case VK_FORMAT_R32G32B32_SINT:
+        return 12;
+    case VK_FORMAT_R32G32B32A32_SFLOAT: case VK_FORMAT_R32G32B32A32_UINT: case VK_FORMAT_R32G32B32A32_SINT:
+        return 16;
+    default:
+        return 4;
+    }
+}
+static bool vattr_range_declared(const NvnState& s, uint32_t stream, uint32_t off, uint32_t len) {
+    for (uint32_t j = 0; j < s.nvattr && j < 16; j++) {
+        const nvn_va_st aj = *reinterpret_cast<const nvn_va_st*>(&s.vattr[j]);
+        if ((aj.stream & 15) != stream) continue;
+        const uint32_t oj = aj.offset & 0x3FFF;
+        const uint32_t sz = vattr_byte_size(vertex_format(aj.fmt));
+        if (off < oj + sz && off + len > oj) return true;
+    }
+    return false;
+}
 bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d, const Targets& at, const Program& p) {
     // Size against the active viewport (e.g. 1920x1080 or 2560x1440 inside a 3840x2160 backing target);
     // every read and stream allocation below is tl_unit-safe (matching ui_edge_rewrite), so RX_VK_UNITS stays parallel.
@@ -6340,7 +6378,7 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
             const nvn_va_st aj = *reinterpret_cast<const nvn_va_st*>(&s.vattr[j]);
             const uint32_t sj = aj.stream & 15, oj = aj.offset & 0x3FFF;
             const uint32_t stj = sj < 15 ? s.vstream[sj].stride : 0;
-            if (sj >= 15 || !s.vbuf[sj].address || oj + 8 > stj || format_kind(vertex_format(aj.fmt)) != 0) continue;
+            if (sj >= 15 || !s.vbuf[sj].address || oj + 4 > stj || !is_f32_attr(vertex_format(aj.fmt))) continue;
             rawu.resize((size_t)n * stj);
             if (!memory_read_as_submitted(s.vbuf[sj].address + (uint64_t)d.first * stj, rawu.data(), rawu.size())) continue;
             float lo = 1e9f, hi = -1e9f;
@@ -6354,6 +6392,7 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
         }
         if (!widen_u)
             for (uint32_t oq = o0 + 8; oq + 8 <= stride; oq += 4) {
+                if (vattr_range_declared(s, s0, oq, 4)) continue;
                 float lo = 1e9f, hi = -1e9f;
                 for (uint32_t i = 0; i < n; i++) {
                     const float* q = reinterpret_cast<const float*>(raw.data() + (size_t)i * stride + oq);
@@ -6411,6 +6450,7 @@ bool ui_4k_scale_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs&
         }
         if (du <= 1e-4f)
             for (uint32_t oq = o0 + 8; oq + 8 <= stride; oq += 4) {
+                if (vattr_range_declared(s, s0, oq, 8)) continue;
                 float ulo = 1e9f, uhi = -1e9f, vlo = 1e9f, vhi = -1e9f;
                 for (uint32_t i = 0; i < n; i++) {
                     const float* q = reinterpret_cast<const float*>(raw.data() + (size_t)i * stride + oq);
@@ -6513,7 +6553,7 @@ bool ui_edge_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d, 
     const nvn_va_st a0 = *reinterpret_cast<const nvn_va_st*>(&s.vattr[0]);
     const uint32_t s0 = a0.stream & 15, o0 = a0.offset & 0x3FFF;
     const uint32_t stride = s0 < 15 ? s.vstream[s0].stride : 0;
-    if (s0 >= 15 || !s.vbuf[s0].address || stride < o0 + 8 || format_kind(vertex_format(a0.fmt)) != 0) {
+    if (s0 >= 15 || !s.vbuf[s0].address || stride < o0 + 8 || !is_f32_vec2plus(vertex_format(a0.fmt))) {
         if (logged++ < 6) logf("vk: ui edge: not widened (stream %u stride %u offset %u fmt %u)", s0, stride, o0, (unsigned)a0.fmt);
         return false;
     }
@@ -6544,7 +6584,7 @@ bool ui_edge_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d, 
         const nvn_va_st aj = *reinterpret_cast<const nvn_va_st*>(&s.vattr[j]);
         const uint32_t sj = aj.stream & 15, oj = aj.offset & 0x3FFF;
         const uint32_t stj = sj < 15 ? s.vstream[sj].stride : 0;
-        if (sj >= 15 || !s.vbuf[sj].address || oj + 8 > stj || format_kind(vertex_format(aj.fmt)) != 0) continue;
+        if (sj >= 15 || !s.vbuf[sj].address || oj + 4 > stj || !is_f32_attr(vertex_format(aj.fmt))) continue;
         std::vector<uint8_t> r2((size_t)n * stj);
         if (!memory_read_as_submitted(s.vbuf[sj].address + (uint64_t)d.first * stj, r2.data(), r2.size())) continue;
         float lo = 1e9f, hi = -1e9f;
@@ -6556,8 +6596,9 @@ bool ui_edge_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d, 
         ui = j, su = sj, ou = oj, stru = stj, rawu.swap(r2);
         break;
     }
-    if (ui == 0xffffffffu)   // (no attribute describes it: scan the rest of attr 0's stride for a float in 0..1 of its own)
+    if (ui == 0xffffffffu)   // (no attribute describes it: scan undeclared slots in attr 0's stride for a float in 0..1)
         for (uint32_t oq = o0 + 8; oq + 8 <= stride; oq += 4) {
+            if (vattr_range_declared(s, s0, oq, 4)) continue;
             float lo = 1e9f, hi = -1e9f;
             for (uint32_t i = 0; i < n; i++) {
                 const float* q = reinterpret_cast<const float*>(raw.data() + (size_t)i * stride + oq);
