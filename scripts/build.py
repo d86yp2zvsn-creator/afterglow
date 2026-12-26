@@ -822,6 +822,28 @@ def build_texpool_extra_chunk(gen_dir, hook_dir, src_path, hooked=None, write=Tr
     return {base: dst}
 
 
+def splice_fixes(gen_dir, build_dir, hooked, texpool_src, a62_srcs, write=True, changed=None, strict=True):
+    """{chunk basename: spliced copy} for the texpool and A62 fix5 splices, read over the hooked copies.
+    strict=False (the converter) turns a builder's exit into a SPLICE_SKIPPED=<builder>: <reason> line."""
+    out = {}
+    builders = (
+        # pool-size knob in f_81c11d30 (host/hos_texpool.c), inert unless HOS_TEXPOOL_EXTRA_MB or HOS_GFPOOL_EXTRA_MB is set.
+        ("texpool", lambda seen: build_texpool_extra_chunk(gen_dir, os.path.join(build_dir, "gen_texpool"),
+                                                          texpool_src, seen, write=write, changed=changed)),
+        # HOS_FIX_A62=5 (default off): all or nothing, a missing second site drops the first too.
+        ("a62", lambda seen: build_a62_fix5_chunks(gen_dir, os.path.join(build_dir, "gen_a62f5"), a62_srcs,
+                                                   seen, write=write, changed=changed)),
+    )
+    for name, build in builders:
+        try:
+            out.update(build({**hooked, **out}))
+        except SystemExit as e:
+            if strict:
+                raise
+            print("SPLICE_SKIPPED=%s: %s" % (name, e.code), flush=True)
+    return out
+
+
 JOBS_MEM_PER_JOB_GB = 1.8
 LIGHT_MEM_PER_JOB_GB = 0.25
 HEAVY_SOURCE_BYTES = 2 << 20
@@ -1039,12 +1061,8 @@ def main():
         hooked_chunks = build_hooked_chunks(gen_dir, os.path.join(build_dir, "gen_hooked"), entry_hooks,
                                             located=located, write=not args.check, changed=would_write)
     if not args.runtime_only:   # (--runtime-only: the sites these splice into are in chunks this gen does not have)
-        # pool-size knob in f_81c11d30 (host/hos_texpool.c), inert unless HOS_TEXPOOL_EXTRA_MB is set.
-        hooked_chunks.update(build_texpool_extra_chunk(gen_dir, os.path.join(build_dir, "gen_texpool"), texpool_src,
-                                                       hooked_chunks, write=not args.check, changed=would_write))
-        # HOS_FIX_A62=5 (default off): the NULL view field inside f_84568500, in a copy of its chunk.
-        hooked_chunks.update(build_a62_fix5_chunks(gen_dir, os.path.join(build_dir, "gen_a62f5"), a62_srcs,
-                                                   hooked_chunks, write=not args.check, changed=would_write))
+        hooked_chunks.update(splice_fixes(gen_dir, build_dir, hooked_chunks, texpool_src, a62_srcs,
+                                          write=not args.check, changed=would_write))
 
     # Collect source files
     chunk_srcs = sorted([

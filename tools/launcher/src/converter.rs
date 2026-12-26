@@ -1412,7 +1412,11 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
         }
     }
     let hook_dir = out.join("sa").join("build").join("gen_hooked");
-    let hooked = splice_entry_hooks(&gen, &hook_dir, &entry_hooks, say).map_err(Fail::failed)?;
+    let mut hooked = splice_entry_hooks(&gen, &hook_dir, &entry_hooks, say).map_err(Fail::failed)?;
+    match splice_fixes_py(bundle, &gen, &out.join("sa").join("build"), &hooked, say) {
+        Ok(m) => hooked.extend(m),
+        Err(e) => say.say(&format!("splices: {e}, the HOS_TEXPOOL_EXTRA_MB, HOS_GFPOOL_EXTRA_MB and HOS_FIX_A62 knobs have no effect")),
+    }
 
     let mut specs: Vec<(String, PathBuf, String, Vec<String>)> = Vec::new();
     let mut chunks: Vec<(String, u64)> = Vec::new();
@@ -1658,6 +1662,13 @@ elif op == "write_game_entry":
     build_lib.write_game_entry(sys.argv[3])
 elif op == "write_game_def":
     build_lib.write_game_def(sys.argv[3])
+elif op == "splice_fixes":
+    import build
+    gen, build_dir = sys.argv[3], sys.argv[4]
+    hooked = json.loads(sys.stdin.read())
+    _, texpool_src, a62_srcs = build.scan_chunks(gen, [])
+    spliced = build.splice_fixes(gen, build_dir, hooked, texpool_src, a62_srcs, strict=False)
+    print("SPLICED=" + json.dumps(spliced), flush=True)
 else:
     raise SystemExit("build_lib: unknown operation: " + op)
 "#;
@@ -1703,6 +1714,38 @@ fn write_game_entry_py(bundle: &Bundle, path: &Path) -> Result<(), String> {
 fn write_game_def_py(bundle: &Bundle, path: &Path) -> Result<(), String> {
     let path_s = show(path);
     run_build_lib(bundle, "write_game_def", &[&path_s], None).map(|_| ())
+}
+
+fn splice_fixes_py(bundle: &Bundle, gen: &Path, build_dir: &Path, hooked: &HashMap<String, PathBuf>,
+                   say: &mut Emitter) -> Result<HashMap<String, PathBuf>, String> {
+    let map: BTreeMap<&str, String> = hooked.iter().map(|(k, v)| (k.as_str(), show(v))).collect();
+    let input = serde_json::to_string(&map).map_err(|e| format!("build_lib splice_fixes: {e}"))?;
+    let (gen_s, build_s) = (show(gen), show(build_dir));
+    let out = run_build_lib(bundle, "splice_fixes", &[&gen_s, &build_s], Some(&input))?;
+    parse_splices(&out, &mut |l: &str| say.say(l))
+}
+
+/// The SPLICED= map from the splice_fixes op; every other line goes to say, SPLICE_SKIPPED= as a warning.
+fn parse_splices(out: &str, say: &mut dyn FnMut(&str)) -> Result<HashMap<String, PathBuf>, String> {
+    let line = out.lines().rev().find(|l| l.starts_with("SPLICED="))
+        .ok_or_else(|| format!("build_lib splice_fixes: missing SPLICED result: {}", out.trim()))?;
+    let map: HashMap<String, String> = serde_json::from_str(line["SPLICED=".len()..].trim())
+        .map_err(|e| format!("build_lib splice_fixes: bad result: {e}"))?;
+    for line in out.lines().map(str::trim_end).filter(|l| !l.is_empty() && !l.starts_with("SPLICED=")) {
+        match line.strip_prefix("SPLICE_SKIPPED=") {
+            Some(rest) => {
+                let (builder, reason) = rest.split_once(": ").unwrap_or((rest, ""));
+                let knob = match builder {
+                    "texpool" => "HOS_TEXPOOL_EXTRA_MB/HOS_GFPOOL_EXTRA_MB",
+                    "a62" => "HOS_FIX_A62",
+                    b => b,
+                };
+                say(&format!("splices: {reason}, the {knob} knob has no effect"));
+            }
+            None => say(line),
+        }
+    }
+    Ok(map.into_iter().map(|(k, v)| (k, PathBuf::from(v))).collect())
 }
 
 // ---- link -----------------------------------------------------------------------------------------------------------
@@ -2576,6 +2619,40 @@ mod tests {
         assert!(err.contains("defined twice"), "{err}");
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn splices_parse_forwards_lines_and_warns_on_skips() {
+        let out = "texpool knob: f_81c11d30 -> code_020.c (from code_020.c, anchor at line 9)\n\
+                   SPLICE_SKIPPED=a62: A62 fix5: no chunk defines 'void f_84568500(' in gen\n\
+                   SPLICED={\"code_020\": \"b/gen_texpool/code_020.c\"}\n";
+        let mut said: Vec<String> = Vec::new();
+        let m = parse_splices(out, &mut |l: &str| said.push(l.to_string())).unwrap();
+        assert_eq!(m.len(), 1);
+        assert_eq!(m["code_020"], PathBuf::from("b/gen_texpool/code_020.c"));
+        assert_eq!(said, vec![
+            "texpool knob: f_81c11d30 -> code_020.c (from code_020.c, anchor at line 9)".to_string(),
+            "splices: A62 fix5: no chunk defines 'void f_84568500(' in gen, the HOS_FIX_A62 knob has no effect".to_string(),
+        ]);
+        let mut bad_said: Vec<String> = Vec::new();
+        let err = parse_splices("texpool knob: partial\nTraceback ...\n", &mut |l: &str| bad_said.push(l.to_string())).unwrap_err();
+        assert!(err.contains("missing SPLICED"), "{err}");
+        assert!(bad_said.is_empty(), "{bad_said:?}");
+        assert!(parse_splices("texpool knob: partial\nSPLICED=not json\n", &mut |l: &str| bad_said.push(l.to_string())).is_err());
+        assert!(bad_said.is_empty(), "{bad_said:?}");
+    }
+
+    #[test]
+    fn splices_override_the_entry_hook_copy_of_a_stem() {
+        let mut hooked: HashMap<String, PathBuf> = HashMap::from([
+            ("code_020".to_string(), PathBuf::from("b/gen_hooked/code_020.c")),
+            ("code_030".to_string(), PathBuf::from("b/gen_hooked/code_030.c")),
+        ]);
+        let out = "SPLICED={\"code_020\": \"b/gen_texpool/code_020.c\", \"code_052\": \"b/gen_a62f5/code_052.c\"}\n";
+        hooked.extend(parse_splices(out, &mut |_: &str| {}).unwrap());
+        assert_eq!(hooked["code_020"], PathBuf::from("b/gen_texpool/code_020.c"));
+        assert_eq!(hooked["code_030"], PathBuf::from("b/gen_hooked/code_030.c"));
+        assert_eq!(hooked["code_052"], PathBuf::from("b/gen_a62f5/code_052.c"));
     }
 
     /// A mingw bundle with the profile tools, its paths under `dir`.
