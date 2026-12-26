@@ -394,7 +394,7 @@ public:
     std::array<Id, 8> frag_color{};
     Id sample_mask{};
     Id frag_depth{};
-    bool depth_less{};   // (the depth written is at most gl_FragCoord.z: emit_spirv.cpp WritesDepthLess)
+    bool depth_less{};   // (the depth written is at most gl_FragCoord.z: emit_spirv.cpp DepthLessCheck)
 
     std::vector<Id> interfaces;
     std::vector<std::pair<u32, spv::Op>> opcode_rewrites;
