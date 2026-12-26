@@ -5,6 +5,7 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <limits>
 #include <span>
 #include <tuple>
 #include <type_traits>
@@ -27,26 +28,13 @@ extern thread_local u32 g_nvn2_depth_less;
 namespace Shader::Backend::SPIRV {
 namespace {
 /// RX_VK_DEPTH_LESS: whether every depth the stage writes is min(gl_FragCoord.z, x), gl_FragCoord.z itself or 0, through phis,
-/// selects and bit casts (the game's dithered pixel depth offset, its depth reversed: never nearer than the triangle). x alone
-/// is let through too (the arm a NaN takes in the game's min): EmitSetFragDepth takes the min once more.
-bool WritesDepthLess(const IR::Program& program) {
-    const auto is_z{[](const IR::Value& v) {
-        const IR::Inst* const inst{v.IsImmediate() ? nullptr : v.TryInstRecursive()};
-        return inst && inst->GetOpcode() == IR::Opcode::GetAttribute && inst->Arg(0).Attribute() == IR::Attribute::PositionZ;
-    }};
-    const auto strip{[](IR::Value v) {
-        for (;;) {
-            v = v.Resolve();
-            if (v.IsImmediate()) return v;
-            const IR::Inst* const inst{v.TryInstRecursive()};
-            if (!inst || (inst->GetOpcode() != IR::Opcode::BitCastF32U32 && inst->GetOpcode() != IR::Opcode::BitCastU32F32)) return v;
-            v = inst->Arg(0);
-        }
-    }};
-    std::vector<const IR::Inst*> others;   // (the x of each min)
-    bool any_min{};
-    // (pass 0 finds the mins; pass 1 checks that nothing else gets to the output)
-    for (int pass = 0; pass < 2; ++pass) {
+/// selects and bit casts (the game's dithered pixel depth offset, its depth reversed: never nearer than the triangle). An arm taken
+/// only where gl_FragCoord.z is a NaN, which it never is, may hold anything (the game's min has one that gives x alone).
+class DepthLessCheck {
+public:
+    explicit DepthLessCheck(const IR::Program& program_) : program{program_} {}
+
+    bool Run() const {
         std::vector<const IR::Inst*> seen;
         std::vector<IR::Value> todo;
         for (const IR::Block* const block : program.blocks) {
@@ -54,48 +42,117 @@ bool WritesDepthLess(const IR::Program& program) {
                 if (inst.GetOpcode() == IR::Opcode::SetFragDepth) todo.push_back(inst.Arg(0));
             }
         }
+        bool any_min{};
         while (!todo.empty()) {
-            const IR::Value v{strip(todo.back())};
+            const IR::Value v{Strip(todo.back())};
             todo.pop_back();
             if (v.IsImmediate()) {
                 const bool zero{(v.Type() == IR::Type::U32 && v.U32() == 0) || (v.Type() == IR::Type::F32 && v.F32() == 0.0f)};
-                if (pass && !zero) return false;
+                if (!zero) return false;
                 continue;
             }
             const IR::Inst* const inst{v.TryInstRecursive()};
             if (!inst) return false;
-            if (is_z(v) || std::ranges::find(seen, inst) != seen.end()) continue;
+            if (IsZ(v) || std::ranges::find(seen, inst) != seen.end()) continue;
             seen.push_back(inst);
-            if (pass && std::ranges::find(others, inst) != others.end()) continue;
             switch (inst->GetOpcode()) {
             case IR::Opcode::Phi:
-                for (size_t i = 0; i < inst->NumArgs(); ++i) todo.push_back(inst->Arg(i));
+                for (size_t i = 0; i < inst->NumArgs(); ++i) {
+                    if (!OnlyWhereNan(*inst, i)) todo.push_back(inst->Arg(i));
+                }
                 break;
             case IR::Opcode::SelectF32:
             case IR::Opcode::SelectU32:
-                todo.push_back(inst->Arg(1)), todo.push_back(inst->Arg(2));
+                if (!MeansNan(inst->Arg(0), true)) todo.push_back(inst->Arg(1));
+                if (!MeansNan(inst->Arg(0), false)) todo.push_back(inst->Arg(2));
                 break;
-            case IR::Opcode::UndefU32:   // (a path that never wrote the register: emitted as 0, and the last min holds for it in any case)
+            case IR::Opcode::UndefU32:   // (a path that never wrote the register: emitted as 0)
                 break;
-            case IR::Opcode::FPMin32: {
-                const IR::Value a{strip(inst->Arg(0))}, b{strip(inst->Arg(1))};
-                if (!is_z(a) && !is_z(b)) {
-                    if (pass) return false;
-                    break;
-                }
+            case IR::Opcode::FPMin32:
+                if (!IsZ(Strip(inst->Arg(0))) && !IsZ(Strip(inst->Arg(1)))) return false;
                 any_min = true;
-                const IR::Value other{is_z(a) ? b : a};
-                if (!other.IsImmediate() && other.TryInstRecursive()) others.push_back(other.TryInstRecursive());
                 break;
-            }
             default:
-                if (pass) return false;
-                break;
+                return false;
             }
         }
+        return any_min;
     }
-    return any_min;
-}
+
+private:
+    static IR::Value Strip(IR::Value v) {
+        for (;;) {
+            v = v.Resolve();
+            if (v.IsImmediate()) return v;
+            const IR::Inst* const inst{v.TryInstRecursive()};
+            if (!inst || (inst->GetOpcode() != IR::Opcode::BitCastF32U32 && inst->GetOpcode() != IR::Opcode::BitCastU32F32)) return v;
+            v = inst->Arg(0);
+        }
+    }
+
+    static bool IsZ(const IR::Value& v) {
+        const IR::Inst* const inst{v.IsImmediate() ? nullptr : v.TryInstRecursive()};
+        return inst && inst->GetOpcode() == IR::Opcode::GetAttribute && inst->Arg(0).Attribute() == IR::Attribute::PositionZ;
+    }
+
+    /// |gl_FragCoord.z|
+    static bool IsAbsZ(const IR::Value& value) {
+        const IR::Value v{Strip(value)};
+        const IR::Inst* const inst{v.IsImmediate() ? nullptr : v.TryInstRecursive()};
+        if (!inst) return false;
+        if (inst->GetOpcode() == IR::Opcode::FPAbs32) return IsZ(Strip(inst->Arg(0)));
+        if (inst->GetOpcode() != IR::Opcode::BitwiseAnd32) return false;
+        const IR::Value mask{inst->Arg(1).Resolve()};
+        return mask.IsImmediate() && mask.U32() == 0x7fffffffU && IsZ(Strip(inst->Arg(0)));
+    }
+
+    /// Whether the condition being so says that gl_FragCoord.z is a NaN
+    static bool MeansNan(const IR::Value& condition, bool so) {
+        const IR::Value v{condition.Resolve()};
+        const IR::Inst* const inst{v.IsImmediate() ? nullptr : v.TryInstRecursive()};
+        if (!inst) return false;
+        switch (inst->GetOpcode()) {
+        case IR::Opcode::ConditionRef:
+            return MeansNan(inst->Arg(0), so);
+        case IR::Opcode::LogicalNot:
+            return MeansNan(inst->Arg(0), !so);
+        case IR::Opcode::FPIsNan32:
+            return so && (IsZ(Strip(inst->Arg(0))) || IsAbsZ(inst->Arg(0)));
+        case IR::Opcode::FPUnordGreaterThan32: {   // (|z| > infinity, unordered)
+            const IR::Value limit{inst->Arg(1).Resolve()};
+            return so && limit.IsImmediate() && limit.F32() == std::numeric_limits<f32>::infinity() && IsAbsZ(inst->Arg(0));
+        }
+        default:
+            return false;
+        }
+    }
+
+    /// Whether a phi's argument comes over the edge that passes an if's body by, taken only where gl_FragCoord.z is a NaN
+    bool OnlyWhereNan(const IR::Inst& phi, size_t arg) const {
+        const IR::Block* last{};
+        for (const IR::AbstractSyntaxNode& node : program.syntax_list) {
+            if (node.type == IR::AbstractSyntaxNode::Type::Block) {
+                last = node.data.block;
+            } else if (node.type == IR::AbstractSyntaxNode::Type::If && last == phi.PhiBlock(arg) &&
+                       node.data.if_node.body != node.data.if_node.merge && Leads(*node.data.if_node.merge, phi)) {
+                return MeansNan(node.data.if_node.cond, false);
+            } else {
+                last = nullptr;
+            }
+        }
+        return false;
+    }
+
+    static bool Leads(const IR::Block& block, const IR::Inst& phi) {
+        for (const IR::Inst& inst : block.Instructions()) {
+            if (&inst == &phi) return true;
+            if (inst.GetOpcode() != IR::Opcode::Phi) return false;
+        }
+        return false;
+    }
+
+    const IR::Program& program;
+};
 
 template <class Func>
 struct FuncTraits {};
@@ -741,7 +798,7 @@ std::vector<u32> EmitSPIRV(const Profile& profile, const RuntimeInfo& runtime_in
     EmitContext ctx{profile, runtime_info, program, bindings};
     if (Optimization::g_nvn2_depth_less_this && program.stage == Stage::Fragment && program.info.stores_frag_depth &&
         (!runtime_info.convert_depth_mode || profile.support_native_ndc) && !ctx.need_input_position_indirect &&
-        WritesDepthLess(program)) {
+        DepthLessCheck{program}.Run()) {
         ctx.depth_less = true;
         ++Optimization::g_nvn2_depth_less;
     }
