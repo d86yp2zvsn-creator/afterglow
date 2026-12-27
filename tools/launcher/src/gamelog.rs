@@ -264,6 +264,37 @@ impl Relay {
     }
 }
 
+/// When the game log holds only the launcher's header (and its closing line) with no game output,
+/// and AG_LAUNCH_ARGS was set: a note that the wrapper may have redirected or detached the output.
+pub fn empty_wrapped_log_note(log_text: &str, launch_args: &str) -> Option<String> {
+    let args = launch_args.trim();
+    if args.is_empty() {
+        return None;
+    }
+    let mut header = false;
+    for line in log_text.lines() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with("afterglow game log through Afterglow launcher ") {
+            header = true;
+        } else if line.starts_with("[launcher] the game ended, exit code ") {
+            // (the launcher's own ending line: still no game output)
+        } else {
+            return None;
+        }
+    }
+    if !header {
+        return None;
+    }
+    Some(format!(
+        "the game's log has no output (only the launcher's header) and AG_LAUNCH_ARGS is set ({}): \
+         the wrapper may have redirected or detached the game's output",
+        args
+    ))
+}
+
 /// One of the child's streams into the log, redacted, as it comes.
 fn read_into<R: Read>(mut from: R, file: Arc<Mutex<File>>, red: Redact) {
     let mut lines = Lines::new();
@@ -335,6 +366,24 @@ mod tests {
         out.write_all(b"open /home/ann/game/x\r\nsecond\n").unwrap();
         out.flush().unwrap();
         std::process::exit(3);
+    }
+
+    #[test]
+    fn empty_wrapped_log_note_only_when_game_output_is_missing_and_launch_args_are_set() {
+        let header = "afterglow game log through Afterglow launcher 0.1.0. Hidden: paths.\r\n";
+        let ended = "[launcher] the game ended, exit code 0x00000000\r\n";
+        let only_header = format!("{}{}", header, ended);
+        let note = empty_wrapped_log_note(&only_header, "gamemoderun %command%").unwrap();
+        assert!(note.contains("no output"), "{note}");
+        assert!(note.contains("AG_LAUNCH_ARGS"), "{note}");
+        assert!(note.contains("wrapper"), "{note}");
+        assert!(note.contains("gamemoderun %command%"), "{note}");
+        assert!(empty_wrapped_log_note(&only_header, "  ").is_none());
+        assert!(empty_wrapped_log_note(&only_header, "").is_none());
+        assert!(empty_wrapped_log_note(&format!("{}game line\r\n{}", header, ended), "gamemoderun").is_none());
+        assert!(empty_wrapped_log_note("game line\r\n", "gamemoderun").is_none());
+        assert!(empty_wrapped_log_note("", "gamemoderun").is_none());
+        assert!(empty_wrapped_log_note(&header, "gamemoderun").is_some());
     }
 
     #[test]

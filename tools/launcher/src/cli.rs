@@ -1282,6 +1282,13 @@ pub fn wait_game(l: &Layout) -> Option<u32> {
         }
     };
     say(l, &format!("the game ended, exit code 0x{:08x}", code));
+    let log_dir = if l.logs_dir.as_os_str().is_empty() { &l.game } else { &l.logs_dir };
+    if let Ok(text) = std::fs::read_to_string(log_dir.join("afterglow_log.txt")) {
+        let launch_args = crate::envfile::setting(l, "AG_LAUNCH_ARGS");
+        if let Some(note) = gamelog::empty_wrapped_log_note(&text, &launch_args) {
+            say(l, &note);
+        }
+    }
     let stopped = ACTIVE_GAME.lock().map(|g| g.stop_requested).unwrap_or(false);
     (!stopped).then_some(code)
 }
