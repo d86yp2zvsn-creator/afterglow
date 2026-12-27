@@ -673,6 +673,8 @@ struct Targets {
     int n = 0;
     uint32_t width = 0, height = 0;
     VkSampleCountFlagBits samples = VK_SAMPLE_COUNT_1_BIT;
+    uint64_t epoch = 0;   // (the thread's number for these targets: the same number, the same targets; 0: none given)
+    bool operator==(const Targets&) const = default;
 };
 
 /// A graphics pipeline: built on a worker (vk_jobs.h); ready once pipeline is set (null: it failed)
@@ -1004,6 +1006,7 @@ struct StateRec {
     uint32_t answers[24];
     uint8_t questions[32];
 };
+static_assert(sizeof(PipeNote) == 27120, "the pipeline notes are a file format: nothing may be added to NvnState");
 static_assert(sizeof(StateRec) == 528 && std::is_trivially_copyable_v<StateRec>, "the state list's record is a file format");
 std::string state_list_path(const char* name) {
     char exe[MAX_PATH];
@@ -1563,6 +1566,27 @@ bool standin_on() {
     return on;
 }
 
+// ---- what a draw keeps by the state's numbers (StateGens, vk_state.h) ----
+/// The numbers that stand for s on this thread (null: none do)
+const StateGens* gens_of(const NvnState& s) { return cur_state_gens_of == &s ? cur_state_gens : nullptr; }
+// RX_VK_STATE_GENS_VERIFY=1 (off by default): every draw that would go by the numbers makes the whole compare too, and a
+// difference is logged (64 lines) and the compare believed
+bool state_gens_verify() {
+    static const bool on = getenv("RX_VK_STATE_GENS_VERIFY") && atoi(getenv("RX_VK_STATE_GENS_VERIFY")) != 0;
+    return on;
+}
+bool state_gens_agree(const char* what, bool same, uint64_t prog) {
+    static std::atomic<int64_t> hits{0}, bad{0};
+    const int64_t n = hits.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (!same)
+        if (const int64_t b = bad.fetch_add(1, std::memory_order_relaxed) + 1; b <= 64)
+            logf("vk: STATE GENS MISMATCH %lld: %s of a draw of program %016llx changed under the same number", (long long)b, what,
+                 (unsigned long long)prog);
+    if (n == 1000 || n % 1000000 == 0)
+        logf("vk: RX_VK_STATE_GENS_VERIFY: %lld hits compared, %lld mismatches", (long long)n, (long long)bad.load(std::memory_order_relaxed));
+    return same;
+}
+
 PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, const uint8_t color_types[8],
                              bool urgent) {
     // the key: what is baked into it (the rest is dynamic state)
@@ -1679,6 +1703,30 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
         job->e->ready.store(true, std::memory_order_release);
     }, urgent);
     return remember(e);
+}
+
+/// The pipeline entry of a draw: the last one with this program, while the state it was found from has the same numbers
+PipeEntry* draw_pipeline(const Program& p, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, const uint8_t color_types[8],
+                         bool urgent) {
+    struct ByGen {
+        const Program* p = nullptr;
+        uint64_t variant = 0, gen = 0, epoch = 0, key = 0;   // (key: pipeline_key's, only to verify)
+        int topo = 0, rob = 0;
+        PipeEntry* pe = nullptr;
+    };
+    static thread_local ByGen by_gen[8];
+    const StateGens* const gens = gens_of(s);
+    if (!gens || !at.epoch) return graphics_pipeline(p, s, at, topo, color_types, urgent);
+    const int rob = robust_key_part();
+    ByGen& g = by_gen[((uintptr_t)&p >> 6 ^ (uintptr_t)&p >> 12) & 7];
+    if (g.pe && g.gen == gens->pipe_gen && g.epoch == at.epoch && g.p == &p && g.variant == p.variant && g.topo == (int)topo && g.rob == rob &&
+        (!state_gens_verify() || state_gens_agree("the pipeline", g.key == pipeline_key(p, s, at, topo), p.key))) {
+        FINE_N(FC_PIPE_FAST, 1);
+        return g.pe;
+    }
+    PipeEntry* const pe = graphics_pipeline(p, s, at, topo, color_types, urgent);
+    g = {&p, p.variant, gens->pipe_gen, at.epoch, state_gens_verify() ? pipeline_key(p, s, at, topo) : 0, (int)topo, rob, pe};
+    return pe;
 }
 
 /// part: -1 the whole pipeline, or the graphics pipeline library it stands for: 0 vertex input, 1 pre-rasterization, 2 fragment
@@ -4059,6 +4107,7 @@ struct VertexSet {
     bool on = false;
 };
 thread_local VertexSet vertex_set;
+thread_local uint64_t vertex_set_gen = 0;   // (the state's vb_gen that vertex_set was last found to be; 0: none)
 struct IndexBind {
     uint64_t buffer = 0, offset = 0;
     uint32_t type = 0;
@@ -4127,7 +4176,10 @@ Targets resolve_targets(const NvnState& s, bool peek, bool* missing) {
 Targets targets(NvnState& s) {
     if (targets_serial == s.rt_serial) return cached_targets;
     ParLock lk;
-    const Targets at = resolve_targets(s, false, nullptr);
+    Targets at = resolve_targets(s, false, nullptr);
+    static thread_local uint64_t epoch = 0;
+    at.epoch = cached_targets.epoch;
+    if (!at.epoch || !(at == cached_targets)) at.epoch = ++epoch;   // (the same ones set again keep their number)
     targets_serial = s.rt_serial;
     cached_targets = at;
     return at;
@@ -4302,6 +4354,20 @@ struct DynFast {
     uint32_t wm0 = 0, wm_n = 0;
 };
 thread_local DynFast dyn_fast;
+// (what dyn_fast's inputs were, by number: gen 0, none)
+struct DynGen {
+    uint64_t gen = 0, epoch = 0, prog = 0;
+    int topo = 0;
+    bool mesh = false, movie = false;
+    bool operator==(const DynGen&) const = default;
+};
+thread_local DynGen dyn_gen_last;
+/// (afterglow) what the program makes of the write masks, not the program: draws change program far more often than they change that,
+/// and each program change worked the whole state out again. RX_VK_DYN_PROG_KEY=1: the program, as before)
+uint64_t dyn_prog_key() {
+    static const bool by_program = getenv("RX_VK_DYN_PROG_KEY") != nullptr;
+    return by_program || !cur_program ? (uint64_t)(uintptr_t)cur_program : program_wm_sig(*cur_program);
+}
 int dyn_pack(const NvnState& s, const Targets& at, VkPrimitiveTopology topo, bool mesh, float* fp, uint32_t* up,
              uint8_t* raw) {
     fp[0] = s.viewport[0][0], fp[1] = s.viewport[0][1], fp[2] = s.viewport[0][2], fp[3] = s.viewport[0][3];
@@ -4331,19 +4397,31 @@ int dyn_pack(const NvnState& s, const Targets& at, VkPrimitiveTopology topo, boo
     atb += (int)sizeof s.ds;
     std::memcpy(raw + atb, s.blend, sizeof s.blend);
     atb += (int)sizeof s.blend;
-    // (afterglow) what the program makes of the write masks, not the program: draws change program far more often than they change that,
-    // and each program change worked the whole state out again. RX_VK_DYN_PROG_KEY=1: the program, as before)
-    static const bool by_program = getenv("RX_VK_DYN_PROG_KEY") != nullptr;
-    const uint64_t prog = by_program || !cur_program ? (uint64_t)(uintptr_t)cur_program : program_wm_sig(*cur_program);
+    const uint64_t prog = dyn_prog_key();
     std::memcpy(raw + atb, &prog, 8);
     return atb + 8;
 }
 
 void dynamic_state(VkCommandBuffer cmd, const NvnState& s, const Targets& at, VkPrimitiveTopology topo, bool mesh) {
+    const StateGens* const gens = gens_of(s);
+    const DynGen now = gens && at.epoch ? DynGen{gens->dyn_gen, at.epoch, dyn_prog_key(), (int)topo, mesh, movie_box_draw()} : DynGen{};
+    const bool by_gen = now.gen && now == dyn_gen_last && last_dyn_valid && dyn_fast.on && !dump_on();
+    if (by_gen && !state_gens_verify()) {
+        if (now.movie) movie_box_draws.fetch_add(1);
+        pass.wm_or |= dyn_fast.wm0, pass.wm_n = dyn_fast.wm_n;
+        FINE_N(FC_DYN_FAST, 1);
+        return;
+    }
     float df[kDynF];
     uint32_t du[kDynU];
     uint8_t db[160];
     const int nb = dyn_pack(s, at, topo, mesh, df, du, db);
+    if (by_gen) {   // (RX_VK_STATE_GENS_VERIFY)
+        bool same = dyn_fast.nb == nb && !std::memcmp(du, dyn_fast.up, sizeof du) && !std::memcmp(db, dyn_fast.raw, (size_t)nb);
+        for (int i = 0; i < kDynF; i++) same &= df[i] == dyn_fast.fp[i] || !std::memcmp(&df[i], &dyn_fast.fp[i], 4);   // (0 is -0, a NaN itself)
+        state_gens_agree("the dynamic state", same, cur_program ? cur_program->key : 0);
+    }
+    dyn_gen_last = now;   // (whichever way it goes from here, dyn_fast holds this state at the end)
     if (!dump_on() && last_dyn_valid && dyn_fast.on && dyn_fast.nb == nb &&
         dyn_same(df, kDynF, du, kDynU, db, nb, dyn_fast.fp, dyn_fast.up, dyn_fast.raw)) {
         pass.wm_or |= dyn_fast.wm0, pass.wm_n = dyn_fast.wm_n;   // (the pass trace still sees the masks)
@@ -7011,7 +7089,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             ensure_layout(p);
         }
         // (urgent, with the look-ahead or the stand-ins: ahead of the builds queued for later draws)
-        pe = graphics_pipeline(p, s, at, topo, types, lookahead_on() || fast_first_on() || standin_on());
+        pe = draw_pipeline(p, s, at, topo, types, lookahead_on() || fast_first_on() || standin_on());
     }
     if (!pe->ready.load(std::memory_order_acquire)) {
         if (tl_unit) unit_abandon("a program or pipeline not made yet");
@@ -7421,16 +7499,25 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     // skipped until the submission or the mirror changes. The whole set, already bound on this command buffer, skips
     // the lookup and the bind)
     const int64_t fine_vertex_t0 = g_fine ? prof_now() : 0;
-    uint64_t vaddr[16]{};
-    uint64_t vsize[16]{};
-    uint32_t vstride_key[16]{};
-    for (int i = 0; i < 16; i++) {
-        if (i == 15 || !s.vbuf[i].address) continue;
-        vaddr[i] = s.vbuf[i].address, vsize[i] = s.vbuf[i].size, vstride_key[i] = s.vstream[i].stride;
-    }
     const uint64_t vstamp = gpu_bind_stamp();
-    if (!vertex_set_same(vstamp, vaddr, vsize, vstride_key, vertex_set.stamp, vertex_set.addr, vertex_set.size,
-                         vertex_set.stride, vertex_set.on)) {
+    const StateGens* const gens = gens_of(s);
+    // (the same numbers, and nothing else bound since: the set stands without a look at the 16)
+    const bool vb_by_gen = gens && vertex_set.on && vertex_set_gen == gens->vb_gen && vertex_set.stamp == vstamp;
+    uint64_t vaddr[16];
+    uint64_t vsize[16];
+    uint32_t vstride_key[16];
+    const auto vb_same = [&] {
+        for (int i = 0; i < 16; i++) {
+            const bool used = i != 15 && s.vbuf[i].address;
+            vaddr[i] = used ? s.vbuf[i].address : 0, vsize[i] = used ? s.vbuf[i].size : 0, vstride_key[i] = used ? s.vstream[i].stride : 0;
+        }
+        const bool same = vertex_set_same(vstamp, vaddr, vsize, vstride_key, vertex_set.stamp, vertex_set.addr, vertex_set.size,
+                                          vertex_set.stride, vertex_set.on);
+        if (vb_by_gen) state_gens_agree("the vertex buffers", same, p.key);
+        vertex_set_gen = same && gens ? gens->vb_gen : 0;
+        return same;
+    };
+    if ((!vb_by_gen || state_gens_verify()) && !vb_same()) {
         VkBuffer vbufs[16];
         VkDeviceSize voffs[16], vsizes[16], vstrides[16];
         bool complete = true;
@@ -7477,6 +7564,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
                 vertex_set.stride[i] = used ? vstride_key[i] : 0;
             }
             vertex_set.on = true;
+            vertex_set_gen = gens ? gens->vb_gen : 0;
         } else
             vertex_set.on = false;
     }
