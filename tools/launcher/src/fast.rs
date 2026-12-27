@@ -43,7 +43,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("RX_VK_EVENT_ORDER_AT_WAIT", "1"),
     ("RX_VK_EVENT_SIGNAL_NO_BARRIER", "0"),
     ("RX_VK_GAME_BARRIER_NARROW", "1"),
-    ("RX_VK_GLOBAL_GROUP", "5421f85f"),
     ("RX_VK_INLINE_LATER", "2"),
     ("RX_VK_INLINE_LATER_MAX", "128"),
     ("RX_VK_INVALIDATE_NO_CATCHUP", "1"),
@@ -52,7 +51,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("RX_VK_MIRROR_TABLE", "1"),
     ("RX_VK_PARALLEL", "0"),
     ("RX_VK_PIPE_SLOW_MS", "100"),
-    ("RX_VK_POLL_COUNTER", "1"),
     ("RX_VK_PRECOMPILE", "1"),
     ("RX_VK_READ_TEXELS_ASYNC", "1"),
     ("RX_VK_READ_TEXELS_FLUSH", "1"),
@@ -65,7 +63,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("RX_VK_SAMPLED_FAST", "1"),
     ("RX_VK_SSBO_WIDE", "512"),
     ("RX_VK_STAGING_PRESIZE_MB", "256"),
-    ("RX_VK_SUBMITTED_PAGE_CACHE", "1"),
     ("RX_VK_TEX_POOL", "1"),
     ("RX_VK_UNITS", "1"),
     ("RX_VK_UNITS_BARRIER_DEDUPE", "1"),
@@ -177,5 +174,20 @@ mod tests {
     #[test]
     fn fast_mode_does_not_disable_async_pipe_skip() {
         assert!(!list(16).iter().any(|(k, _)| *k == "RX_VK_PIPE_SKIP"));
+    }
+
+    #[test]
+    fn fast_mode_does_not_pin_replaced_defaults() {
+        // These knobs are on by default now (GLOBAL_GROUP globally, POLL_COUNTER
+        // and SUBMITTED_PAGE_CACHE in mode 2): Fast mode must leave them unset.
+        let entries = list(16);
+        assert!(!entries.iter().any(|(k, _)| *k == "RX_VK_GLOBAL_GROUP"));
+        assert!(!entries.iter().any(|(k, _)| *k == "RX_VK_POLL_COUNTER"));
+        assert!(!entries.iter().any(|(k, _)| *k == "RX_VK_SUBMITTED_PAGE_CACHE"));
+        let (_dir, l) = layout("defaults", "AG_FAST=1\n");
+        let s = settings(&l);
+        assert!(!s.iter().any(|(k, _)| *k == "RX_VK_GLOBAL_GROUP"));
+        assert!(!s.iter().any(|(k, _)| *k == "RX_VK_POLL_COUNTER"));
+        assert!(!s.iter().any(|(k, _)| *k == "RX_VK_SUBMITTED_PAGE_CACHE"));
     }
 }

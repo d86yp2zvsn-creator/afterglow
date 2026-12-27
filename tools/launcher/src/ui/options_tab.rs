@@ -1497,14 +1497,12 @@ impl OptionsView {
                 }
                 cx.notify();
             }));
-        self.setting_row(
-            cx,
-            knob.key,
-            knob.name,
-            format!("{} On writes {}={} to config/launcher_env.txt.", knob.help, knob.key, knob.on_value),
-            1.0,
-            switch.into_any_element(),
-        )
+        let help = if knob.default_on {
+            format!("{} On by default; off writes {}=0 to config/launcher_env.txt.", knob.help, knob.key)
+        } else {
+            format!("{} On writes {}={} to config/launcher_env.txt.", knob.help, knob.key, knob.on_value)
+        };
+        self.setting_row(cx, knob.key, knob.name, help, 1.0, switch.into_any_element())
     }
 
     /// The package picker: the folder is staged here and written on Save.
