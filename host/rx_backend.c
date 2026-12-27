@@ -91,33 +91,7 @@ void hos_mark_written(const void *p, size_t n);
 static void host_log(const char *line) { hos_log("%s", line); }
 #if defined(A64_WRITE_TRACK) && !defined(__EMSCRIPTEN__)
 int hos_gpu_guest_ranges(uint64_t (*out)[2], int max);
-/* The page lists handed out: a header with the capacity before the pages, and one freed list kept per thread for its next
-   scan (~92 malloc / free pairs a frame). A scan takes the kept list, so a nested one gets its own; a list freed on
-   another thread is kept there. */
-#define PAGE_LIST_KEEP 65536u   /* (entries: a longer list goes back to the heap) */
-typedef struct { _Alignas(16) size_t cap; } PageListHead;
-static _Thread_local uint32_t *tl_recycled;
-static _Thread_local size_t tl_recycled_cap;
-static uint32_t *page_list_sized(uint32_t *old, size_t cap) {
-    PageListHead *h = realloc(old ? (PageListHead *)(void *)old - 1 : NULL, sizeof *h + cap * sizeof *old);
-    if (!h) hos_fatal(NULL, "write watch: no memory for %zu written pages", cap);
-    h->cap = cap;
-    return (uint32_t *)(void *)(h + 1);
-}
-static uint32_t *page_list_take(size_t *cap) {
-    uint32_t *p = tl_recycled;
-    if (!p) return page_list_sized(NULL, *cap = 4096);
-    tl_recycled = NULL;
-    *cap = tl_recycled_cap;
-    return p;
-}
-static void page_list_give(uint32_t *p) {
-    if (!p) return;
-    PageListHead *h = (PageListHead *)(void *)p - 1;
-    if (h->cap > PAGE_LIST_KEEP || (tl_recycled && tl_recycled_cap >= h->cap)) { free(h); return; }
-    if (tl_recycled) free((PageListHead *)(void *)tl_recycled - 1);
-    tl_recycled = p, tl_recycled_cap = h->cap;
-}
+static int64_t collect_in_recycled(const uint64_t (*ranges)[2], int nranges, uint32_t **pages);
 /* The soft write watch's marks (rt/a64.h A64_MARK, hos_mark_written) over the GPU-visible ranges, read and cleared:
    the Vulkan back end's own collection (gpu/render's rx_collect_written works only with the WebGPU renderer started).
    One consumer: with Vulkan the WebGPU renderer never runs. */
@@ -140,7 +114,12 @@ static void take_pages(uint64_t p, uint64_t p1, uint32_t **out, size_t *n, size_
             }
         }
         if (__atomic_load_n(&a64_dirty[p], __ATOMIC_RELAXED) && __atomic_exchange_n(&a64_dirty[p], 0, __ATOMIC_ACQUIRE)) {
-            if (*n == *cap) *out = page_list_sized(*out, *cap *= 2);
+            if (*n == *cap) {
+                *cap *= 2;
+                uint32_t *next = realloc(*out, *cap * sizeof **out);
+                if (!next) abort();
+                *out = next;
+            }
             (*out)[(*n)++] = (uint32_t)p;
         }
         p++;
@@ -156,9 +135,9 @@ static void take_group(uint64_t g, uint64_t p0, uint64_t p1, uint32_t **out, siz
     take_pages(a > p0 ? a - 1 : a, b, out, n, cap);
 }
 #endif
-static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **pages) {
-    size_t n = 0, cap;
-    uint32_t *out = page_list_take(&cap);
+static int64_t collect_in_buf(const uint64_t (*ranges)[2], int nranges, uint32_t **outp, size_t *capp) {
+    size_t n = 0, cap = *capp;
+    uint32_t *out = *outp;
     for (int r = 0; r < nranges; r++) {
         const uint64_t lo = ranges[r][0], hi = ranges[r][1] < hos_guest_size() ? ranges[r][1] : hos_guest_size();
         uint64_t p1 = (hi + 4095) >> 12;
@@ -193,8 +172,17 @@ static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **p
         take_pages(lo >> 12, p1, &out, &n, &cap);
 #endif
     }
-    *pages = out;
+    *outp = out;
+    *capp = cap;
     return (int64_t)n;
+}
+static int64_t collect_in(const uint64_t (*ranges)[2], int nranges, uint32_t **pages) {
+    size_t cap = 4096;
+    uint32_t *out = malloc(cap * sizeof *out);
+    if (!out) abort();
+    const int64_t n = collect_in_buf(ranges, nranges, &out, &cap);
+    *pages = out;
+    return n;
 }
 /* (build.py AFTERGLOW_MARKS=count|audit, hos_marks.c: told of every scan before it runs; nothing in other builds) */
 #if (defined(A64_MARK_COUNT) || defined(A64_MARK_AUDIT)) && defined(A64_DIRTY_AT) && defined(_WIN32)
@@ -207,13 +195,47 @@ static int64_t host_collect(uint32_t **pages) {
     if (!ranges) ranges = malloc(sizeof *ranges * 4096);
     const int n = hos_gpu_guest_ranges(ranges, 4096);
     hos_marks_scan(ranges, n, 1);
-    return collect_in(ranges, n, pages);
+    return collect_in_recycled(ranges, n, pages);
 }
 /* (only within the given guest ranges: the submit-time capture of the mirrored pools, a small part of the 20 ms the
    whole collection takes) */
 static int64_t host_collect_in(const uint64_t (*ranges)[2], int n, uint32_t **pages) {
     hos_marks_scan(ranges, n, 0);
-    return collect_in(ranges, n, pages);
+    return collect_in_recycled(ranges, n, pages);
+}
+/* One freed page list kept per thread for its next scan (~92 malloc / free pairs a frame). Buffers remain plain
+   malloc/realloc pointers so callers and standalone tests can always free() them directly; nested scans or lists
+   freed on another thread fall back cleanly to free(). */
+#define PAGE_LIST_KEEP 65536u   /* (entries: a longer list goes back to the heap) */
+static _Thread_local uint32_t *tl_recycled;
+static _Thread_local size_t tl_recycled_cap;
+static _Thread_local uint32_t *tl_active;
+static _Thread_local size_t tl_active_cap;
+static int64_t collect_in_recycled(const uint64_t (*ranges)[2], int nranges, uint32_t **pages) {
+    size_t cap;
+    uint32_t *out;
+    const int track = !tl_active;
+    if (tl_recycled) {
+        out = tl_recycled, cap = tl_recycled_cap;
+        tl_recycled = NULL, tl_recycled_cap = 0;
+    } else {
+        cap = 4096;
+        out = malloc(cap * sizeof *out);
+        if (!out) hos_fatal(NULL, "write watch: no memory for %zu written pages", cap);
+    }
+    const int64_t n = collect_in_buf(ranges, nranges, &out, &cap);
+    if (track) tl_active = out, tl_active_cap = cap;
+    *pages = out;
+    return n;
+}
+static void page_list_give(uint32_t *p) {
+    if (!p) return;
+    if (p == tl_active) {
+        const size_t cap = tl_active_cap;
+        tl_active = NULL, tl_active_cap = 0;
+        if (cap <= PAGE_LIST_KEEP && !tl_recycled) { tl_recycled = p, tl_recycled_cap = cap; return; }
+    }
+    free(p);
 }
 static void host_free_pages(uint32_t *pages) { page_list_give(pages); }
 #else
