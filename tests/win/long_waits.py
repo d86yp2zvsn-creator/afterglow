@@ -44,7 +44,7 @@ def main():
         if not os.path.exists(os.path.join(gen, "a64_suyu.h")):
             raise SystemExit("no lift's a64.h / a64_suyu.h in %s: pass --work <a lift's work folder>" % gen)
         cmd = [win_build.tool("clang")] + win_build.target() + ["-O2", "-g0", "-D_CRT_SECURE_NO_WARNINGS", "-fuse-ld=lld", "-Wall",
-                                                "-I" + gen, "-I" + os.path.join(REPO, "host"),
+                                                "-isystem", gen, "-I" + os.path.join(REPO, "host"),
                                                 os.path.join(HERE, "long_waits_test.c"),
                                                 os.path.join(REPO, "host", "nn_os_sync.c"), "-o", exe]
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
@@ -53,6 +53,7 @@ def main():
         expect("long_waits_test.c and nn_os_sync.c build without warnings", not r.stderr.strip(), r.stderr[-2000:])
         for value, limit in RUNS:
             e = {k: v for k, v in os.environ.items() if k.upper() != "HOS_LONG_WAITS"}
+            e["HOS_MUTEX_FAST"] = "0"   # (HOS_LONG_WAITS is for the host's condition variables)
             if value is not None:
                 e["HOS_LONG_WAITS"] = value
             name = "HOS_LONG_WAITS=%s" % (value if value is not None else "(unset)")

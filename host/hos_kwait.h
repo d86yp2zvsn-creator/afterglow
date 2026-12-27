@@ -1,4 +1,4 @@
-/* HOS_KERNEL_WAITADDR=1 (default off): the kernel side's one-shot wake-up (hos_thread_wait / hos_thread_wake in
+/* HOS_KERNEL_WAITADDR (default 1; 0: off): the kernel side's one-shot wake-up (hos_thread_wait / hos_thread_wake in
    hos_thread.c, the block under svcArbitrateLock, svcWaitProcessWideKeyAtomic and svcWaitForAddress in hos_svc.c) as a
    word per thread with WaitOnAddress / WakeByAddressSingle instead of an auto-reset event. The same contract as the
    event: a wake-up before the wait is kept (the word stays 1) and one wait takes it (the word back to 0), so the
@@ -37,7 +37,7 @@ static inline int hos_kw_on(void) {
         if (hos_kw_spin_ns < 0) hos_kw_spin_ns = 0;
         const char *ad = getenv("HOS_KWAIT_ADAPTIVE");
         hos_kw_adapt = ad && *ad && strcmp(ad, "0") != 0;
-        int want = v && *v && strcmp(v, "0") != 0, was = -1;
+        int want = !v || strcmp(v, "0") != 0, was = -1;
         if (__atomic_compare_exchange_n(&hos_kw_state, &was, want, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE) && want)
             hos_log("kernel: a blocked thread waits on a word of its own (WaitOnAddress) after a %lld us spin, not an "
                     "event (HOS_KERNEL_WAITADDR=1)", (long long)(hos_kw_spin_ns / 1000));

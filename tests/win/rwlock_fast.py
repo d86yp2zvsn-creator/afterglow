@@ -68,6 +68,7 @@ def main():
             print(r.stderr.rstrip())
         for knob in ("1", None, "0"):
             e = {k: v for k, v in os.environ.items() if k.upper() != "HOS_RWLOCK_FAST"}
+            e["HOS_MUTEX_FAST"] = "0"   # (its kernel side is not in this test)
             if knob is not None:
                 e["HOS_RWLOCK_FAST"] = knob
             on = knob == "1"

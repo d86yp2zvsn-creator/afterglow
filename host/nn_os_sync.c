@@ -1,11 +1,12 @@
 /* nn::os synchronization: mutexes, condition variables, events (light, normal, system, timer), semaphores,
    message queues, reader/writer locks, multi-wait.
 
-   Every guest object is a host monitor (SRW lock + condition variable + state) found by the guest address of its
-   nn::os struct; the guest struct itself is left alone. An object the game never initialized (nn::os has static
+   With HOS_MUTEX_FAST (on by default; 0: off) mutexes and condition variables run the sdk's own user-mode code on the
+   guest's structures, the kernel side only on contention: see there. Every other guest object is a host monitor (SRW
+   lock + condition variable + state) found by the guest address of its nn::os struct; the guest struct itself is left
+   alone. An object the game never initialized (nn::os has static
    initializers) is created on first use. Mutexes are always recursive: relocking a non-recursive nn::os mutex
-   would be a game bug on hardware anyway. (HOS_MUTEX_FAST=1, off by default: mutexes and condition variables run the
-   sdk's own user-mode code on the guest's structures instead, the kernel side only on contention: see there.) */
+   would be a game bug on hardware anyway. */
 #include "hos.h"
 #include "cv_fast.h"
 #include <stdlib.h>
@@ -859,8 +860,8 @@ static int watched_cv(uint64_t cv) {
     return 0;
 }
 
-/* ---- HOS_MUTEX_FAST=1: Horizon's user-mode mutex and condition variable in the guest's own structures -------------
-   (Default off.) The sdk's nn::os mutex is user mode (this game's sdk: InternalCriticalSectionImplByHorizon Enter
+/* ---- HOS_MUTEX_FAST: Horizon's user-mode mutex and condition variable in the guest's own structures -------------
+   (Default on; 0: off.) The sdk's nn::os mutex is user mode (this game's sdk: InternalCriticalSectionImplByHorizon Enter
    0x8a231ea4, TryEnter 0x8a231f3c, Leave 0x8a231f5c; LockMutex 0x8a227510, UnlockMutex 0x8a2275e0): a lock swaps the
    word at MutexType+0x18 from 0 to the thread's handle with one compare-and-swap; only when another thread holds it
    does it set bit 30 (waiters) in the word and call svcArbitrateLock. An unlock swaps the handle back to 0 and calls
@@ -891,7 +892,7 @@ static int mutex_fast_on(void) {
     int on = __atomic_load_n(&mutex_fast, __ATOMIC_RELAXED);
     if (__builtin_expect(on < 0, 0)) {
         const char *v = getenv("HOS_MUTEX_FAST");
-        int want = v && *v && strcmp(v, "0") != 0, was = -1;
+        int want = !v || strcmp(v, "0") != 0, was = -1;
         if (__atomic_compare_exchange_n(&mutex_fast, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
             hos_log("sync: nn::os mutexes and condition variables by Horizon's user-mode code in the guest's own "
                     "structures, the kernel side only on contention (HOS_MUTEX_FAST=1)");
@@ -1624,9 +1625,9 @@ HLE(_ZN2nn2os21ReleaseLightSemaphoreEPNS0_18LightSemaphoreTypeE) {
 /* (afterglow) the count overload, which OoT imports: left to the guest SDK it would bypass the host's state */
 HLE(_ZN2nn2os21ReleaseLightSemaphoreEPNS0_18LightSemaphoreTypeEi) { sema_release(obj(ARG(0), K_SEMA), (int)ARG(1)); }
 
-/* (afterglow) HOS_SEMA_TIMED=1: TimedAcquireSemaphore and GetCurrentSemaphoreCount answer on the host's semaphore.
+/* (afterglow) HOS_SEMA_TIMED (default 1; 0: off): TimedAcquireSemaphore and GetCurrentSemaphoreCount answer on the host's semaphore.
    Neither has an HLE: their lifted SDK bodies wait on / read the guest SemaphoreType, which the HLE'd Initialize never
-   fills and the HLE'd Release never signals. So a release never wakes a timed waiter: it sleeps to its timeout, then
+   fills and the HLE'd Release never signals. Off, a release never wakes a timed waiter: it sleeps to its timeout, then
    sem_timedwait's caller takes the count with TryAcquire (HLE). Wwise's job workers (moodycamel LightweightSemaphore:
    sem_timedwait 33 ms) lose every wake-up that way, and AK::EventManager waits for them inside its perform while it
    holds the sound engine's lock (g_csMain), which the bank loader needs (THREADS.md 18). Callers in the sdk: sem_timedwait,
@@ -1637,7 +1638,7 @@ static int sema_timed_on(void) {
     int on = __atomic_load_n(&sema_timed, __ATOMIC_RELAXED);
     if (__builtin_expect(on < 0, 0)) {
         const char *v = getenv("HOS_SEMA_TIMED");
-        int want = v && strcmp(v, "1") == 0, was = -1;
+        int want = v ? strcmp(v, "1") == 0 : 1, was = -1;
         if (__atomic_compare_exchange_n(&sema_timed, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             hos_log(want ? "sync: TimedAcquireSemaphore and GetCurrentSemaphoreCount answer on the host (HOS_SEMA_TIMED=1)"
                          : "sync: TimedAcquireSemaphore runs the SDK's body, which a ReleaseSemaphore does not wake "

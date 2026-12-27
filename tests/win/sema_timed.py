@@ -1,6 +1,6 @@
 """HOS_SEMA_TIMED (host/nn_os_sync.c) without the game: builds tests/win/sema_timed_test.c with host/nn_os_sync.c against a
-lift's headers (its sa\\gen) and runs it with the knob on (a release wakes a timed waiter at once, a job pool's posts are
-taken without the 33 ms timeout, the count is the host's) and off (unset, 0, yes: both hooks leave the call to the lifted
+lift's headers (its sa\\gen) and runs it with the knob on (unset, 1: a release wakes a timed waiter at once, a job pool's posts are
+taken without the 33 ms timeout, the count is the host's) and off (0, yes: both hooks leave the call to the lifted
 body). With the lift's sa\\image and the game's exefs it also checks that scripts/hooks/speed.txt's two lines resolve (as
 lift.py resolves them) to the sdk functions sem_timedwait / sem_getvalue call, and that the lifted code calls them.
 Nothing is written outside a temporary folder, which is deleted at the end.
@@ -97,11 +97,12 @@ def main():
             raise SystemExit("build failed:\n" + (r.stderr + r.stdout)[-4000:])
         for knob, fast in (("1", None), (None, None), ("0", None), ("yes", None), ("1", "1")):
             e = {k: v for k, v in os.environ.items() if k.upper() not in ("HOS_SEMA_TIMED", "HOS_SEM_EVENT_FAST")}
+            e["HOS_MUTEX_FAST"] = "0"   # (its kernel side is not in this test)
             if knob is not None:
                 e["HOS_SEMA_TIMED"] = knob
             if fast is not None:
                 e["HOS_SEM_EVENT_FAST"] = fast
-            on = knob == "1"
+            on = knob in (None, "1")
             tag = "%s%s" % ("(unset)" if knob is None else knob, " + HOS_SEM_EVENT_FAST=1" if fast else "")
             r = subprocess.run([exe, "on" if on else "off"], cwd=out, env=e, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=120,
