@@ -132,20 +132,24 @@ static struct timespec rel_ms(DWORD ms) {
     struct timespec ts = {(time_t)(ms / 1000), (long)(ms % 1000) * 1000000L};
     return ts;
 }
+/* A wake makes the system call only with a thread in cv_wait. seq then waiters here, waiters then seq there (all
+   sequentially consistent): a wake that reads no waiter came before that wait read seq, so before the wait. */
 void WakeConditionVariable(CONDITION_VARIABLE *cv) {
     __atomic_add_fetch(&cv->seq, 1, __ATOMIC_SEQ_CST);
-    futex(&cv->seq, FUTEX_WAKE_PRIVATE, 1, NULL);
+    if (__atomic_load_n(&cv->waiters, __ATOMIC_SEQ_CST) > 0) futex(&cv->seq, FUTEX_WAKE_PRIVATE, 1, NULL);
 }
 void WakeAllConditionVariable(CONDITION_VARIABLE *cv) {
     __atomic_add_fetch(&cv->seq, 1, __ATOMIC_SEQ_CST);
-    futex(&cv->seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL);
+    if (__atomic_load_n(&cv->waiters, __ATOMIC_SEQ_CST) > 0) futex(&cv->seq, FUTEX_WAKE_PRIVATE, INT_MAX, NULL);
 }
 static BOOL cv_wait(CONDITION_VARIABLE *cv, DWORD ms, void (*unlock)(void *), void (*relock)(void *, ULONG), void *l, ULONG flags) {
+    __atomic_add_fetch(&cv->waiters, 1, __ATOMIC_SEQ_CST);
     const uint32_t seq = __atomic_load_n(&cv->seq, __ATOMIC_SEQ_CST);
     unlock(l);
     struct timespec ts = rel_ms(ms);
     const long r = futex(&cv->seq, FUTEX_WAIT_PRIVATE, seq, ms == INFINITE ? NULL : &ts);
     const int timed_out = r == -1 && errno == ETIMEDOUT;
+    __atomic_sub_fetch(&cv->waiters, 1, __ATOMIC_SEQ_CST);
     relock(l, flags);
     if (timed_out) { last_error = ERROR_TIMEOUT; return FALSE; }
     return TRUE;
@@ -173,7 +177,7 @@ void InitializeCriticalSection(CRITICAL_SECTION *cs) {
 /* (any size: the futex is the aligned 32-bit word holding the address, woken by any change near it) */
 BOOL WaitOnAddress(volatile void *addr, void *compare, SIZE_T size, DWORD ms) {
     volatile uint32_t *w = (volatile uint32_t *)((uintptr_t)addr & ~(uintptr_t)3);
-    const uint32_t seen = *w;
+    const uint32_t seen = __atomic_load_n(w, __ATOMIC_SEQ_CST);
     if (memcmp((const void *)addr, compare, size)) return TRUE;
     struct timespec ts = rel_ms(ms);
     const long r = futex(w, FUTEX_WAIT_PRIVATE, seen, ms == INFINITE ? NULL : &ts);
