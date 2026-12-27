@@ -1003,8 +1003,8 @@ thread_local bool g_nvn2_global_hot_this{false};
 thread_local u32 g_nvn2_global_sites{0};
 thread_local u32 g_nvn2_global_inlined{0};
 thread_local u32 g_nvn2_global_hot{0};
-/// (RX_VK_DEPTH_LESS=<key prefix>[,...]|1: a fragment stage that writes min(gl_FragCoord.z, x) says so (DepthLess), so that the
-/// depth test may run before it; off. How many stages it was said of, for vk_shader.cpp's log)
+/// (RX_VK_DEPTH_LESS, on unless =0, <key prefix>[,...]: those alone: a fragment stage that writes min(gl_FragCoord.z, x) says so
+/// (DepthLess), so that the depth test may run before it. How many stages it was said of, for vk_shader.cpp's log)
 thread_local bool g_nvn2_depth_less_this{false};
 thread_local u32 g_nvn2_depth_less{0};
 

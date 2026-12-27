@@ -1440,6 +1440,14 @@ void program_cache_load(uint64_t key, std::vector<std::unique_ptr<Program>>& var
     program_cache_read(disk_in, &disk_mu, key, recs, variants);
 }
 
+/// Whether a line a program may still be logged: the first 16, then once that the others are left out (--prepare-shaders makes thousands)
+bool program_line(std::atomic<int>& told, const char* what) {
+    constexpr int kMost = 16;
+    const int n = told.load(std::memory_order_relaxed) > kMost ? kMost + 1 : told.fetch_add(1, std::memory_order_relaxed);
+    if (n == kMost) logf("vk: %s: the first %d programs are listed, the others are not", what, kMost);
+    return n < kMost;
+}
+
 struct ProgramTranslationKnobs {
     ProgramTranslationKnobs(uint64_t key) {
         char hex[24];
@@ -1478,7 +1486,7 @@ struct ProgramTranslationKnobs {
         Shader::Optimization::g_nvn2_global_sites = 0;
         Shader::Optimization::g_nvn2_global_inlined = 0;
         Shader::Optimization::g_nvn2_global_hot = 0;
-        Shader::Optimization::g_nvn2_depth_less_this = knob_matches("RX_VK_DEPTH_LESS", false);
+        Shader::Optimization::g_nvn2_depth_less_this = knob_matches("RX_VK_DEPTH_LESS", true);
         Shader::Optimization::g_nvn2_depth_less = 0;
         key_ = key;
         if (direct_bind) {
@@ -1489,14 +1497,15 @@ struct ProgramTranslationKnobs {
     }
     uint64_t key_ = 0;
     ~ProgramTranslationKnobs() {
+        static std::atomic<int> told_loads{0}, told_depth{0};
         // (one line a program that has global loads, while either knob is on: what the limit let through)
         if ((Shader::Optimization::g_nvn2_global_inline_this || Shader::Optimization::g_nvn2_global_hot_this) &&
-            Shader::Optimization::g_nvn2_global_sites)
+            Shader::Optimization::g_nvn2_global_sites && program_line(told_loads, "global loads inline"))
             logf("vk: program %016llx: %u global loads, %u stage(s) with the helpers inline, %u with the cached test inline "
                  "(RX_VK_GLOBAL_INLINE, limit %u)", (unsigned long long)key_, Shader::Optimization::g_nvn2_global_sites,
                  Shader::Optimization::g_nvn2_global_inlined, Shader::Optimization::g_nvn2_global_hot,
                  Shader::Optimization::g_nvn2_global_inline_max);
-        if (Shader::Optimization::g_nvn2_depth_less)
+        if (Shader::Optimization::g_nvn2_depth_less && program_line(told_depth, "RX_VK_DEPTH_LESS"))
             logf("vk: program %016llx: its written depth is never nearer than the triangle's, and the driver is told (RX_VK_DEPTH_LESS)",
                  (unsigned long long)key_);
         Shader::Optimization::g_nvn2_depth_less_this = false;
