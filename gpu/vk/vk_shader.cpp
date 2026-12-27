@@ -680,18 +680,22 @@ uint32_t stage_cbuf_word(const NvnState& s, const Stage& st, uint32_t index, uin
     return 0;
 }
 
-/// Three words in a row (RX_VK_UNITS_FLAT: of a uniform buffer, in one read; else word by word)
+/// Three words in a row: of a uniform buffer in one read (in a unit: with RX_VK_UNITS_FLAT), else word by word. ub_read gives the
+/// bytes of the same capture and uniform updates for the twelve as for each four
 void stage_cbuf_words3(const NvnState& s, const Stage& st, uint32_t index, uint32_t offset, uint32_t out[3]) {
     const auto each = [&](uint32_t w[3]) {
         for (uint32_t i = 0; i < 3; i++) w[i] = stage_cbuf_word(s, st, index, offset + 4 * i);
     };
     static const bool live = getenv("RX_VK_HANDLES_LIVE") != nullptr;
-    const int sl = tl_unit && unit_flat() && !live && index > 2 ? cbuf_to_ubo_slot(st.nvn_stage, index) : -1;
+    const int sl = (!tl_unit || unit_flat()) && !live && index > 2 ? cbuf_to_ubo_slot(st.nvn_stage, index) : -1;
     if (sl < 0 || st.nvn_stage < 0 || st.nvn_stage >= kNvnStages) return each(out);
     const nvn_p_bind_buf& u = s.ubo[st.nvn_stage][sl];
     const bool whole = st.nvn_stage == 5 || !u.size || (uint64_t)offset + 12 <= (uint64_t)u.size;
-    if (!u.addr || !whole || u.size == kUnitObjectBind || !ub_read(u.addr + offset, out, 12)) return each(out);
-    if (unit_check_on()) {
+    if (!u.addr || !whole || (tl_unit && u.size == kUnitObjectBind)) return each(out);
+    // (outside a unit, words across two pages one by one: a virtual pool's next page may be mapped elsewhere, and the capture is by page)
+    if (!tl_unit && ((u.addr + offset) & 0xfff) > 0x1000 - 12) return each(out);
+    if (!ub_read(u.addr + offset, out, 12)) return each(out);
+    if (tl_unit && unit_check_on()) {
         uint32_t w[3];
         each(w);
         // (the game's memory read twice: it may have written it in between)
@@ -2105,7 +2109,7 @@ struct AnswerAt {   // (where in NvnState an answer's handle words are: c2's tex
 };
 struct Pick {
     const Program* p = nullptr;
-    const Program* at_of = nullptr;   // (RX_VK_UNITS_FLAT: the program at was made for)
+    const Program* at_of = nullptr;   // (pick_handles: the program at was made for)
     std::vector<AnswerAt> at;
     std::vector<uint32_t> handles;   // (at its answers' descriptors: their slots and the slots' versions)
 };
@@ -2169,19 +2173,6 @@ uint64_t compute_code_key(const NvnState& s) {
     return 0;
 }
 
-/// The last answer for this serial, these stages, these bindings and these vertex inputs
-bool prog_same(int kind, uint64_t serial, uint64_t stages, uint64_t bind, uint64_t reg, uint64_t ub, int nvattr,
-               const uint32_t* vattr, const uint8_t* ct, int ckind, uint64_t cserial, uint64_t cstages, uint64_t cbind,
-               uint64_t creg, uint64_t cub, int cnvattr, const uint32_t* cvattr, const uint8_t* cct) {
-    if (kind != ckind || serial != cserial || stages != cstages || bind != cbind || reg != creg || ub != cub ||
-        nvattr != cnvattr)
-        return false;
-    for (int i = 0; i < 16; i++)
-        if (vattr[i] != cvattr[i]) return false;
-    for (int i = 0; i < 8; i++)
-        if (ct[i] != cct[i]) return false;
-    return true;
-}
 uint64_t prog_stage_sig(const nvn_prog& p) {
     uint64_t h = (uint64_t)p.nstage << 32 | p.magic;
     for (int i = 0; i < 6; i++) h = h * 1099511628211ull ^ p.sd[i].data ^ (p.sd[i].control << 1);
@@ -2218,8 +2209,24 @@ struct ProgFast {
     const Program* p = nullptr;
     uint32_t amask = ~0u;           // (answer_stage_mask of p, ~0 for a compute program)
     uint64_t tex_gen[kNvnStages]{};   // (the stages' tex_gen it was kept at)
+    /// Whether it was kept for this program, these stages, vertex inputs and outputs (whatever is bound)
+    bool same_inputs(const NvnState& s, int k, uint64_t stage_sig, const uint8_t* color_types) const {
+        return serial == s.prog.serial && kind == k && on && stages == stage_sig && nvattr == s.nvattr &&
+               !std::memcmp(ct, color_types, sizeof ct) && !std::memcmp(vattr, s.vattr, sizeof vattr);
+    }
 };
-thread_local ProgFast prog_fast[2];
+/// The last picks, the latest first in order (the entries themselves stay in place)
+struct ProgFastSet {
+    static constexpr int kN = 4;
+    ProgFast e[kN];
+    uint8_t order[kN] = {0, 1, 2, 3};
+    void first(int at) {   // (order[at] to the front)
+        const uint8_t i = order[at];
+        for (; at > 0; at--) order[at] = order[at - 1];
+        order[0] = i;
+    }
+};
+thread_local ProgFastSet prog_fast;
 
 /// The offset in NvnState of the handle a graphics stage's c2 holds at off (driver_bank_word's layout), or -1
 static int64_t c2_field(const NvnState& s, int stage, uint32_t off) {
@@ -2231,9 +2238,9 @@ static int64_t c2_field(const NvnState& s, int stage, uint32_t off) {
     if (off >= 0x20 && off < 0x20 + 8 * 32) return at(s.tex[stage][(off - 0x20) / 8]);
     return -1;
 }
-/// answer_handles for a pick's program (RX_VK_UNITS_FLAT: from the fields themselves, not through each stage's descriptor lists)
+/// answer_handles for a pick's program (from the fields themselves, not through each stage's descriptor lists; in a unit: with RX_VK_UNITS_FLAT)
 static void pick_handles(const NvnState& s, const Program& p, Pick& pk, std::vector<uint32_t>& out) {
-    if (!tl_unit || !unit_flat()) return answer_handles(s, p, out);
+    if (tl_unit && !unit_flat()) return answer_handles(s, p, out);
     if (pk.at_of != &p) {
         pk.at_of = &p, pk.at.clear();
         const bool c2 = answer_stage_mask(p) != ~0u;
@@ -2269,7 +2276,7 @@ static void pick_handles(const NvnState& s, const Program& p, Pick& pk, std::vec
         out.push_back(id);
         out.push_back(texture_slot_version((int)id));
     }
-    if (unit_check_on()) {
+    if (tl_unit && unit_check_on()) {
         static thread_local std::vector<uint32_t> slow;
         answer_handles(s, p, slow);
         bool same = slow.size() == out.size();
@@ -2292,28 +2299,37 @@ const Program* program_for(const NvnState& s, ProgramKind kind, const uint8_t co
     // draw: a draw of the same program with the same textures found its program through the full pick (the key, the answers' handles, a
     // compare). It stands now while the textures its answers are read from do (answer_stage_mask). RX_VK_PICK_BIND_GEN=1: as before
     static const bool by_bind = getenv("RX_VK_PICK_BIND_GEN") != nullptr;
-    for (const ProgFast& f : prog_fast) {   // (the draw before this one, and the one that took turns with it)
-        if (!(f.on && f.p && f.p->ready.load(std::memory_order_acquire) && !f.p->failed)) continue;
-        uint64_t fbind = f.bind;
-        bool by_tex = false;
-        if (fbind != bind && !by_bind && !compute && f.amask != ~0u) {
-            by_tex = true;
-            for (int k = 0; k < kNvnStages; k++)
-                if ((f.amask >> k & 1) && f.tex_gen[k] != s.tex_gen[k]) by_tex = false;
-            if (by_tex) fbind = bind;
+    for (int n = 0; n < ProgFastSet::kN; n++) {   // (the last picks: draws of a few programs take turns)
+        const ProgFast& f = prog_fast.e[prog_fast.order[n]];
+        if (!f.same_inputs(s, (int)kind, stages, color_types)) continue;
+        // (a program that asked nothing of the textures (amask 0) is the pick for these inputs whatever is bound or registered, as the
+        // full pick below has it: answers.empty())
+        const bool any_bound = f.amask == 0 && !compute && !by_bind;
+        if (!any_bound) {
+            if (f.reg != reg || f.ub != ub) continue;
+            if (f.bind != bind) {
+                if (by_bind || compute || f.amask == ~0u) continue;
+                bool by_tex = true;
+                for (int k = 0; by_tex && k < kNvnStages; k++)
+                    if ((f.amask >> k & 1) && f.tex_gen[k] != s.tex_gen[k]) by_tex = false;
+                if (!by_tex) continue;
+            }
         }
-        if (prog_same((int)kind, s.prog.serial, stages, bind, reg, ub, s.nvattr, s.vattr, color_types, f.kind, f.serial,
-                      f.stages, fbind, f.reg, f.ub, f.nvattr, f.vattr, f.ct)) {
-            st_by_tex += by_tex && f.bind != bind;
-            return st_hit++, f.p;
-        }
+        if (!f.p || !f.p->ready.load(std::memory_order_acquire) || f.p->failed) continue;
+        st_by_tex += f.bind != bind;
+        const Program* const p = f.p;
+        if (n) prog_fast.first(n);
+        return st_hit++, p;
     }
     const uint64_t key = (compute ? 0x5EED : pick_inputs(s, color_types)) * 1099511628211ull ^ s.prog.serial;
     Pick& pk = picks[key];
     auto keep = [&](const Program* p) {
         if (!p || !p->ready.load(std::memory_order_acquire) || p->failed) return p;
-        if (!(prog_fast[0].on && prog_fast[0].p == p)) prog_fast[1] = prog_fast[0];
-        ProgFast& f = prog_fast[0];
+        // (over the entry of the same inputs, which other bindings have ended; else over the oldest)
+        int at = 0;
+        while (at < ProgFastSet::kN - 1 && !prog_fast.e[prog_fast.order[at]].same_inputs(s, (int)kind, stages, color_types)) at++;
+        prog_fast.first(at);
+        ProgFast& f = prog_fast.e[prog_fast.order[0]];
         f.on = true, f.kind = (int)kind, f.serial = s.prog.serial, f.stages = stages, f.bind = bind, f.reg = reg, f.ub = ub;
         f.nvattr = s.nvattr, f.p = p;
         f.amask = compute ? ~0u : answer_stage_mask(*p);
