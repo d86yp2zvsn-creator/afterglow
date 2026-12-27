@@ -338,7 +338,9 @@ struct TexPool {
     }
     void worker();
 };
-TexPool tex_pool;
+// (leaked on purpose: ExitProcess kills the workers before static destructors run, so a static TexPool would hang in
+// ~TexPool joining threads that are gone)
+TexPool& tex_pool = *new TexPool;
 std::mutex tex_pool_run_mu;   // (one run at a time: a parallel replay's segments may each ask)
 bool tex_pool_on() {
     static const bool on = !getenv("RX_VK_TEX_POOL") || atoi(getenv("RX_VK_TEX_POOL")) != 0;

@@ -1444,10 +1444,7 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
                     done += k;
                 }
             }
-            // (RX_VK_COPY_BUF_GATE=1, off by default: a copy on the GPU leaves its barrier to its first reader, xfer_barrier)
-            static const bool gate = getenv("RX_VK_COPY_BUF_GATE") && atoi(getenv("RX_VK_COPY_BUF_GATE")) != 0;
-            if (gate && src && dst) xfer_barrier(cmd, c.dst, c.dst + c.size);
-            else full_barrier(cmd);
+            full_barrier(cmd);
             break;
         }
         case NOP_CLEAR_BUF: {   // (afterglow) nvnCommandBufferClearBuffer: on the GPU in order, as a buffer copy
