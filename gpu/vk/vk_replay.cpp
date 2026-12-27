@@ -67,6 +67,10 @@ static std::atomic<bool> exit_idle{false};
 // (RX_VK_SUBMIT_DIAG=1) every vkQueueSubmit2 timed, the submit-coalescing gate's measurement (DESIGN_submit_coalesce.md 2.3).
 // Off, the wrapper is one flag test and the call itself; no clock is read and nothing is counted.
 bool submit_diag = getenv("RX_VK_SUBMIT_DIAG") && atoi(getenv("RX_VK_SUBMIT_DIAG")) != 0;
+
+thread_local StateGens* cur_state_gens = nullptr;
+thread_local const NvnState* cur_state_gens_of = nullptr;
+
 namespace {
 constexpr int kSdHist = 11;   // (a call's time in us: < 2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000, or more)
 const int kSdEdgeUs[kSdHist - 1] = {2, 5, 10, 20, 50, 100, 200, 500, 1000, 2000};
@@ -207,9 +211,9 @@ void recording_wait(Recording& r) {
     r.submitted = false;
 }
 
-// (RX_VK_REPLAYED_ATOMIC=1) the timeline's highest value anyone read: the GPU alone raises it, so this is never ahead of it
+// (RX_VK_REPLAYED_ATOMIC, on by default, 0: off) the timeline's highest value anyone read: the GPU alone raises it, so this is never ahead of it
 bool replayed_atomic() {
-    static const bool on = getenv("RX_VK_REPLAYED_ATOMIC") && atoi(getenv("RX_VK_REPLAYED_ATOMIC")) != 0;
+    static const bool on = !getenv("RX_VK_REPLAYED_ATOMIC") || atoi(getenv("RX_VK_REPLAYED_ATOMIC")) != 0;
     return on;
 }
 std::atomic<uint64_t> completed_seen{0};
@@ -388,6 +392,7 @@ void wait_value(uint64_t v) {
 }
 } // namespace
 uint64_t vk_timeline_completed() { return timeline ? completed() : 0; }
+uint64_t vk_timeline_completed_seen() { return completed_seen.load(std::memory_order_acquire); }
 void vk_timeline_wait(uint64_t v) {   // (at most 250 ms: a submission held back behind the caller's thread goes on without it)
     if (!timeline || completed() >= v) return;
     if (tl_unit) throw UnitAbandon{};
@@ -584,6 +589,11 @@ bool queue_state_on() {
     static const bool v = !getenv("RX_VK_QUEUE_STATE") || atoi(getenv("RX_VK_QUEUE_STATE")) != 0;
     return v;
 }
+uint64_t state_gen_next() {   // (0 is never given: "none" in vk_draw.cpp's memos)
+    static thread_local uint64_t last = 0;
+    return ++last;
+}
+void state_gens_renew(StateGens& g) { g.dyn_gen = state_gen_next(), g.pipe_gen = state_gen_next(), g.vb_gen = state_gen_next(); }
 /// The state the replay goes on with: its queue's. (The draw path's caches made afresh: they are keyed on the state's
 /// counters, which the queues' states share no order of.)
 void use_queue_state(uint64_t queue) {
@@ -595,6 +605,7 @@ void use_queue_state(uint64_t queue) {
     }
     if (s == cur_state) return;
     cur_state = s;
+    if (cur_state_gens) state_gens_renew(*cur_state_gens);
     static uint64_t gen_base = 0;
     gen_base += 1ull << 32;
     s->bind_gen = gen_base, s->rt_serial = gen_base;
@@ -611,7 +622,7 @@ T payload(const uint8_t* a, uint32_t bytes) {
 int64_t st_barriers, st_ub_updates, st_ub_overlays, st_submits;
 std::map<int32_t, int64_t> st_barrier_flags;   // (the game's nvnCommandBufferBarrier bits: how many of each combination, the frame log)
 std::mutex st_barrier_flags_mu;   // (a parallel replay's threads count their barriers too)
-// (RX_VK_BARRIER_FASTPATH=1) This thread's flag combinations, a last-hit scan: the logs show 4-5 of them, so the map's lock is
+// (RX_VK_BARRIER_FASTPATH) This thread's flag combinations, a last-hit scan: the logs show 4-5 of them, so the map's lock is
 // paid only when there are more than 8. Merged into the map under the lock when the frame line reads it.
 struct FlagCount {
     int32_t bits = 0;
@@ -927,9 +938,9 @@ struct UbWord {
     uint32_t page = 0, v = 0;
     bool on = false;
 };
-thread_local UbWord ub_words[128];
+thread_local UbWord ub_words[1024];
 bool ub_word_hit(uint64_t addr, size_t lim, uint32_t* out) {
-    UbWord& w = ub_words[(addr >> 2) & 127];
+    UbWord& w = ub_words[(addr >> 2) & 1023];
     if (!w.on || w.addr != addr || w.rec != rec_value_now || w.page != memory_page_stamp(addr)) return false;
     if (!ub_gap_holds(addr, 4, 0, lim)) return false;
     *out = w.v;
@@ -963,10 +974,10 @@ void ub_copy_keep(uint64_t addr, uint64_t n, const uint8_t* base, size_t first, 
     c.on = true, c.base = base, c.addr = addr, c.n = n, c.at = at, c.first = first, c.lim = lim;
     c.rec = rec_value_now, c.view = view, c.epoch = epoch;
 }
-// RX_VK_UB_NO_UPDATES_FAST=1 (off by default): with no uniform update before this place in the stream (the list empty,
+// RX_VK_UB_NO_UPDATES_FAST (on by default, 0: off): with no uniform update before this place in the stream (the list empty,
 // or a background thread), ub_overlay and ub_read leave out the gap tests: no update can cover the range.
 bool ub_no_updates_fast() {
-    static const bool v = getenv("RX_VK_UB_NO_UPDATES_FAST") && atoi(getenv("RX_VK_UB_NO_UPDATES_FAST")) != 0;
+    static const bool v = !getenv("RX_VK_UB_NO_UPDATES_FAST") || atoi(getenv("RX_VK_UB_NO_UPDATES_FAST")) != 0;
     return v;
 }
 // RX_VK_UB_STATS=1 (off by default; counts only): a line every 120 presents with a frame's ub_read calls, its word
@@ -1076,7 +1087,7 @@ bool ub_read(uint64_t addr, void* dst, uint64_t n) {
     UBS(st_ubs_reads);
     if (!lim && ub_no_updates_fast()) {   // (a word is kept by its recording and its page's stamp alone: no gap to hold)
         UBS(st_ubs_fast);
-        UbWord* w = n == 4 ? &ub_words[(addr >> 2) & 127] : nullptr;
+        UbWord* w = n == 4 ? &ub_words[(addr >> 2) & 1023] : nullptr;
         const uint32_t page = w ? memory_page_stamp(addr) : 0;
         if (w && w->on && w->addr == addr && w->rec == rec_value_now && w->page == page) {
             UBS(st_ubs_word_hits);
@@ -1110,7 +1121,7 @@ bool ub_read(uint64_t addr, void* dst, uint64_t n) {
     // in the gap do not walk the list. A word kept from that gap is the capture's own bytes)
     if (ub_gap_holds(addr, n, 0, lim) || ub_try_gap(0, lim, addr, n)) {
         if (n == 4 && page == memory_page_stamp(addr)) {
-            UbWord& w = ub_words[(addr >> 2) & 127];
+            UbWord& w = ub_words[(addr >> 2) & 1023];
             uint32_t v = 0;
             std::memcpy(&v, dst, 4);
             w = {};
@@ -1219,9 +1230,37 @@ void unit_check_op(const NvnState& s, const uint8_t* p) {
         if (tl_unit) unit_state_set(s, (f), (n)); \
     } while (0)
 
+/// A replay()'s StateGens: new numbers at its start, as the state may have come from anywhere (another queue's, a segment's
+/// or a unit's copy, a walk ahead), and for the replay() around it once this one is done
+struct StateGensScope {
+    StateGens g;
+    StateGens* const was = cur_state_gens;
+    const NvnState* const was_of = cur_state_gens_of;
+    explicit StateGensScope(const NvnState& s) {
+        state_gens_renew(g);
+        cur_state_gens = &g, cur_state_gens_of = &s;
+    }
+    ~StateGensScope() {
+        cur_state_gens = was, cur_state_gens_of = was_of;
+        if (was) state_gens_renew(*was);
+    }
+    StateGensScope(const StateGensScope&) = delete;
+    StateGensScope& operator=(const StateGensScope&) = delete;
+};
+/// from's bytes into to; false: they were there already
+bool state_put(void* to, const void* from, size_t n) {
+    if (!std::memcmp(to, from, n)) return false;
+    std::memcpy(to, from, n);
+    return true;
+}
+
 void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* end = nullptr) {
     const Mode mode = rmode;
     const bool scan = mode == Mode::Scan, dry = mode == Mode::Dry || scan, worker = mode == Mode::Worker;
+    StateGensScope gens(s);
+    const auto dyn_set = [&] { gens.g.dyn_gen = state_gen_next(); };
+    const auto pipe_set = [&] { gens.g.pipe_gen = state_gen_next(); };
+    const auto vb_set = [&] { gens.g.vb_gen = state_gen_next(); };
     for (;;) {
         if (p == end) return;
         nvn_op_hdr h;
@@ -1501,20 +1540,23 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
         case NOP_VIEWPORTS: {
             const auto v = payload<nvn_p_viewports>(a, avail);
             for (int i = 0; i < v.n && v.first + i < 16; i++) {
-                std::memcpy(s.viewport[v.first + i], v.v[i], 16);
+                if (state_put(s.viewport[v.first + i], v.v[i], 16)) dyn_set();
                 UNIT_SET(s.viewport[v.first + i], 16);
             }
             break;
         }
         case NOP_SCISSOR: {
             const auto c = payload<nvn_p_scissor>(a, avail);
-            s.scissor[0] = c.x, s.scissor[1] = c.y, s.scissor[2] = c.w, s.scissor[3] = c.h;
+            const int32_t to[4] = {(int32_t)c.x, (int32_t)c.y, (int32_t)c.w, (int32_t)c.h};
+            static_assert(sizeof to == sizeof s.scissor);
+            if (state_put(s.scissor, to, sizeof to)) dyn_set();
             UNIT_SET(s.scissor, sizeof s.scissor);
             break;
         }
         case NOP_DEPTH_RANGE: {
             const auto d = payload<nvn_p_depth_range>(a, avail);
-            s.depth_near = d.n, s.depth_far = d.f;
+            const float n = d.n, f = d.f;
+            if (state_put(&s.depth_near, &n, 4) | state_put(&s.depth_far, &f, 4)) dyn_set();
             UNIT_SET(&s.depth_near, 4);
             UNIT_SET(&s.depth_far, 4);
             break;
@@ -1536,38 +1578,70 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
             case 0: {
                 nvn_blend_st st;
                 std::memcpy(&st, b.bytes, sizeof st);
-                s.blend[st.target & 7] = st;
+                if (state_put(&s.blend[st.target & 7], &st, sizeof st)) {
+                    dyn_set();
+                    if (!dev.eds3_blend) pipe_set();
+                }
                 UNIT_SET(&s.blend[st.target & 7], sizeof st);
                 break;
             }
-            case 1: std::memcpy(&s.color, b.bytes, sizeof s.color); UNIT_SET(&s.color, sizeof s.color); break;
-            case 2: std::memcpy(&s.chmask, b.bytes, sizeof s.chmask); UNIT_SET(&s.chmask, sizeof s.chmask); break;
-            case 3: std::memcpy(&s.ms, b.bytes, sizeof s.ms); UNIT_SET(&s.ms, sizeof s.ms); break;
-            case 4: std::memcpy(&s.poly, b.bytes, sizeof s.poly); UNIT_SET(&s.poly, sizeof s.poly); break;
-            case 5: std::memcpy(&s.ds, b.bytes, sizeof s.ds); UNIT_SET(&s.ds, sizeof s.ds); break;
+            case 1:
+                if (state_put(&s.color, b.bytes, sizeof s.color)) {
+                    dyn_set();
+                    if (!dev.eds3_blend) pipe_set();
+                }
+                UNIT_SET(&s.color, sizeof s.color);
+                break;
+            case 2:
+                if (state_put(&s.chmask, b.bytes, sizeof s.chmask)) {
+                    dyn_set();
+                    if (!dev.eds3_blend) pipe_set();
+                }
+                UNIT_SET(&s.chmask, sizeof s.chmask);
+                break;
+            case 3:
+                if (state_put(&s.ms, b.bytes, sizeof s.ms)) {
+                    dyn_set();
+                    if (!dev.eds3_a2c) pipe_set();
+                }
+                UNIT_SET(&s.ms, sizeof s.ms);
+                break;
+            case 4:
+                if (state_put(&s.poly, b.bytes, sizeof s.poly)) {
+                    dyn_set();
+                    if (!dev.eds3_polygon) pipe_set();
+                }
+                UNIT_SET(&s.poly, sizeof s.poly);
+                break;
+            case 5: if (state_put(&s.ds, b.bytes, sizeof s.ds)) dyn_set(); UNIT_SET(&s.ds, sizeof s.ds); break;
             default: break;
             }
             break;
         }
         case NOP_BIND_VATTR: {
             const auto v = payload<nvn_p_bind_vattr>(a, avail);
-            std::memset(s.vattr, 0, sizeof s.vattr);
-            for (int i = 0; i < v.n && i < 16; i++) s.vattr[i] = v.st[i];
-            s.nvattr = std::min(v.n, 16);
+            std::remove_reference_t<decltype(s.vattr)> to;
+            std::memset(to, 0, sizeof to);
+            for (int i = 0; i < v.n && i < 16; i++) to[i] = v.st[i];
+            const int n = std::min(v.n, 16);
+            if (state_put(s.vattr, to, sizeof to) | (s.nvattr != n)) pipe_set();
+            s.nvattr = n;
             UNIT_SET(s.vattr, sizeof s.vattr);
             UNIT_SET(&s.nvattr, sizeof s.nvattr);
             break;
         }
         case NOP_BIND_VSTREAM: {
             const auto v = payload<nvn_p_bind_vstream>(a, avail);
-            for (int i = 0; i < v.n && i < 16; i++) s.vstream[i] = v.st[i];
+            bool changed = false;
+            for (int i = 0; i < v.n && i < 16; i++) changed |= state_put(&s.vstream[i], &v.st[i], sizeof s.vstream[i]);
+            if (changed) pipe_set(), vb_set();   // (its divisors, its strides)
             UNIT_SET(s.vstream, sizeof s.vstream[0] * (size_t)std::clamp(v.n, 0, 16));
             break;
         }
         case NOP_BIND_VBUF: {
             const auto v = payload<nvn_p_bind_vbuf>(a, avail);
             for (int i = 0; i < v.n && v.first + i < 16; i++) {
-                s.vbuf[v.first + i] = v.r[i];
+                if (state_put(&s.vbuf[v.first + i], &v.r[i], sizeof s.vbuf[0])) vb_set();
                 UNIT_SET(&s.vbuf[v.first + i], sizeof s.vbuf[0]);
             }
             break;
@@ -1667,29 +1741,48 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
             for (int f = 0; f < 2; f++) {
                 if (!(st.face & (1 << f))) continue;
                 uint32_t& to = st.which == 0 ? s.stencil_value_mask[f] : st.which == 1 ? s.stencil_mask[f] : s.stencil_ref[f];
-                to = (uint32_t)(st.which == 0 ? st.value_mask : st.which == 1 ? st.mask : st.ref);
+                const uint32_t v = (uint32_t)(st.which == 0 ? st.value_mask : st.which == 1 ? st.mask : st.ref);
+                if (to != v) to = v, dyn_set();
                 UNIT_SET(&to, 4);
             }
             break;
         }
         case NOP_POLY_OFFSET: {
             const auto o = payload<nvn_p_poly_offset>(a, avail);
-            s.poly_offset[0] = o.factor, s.poly_offset[1] = o.units, s.poly_offset[2] = o.clamp;
+            const float to[3] = {o.factor, o.units, o.clamp};
+            static_assert(sizeof to == sizeof s.poly_offset);
+            if (state_put(s.poly_offset, to, sizeof to)) dyn_set();
             UNIT_SET(s.poly_offset, sizeof s.poly_offset);
             break;
         }
         case NOP_BLEND_COLOR:
-            std::memcpy(s.blend_color, payload<nvn_p_blend_color>(a, avail).rgba, 16);
+            if (state_put(s.blend_color, payload<nvn_p_blend_color>(a, avail).rgba, 16)) dyn_set();
             UNIT_SET(s.blend_color, 16);
             break;
         case NOP_PRIMITIVE_RESTART: {
             const auto r = payload<nvn_p_restart>(a, avail);
+            if (s.restart != (r.enable != 0)) dyn_set();
             s.restart = r.enable != 0, s.restart_index = (uint32_t)r.index;
             UNIT_SET(&s.restart, sizeof s.restart);
             break;
         }
-        case NOP_DEPTH_CLAMP: s.depth_clamp = payload<nvn_p_flag>(a, avail).value != 0; UNIT_SET(&s.depth_clamp, 1); break;
-        case NOP_RASTER_DISCARD: s.raster_discard = payload<nvn_p_flag>(a, avail).value != 0; UNIT_SET(&s.raster_discard, 1); break;
+        case NOP_DEPTH_CLAMP: {
+            const bool on = payload<nvn_p_flag>(a, avail).value != 0;
+            if (s.depth_clamp != on) {
+                dyn_set();
+                if (!dev.eds3_clamp) pipe_set();
+            }
+            s.depth_clamp = on;
+            UNIT_SET(&s.depth_clamp, 1);
+            break;
+        }
+        case NOP_RASTER_DISCARD: {
+            const bool on = payload<nvn_p_flag>(a, avail).value != 0;
+            if (s.raster_discard != on) dyn_set();
+            s.raster_discard = on;
+            UNIT_SET(&s.raster_discard, 1);
+            break;
+        }
         case NOP_RENDER_ENABLE:
             s.render_enabled = payload<nvn_p_flag>(a, avail).value != 0;
             UNIT_SET(&s.render_enabled, 1);
@@ -1742,7 +1835,12 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
             s.bind_gen++;
             for (int k = 0; k < kNvnStages; k++) s.tex_gen[k] = s.bind_gen;
             break;
-        case NOP_SET_PATCH_SIZE: s.patch_size = payload<nvn_p_patch_size>(a, avail).patch_size; UNIT_SET(&s.patch_size, 4); break;
+        case NOP_SET_PATCH_SIZE: {
+            const int32_t n = payload<nvn_p_patch_size>(a, avail).patch_size;
+            if (s.patch_size != n) s.patch_size = n, pipe_set();
+            UNIT_SET(&s.patch_size, 4);
+            break;
+        }
         case NOP_COPY_STRIDE: s.copy_stride = payload<nvn_p_copy_stride>(a, avail).stride; UNIT_SET(&s.copy_stride, 8); break;
         case NOP_PUSH_CONST: {   // (afterglow) compute push constants, kept in the state (vk_bank.cpp serves them from c0)
             const auto u = payload<nvn_p_push_const>(a, avail);
@@ -2994,7 +3092,7 @@ void unit_make(uint64_t handle, const UnitScan& scan, UnitThread& me, UnitHand* 
     tl_prof = nullptr;
     if (own_counters)
         for (int i = 0; i < PROF_COUNT; i++)
-            if (prof[i]) std::atomic_ref<int64_t>(prof_ns[i]).fetch_add(prof[i], std::memory_order_relaxed);
+            if (prof[i]) std::atomic_ref<int64_t>(prof_ticks[i]).fetch_add(prof[i], std::memory_order_relaxed);
     const char* failed = tl_unit_failed;
     tl_unit = false, tl_unit_failed = nullptr, tl_unit_hand = nullptr;
     unit_slots_end(&u.slots);
@@ -3679,7 +3777,7 @@ void bench_frame(int64_t presents) {
     draw_stats(&draws0, &sk, &di, &pl);
     std::vector<double> ms;
     int64_t prof0[PROF_COUNT];
-    std::memcpy(prof0, prof_ns, sizeof prof0);
+    for (int i = 0; i < PROF_COUNT; i++) prof0[i] = prof_phase_ns(i);
     const size_t ub_before = ub_updates.size();
     queue_flush();
     for (int i = 0; i < times; i++) {
@@ -3704,7 +3802,7 @@ void bench_frame(int64_t presents) {
     char line[600];
     int n = snprintf(line, sizeof line, "vk: bench: a replay's time (ms):");
     for (int i = 2; i < PROF_COUNT; i++)
-        n += snprintf(line + n, sizeof line - n, " %s %.2f%s", names[i], (prof_ns[i] - prof0[i]) / (double)times / 1e6,
+        n += snprintf(line + n, sizeof line - n, " %s %.2f%s", names[i], (prof_phase_ns(i) - prof0[i]) / (double)times / 1e6,
                       i + 1 < PROF_COUNT ? "," : "");
     logf("%s", line);
 }
@@ -3714,7 +3812,9 @@ struct SlowWatch {
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     int64_t prof0[PROF_COUNT];
     const char* what;
-    explicit SlowWatch(const char* w) : what(w) { std::memcpy(prof0, prof_ns, sizeof prof0); }
+    explicit SlowWatch(const char* w) : what(w) {
+        for (int i = 0; i < PROF_COUNT; i++) prof0[i] = prof_phase_ns(i);
+    }
     ~SlowWatch() {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         static int logged;
@@ -3724,7 +3824,7 @@ struct SlowWatch {
         char line[600];
         int k = snprintf(line, sizeof line, "vk: slow %s: %.1f ms:", what, ms);
         for (int i = 2; i < PROF_COUNT; i++) {
-            const double d = (prof_ns[i] - prof0[i]) / 1e6;
+            const double d = (prof_phase_ns(i) - prof0[i]) / 1e6;
             if (d >= 1.0) k += snprintf(line + k, sizeof line - k, " %s %.1f", names[i], d);
         }
         logf("%s", line);
@@ -4155,10 +4255,10 @@ uint64_t get_replayed_kept() {
     const uint64_t v = get_replayed(), floor = hand_floor.load();
     return floor ? std::min(v, floor - 1) : v;
 }
-/// (afterglow) RX_VK_POLL_COUNTER=1 (default off): a wait with no timeout reads the timeline's counter. vkWaitSemaphores with timeout 0
+/// (afterglow) RX_VK_POLL_COUNTER (2 by default, 0: off): a wait with no timeout reads the timeline's counter. vkWaitSemaphores with timeout 0
 /// enters the kernel on NVIDIA; the game polls every retired chunk so, holding the mutex its recording threads allocate under
 int poll_counter_on() {
-    static const int on = getenv("RX_VK_POLL_COUNTER") ? atoi(getenv("RX_VK_POLL_COUNTER")) : 0;
+    static const int on = getenv("RX_VK_POLL_COUNTER") ? atoi(getenv("RX_VK_POLL_COUNTER")) : 2;
     return on;
 }
 /// (RX_VK_POLL_COUNTER) whether sem's counter has reached f; a failed read is "not yet", and a lost device is reported, as by the wait
@@ -4199,6 +4299,7 @@ uint64_t fence_q(uint64_t queue) {
     return it != q_last.end() ? it->second : fence();
 }
 int wait(uint64_t f, uint64_t timeout_ns) {
+    if (replayed_atomic() && completed_seen.load(std::memory_order_acquire) >= f) return 1;   // (seen done before: no call into the driver)
     if (completed() >= f) return 1;
     // (RX_VK_POLL_COUNTER=2: a poll does not queue for present_mu behind a queue submit either; no submit is held with batching off)
     if (timeout_ns || poll_counter_on() < 2 || batch_on()) queue_flush_for(FR_WAIT);
@@ -4624,7 +4725,7 @@ void log_slow_frame() {
     const std::string la = lookahead_on() ? lookahead_frame_line() : std::string();   // (RX_VK_LOOKAHEAD: this frame's walks)
     if (ms >= limit && d - last_d >= 500 && logged < 800) {
         logged++;
-        const auto dp = [](int i) { return (prof_ns[i] - last[i]) / 1e6; };
+        const auto dp = [](int i) { return (prof_phase_ns(i) - last[i]) / 1e6; };
         logf("vk: slow frame at present %lld: %.1f ms; submit %.1f, draw %.1f, descriptors %.1f, pipelines %.1f, programs %.1f, "
              "commands %.1f, memory sync %.1f, queue submit %.1f, slot wait %.1f, shader waits %.1f, pipeline waits %.1f; %lld draws, "
              "%lld new pipelines, %lld new programs, %lld uploads", (long long)presents, ms, dp(PROF_SUBMIT), dp(PROF_DRAW), dp(PROF_DESC),
@@ -4632,7 +4733,7 @@ void log_slow_frame() {
              dp(PROF_WAITPIPE), (long long)(d - last_d), (long long)(pl - last_pl), (long long)(tr - last_tr), (long long)(up - last_up));
         if (!la.empty()) logf("vk: slow frame at present %lld: look-ahead: %s", (long long)presents, la.c_str());
     }
-    for (int i = 0; i < PROF_COUNT; i++) last[i] = prof_ns[i];
+    for (int i = 0; i < PROF_COUNT; i++) last[i] = prof_phase_ns(i);
     last_pl = pl, last_tr = tr, last_d = d, last_up = up;
 }
 
@@ -4685,13 +4786,14 @@ void log_frame_stats() {
             char line[600];
             int n = snprintf(line, sizeof line, "vk: a frame's replay time (ms):");
             for (int i = 0; i < PROF_COUNT; i++) {
+                const int64_t now_ns = prof_phase_ns(i);
                 if (i == PROF_BARRIER && !barrier_diag_on) {   // (off: the line is exactly as before)
-                    last[i] = prof_ns[i];
+                    last[i] = now_ns;
                     continue;
                 }
-                n += snprintf(line + n, sizeof line - n, " %s %.2f%s", names[i], (prof_ns[i] - last[i]) / 120.0 / 1e6,
+                n += snprintf(line + n, sizeof line - n, " %s %.2f%s", names[i], (now_ns - last[i]) / 120.0 / 1e6,
                               i + 1 < PROF_COUNT ? "," : "");
-                last[i] = prof_ns[i];
+                last[i] = now_ns;
             }
             logf("%s", line);
         }

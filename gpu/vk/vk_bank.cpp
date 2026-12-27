@@ -68,14 +68,9 @@ CsLayout cs_layout_find(const NvnState& s);
 CsLayout cs_layout(const NvnState& s) {
     if (seed_cs_control) return cs_layout_of(seed_cs_control + 0x58);
     struct Last { uint64_t serial; CsLayout l; bool on; };
-    static thread_local Last last{};   // (RX_VK_UNITS_LOCKS: a serial's layout is never another)
-    if (tl_unit && unit_locks_off()) {
-        if (last.on && last.serial == s.prog.serial) return last.l;
-        const CsLayout l = cs_layout_find(s);
-        last = {s.prog.serial, l, true};
-        return l;
-    }
-    return cs_layout_find(s);
+    static thread_local Last last{};   // (a serial's layout is never another)
+    if (!last.on || last.serial != s.prog.serial) last = {s.prog.serial, cs_layout_find(s), true};
+    return last.l;
 }
 CsLayout cs_layout_find(const NvnState& s) {
     static std::mutex mu;
