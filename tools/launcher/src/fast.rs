@@ -97,11 +97,11 @@ fn list(threads: usize) -> Vec<(&'static str, &'static str)> {
     v
 }
 
-/// True when Fast mode is active in `launcher_env.txt` (matches the Advanced switch's `is_active` rule).
+/// True when Fast mode is active in `launcher_env.txt` (on by default on GitHub preview release; `AG_FAST=0` disables).
 pub fn active(l: &Layout) -> bool {
     let v = setting(l, KEY);
     let t = v.trim();
-    !t.is_empty() && t != "0"
+    t != "0"
 }
 
 /// True when `key` is one of the knobs Fast mode sets.
@@ -109,12 +109,17 @@ pub fn includes(key: &str) -> bool {
     SETTINGS.iter().chain(THREADS.iter()).any(|(k, _)| *k == key)
 }
 
-/// The settings a start adds: none with Fast mode off, and none that launcher_env.txt names itself.
+/// The settings a start adds: Fast mode defaults (plus native kernels even when Fast mode is off),
+/// never overriding a setting that launcher_env.txt names itself.
 pub fn settings(l: &Layout) -> Vec<(&'static str, &'static str)> {
-    if !active(l) {
-        return Vec::new();
-    }
     let own = env_file_lines(l);
+    if !active(l) {
+        let mut out = Vec::new();
+        if !own.iter().any(|e| e.ok && e.name == "HOS_NATIVE_KERNELS") {
+            out.push(("HOS_NATIVE_KERNELS", "all,box2,k2,k3,k4,k5"));
+        }
+        return out;
+    }
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get());
     list(threads).into_iter().filter(|(k, _)| !own.iter().any(|e| e.ok && e.name == *k)).collect()
 }
@@ -147,9 +152,16 @@ mod tests {
     }
 
     #[test]
-    fn off_unless_asked_for() {
-        assert!(settings(&layout("none", "").1).is_empty());
-        assert!(settings(&layout("zero", "AG_FAST=0\n").1).is_empty());
+    fn on_by_default_and_zero_disables_fast_mode() {
+        let (_d1, l1) = layout("none", "");
+        assert!(active(&l1));
+        assert!(settings(&l1).iter().any(|(k, _)| *k == "HOS_DRAW_THREAD"));
+        assert!(settings(&l1).iter().any(|(k, _)| *k == "HOS_NATIVE_KERNELS"));
+        let (_d2, l2) = layout("zero", "AG_FAST=0\n");
+        assert!(!active(&l2));
+        assert_eq!(settings(&l2), vec![("HOS_NATIVE_KERNELS", "all,box2,k2,k3,k4,k5")]);
+        let (_d3, l3) = layout("both_off", "AG_FAST=0\nHOS_NATIVE_KERNELS=0\n");
+        assert!(settings(&l3).is_empty());
     }
 
     #[test]

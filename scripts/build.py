@@ -1038,6 +1038,47 @@ def main():
     if OBJ_CACHE:
         print(f"Object cache: {os.path.abspath(OBJ_CACHE)}")
 
+    # Auto-prepare bundled native kernels on Linux x86-64-v3 hosts when kernels/prepare.py is present
+    # (Windows converter handles kernels/ via tools/launcher/src/converter.rs).
+    if (not args.runtime_only and not args.dry_run and not args.check and not win_any
+            and not os.environ.get("AFTERGLOW_EXTRA_HOST_DIR") and not MAC):
+        _kprep = os.path.join(os.path.dirname(os.path.abspath(args.host)), "kernels", "prepare.py")
+        if os.path.isfile(_kprep) and os.path.isdir(gen_dir):
+            _cpu_flags = ""
+            try:
+                with open("/proc/cpuinfo", encoding="utf-8", errors="replace") as _cf:
+                    for _line in _cf:
+                        if _line.startswith("flags"):
+                            _cpu_flags = _line.split(":", 1)[1]
+                            break
+            except OSError:
+                pass
+            _fset = set(_cpu_flags.split())
+            if {"avx2", "fma", "bmi1", "bmi2", "f16c", "movbe"}.issubset(_fset):
+                _kout = os.path.join(args.work, "hle_native")
+                _kstamp = os.path.join(_kout, ".kernels_stamp")
+                _h = hashlib.sha256()
+                _kdir = os.path.dirname(_kprep)
+                for _dp, _, _fs in sorted(os.walk(_kdir)):
+                    for _fn in sorted(_fs):
+                        _fp = os.path.join(_dp, _fn)
+                        _h.update(os.path.relpath(_fp, _kdir).replace("\\", "/").encode())
+                        _h.update(open(_fp, "rb").read())
+                for _gf in ("a64.h", "a64_fpx.h", "code_000.c"):
+                    _gp = os.path.join(gen_dir, _gf)
+                    if os.path.isfile(_gp):
+                        _st = os.stat(_gp)
+                        _h.update(f"{_gf}:{_st.st_size}:{int(_st.st_mtime)}".encode())
+                _want = _h.hexdigest()
+                _have = open(_kstamp, encoding="utf-8").read().strip() if os.path.isfile(_kstamp) else ""
+                if _have != _want or not os.path.isfile(os.path.join(_kout, "native_math.c")):
+                    print("Kernels: preparing native kernels for x86-64-v3 host ...")
+                    subprocess.run([sys.executable, _kprep, gen_dir, _kout], check=True)
+                    with open(_kstamp, "w", encoding="utf-8") as _sf:
+                        _sf.write(_want + "\n")
+            else:
+                print("Kernels: skipped on non-AVX2/FMA processor")
+
     # ENTRY_HOOK(addr) (host/hos.h:44-47): a host function called at the entry of a lifted function. The chunk that
     # holds f_<addr> is copied under build/sa/gen_hooked and the call is spliced into the copy, so exactly that one
     # chunk recompiles (needs_build sees the copy) and the object name, hence the link order, is unchanged.
@@ -1259,6 +1300,9 @@ def main():
         ] + (["-D_DARWIN_C_SOURCE"] if MAC else []) + (["-DAFTERGLOW_GAME_LIB"] if args.lib else []) + (["-fPIC"] if args.lib and not win_any else []) + wt_flags + ic_flags + speed.host_flags() + pkg_cflags
         if ooz_srcs and not win_msvc:   # (win_msvc: win_build.deps adds it, only when it has built ooz.lib)
             host_flags.append("-DHOS_HAVE_OOZ")
+        if extra_host_dir and os.path.isdir(extra_host_dir) and os.path.dirname(os.path.abspath(s)) == os.path.abspath(extra_host_dir):
+            if "-march=x86-64-v3" not in host_flags:
+                host_flags.append("-march=x86-64-v3")
         cmd = host_flags + [
             "-MD", "-MF", o + ".d",
             "-c", s, "-o", o

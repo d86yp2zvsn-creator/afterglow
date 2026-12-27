@@ -3476,7 +3476,7 @@ GAME_DIR=/repo/dump
         args.root = Some(dir.to_string_lossy().into_owned());
         args.game = Some(dir.join("game").to_string_lossy().into_owned());
         let backend = LiveBackend::new(args);
-        let knob = crate::ui::state::adv_knob("RX_VK_PRECOMPILE").unwrap();
+        let knob = crate::ui::state::adv_knob("AG_CLOSE_ON_PLAY").unwrap();
         assert!(!knob.default_on);
         std::env::remove_var(knob.key);
         crate::envfile::forget(&backend.layout, knob.key);
@@ -3491,8 +3491,12 @@ GAME_DIR=/repo/dump
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    static RENDER_MAX_H_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn save_launcher_turning_off_render_max_h_clears_high_ini_render_height() {
+        let _guard = RENDER_MAX_H_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("HOS_RENDER_MAX_H");
         let dir = temp_dir("render-max-h");
         let game = dir.join("game");
         std::fs::create_dir_all(game.join("config")).unwrap();
@@ -3510,7 +3514,7 @@ GAME_DIR=/repo/dump
             ..Default::default()
         };
         backend.save_launcher(&off).unwrap();
-        assert_eq!(crate::envfile::setting(&backend.layout, "HOS_RENDER_MAX_H"), "");
+        assert_eq!(crate::envfile::setting(&backend.layout, "HOS_RENDER_MAX_H"), "0");
         let ini = crate::ini::Ini::load(&ini_path).unwrap();
         assert_eq!(ini.get("render_height"), None);
         assert_eq!(ini.get("window_mode"), Some("1"));
@@ -3525,11 +3529,15 @@ GAME_DIR=/repo/dump
         std::fs::remove_file(&ini_path).unwrap();
         backend.save_launcher(&off).unwrap();
         assert!(!ini_path.exists());
+        std::env::remove_var("HOS_RENDER_MAX_H");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
     fn set_knob_off_c8_under_render_max_h_writes_zero() {
+        let _guard = RENDER_MAX_H_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        std::env::remove_var("HOS_RENDER_MAX_H");
+        std::env::remove_var("HOS_FIX_C8");
         let dir = temp_dir("c8-under-render-max-h");
         let game = dir.join("game");
         std::fs::create_dir_all(game.join("config")).unwrap();
@@ -3550,8 +3558,9 @@ GAME_DIR=/repo/dump
             ..Default::default()
         };
         backend.save_launcher(&both).unwrap();
-        assert_eq!(crate::envfile::setting(&backend.layout, "HOS_RENDER_MAX_H"), "2160");
+        assert_eq!(crate::envfile::setting(&backend.layout, "HOS_RENDER_MAX_H"), "");
         assert_eq!(crate::envfile::setting(&backend.layout, "HOS_FIX_C8"), "0");
+        std::env::remove_var("HOS_RENDER_MAX_H");
         std::env::remove_var("HOS_FIX_C8");
         let _ = std::fs::remove_dir_all(&dir);
     }

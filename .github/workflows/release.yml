@@ -272,11 +272,13 @@ jobs:
           AFTERGLOW_SOURCE_URL: ${{ github.server_url }}/${{ github.repository }}
           AFTERGLOW_SOURCE_TAG: ${{ needs.changes.outputs.tag }}
         run: |
-          python scripts/converter/make_bundle.py --out win-bundle --runtime-from work --launcher-from work/launcher --mingw --jobs 2 --fast
+          python scripts/converter/make_bundle.py --out win-bundle --runtime-from work --launcher-from work/launcher --mingw --jobs 2 --fast --kernels kernels
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Test-Path -LiteralPath "win-bundle/converter/kernels/prepare.py")) { throw "win-bundle missing converter/kernels/prepare.py" }
           $zstdLib = "win-bundle/converter/sysroot/lib/libzstd.a"
           if (-not (Test-Path -LiteralPath $zstdLib)) { throw "converter bundle is missing $zstdLib" }
           $manifest = Get-Content -Raw -LiteralPath "win-bundle/converter/manifest.json" | ConvertFrom-Json
+          if (-not $manifest.kernels_sig) { throw "win-bundle converter manifest.json missing kernels_sig" }
           if ($manifest.link_libs -notcontains "-lzstd") { throw "win-bundle converter manifest.json link_libs has no -lzstd" }
           if (-not (Test-Path -LiteralPath "win-bundle/converter/prebuilt/obj_v2")) { throw "win-bundle missing prebuilt/obj_v2" }
           foreach ($tool in @("clang.exe", "clang++.exe", "ld.lld.exe", "llvm-cxxfilt.exe", "llvm-windres.exe", "llvm-profdata.exe")) {
@@ -381,15 +383,28 @@ jobs:
           cd dist
           ls -la
           cat <<'EOF' > /tmp/release_notes.md
-          Preview release mirroring `Afterglow/afterglow` `main` (`2b0cde2`, which already includes merged PRs `#100`, `#106`, `#107`, `#108`, `#109`, `#110`, `#112`) plus our two still-unmerged PRs:
-          - **PR #111**: 4K GPU arena headroom (+2 GiB demand-committed), auto-enabled C8 safety guard, and viewport-aware 1440p/4K UI scaling with combined ultrawide edge-fill widening (fixes Hub crashes, pitch-black Hub lighting, and 1440p/4K UI scaling)
-          - **PR #113**: Zero-stutter offline shader & pipeline library preloader (**Prepare shaders** button / `--prepare-shaders`) — eliminates shader/pipeline compile stutter in play (cold-cache shader/pipeline waits 17.8 s -> 0 ms, p99 490 -> 46 ms, frames >250 ms 27 -> 0)
-          - **GitHub Releases self-update**: Launcher checks and self-updates directly from GitHub Releases with signed Ed25519 manifests (while keeping `dusk-plugin` updates on Gitea)
+          Full preview release based on `Afterglow/afterglow` `main` (`08bcc5a`, including PRs `#111` 4K arena/UI/C8 guard, `#113` zero-stutter Prepare Shaders, `#117` on-screen keyboard, `#119` menu A/B swap) plus:
+          - **PR #118**: Fixes `--prepare-shaders` / **Prepare shaders** abort (`RX_VK_COMPUTE_LOCAL_MEM=1` default + zero local_memory guard — all 48,413 libraries prepare cleanly with 0 ms in-match shader compile waits)
+          - **PR #120 (`perf/host-sync-and-dirty-scan`)**: Faster dirty-page scan, vmap cache, sync wakeups, hybrid P+E core topology awareness, and default-on host sync/memops optimizations
+          - **PR #121 (`perf/spirv-early-z-and-global-loads`)**: Sound `DepthLess` early-Z + global `RX_VK_GLOBAL_GROUP` default-on (`+16-22%` 4K GPU throughput, lower VRAM)
+          - **PR #122 (`perf/vk-replay-cpu-fastpaths`)**: Vulkan replay CPU fast paths, `StateGens` per-draw short-circuiting (`26M` live hits / `0` mismatches), and universal Vulkan 1.3 replay defaults
+          - **PR #123 (`fix/vk-tess-domain-origin-lower-left`)**: Fixes missing tessellated water/lakes (and snow/ice/fog volumes) on both Windows and Linux by setting Vulkan `LOWER_LEFT` tessellation domain origin and re-keying patch libraries
+          - **PR #124 (`build/appimage-lift-parity`)**: Enables `AG_LIFT_FASTFP` and `AG_LIFT_MARKCOALESCE` by default in the Linux AppImage
+          - **PR #125 (`fix/launcher-fast-and-default-on-toggles`)**: Aligns Fast mode and Advanced switches with default-on knobs, allowlists `RX_DEFERRED_SKIP`, and flags empty wrapped game logs
+          - **GitHub Preview Additions**:
+            - Bundles all 6 native kernel groups (`HOS_NATIVE_KERNELS=all,box2,k2,k3,k4,k5` via `kernels/prepare.py`, compiled locally on AVX2/x86-64-v3 CPUs and automatically skipped on older x86-64-v2 CPUs)
+            - **Fast mode (`AG_FAST`)** and **Live 1080p / 1440p / 4K resolution (`HOS_RENDER_MAX_H=2160` + auto-C8 guard)** enabled by default out of the box (both toggleable off in Settings)
+            - **GitHub Releases self-update**: Signed Ed25519 manifest updates from GitHub Releases
 
-          ### Windows quick start
-          1. Download `afterglow-*-windows-x86_64.zip` and extract to a clean folder (or click **Check for updates** inside an existing GitHub preview launcher).
-          2. Run `afterglow.exe`, pick your game dump folder, and click **Convert my game**.
-          3. Optional: click **Prepare shaders** to pre-compile all shaders/pipelines before playing (one-time ~18 min, ~3.3 GB disk).
+          ### Verified Dual-Machine Clean-Room Gains (before kernels)
+          - **Ryzen 7 9700X + RTX 5070 12 GB:** 1080p `+26.5%` FPS (`50.5 -> 63.9`), 1440p `+10.7%` FPS (`-15.3%` draw-adj, `-28.6%` GPU), 4K `+16.5%` FPS (`48.1 -> 56.0`, 1% low `+26.5%`, `-227 MB` tex VRAM)
+          - **Intel i5-13400F (6P+4E) + RTX 4060 8 GB:** 1080p `+35.1%` FPS (`35.8 -> 48.3`, 1% low `+35.2%`), 1440p `+42.0%` FPS (`33.1 -> 47.0`, `-26.4%` GPU, `-222 MB` peak VRAM)
+          - Native kernels add further CPU headroom on top of these numbers on AVX2/FMA CPUs.
+
+          ### Quick start / Updating
+          1. **Updating from a recent GitHub preview build (`v0.0.0-ec6472e`+):** click **Check for updates → Install update → Restart**. The launcher will incrementally add the kernels and update the executable (reusing your lift).
+          2. **Fresh install:** download `afterglow-*-windows-x86_64.zip` (Windows) or `afterglow-*-linux-x86_64.AppImage` (Linux), extract/run `afterglow`, pick your game dump folder, and click **Convert my game**.
+          3. Click **Prepare shaders** once to pre-compile all shader/pipeline libraries for 0 ms shader stutter in play (one-time ~16-21 min, ~3.3 GB disk).
           EOF
           if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
             gh release upload "$RELEASE_TAG" ./* --clobber

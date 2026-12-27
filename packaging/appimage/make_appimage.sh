@@ -340,6 +340,9 @@ take_file "usr/lib/afterglow/afterglow_vk.so" "$VK_SO"
 
 # share/afterglow exactly as flake.nix installPhase builds it (tracked files only)
 for d in scripts lifter host third_party branding; do take_tree "usr/share/afterglow/$d" "$d"; done
+if [ -d "$REPO/kernels" ]; then
+    take_tree "usr/share/afterglow/kernels" "kernels"
+fi
 for f in gpu/vk/vk_api.h gpu/render/rx_nvn.h gpu/render/nvn_api.h gpu/render/rx_bc7_block.h; do
     take_file "usr/share/afterglow/$f" "$REPO/$f"
 done

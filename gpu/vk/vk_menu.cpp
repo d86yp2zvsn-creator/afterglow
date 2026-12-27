@@ -518,22 +518,15 @@ bool opt_on(const char* name) {
     return e && atoi(e) != 0;
 }
 // Matches host/hos_render_pct.c hos_render_max_h(): explicit HOS_RENDER_MAX_H=<1082..2160>,
-// or auto-enabled to 2160 when the ini already had render_height > 1080 at boot (HOS_RENDER_MAX_H=0 opts out).
+// or default 2160 on GitHub preview release for live 1080p/1440p/4K switching (HOS_RENDER_MAX_H=0 opts out).
 int render_max_h() {
     static const int v = [] {
         const char* e = getenv("HOS_RENDER_MAX_H");
-        if (e) {
+        if (e && *e) {
             int h = atoi(e) & ~1;
             return (h > 1080 && h <= 2160) ? h : 0;
         }
-        int ih = 0;
-        if (FILE* f = fopen(ini_path().c_str(), "r")) {
-            char line[128];
-            while (fgets(line, sizeof line, f))
-                if (!strncmp(line, "render_height=", 14)) ih = atoi(line + 14);
-            fclose(f);
-        }
-        return (ih > 1080 && ih <= 2160) ? 2160 : 0;
+        return 2160;
     }();
     return v;
 }

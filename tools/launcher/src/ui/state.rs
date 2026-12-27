@@ -1454,7 +1454,7 @@ impl AdvKnob {
     /// `host/hos_render_pct.c:hos_render_max_h()`) activates this switch.
     pub fn is_active_with_ini(&self, raw: &str, ini_render_height: Option<i32>) -> bool {
         if self.key == "HOS_RENDER_MAX_H" && raw.trim().is_empty() {
-            return ini_render_height.is_some_and(|h| h > 1080 && h <= 2160);
+            return self.default_on || ini_render_height.is_some_and(|h| h > 1080 && h <= 2160);
         }
         self.is_active(raw)
     }
@@ -1466,8 +1466,8 @@ impl AdvKnob {
 }
 
 pub static ADV_KNOBS: [AdvKnob; 69] = [
-    AdvKnob { key: crate::fast::KEY, name: "Fast mode", on_value: "1", experimental: false, default_on: false, help: "Turns on the speed settings that were tested together, for a higher frame rate. A setting you change yourself keeps your value (an off override stays as KEY=0 in launcher_env.txt). Made for processors with 12 or more threads. Applies at the next start." },
-    AdvKnob { key: "HOS_RENDER_MAX_H", name: "Live 1080p / 1440p / 4K resolution", on_value: "2160", experimental: false, default_on: false, help: "Enables live in-game switching between 1080p, 1440p, and 4K in the Graphics menu without restarting (allocates up to 4K targets at boot; +2 GB guest GPU arena, committed on first touch)." },
+    AdvKnob { key: crate::fast::KEY, name: "Fast mode", on_value: "1", experimental: false, default_on: true, help: "Turns on the speed settings that were tested together, for a higher frame rate (on by default in this GitHub preview release; off writes AG_FAST=0). A setting you change yourself keeps your value. Made for processors with 12 or more threads. Applies at the next start." },
+    AdvKnob { key: "HOS_RENDER_MAX_H", name: "Live 1080p / 1440p / 4K resolution", on_value: "2160", experimental: false, default_on: true, help: "Enables live in-game switching between 1080p, 1440p, and 4K in the Graphics menu without restarting (on by default in this GitHub preview release; off writes HOS_RENDER_MAX_H=0; allocates up to 4K targets at boot with +2 GB demand-committed GPU arena)." },
     AdvKnob { key: "RX_VK_PRECOMPILE", name: "Precompile shaders", on_value: "1", experimental: false, default_on: false, help: "Builds the noted shader programs and pipelines before the game starts, trading roughly a second at boot to avoid first-run stalls." },
     AdvKnob { key: crate::prepare::SKIP_WARM_KEY, name: "Prepare shaders without the GPU driver", on_value: "1", experimental: false, default_on: false, help: "Prepare shaders stops after the translation, which takes a minute instead of several. The GPU driver then compiles each shader when it is first drawn, which can stutter. Turn it on if the driver crashes during the preparation." },
     AdvKnob { key: "AG_CLOSE_ON_PLAY", name: "Close launcher after game launch", on_value: "1", experimental: false, default_on: false, help: "Closes this window once Play starts the game." },
@@ -2842,6 +2842,8 @@ mod tests {
         assert_eq!(
             ADV_KNOBS.iter().filter(|k| k.default_on).map(|k| k.key).collect::<Vec<_>>(),
             vec![
+                "AG_FAST",
+                "HOS_RENDER_MAX_H",
                 "RX_VK_MIRROR_TABLE",
                 "RX_DEFERRED_SKIP",
                 "RX_VK_VIEW_FLAT",
@@ -2868,11 +2870,11 @@ mod tests {
         assert!(adv_knob("HOS_GX_WORKERS").unwrap().is_active("8"));
         assert!(adv_knob("HOS_PHASE_SOUND").unwrap().is_active("89"));
         let max_h = adv_knob("HOS_RENDER_MAX_H").unwrap();
-        assert!(!max_h.is_active_with_ini("", None));
-        assert!(!max_h.is_active_with_ini("", Some(1080)));
+        assert!(max_h.is_active_with_ini("", None));
+        assert!(max_h.is_active_with_ini("", Some(1080)));
         assert!(max_h.is_active_with_ini("", Some(1440)));
         assert!(max_h.is_active_with_ini("", Some(2160)));
-        assert!(!max_h.is_active_with_ini("", Some(4320)));
+        assert!(max_h.is_active_with_ini("", Some(4320)));
         assert!(!max_h.is_active_with_ini("0", Some(2160)));
         assert!(max_h.is_active_with_ini("2160", None));
         // A fresh model shows each switch at its default (on for default_on knobs).

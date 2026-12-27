@@ -65,17 +65,16 @@ static int pct_read(void) {
     return v;
 }
 
-/* HOS_RENDER_MAX_H=<h> (1082..2160; default 0 off, or 2160 when ini render_height > 1080):
+/* HOS_RENDER_MAX_H=<h> (1082..2160; default 2160 on GitHub preview release for live 1080p/1440p/4K switching):
  * allocates targets up to h for live render_height changes. Explicit HOS_RENDER_MAX_H=0 forces off. */
 int hos_render_max_h(void) {
     static int v = -1;
     if (v < 0) {
         const char *e = getenv("HOS_RENDER_MAX_H");
-        if (e) {
+        if (e && *e) {
             v = atoi(e) & ~1;
         } else {
-            const int ih = hos_ini_option("render_height", 0);
-            v = (ih > 1080 && ih <= 2160) ? 2160 : 0;
+            v = 2160;
         }
         if (v <= 1080 || v > 2160) v = 0;
     }

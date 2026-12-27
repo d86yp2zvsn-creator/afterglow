@@ -1403,7 +1403,14 @@ pub(crate) fn compile_all(bundle: &Bundle, out: &Path, jobs: usize, st: &mut Sta
     let host_dir = bundle.dir.join("src").join("host");
     let win_any = cfg!(windows) || bundle.is_mingw();
     let mut entry_hooks = collect_entry_hooks(&host_dir, win_any).map_err(Fail::failed)?;
-    let kernels = prepare_kernels(bundle, out, st, say)?;
+    let kernels = if march == March::V3 {
+        prepare_kernels(bundle, out, st, say)?
+    } else {
+        if is_file(&bundle.dir.join("kernels").join("prepare.py")) {
+            say.say("Kernels: skipped on x86-64-v2 processor (AVX2/FMA required)");
+        }
+        None
+    };
     if let Some(dir) = &kernels {
         for (addr, loc) in collect_entry_hooks(dir, win_any).map_err(Fail::failed)? {
             if let Some(prev) = entry_hooks.insert(addr, loc.clone()) {
