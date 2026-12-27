@@ -1,6 +1,6 @@
 //! (afterglow) `config/launcher_env.txt` reader/writer: manages allowlisted game and launcher settings
-//! the online tools' settings, NAME=VALUE, that a start passes on. Only HOS_, EDEN_NX2_, AG_ and DUSK_ names, and never the
-//! launcher's own test switch.
+//! the online tools' settings, NAME=VALUE, that a start passes on. Only HOS_, EDEN_NX2_, AG_, DUSK_ and RX_VK_ names,
+//! plus RX_DEFERRED_SKIP, and never the launcher's own test switch.
 use crate::cli::say;
 use crate::layout::Layout;
 use crate::util::{env, read_text, trim, write_text};
@@ -19,9 +19,9 @@ pub fn env_only(n: &str) -> bool {
 }
 
 /// What launcher_env.txt may set: the game's and the online tools' names, and
-/// the renderer's own switches (RX_VK_: the Advanced tab writes those).
+/// the renderer's own switches (RX_VK_ and RX_DEFERRED_SKIP: the Advanced tab writes those).
 pub fn passed_name(n: &str) -> bool {
-    ["HOS_", "EDEN_NX2_", "AG_", "DUSK_", "RX_VK_"].iter().any(|p| n.starts_with(p))
+    n == "RX_DEFERRED_SKIP" || ["HOS_", "EDEN_NX2_", "AG_", "DUSK_", "RX_VK_"].iter().any(|p| n.starts_with(p))
 }
 
 fn read_env_text(l: &Layout) -> Option<String> {
@@ -80,7 +80,7 @@ pub fn apply_env_file(l: &Layout) {
                     if env_only(&e.name) {
                         "a test switch: only the launcher's own environment sets it"
                     } else {
-                        "only NAME=VALUE with HOS_, EDEN_NX2_, AG_, DUSK_ or RX_VK_ names"
+                        "only NAME=VALUE with HOS_, EDEN_NX2_, AG_, DUSK_, RX_VK_ or RX_DEFERRED_SKIP names"
                     }
                 ),
             );
@@ -183,6 +183,22 @@ mod tests {
         assert_eq!(lines[7].name, "RX_VK_PRECOMPILE");
         assert!(lines[7].ok); // (the renderer's own switch: the Advanced tab writes it)
         assert_eq!(lines[0].text, "# a comment");
+        std::fs::remove_dir_all(&l.root).unwrap();
+    }
+
+    #[test]
+    fn rx_deferred_skip_is_passed_but_other_rx_names_are_not() {
+        assert!(passed_name("RX_DEFERRED_SKIP"));
+        assert!(!passed_name("RX_DEFERRED_SKIP_EXTRA"));
+        assert!(!passed_name("RX_OTHER"));
+        let l = bundle("rx_deferred", "RX_DEFERRED_SKIP=0\nRX_DEFERRED_SKIP=1\nRX_UNKNOWN=1\n");
+        let lines = env_file_lines(&l);
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].ok);
+        assert_eq!(lines[0].value, "0");
+        assert!(lines[1].ok);
+        assert_eq!(lines[1].value, "1");
+        assert!(!lines[2].ok); // (unknown RX_* names stay rejected)
         std::fs::remove_dir_all(&l.root).unwrap();
     }
 

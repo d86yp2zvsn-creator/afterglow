@@ -1414,19 +1414,27 @@ pub struct AdvKnob {
     pub key: &'static str,
     /// What the row reads.
     pub name: &'static str,
-    /// The value that turns it on; leaving the line out turns it off.
+    /// The value that turns it on; leaving the line out turns it off (or on
+    /// when `default_on` is set).
     pub on_value: &'static str,
     pub help: &'static str,
     /// Drawn under the Experimental heading, with the note that says what that means.
     pub experimental: bool,
+    /// On unless `launcher_env.txt` sets `KEY=0`; the other switches need
+    /// their `on_value` line to turn on.
+    pub default_on: bool,
 }
 
-/// The Advanced tab's switches, all off by default: the optional preferences
-/// first, then the ones that change how the game runs under the hood.
+/// The Advanced tab's switches: the optional preferences first, then the ones
+/// that change how the game runs under the hood. Off by default unless
+/// `default_on` says otherwise.
 impl AdvKnob {
     /// Whether a saved `launcher_env.txt` value activates this switch.
     pub fn is_active(&self, raw: &str) -> bool {
         let v = raw.trim();
+        if self.default_on && v.is_empty() {
+            return true;
+        }
         match self.key {
             "RX_VK_MIRROR" => v == "2",
             "HOS_FIX_A62" => v == "5",
@@ -1458,75 +1466,75 @@ impl AdvKnob {
 }
 
 pub static ADV_KNOBS: [AdvKnob; 69] = [
-    AdvKnob { key: crate::fast::KEY, name: "Fast mode", on_value: "1", experimental: false, help: "Turns on the speed settings that were tested together, for a higher frame rate. A setting you change yourself keeps your value (an off override stays as KEY=0 in launcher_env.txt). Made for processors with 12 or more threads. Applies at the next start." },
-    AdvKnob { key: "HOS_RENDER_MAX_H", name: "Live 1080p / 1440p / 4K resolution", on_value: "2160", experimental: false, help: "Enables live in-game switching between 1080p, 1440p, and 4K in the Graphics menu without restarting (allocates up to 4K targets at boot; +2 GB guest GPU arena, committed on first touch)." },
-    AdvKnob { key: "RX_VK_PRECOMPILE", name: "Precompile shaders", on_value: "1", experimental: false, help: "Builds the noted shader programs and pipelines before the game starts, trading roughly a second at boot to avoid first-run stalls." },
-    AdvKnob { key: crate::prepare::SKIP_WARM_KEY, name: "Prepare shaders without the GPU driver", on_value: "1", experimental: false, help: "Prepare shaders stops after the translation, which takes a minute instead of several. The GPU driver then compiles each shader when it is first drawn, which can stutter. Turn it on if the driver crashes during the preparation." },
-    AdvKnob { key: "AG_CLOSE_ON_PLAY", name: "Close launcher after game launch", on_value: "1", experimental: false, help: "Closes this window once Play starts the game." },
-    AdvKnob { key: "AG_LAUNCHER_CONSOLE", name: "Show launcher console", on_value: "1", experimental: false, help: "Opens a console window with the launcher's own messages at start (Windows only)." },
-    AdvKnob { key: "AG_GAME_CONSOLE", name: "Show game console", on_value: "1", experimental: false, help: "Passes --console to the game so its log window opens (Windows only)." },
-    AdvKnob { key: "AG_START_DIRECT", name: "Start the game directly", on_value: "1", experimental: false, help: "Double-clicking Afterglow starts the game without opening this window when no update or conversion is pending." },
-    AdvKnob { key: "RX_VK_ASYNC", name: "Async replay thread", on_value: "1", experimental: true, help: "Runs Vulkan command replay on a background thread; required by async queue and no-catchup knobs. May flash rare double-buffer frames." },
-    AdvKnob { key: "RX_VK_UNITS", name: "Pre-translate command units", on_value: "1", experimental: true, help: "Translates NVN command buffers at EndRecording on game threads instead of serially at submit replay." },
-    AdvKnob { key: "RX_VK_UNITS_SPANS", name: "Unit mapped memory span cache", on_value: "1", experimental: true, help: "Caches contiguous guest-to-host memory spans per translated unit (with RX_VK_UNITS=1)." },
-    AdvKnob { key: "RX_VK_UNIT_SPAN_MRU", name: "Unit span MRU cache", on_value: "1", experimental: true, help: "Keeps a 4-slot MRU cache ahead of the unit span table (requires RX_VK_UNITS=1 and RX_VK_UNITS_SPANS=1)." },
-    AdvKnob { key: "RX_VK_UNITS_FLAT", name: "Unit in-place descriptor fills", on_value: "1", experimental: true, help: "Builds unit descriptor writes directly in place without an intermediate copy (with RX_VK_UNITS=1)." },
-    AdvKnob { key: "RX_VK_UNITS_LEAN", name: "Unit lean state tracking", on_value: "1", experimental: true, help: "Tracks only the state fields each unit operation actually reads (with RX_VK_UNITS=1)." },
-    AdvKnob { key: "RX_VK_UNITS_LOCKS", name: "Unit lock-free slot versions", on_value: "1", experimental: true, help: "Checks texture and sampler slot versions atomically during unit translation (with RX_VK_UNITS=1)." },
-    AdvKnob { key: "RX_VK_UNITS_VIEWS", name: "Unit view lookup cache", on_value: "1", experimental: true, help: "Caches resolved slot and image-view lookups per translated unit (with RX_VK_UNITS=1)." },
-    AdvKnob { key: "RX_VK_UNITS_REJOIN", name: "Unit replay rejoin window", on_value: "1", experimental: true, help: "Pauses lagging async replay briefly between command buffers so waiting unit translations finish (with RX_VK_UNITS=1 and RX_VK_ASYNC=1)." },
-    AdvKnob { key: "RX_VK_UNITS_HAND_LATER", name: "Defer unit wait until replay", on_value: "1", experimental: true, help: "Skips waiting on in-flight unit translations at submit and waits on the replay thread instead (with RX_VK_UNITS=1 and RX_VK_ASYNC=1)." },
-    AdvKnob { key: "RX_VK_COLLECT_LOCK", name: "Lock capture vs replay sweeps", on_value: "1", experimental: true, help: "Serializes capture range scans with async replay write-mark sweeps (with RX_VK_ASYNC=1) to prevent one-frame glitches." },
-    AdvKnob { key: "RX_VK_PARALLEL_BUFFERS", name: "Parallel command buffer recording", on_value: "4", experimental: true, help: "Records whole command buffers across 4 worker threads (accepts 2-8; 0 or 1 leaves it off)." },
-    AdvKnob { key: "HOS_DRAW_THREAD", name: "Draw thread overlap", on_value: "1", experimental: true, help: "Runs timeline draw tasks (SfxUpdate and draw queues) on a separate thread for frame overlap. May trigger frame-order bugs." },
-    AdvKnob { key: "RX_VK_MIRROR_TABLE", name: "Page-table VRAM mirror redirection", on_value: "1", experimental: true, help: "Points the shader page table directly at mirrored VRAM pools instead of guest RAM." },
-    AdvKnob { key: "RX_VK_MIRROR", name: "Read-only draw-input mirrors", on_value: "2", experimental: true, help: "Mirrors only read-only draw inputs (vertex, index, uniform, indirect) instead of full buffer pools (=2)." },
-    AdvKnob { key: "RX_DEFERRED_SKIP", name: "Skip empty deferred-bind walks", on_value: "1", experimental: true, help: "Skips deferred handle resolution at submit for command buffers that bound no deferred array." },
-    AdvKnob { key: "RX_VK_DESC_MEMO_REUSE", name: "Reuse identical descriptor writes", on_value: "1", experimental: true, help: "Reuses built descriptor writes when a recording repeats the same signature." },
-    AdvKnob { key: "RX_VK_DESC_MEMO_SPLIT", name: "Split descriptor reuse across UBOs", on_value: "1", experimental: true, help: "Keys descriptor reuse without uniform buffer ranges so draws hit across buffer offsets (implies descriptor memo)." },
-    AdvKnob { key: "RX_VK_VIEW_FLAT", name: "Flat image-view lookup cache", on_value: "1", experimental: true, help: "Uses a 4096-slot thread-local table for fast Vulkan image-view hits." },
-    AdvKnob { key: "RX_VK_BARRIER_FASTPATH", name: "Fast barrier call-site cache", on_value: "1", experimental: true, help: "Caches recently resolved image barrier sites per thread to skip hash lookups." },
-    AdvKnob { key: "RX_VK_XFER_BARRIER_GATE", name: "Gated transfer barriers", on_value: "1", experimental: true, help: "Defers transfer-write image barriers until a draw or read touches the image." },
-    AdvKnob { key: "RX_VK_VW_FAST", name: "Lock-free GPU-written range check", on_value: "1", experimental: true, help: "Fast-paths texture_gpu_written_in without locking when tracked ranges are unchanged." },
-    AdvKnob { key: "RX_VK_SUBMITTED_PAGE_CACHE", name: "Submitted guest-page cache", on_value: "1", experimental: true, help: "Caches 16 guest memory pages per thread during replay to cut pool locks and 4 KiB copies." },
-    AdvKnob { key: "RX_VK_UB_NO_UPDATES_FAST", name: "Fast uniform buffer gap check", on_value: "1", experimental: true, help: "Skips uniform overlay gap scans when no uniform updates precede the draw." },
-    AdvKnob { key: "RX_VK_EVENT_ORDER_AT_WAIT", name: "Defer event barriers to wait", on_value: "1", experimental: true, help: "Records GPU barriers on event waits rather than on CPU-written event signals." },
-    AdvKnob { key: "RX_VK_INLINE_LATER", name: "Background descriptor inlining", on_value: "1", experimental: true, help: "Re-compiles shaders on a background worker with constant descriptor values inlined." },
-    AdvKnob { key: "RX_VK_READ_TEXELS_NO_CATCHUP", name: "No-catchup small texel reads", on_value: "1", experimental: true, help: "Reads small async ring/RAM textures directly without forcing async replay catch-up (with RX_VK_ASYNC=1)." },
-    AdvKnob { key: "RX_VK_INVALIDATE_NO_CATCHUP", name: "No-catchup range invalidation", on_value: "1", experimental: true, help: "Skips waiting for async replay catch-up before invalidating small texel ranges (with RX_VK_ASYNC=1)." },
-    AdvKnob { key: "RX_VK_WRITE_TEXELS_FLUSH", name: "Flush GPU texels before CPU writes", on_value: "1", experimental: true, help: "Flushes GPU-written texels to guest memory before a CPU WriteTexels so old cleared glyphs do not reappear." },
-    AdvKnob { key: "RX_VK_WRITE_TEXELS_QUEUE", name: "Async small WriteTexels queue", on_value: "1", experimental: true, help: "Queues small (<= 512 B) WriteTexels writes onto the async replay thread without blocking (with RX_VK_ASYNC=1)." },
-    AdvKnob { key: "RX_VK_RECLEAR_TAKE", name: "Keep CPU writes after texture reclear", on_value: "1", experimental: true, help: "Treats a whole-texture clear of a drawn image as cleared so subsequent CPU writes upload cleanly over the clear." },
-    AdvKnob { key: "RX_VK_TEX_WARM", name: "Warm evicted textures", on_value: "1", experimental: true, help: "Pre-creates previously evicted Vulkan images at frame start instead of waiting for the first draw that hits them." },
-    AdvKnob { key: "RX_VK_TEX_WARM_FREE", name: "Reclaim warmed texture cache", on_value: "1", experimental: true, help: "Evicts the oldest warmed texture entry when warming reaches its memory budget (with RX_VK_TEX_WARM=1)." },
-    AdvKnob { key: "RX_VK_TEX_PREDECODE", name: "Background texture predecode", on_value: "1", experimental: true, help: "Un-swizzles dirty block-linear textures (1 MiB or larger) on a background worker ahead of the frame that copies them." },
-    AdvKnob { key: "RX_VK_TEX_POOL", name: "Threaded texture upload pool", on_value: "1", experimental: true, help: "Spreads CPU block-linear texture un-swizzling across up to 8 worker threads." },
-    AdvKnob { key: "RX_VK_INVARIANT", name: "Invariant gl_Position on NVIDIA", on_value: "1", experimental: true, help: "Decorates gl_Position Invariant on NVIDIA cards too, working around hatched or flat dark walls on depth-equal passes." },
-    AdvKnob { key: "RX_VK_GLOBAL_GROUP", name: "Group shader global lookups", on_value: "1", experimental: true, help: "Groups adjacent global-memory page-table lookups in translated shaders (updates shader program cache)." },
-    AdvKnob { key: "RX_VK_GLOBAL_INLINE", name: "Inline shader global helpers", on_value: "1", experimental: true, help: "Inlines global-memory lookup helpers up to the inline limit (updates shader program cache)." },
-    AdvKnob { key: "RX_VK_DEPTH_LESS", name: "Shader DepthLess early-Z hint", on_value: "1", experimental: true, help: "Emits SPIR-V DepthLess when fragment depth only decreases so GPUs can keep early-Z (updates shader program cache)." },
-    AdvKnob { key: "RX_VK_DIRECT_BIND", name: "Direct-bind shader buffer lookup", on_value: "1", experimental: true, help: "Searches bound storage buffers before the global page table in shaders instead of page-first lookup dedup (updates shader program cache)." },
-    AdvKnob { key: "HOS_GX_WORKERS", name: "Expand GX worker threads", on_value: "8", experimental: true, help: "Raises GX worker threads from 5 to 8 (accepts 6-8; clamped to platform core mask)." },
-    AdvKnob { key: "HOS_HAVOK_WORKERS", name: "Expand Havok worker threads", on_value: "8", experimental: true, help: "Raises Havok worker threads from 5 to 8 (accepts 6-8)." },
-    AdvKnob { key: "HOS_AI_PATH_SHARED", name: "Shared AI path queries", on_value: "1", experimental: true, help: "Lets read-only AI direct-path queries run concurrently across character jobs (refused when HOS_VCORES=1)." },
-    AdvKnob { key: "HOS_IK_ONE_BATCH", name: "Merge phase-34 IK batch", on_value: "1", experimental: true, help: "Combines foot IK, hand IK, and character pose Lua into one worker dispatch and wait." },
-    AdvKnob { key: "HOS_RAGDOLL_HELPERS", name: "Parallel ragdoll physics updates", on_value: "3", experimental: true, help: "Runs phase 50 ragdoll updates across 3 helper threads (accepts 1-3; refused when HOS_VCORES=1)." },
-    AdvKnob { key: "HOS_SOUND_TAIL", name: "Overlap phase-78 SoundStep", on_value: "1", experimental: true, help: "Lets SoundStep run asynchronously across phases 78-94 instead of blocking at phase 78 (refused when HOS_VCORES=1)." },
-    AdvKnob { key: "HOS_LUAGC_HELPERS", name: "Parallel BehaviorLuaGC", on_value: "1", experimental: true, help: "Splits phase 78 per-character Lua GC steps across helper threads (refused when HOS_VCORES=1)." },
-    AdvKnob { key: "HOS_PHASE_SOUND", name: "Extend SoundStep phase slot", on_value: "82", experimental: true, help: "Extends SoundStep in the phase table through phase 82 (accepts 82 or 89; 82 avoids phase 83 join/leave overlap)." },
-    AdvKnob { key: "HOS_PHASE_LOD", name: "Early LodUpdate phase slot", on_value: "86", experimental: true, help: "Starts phase-87 LodUpdate one step earlier at phase 86 (only 86 is accepted)." },
-    AdvKnob { key: "HOS_PHASE_CAM", name: "Extend ChrCam phase slot", on_value: "1", experimental: true, help: "Extends phase-70 ChrCam across phase 71 before readers in phase 76." },
-    AdvKnob { key: "HOS_PHASE_GRASS", name: "Early Grass_BatchUpdate slot", on_value: "1", experimental: true, help: "Starts phase-24 Grass_BatchUpdate earlier at phase 22." },
-    AdvKnob { key: "HOS_READ_AHEAD_CHARS", name: "Prefetch character structs", on_value: "1", experimental: true, help: "Prefetches character data into CPU cache at the start of MainThread's six per-character jobs." },
-    AdvKnob { key: "HOS_GX_NO_WAIT_SUBMIT", name: "Skip DrawBegin render-thread wait", on_value: "1", experimental: true, help: "Clears WaitRenderThreadBeforeDraw and Enable WaitForSubmit so DrawBegin does not wait on the prior frame." },
-    AdvKnob { key: "HOS_GX_P53_INLINE", name: "Run phase-53 GX batch inline", on_value: "1", experimental: true, help: "Runs phase 53 serially on the calling thread instead of waking and waiting on every GX worker." },
-    AdvKnob { key: "HOS_KEYS_ONCE", name: "Frame-cache host key polls", on_value: "1", experimental: true, help: "Polls GetAsyncKeyState at most once per frame per virtual key." },
-    AdvKnob { key: "HOS_TICK_TSC", name: "CPU TSC timer (Windows)", on_value: "1", experimental: true, help: "Reads the guest counter from the CPU timestamp counter instead of Windows QPC to cut timer overhead. Ignored on Linux." },
-    AdvKnob { key: "HOS_FAST_MEMOPS", name: "Fast host memcpy / memset", on_value: "1", experimental: true, help: "Runs guest memcpy and memset natively on the host instead of lifting them instruction by instruction (uses speed lift hooks)." },
-    AdvKnob { key: "HOS_FAST_TOWLOWER", name: "Fast ASCII towlower", on_value: "1", experimental: true, help: "Answers guest towlower with a host ASCII fast path for sound/name lookups, skipping full locale case-folding rules." },
-    AdvKnob { key: "HOS_FIX_A62", name: "Chapel cutscene NULL-deref guard", on_value: "5", experimental: true, help: "Takes the empty-device and skip paths on the two NULL dereferences behind the chapel cutscene crash." },
-    AdvKnob { key: "HOS_FIX_C1", name: "Refcounted wrapper NULL guard", on_value: "1", experimental: true, help: "Returns empty-payload defaults (0 or 1) when slots 8-10 of a refcounted wrapper read a NULL payload." },
-    AdvKnob { key: "HOS_FIX_C8", name: "Worker NULL-child guard", on_value: "1", experimental: true, help: "Skips calls on two worker paths (f_840f37bc and f_84164300) when their child pointer is NULL. Auto-enabled when Live 1080p / 1440p / 4K resolution is active (unchecking writes HOS_FIX_C8=0)." },
+    AdvKnob { key: crate::fast::KEY, name: "Fast mode", on_value: "1", experimental: false, default_on: false, help: "Turns on the speed settings that were tested together, for a higher frame rate. A setting you change yourself keeps your value (an off override stays as KEY=0 in launcher_env.txt). Made for processors with 12 or more threads. Applies at the next start." },
+    AdvKnob { key: "HOS_RENDER_MAX_H", name: "Live 1080p / 1440p / 4K resolution", on_value: "2160", experimental: false, default_on: false, help: "Enables live in-game switching between 1080p, 1440p, and 4K in the Graphics menu without restarting (allocates up to 4K targets at boot; +2 GB guest GPU arena, committed on first touch)." },
+    AdvKnob { key: "RX_VK_PRECOMPILE", name: "Precompile shaders", on_value: "1", experimental: false, default_on: false, help: "Builds the noted shader programs and pipelines before the game starts, trading roughly a second at boot to avoid first-run stalls." },
+    AdvKnob { key: crate::prepare::SKIP_WARM_KEY, name: "Prepare shaders without the GPU driver", on_value: "1", experimental: false, default_on: false, help: "Prepare shaders stops after the translation, which takes a minute instead of several. The GPU driver then compiles each shader when it is first drawn, which can stutter. Turn it on if the driver crashes during the preparation." },
+    AdvKnob { key: "AG_CLOSE_ON_PLAY", name: "Close launcher after game launch", on_value: "1", experimental: false, default_on: false, help: "Closes this window once Play starts the game." },
+    AdvKnob { key: "AG_LAUNCHER_CONSOLE", name: "Show launcher console", on_value: "1", experimental: false, default_on: false, help: "Opens a console window with the launcher's own messages at start (Windows only)." },
+    AdvKnob { key: "AG_GAME_CONSOLE", name: "Show game console", on_value: "1", experimental: false, default_on: false, help: "Passes --console to the game so its log window opens (Windows only)." },
+    AdvKnob { key: "AG_START_DIRECT", name: "Start the game directly", on_value: "1", experimental: false, default_on: false, help: "Double-clicking Afterglow starts the game without opening this window when no update or conversion is pending." },
+    AdvKnob { key: "RX_VK_ASYNC", name: "Async replay thread", on_value: "1", experimental: true, default_on: false, help: "Runs Vulkan command replay on a background thread; required by async queue and no-catchup knobs. May flash rare double-buffer frames." },
+    AdvKnob { key: "RX_VK_UNITS", name: "Pre-translate command units", on_value: "1", experimental: true, default_on: false, help: "Translates NVN command buffers at EndRecording on game threads instead of serially at submit replay." },
+    AdvKnob { key: "RX_VK_UNITS_SPANS", name: "Unit mapped memory span cache", on_value: "1", experimental: true, default_on: false, help: "Caches contiguous guest-to-host memory spans per translated unit (with RX_VK_UNITS=1)." },
+    AdvKnob { key: "RX_VK_UNIT_SPAN_MRU", name: "Unit span MRU cache", on_value: "1", experimental: true, default_on: false, help: "Keeps a 4-slot MRU cache ahead of the unit span table (requires RX_VK_UNITS=1 and RX_VK_UNITS_SPANS=1)." },
+    AdvKnob { key: "RX_VK_UNITS_FLAT", name: "Unit in-place descriptor fills", on_value: "1", experimental: true, default_on: false, help: "Builds unit descriptor writes directly in place without an intermediate copy (with RX_VK_UNITS=1)." },
+    AdvKnob { key: "RX_VK_UNITS_LEAN", name: "Unit lean state tracking", on_value: "1", experimental: true, default_on: false, help: "Tracks only the state fields each unit operation actually reads (with RX_VK_UNITS=1)." },
+    AdvKnob { key: "RX_VK_UNITS_LOCKS", name: "Unit lock-free slot versions", on_value: "1", experimental: true, default_on: false, help: "Checks texture and sampler slot versions atomically during unit translation (with RX_VK_UNITS=1)." },
+    AdvKnob { key: "RX_VK_UNITS_VIEWS", name: "Unit view lookup cache", on_value: "1", experimental: true, default_on: false, help: "Caches resolved slot and image-view lookups per translated unit (with RX_VK_UNITS=1)." },
+    AdvKnob { key: "RX_VK_UNITS_REJOIN", name: "Unit replay rejoin window", on_value: "1", experimental: true, default_on: false, help: "Pauses lagging async replay briefly between command buffers so waiting unit translations finish (with RX_VK_UNITS=1 and RX_VK_ASYNC=1)." },
+    AdvKnob { key: "RX_VK_UNITS_HAND_LATER", name: "Defer unit wait until replay", on_value: "1", experimental: true, default_on: false, help: "Skips waiting on in-flight unit translations at submit and waits on the replay thread instead (with RX_VK_UNITS=1 and RX_VK_ASYNC=1)." },
+    AdvKnob { key: "RX_VK_COLLECT_LOCK", name: "Lock capture vs replay sweeps", on_value: "1", experimental: true, default_on: false, help: "Serializes capture range scans with async replay write-mark sweeps (with RX_VK_ASYNC=1) to prevent one-frame glitches." },
+    AdvKnob { key: "RX_VK_PARALLEL_BUFFERS", name: "Parallel command buffer recording", on_value: "4", experimental: true, default_on: false, help: "Records whole command buffers across 4 worker threads (accepts 2-8; 0 or 1 leaves it off)." },
+    AdvKnob { key: "HOS_DRAW_THREAD", name: "Draw thread overlap", on_value: "1", experimental: true, default_on: false, help: "Runs timeline draw tasks (SfxUpdate and draw queues) on a separate thread for frame overlap. May trigger frame-order bugs." },
+    AdvKnob { key: "RX_VK_MIRROR_TABLE", name: "Page-table VRAM mirror redirection", on_value: "1", experimental: true, default_on: true, help: "Points the shader page table directly at mirrored VRAM pools instead of guest RAM." },
+    AdvKnob { key: "RX_VK_MIRROR", name: "Read-only draw-input mirrors", on_value: "2", experimental: true, default_on: false, help: "Mirrors only read-only draw inputs (vertex, index, uniform, indirect) instead of full buffer pools (=2)." },
+    AdvKnob { key: "RX_DEFERRED_SKIP", name: "Skip empty deferred-bind walks", on_value: "1", experimental: true, default_on: true, help: "Skips deferred handle resolution at submit for command buffers that bound no deferred array." },
+    AdvKnob { key: "RX_VK_DESC_MEMO_REUSE", name: "Reuse identical descriptor writes", on_value: "1", experimental: true, default_on: false, help: "Reuses built descriptor writes when a recording repeats the same signature." },
+    AdvKnob { key: "RX_VK_DESC_MEMO_SPLIT", name: "Split descriptor reuse across UBOs", on_value: "1", experimental: true, default_on: false, help: "Keys descriptor reuse without uniform buffer ranges so draws hit across buffer offsets (implies descriptor memo)." },
+    AdvKnob { key: "RX_VK_VIEW_FLAT", name: "Flat image-view lookup cache", on_value: "1", experimental: true, default_on: true, help: "Uses a 4096-slot thread-local table for fast Vulkan image-view hits." },
+    AdvKnob { key: "RX_VK_BARRIER_FASTPATH", name: "Fast barrier call-site cache", on_value: "1", experimental: true, default_on: true, help: "Caches recently resolved image barrier sites per thread to skip hash lookups." },
+    AdvKnob { key: "RX_VK_XFER_BARRIER_GATE", name: "Gated transfer barriers", on_value: "1", experimental: true, default_on: false, help: "Defers transfer-write image barriers until a draw or read touches the image." },
+    AdvKnob { key: "RX_VK_VW_FAST", name: "Lock-free GPU-written range check", on_value: "1", experimental: true, default_on: true, help: "Fast-paths texture_gpu_written_in without locking when tracked ranges are unchanged." },
+    AdvKnob { key: "RX_VK_SUBMITTED_PAGE_CACHE", name: "Submitted guest-page cache", on_value: "2", experimental: true, default_on: true, help: "Caches guest memory pages per thread during replay to cut pool locks and 4 KiB copies." },
+    AdvKnob { key: "RX_VK_UB_NO_UPDATES_FAST", name: "Fast uniform buffer gap check", on_value: "1", experimental: true, default_on: true, help: "Skips uniform overlay gap scans when no uniform updates precede the draw." },
+    AdvKnob { key: "RX_VK_EVENT_ORDER_AT_WAIT", name: "Defer event barriers to wait", on_value: "1", experimental: true, default_on: false, help: "Records GPU barriers on event waits rather than on CPU-written event signals." },
+    AdvKnob { key: "RX_VK_INLINE_LATER", name: "Background descriptor inlining", on_value: "1", experimental: true, default_on: false, help: "Re-compiles shaders on a background worker with constant descriptor values inlined." },
+    AdvKnob { key: "RX_VK_READ_TEXELS_NO_CATCHUP", name: "No-catchup small texel reads", on_value: "1", experimental: true, default_on: false, help: "Reads small async ring/RAM textures directly without forcing async replay catch-up (with RX_VK_ASYNC=1)." },
+    AdvKnob { key: "RX_VK_INVALIDATE_NO_CATCHUP", name: "No-catchup range invalidation", on_value: "1", experimental: true, default_on: false, help: "Skips waiting for async replay catch-up before invalidating small texel ranges (with RX_VK_ASYNC=1)." },
+    AdvKnob { key: "RX_VK_WRITE_TEXELS_FLUSH", name: "Flush GPU texels before CPU writes", on_value: "1", experimental: true, default_on: false, help: "Flushes GPU-written texels to guest memory before a CPU WriteTexels so old cleared glyphs do not reappear." },
+    AdvKnob { key: "RX_VK_WRITE_TEXELS_QUEUE", name: "Async small WriteTexels queue", on_value: "1", experimental: true, default_on: false, help: "Queues small (<= 512 B) WriteTexels writes onto the async replay thread without blocking (with RX_VK_ASYNC=1)." },
+    AdvKnob { key: "RX_VK_RECLEAR_TAKE", name: "Keep CPU writes after texture reclear", on_value: "1", experimental: true, default_on: false, help: "Treats a whole-texture clear of a drawn image as cleared so subsequent CPU writes upload cleanly over the clear." },
+    AdvKnob { key: "RX_VK_TEX_WARM", name: "Warm evicted textures", on_value: "1", experimental: true, default_on: false, help: "Pre-creates previously evicted Vulkan images at frame start instead of waiting for the first draw that hits them." },
+    AdvKnob { key: "RX_VK_TEX_WARM_FREE", name: "Reclaim warmed texture cache", on_value: "1", experimental: true, default_on: false, help: "Evicts the oldest warmed texture entry when warming reaches its memory budget (with RX_VK_TEX_WARM=1)." },
+    AdvKnob { key: "RX_VK_TEX_PREDECODE", name: "Background texture predecode", on_value: "1", experimental: true, default_on: false, help: "Un-swizzles dirty block-linear textures (1 MiB or larger) on a background worker ahead of the frame that copies them." },
+    AdvKnob { key: "RX_VK_TEX_POOL", name: "Threaded texture upload pool", on_value: "1", experimental: true, default_on: true, help: "Spreads CPU block-linear texture un-swizzling across up to 8 worker threads." },
+    AdvKnob { key: "RX_VK_INVARIANT", name: "Invariant gl_Position on NVIDIA", on_value: "1", experimental: true, default_on: false, help: "Decorates gl_Position Invariant on NVIDIA cards too, working around hatched or flat dark walls on depth-equal passes." },
+    AdvKnob { key: "RX_VK_GLOBAL_GROUP", name: "Group shader global lookups", on_value: "1", experimental: true, default_on: true, help: "Groups adjacent global-memory page-table lookups in translated shaders (updates shader program cache)." },
+    AdvKnob { key: "RX_VK_GLOBAL_INLINE", name: "Inline shader global helpers", on_value: "1", experimental: true, default_on: false, help: "Inlines global-memory lookup helpers up to the inline limit (updates shader program cache)." },
+    AdvKnob { key: "RX_VK_DEPTH_LESS", name: "Shader DepthLess early-Z hint", on_value: "1", experimental: true, default_on: true, help: "Emits SPIR-V DepthLess when fragment depth only decreases so GPUs can keep early-Z (updates shader program cache)." },
+    AdvKnob { key: "RX_VK_DIRECT_BIND", name: "Direct-bind shader buffer lookup", on_value: "1", experimental: true, default_on: false, help: "Searches bound storage buffers before the global page table in shaders instead of page-first lookup dedup (updates shader program cache)." },
+    AdvKnob { key: "HOS_GX_WORKERS", name: "Expand GX worker threads", on_value: "8", experimental: true, default_on: false, help: "Raises GX worker threads from 5 to 8 (accepts 6-8; clamped to platform core mask)." },
+    AdvKnob { key: "HOS_HAVOK_WORKERS", name: "Expand Havok worker threads", on_value: "8", experimental: true, default_on: false, help: "Raises Havok worker threads from 5 to 8 (accepts 6-8)." },
+    AdvKnob { key: "HOS_AI_PATH_SHARED", name: "Shared AI path queries", on_value: "1", experimental: true, default_on: false, help: "Lets read-only AI direct-path queries run concurrently across character jobs (refused when HOS_VCORES=1)." },
+    AdvKnob { key: "HOS_IK_ONE_BATCH", name: "Merge phase-34 IK batch", on_value: "1", experimental: true, default_on: false, help: "Combines foot IK, hand IK, and character pose Lua into one worker dispatch and wait." },
+    AdvKnob { key: "HOS_RAGDOLL_HELPERS", name: "Parallel ragdoll physics updates", on_value: "3", experimental: true, default_on: false, help: "Runs phase 50 ragdoll updates across 3 helper threads (accepts 1-3; refused when HOS_VCORES=1)." },
+    AdvKnob { key: "HOS_SOUND_TAIL", name: "Overlap phase-78 SoundStep", on_value: "1", experimental: true, default_on: false, help: "Lets SoundStep run asynchronously across phases 78-94 instead of blocking at phase 78 (refused when HOS_VCORES=1)." },
+    AdvKnob { key: "HOS_LUAGC_HELPERS", name: "Parallel BehaviorLuaGC", on_value: "1", experimental: true, default_on: false, help: "Splits phase 78 per-character Lua GC steps across helper threads (refused when HOS_VCORES=1)." },
+    AdvKnob { key: "HOS_PHASE_SOUND", name: "Extend SoundStep phase slot", on_value: "82", experimental: true, default_on: false, help: "Extends SoundStep in the phase table through phase 82 (accepts 82 or 89; 82 avoids phase 83 join/leave overlap)." },
+    AdvKnob { key: "HOS_PHASE_LOD", name: "Early LodUpdate phase slot", on_value: "86", experimental: true, default_on: false, help: "Starts phase-87 LodUpdate one step earlier at phase 86 (only 86 is accepted)." },
+    AdvKnob { key: "HOS_PHASE_CAM", name: "Extend ChrCam phase slot", on_value: "1", experimental: true, default_on: false, help: "Extends phase-70 ChrCam across phase 71 before readers in phase 76." },
+    AdvKnob { key: "HOS_PHASE_GRASS", name: "Early Grass_BatchUpdate slot", on_value: "1", experimental: true, default_on: false, help: "Starts phase-24 Grass_BatchUpdate earlier at phase 22." },
+    AdvKnob { key: "HOS_READ_AHEAD_CHARS", name: "Prefetch character structs", on_value: "1", experimental: true, default_on: false, help: "Prefetches character data into CPU cache at the start of MainThread's six per-character jobs." },
+    AdvKnob { key: "HOS_GX_NO_WAIT_SUBMIT", name: "Skip DrawBegin render-thread wait", on_value: "1", experimental: true, default_on: false, help: "Clears WaitRenderThreadBeforeDraw and Enable WaitForSubmit so DrawBegin does not wait on the prior frame." },
+    AdvKnob { key: "HOS_GX_P53_INLINE", name: "Run phase-53 GX batch inline", on_value: "1", experimental: true, default_on: false, help: "Runs phase 53 serially on the calling thread instead of waking and waiting on every GX worker." },
+    AdvKnob { key: "HOS_KEYS_ONCE", name: "Frame-cache host key polls", on_value: "1", experimental: true, default_on: false, help: "Polls GetAsyncKeyState at most once per frame per virtual key." },
+    AdvKnob { key: "HOS_TICK_TSC", name: "CPU TSC timer (Windows)", on_value: "1", experimental: true, default_on: false, help: "Reads the guest counter from the CPU timestamp counter instead of Windows QPC to cut timer overhead. Ignored on Linux." },
+    AdvKnob { key: "HOS_FAST_MEMOPS", name: "Fast host memcpy / memset", on_value: "1", experimental: true, default_on: true, help: "Runs guest memcpy and memset natively on the host instead of lifting them instruction by instruction (uses speed lift hooks)." },
+    AdvKnob { key: "HOS_FAST_TOWLOWER", name: "Fast ASCII towlower", on_value: "1", experimental: true, default_on: true, help: "Answers guest towlower with a host ASCII fast path for sound/name lookups, skipping full locale case-folding rules." },
+    AdvKnob { key: "HOS_FIX_A62", name: "Chapel cutscene NULL-deref guard", on_value: "5", experimental: true, default_on: false, help: "Takes the empty-device and skip paths on the two NULL dereferences behind the chapel cutscene crash." },
+    AdvKnob { key: "HOS_FIX_C1", name: "Refcounted wrapper NULL guard", on_value: "1", experimental: true, default_on: false, help: "Returns empty-payload defaults (0 or 1) when slots 8-10 of a refcounted wrapper read a NULL payload." },
+    AdvKnob { key: "HOS_FIX_C8", name: "Worker NULL-child guard", on_value: "1", experimental: true, default_on: false, help: "Skips calls on two worker paths (f_840f37bc and f_84164300) when their child pointer is NULL. Auto-enabled when Live 1080p / 1440p / 4K resolution is active (unchecking writes HOS_FIX_C8=0)." },
 ];
 
 /// The Advanced tab's switch for an environment name.
@@ -1774,6 +1782,7 @@ impl Default for OptionsModel {
         let values: Vec<i32> = OPTIONS_ROWS.iter().map(|r| r.default).collect();
         let pad = default_pad_bindings();
         let keys = default_key_bindings();
+        let knobs: Vec<bool> = ADV_KNOBS.iter().map(|k| k.default_on).collect();
         OptionsModel {
             values: values.clone(),
             saved: values,
@@ -1794,8 +1803,8 @@ impl Default for OptionsModel {
             update_channel: crate::updater::default_channel(),
             saved_update_channel: crate::updater::default_channel(),
             nix_managed: false,
-            knobs: vec![false; ADV_KNOBS.len()],
-            saved_knobs: vec![false; ADV_KNOBS.len()],
+            knobs: knobs.clone(),
+            saved_knobs: knobs,
             pad,
             saved_pad: pad,
             keys,
@@ -2331,7 +2340,8 @@ impl OptionsModel {
     }
 
     /// Reset: every row back to the value the game starts with, and the
-    /// launcher's own settings back to no Bot Match, no package, all knobs off.
+    /// launcher's own settings back to no Bot Match, no package, and each
+    /// Advanced knob at its default (on for `default_on` knobs, else off).
     pub fn reset(&mut self) {
         for (i, row) in OPTIONS_ROWS.iter().enumerate() {
             self.values[i] = row.default;
@@ -2348,8 +2358,8 @@ impl OptionsModel {
             self.update_channel = crate::updater::default_channel();
         }
         self.reset_controls();
-        for on in self.knobs.iter_mut() {
-            *on = false;
+        for (i, knob) in ADV_KNOBS.iter().enumerate() {
+            self.knobs[i] = knob.default_on;
         }
     }
 
@@ -2826,10 +2836,30 @@ mod tests {
                 knob.key
             );
             assert!(knob.is_active(knob.on_value), "{}", knob.key);
-            assert!(!knob.is_active(""), "{}", knob.key);
+            assert_eq!(knob.is_active(""), knob.default_on, "{}", knob.key);
             assert!(!knob.is_active("0"), "{}", knob.key);
         }
+        assert_eq!(
+            ADV_KNOBS.iter().filter(|k| k.default_on).map(|k| k.key).collect::<Vec<_>>(),
+            vec![
+                "RX_VK_MIRROR_TABLE",
+                "RX_DEFERRED_SKIP",
+                "RX_VK_VIEW_FLAT",
+                "RX_VK_BARRIER_FASTPATH",
+                "RX_VK_VW_FAST",
+                "RX_VK_SUBMITTED_PAGE_CACHE",
+                "RX_VK_UB_NO_UPDATES_FAST",
+                "RX_VK_TEX_POOL",
+                "RX_VK_GLOBAL_GROUP",
+                "RX_VK_DEPTH_LESS",
+                "HOS_FAST_MEMOPS",
+                "HOS_FAST_TOWLOWER",
+            ]
+        );
         assert_eq!(adv_knob("HOS_FIX_A62").map(|k| k.on_value), Some("5"));
+        assert_eq!(adv_knob("RX_VK_SUBMITTED_PAGE_CACHE").map(|k| k.on_value), Some("2"));
+        assert!(adv_knob("RX_VK_SUBMITTED_PAGE_CACHE").unwrap().is_active("1"));
+        assert!(adv_knob("RX_VK_SUBMITTED_PAGE_CACHE").unwrap().is_active("2"));
         assert!(!adv_knob("RX_VK_MIRROR").unwrap().is_active("1"));
         assert!(adv_knob("RX_VK_MIRROR").unwrap().is_active("2"));
         assert!(!adv_knob("RX_VK_PARALLEL_BUFFERS").unwrap().is_active("1"));
@@ -2845,9 +2875,29 @@ mod tests {
         assert!(!max_h.is_active_with_ini("", Some(4320)));
         assert!(!max_h.is_active_with_ini("0", Some(2160)));
         assert!(max_h.is_active_with_ini("2160", None));
-        // All off: a start with no launcher_env.txt sets none of them.
+        // A fresh model shows each switch at its default (on for default_on knobs).
         let o = OptionsModel::new();
-        assert!(ADV_KNOBS.iter().all(|k| !o.knob(k.key)));
+        for knob in ADV_KNOBS.iter() {
+            assert_eq!(o.knob(knob.key), knob.default_on, "{}", knob.key);
+        }
+    }
+
+    #[test]
+    fn default_on_switches_read_absent_as_on_and_reset_to_on() {
+        let mut o = OptionsModel::new();
+        for knob in ADV_KNOBS.iter().filter(|k| k.default_on) {
+            assert!(o.knob(knob.key), "{}", knob.key);
+            assert!(o.set_knob(knob.key, false), "{}", knob.key);
+            assert!(!o.knob(knob.key), "{}", knob.key);
+            assert!(o.set_knob(knob.key, true), "{}", knob.key);
+            assert!(o.knob(knob.key), "{}", knob.key);
+        }
+        assert!(o.set_knob("RX_VK_MIRROR_TABLE", false));
+        assert!(o.is_dirty());
+        o.reset();
+        assert!(o.knob("RX_VK_MIRROR_TABLE"));
+        let off = o.launcher_changes();
+        assert!(off.is_empty(), "{off:?}");
     }
 
     #[test]

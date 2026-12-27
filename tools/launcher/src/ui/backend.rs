@@ -990,16 +990,29 @@ impl LiveBackend {
         ok
     }
 
-    /// One Advanced tab switch, written to user/launcher_env.txt: its `on` value
-    /// when the switch is on, its line removed when it is off. False: the file
-    /// could not be written.
+    /// One Advanced tab switch, written to user/launcher_env.txt: `KEY=0`
+    /// when an off-by-default switch is forced off (Fast mode or the C8 guard
+    /// would otherwise turn it on) or a default-on switch is turned off; the
+    /// switch's `on_value` when an off-by-default switch is turned on; and its
+    /// override line removed otherwise. False: the file could not be written.
     pub fn set_knob(&self, key: &str, on: bool) -> bool {
         self.set_knob_with_pending(key, on, None)
     }
 
     fn set_knob_with_pending(&self, key: &str, on: bool, pending_render_max_h: Option<bool>) -> bool {
         match adv_knob(key) {
-            Some(knob) if on => crate::envfile::remember(&self.layout, knob.key, knob.on_value),
+            Some(knob) if on => {
+                if knob.default_on {
+                    // Back to the game's default ON: drop a KEY=0 override.
+                    let ok = crate::envfile::forget(&self.layout, knob.key);
+                    if ok {
+                        std::env::remove_var(knob.key);
+                    }
+                    ok
+                } else {
+                    crate::envfile::remember(&self.layout, knob.key, knob.on_value)
+                }
+            }
             Some(knob) => {
                 let auto_c8 = knob.key == "HOS_FIX_C8" && match pending_render_max_h {
                     Some(active) => active,
@@ -1011,7 +1024,10 @@ impl LiveBackend {
                         adv_knob("HOS_RENDER_MAX_H").is_some_and(|k| k.is_active_with_ini(&raw, ini_h))
                     }
                 };
-                if (crate::fast::active(&self.layout) && crate::fast::includes(knob.key)) || auto_c8 {
+                if knob.default_on
+                    || (crate::fast::active(&self.layout) && crate::fast::includes(knob.key))
+                    || auto_c8
+                {
                     let ok = crate::envfile::remember(&self.layout, knob.key, "0");
                     if ok {
                         std::env::set_var(knob.key, "0");
@@ -3424,6 +3440,54 @@ GAME_DIR=/repo/dump
         assert_eq!(crate::envfile::setting(&backend.layout, "RX_VK_PRECOMPILE"), "0");
         assert!(backend.set_knob(crate::fast::KEY, false));
         std::env::remove_var("RX_VK_PRECOMPILE");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn default_on_knobs_toggle_off_with_zero_and_back_on() {
+        let dir = temp_dir("default-on-knobs");
+        let mut args = Args::default();
+        args.root = Some(dir.to_string_lossy().into_owned());
+        args.game = Some(dir.join("game").to_string_lossy().into_owned());
+        let backend = LiveBackend::new(args);
+        for knob in crate::ui::state::ADV_KNOBS.iter().filter(|k| k.default_on) {
+            std::env::remove_var(knob.key);
+            crate::envfile::forget(&backend.layout, knob.key);
+            // Absent reads as ON.
+            assert_eq!(crate::envfile::setting(&backend.layout, knob.key), "", "{}", knob.key);
+            assert!(knob.is_active(&crate::envfile::setting(&backend.layout, knob.key)), "{}", knob.key);
+            // Turning it off writes KEY=0 and reads as OFF.
+            assert!(backend.set_knob(knob.key, false), "{}", knob.key);
+            assert_eq!(crate::envfile::setting(&backend.layout, knob.key), "0", "{}", knob.key);
+            assert!(!knob.is_active(&crate::envfile::setting(&backend.layout, knob.key)), "{}", knob.key);
+            // Turning it back on removes the override and reads as ON again.
+            assert!(backend.set_knob(knob.key, true), "{}", knob.key);
+            assert_eq!(crate::envfile::setting(&backend.layout, knob.key), "", "{}", knob.key);
+            assert!(knob.is_active(&crate::envfile::setting(&backend.layout, knob.key)), "{}", knob.key);
+            std::env::remove_var(knob.key);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn off_by_default_knob_still_removes_its_line_when_off() {
+        let dir = temp_dir("off-by-default-knob");
+        let mut args = Args::default();
+        args.root = Some(dir.to_string_lossy().into_owned());
+        args.game = Some(dir.join("game").to_string_lossy().into_owned());
+        let backend = LiveBackend::new(args);
+        let knob = crate::ui::state::adv_knob("RX_VK_PRECOMPILE").unwrap();
+        assert!(!knob.default_on);
+        std::env::remove_var(knob.key);
+        crate::envfile::forget(&backend.layout, knob.key);
+        assert!(!knob.is_active(&crate::envfile::setting(&backend.layout, knob.key)));
+        assert!(backend.set_knob(knob.key, true));
+        assert_eq!(crate::envfile::setting(&backend.layout, knob.key), knob.on_value);
+        assert!(knob.is_active(&crate::envfile::setting(&backend.layout, knob.key)));
+        assert!(backend.set_knob(knob.key, false));
+        assert_eq!(crate::envfile::setting(&backend.layout, knob.key), "");
+        assert!(!knob.is_active(&crate::envfile::setting(&backend.layout, knob.key)));
+        std::env::remove_var(knob.key);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
