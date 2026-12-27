@@ -23,6 +23,14 @@ int main(void) {
     seen.reset();
     expect("reset empties", seen.add(base[0]) == 1 && seen.add(base[0]) == 0);
 
+    vkfast::SampledSeen wrap;   /* 2^32 resets: an entry of the first generation must not come back */
+    expect("first generation takes an entry", wrap.gen == 1 && wrap.add(base[0]) == 1);
+    wrap.gen = UINT32_MAX;
+    expect("last generation starts empty", wrap.add(base[0]) == 1 && wrap.add(base[1]) == 1 && wrap.add(base[1]) == 0);
+    wrap.reset();
+    expect("wrapped past 0", wrap.gen == 1);
+    expect("empty after the wrap", wrap.add(base[0]) == 1 && wrap.add(base[1]) == 1 && wrap.add(base[0]) == 0);
+
     vkfast::SampledSeen collision;
     const void* a = (const void*)(0x100000 + 0x10);
     const void* b = (const void*)(0x100000 + 0x1010);

@@ -388,6 +388,7 @@ void wait_value(uint64_t v) {
 }
 } // namespace
 uint64_t vk_timeline_completed() { return timeline ? completed() : 0; }
+uint64_t vk_timeline_completed_seen() { return completed_seen.load(std::memory_order_acquire); }
 void vk_timeline_wait(uint64_t v) {   // (at most 250 ms: a submission held back behind the caller's thread goes on without it)
     if (!timeline || completed() >= v) return;
     if (tl_unit) throw UnitAbandon{};
@@ -927,9 +928,9 @@ struct UbWord {
     uint32_t page = 0, v = 0;
     bool on = false;
 };
-thread_local UbWord ub_words[128];
+thread_local UbWord ub_words[1024];
 bool ub_word_hit(uint64_t addr, size_t lim, uint32_t* out) {
-    UbWord& w = ub_words[(addr >> 2) & 127];
+    UbWord& w = ub_words[(addr >> 2) & 1023];
     if (!w.on || w.addr != addr || w.rec != rec_value_now || w.page != memory_page_stamp(addr)) return false;
     if (!ub_gap_holds(addr, 4, 0, lim)) return false;
     *out = w.v;
@@ -1076,7 +1077,7 @@ bool ub_read(uint64_t addr, void* dst, uint64_t n) {
     UBS(st_ubs_reads);
     if (!lim && ub_no_updates_fast()) {   // (a word is kept by its recording and its page's stamp alone: no gap to hold)
         UBS(st_ubs_fast);
-        UbWord* w = n == 4 ? &ub_words[(addr >> 2) & 127] : nullptr;
+        UbWord* w = n == 4 ? &ub_words[(addr >> 2) & 1023] : nullptr;
         const uint32_t page = w ? memory_page_stamp(addr) : 0;
         if (w && w->on && w->addr == addr && w->rec == rec_value_now && w->page == page) {
             UBS(st_ubs_word_hits);
@@ -1110,7 +1111,7 @@ bool ub_read(uint64_t addr, void* dst, uint64_t n) {
     // in the gap do not walk the list. A word kept from that gap is the capture's own bytes)
     if (ub_gap_holds(addr, n, 0, lim) || ub_try_gap(0, lim, addr, n)) {
         if (n == 4 && page == memory_page_stamp(addr)) {
-            UbWord& w = ub_words[(addr >> 2) & 127];
+            UbWord& w = ub_words[(addr >> 2) & 1023];
             uint32_t v = 0;
             std::memcpy(&v, dst, 4);
             w = {};
@@ -1405,7 +1406,10 @@ void replay(VkCommandBuffer& cmd, NvnState& s, const uint8_t* p, const uint8_t* 
                     done += k;
                 }
             }
-            full_barrier(cmd);
+            // (RX_VK_COPY_BUF_GATE=1, off by default: a copy on the GPU leaves its barrier to its first reader, xfer_barrier)
+            static const bool gate = getenv("RX_VK_COPY_BUF_GATE") && atoi(getenv("RX_VK_COPY_BUF_GATE")) != 0;
+            if (gate && src && dst) xfer_barrier(cmd, c.dst, c.dst + c.size);
+            else full_barrier(cmd);
             break;
         }
         case NOP_CLEAR_BUF: {   // (afterglow) nvnCommandBufferClearBuffer: on the GPU in order, as a buffer copy
@@ -2994,7 +2998,7 @@ void unit_make(uint64_t handle, const UnitScan& scan, UnitThread& me, UnitHand* 
     tl_prof = nullptr;
     if (own_counters)
         for (int i = 0; i < PROF_COUNT; i++)
-            if (prof[i]) std::atomic_ref<int64_t>(prof_ns[i]).fetch_add(prof[i], std::memory_order_relaxed);
+            if (prof[i]) std::atomic_ref<int64_t>(prof_ticks[i]).fetch_add(prof[i], std::memory_order_relaxed);
     const char* failed = tl_unit_failed;
     tl_unit = false, tl_unit_failed = nullptr, tl_unit_hand = nullptr;
     unit_slots_end(&u.slots);
@@ -3679,7 +3683,7 @@ void bench_frame(int64_t presents) {
     draw_stats(&draws0, &sk, &di, &pl);
     std::vector<double> ms;
     int64_t prof0[PROF_COUNT];
-    std::memcpy(prof0, prof_ns, sizeof prof0);
+    for (int i = 0; i < PROF_COUNT; i++) prof0[i] = prof_phase_ns(i);
     const size_t ub_before = ub_updates.size();
     queue_flush();
     for (int i = 0; i < times; i++) {
@@ -3704,7 +3708,7 @@ void bench_frame(int64_t presents) {
     char line[600];
     int n = snprintf(line, sizeof line, "vk: bench: a replay's time (ms):");
     for (int i = 2; i < PROF_COUNT; i++)
-        n += snprintf(line + n, sizeof line - n, " %s %.2f%s", names[i], (prof_ns[i] - prof0[i]) / (double)times / 1e6,
+        n += snprintf(line + n, sizeof line - n, " %s %.2f%s", names[i], (prof_phase_ns(i) - prof0[i]) / (double)times / 1e6,
                       i + 1 < PROF_COUNT ? "," : "");
     logf("%s", line);
 }
@@ -3714,7 +3718,9 @@ struct SlowWatch {
     std::chrono::steady_clock::time_point t0 = std::chrono::steady_clock::now();
     int64_t prof0[PROF_COUNT];
     const char* what;
-    explicit SlowWatch(const char* w) : what(w) { std::memcpy(prof0, prof_ns, sizeof prof0); }
+    explicit SlowWatch(const char* w) : what(w) {
+        for (int i = 0; i < PROF_COUNT; i++) prof0[i] = prof_phase_ns(i);
+    }
     ~SlowWatch() {
         const double ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t0).count();
         static int logged;
@@ -3724,7 +3730,7 @@ struct SlowWatch {
         char line[600];
         int k = snprintf(line, sizeof line, "vk: slow %s: %.1f ms:", what, ms);
         for (int i = 2; i < PROF_COUNT; i++) {
-            const double d = (prof_ns[i] - prof0[i]) / 1e6;
+            const double d = (prof_phase_ns(i) - prof0[i]) / 1e6;
             if (d >= 1.0) k += snprintf(line + k, sizeof line - k, " %s %.1f", names[i], d);
         }
         logf("%s", line);
@@ -4199,6 +4205,7 @@ uint64_t fence_q(uint64_t queue) {
     return it != q_last.end() ? it->second : fence();
 }
 int wait(uint64_t f, uint64_t timeout_ns) {
+    if (replayed_atomic() && completed_seen.load(std::memory_order_acquire) >= f) return 1;   // (seen done before: no call into the driver)
     if (completed() >= f) return 1;
     // (RX_VK_POLL_COUNTER=2: a poll does not queue for present_mu behind a queue submit either; no submit is held with batching off)
     if (timeout_ns || poll_counter_on() < 2 || batch_on()) queue_flush_for(FR_WAIT);
@@ -4624,7 +4631,7 @@ void log_slow_frame() {
     const std::string la = lookahead_on() ? lookahead_frame_line() : std::string();   // (RX_VK_LOOKAHEAD: this frame's walks)
     if (ms >= limit && d - last_d >= 500 && logged < 800) {
         logged++;
-        const auto dp = [](int i) { return (prof_ns[i] - last[i]) / 1e6; };
+        const auto dp = [](int i) { return (prof_phase_ns(i) - last[i]) / 1e6; };
         logf("vk: slow frame at present %lld: %.1f ms; submit %.1f, draw %.1f, descriptors %.1f, pipelines %.1f, programs %.1f, "
              "commands %.1f, memory sync %.1f, queue submit %.1f, slot wait %.1f, shader waits %.1f, pipeline waits %.1f; %lld draws, "
              "%lld new pipelines, %lld new programs, %lld uploads", (long long)presents, ms, dp(PROF_SUBMIT), dp(PROF_DRAW), dp(PROF_DESC),
@@ -4632,7 +4639,7 @@ void log_slow_frame() {
              dp(PROF_WAITPIPE), (long long)(d - last_d), (long long)(pl - last_pl), (long long)(tr - last_tr), (long long)(up - last_up));
         if (!la.empty()) logf("vk: slow frame at present %lld: look-ahead: %s", (long long)presents, la.c_str());
     }
-    for (int i = 0; i < PROF_COUNT; i++) last[i] = prof_ns[i];
+    for (int i = 0; i < PROF_COUNT; i++) last[i] = prof_phase_ns(i);
     last_pl = pl, last_tr = tr, last_d = d, last_up = up;
 }
 
@@ -4685,13 +4692,14 @@ void log_frame_stats() {
             char line[600];
             int n = snprintf(line, sizeof line, "vk: a frame's replay time (ms):");
             for (int i = 0; i < PROF_COUNT; i++) {
+                const int64_t now_ns = prof_phase_ns(i);
                 if (i == PROF_BARRIER && !barrier_diag_on) {   // (off: the line is exactly as before)
-                    last[i] = prof_ns[i];
+                    last[i] = now_ns;
                     continue;
                 }
-                n += snprintf(line + n, sizeof line - n, " %s %.2f%s", names[i], (prof_ns[i] - last[i]) / 120.0 / 1e6,
+                n += snprintf(line + n, sizeof line - n, " %s %.2f%s", names[i], (now_ns - last[i]) / 120.0 / 1e6,
                               i + 1 < PROF_COUNT ? "," : "");
-                last[i] = prof_ns[i];
+                last[i] = now_ns;
             }
             logf("%s", line);
         }

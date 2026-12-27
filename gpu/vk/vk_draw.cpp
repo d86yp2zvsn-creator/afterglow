@@ -1465,6 +1465,7 @@ VkPipeline gpl_link(const Program& p, const NvnState& s, const Targets& at, VkPr
 
 /// The pipeline entry of a draw (a new one is queued for a worker; RX_VK_SYNC_PIPELINES=1 builds it here)
 /// What a graphics pipeline was built from, so the next draw of the same material does not hash it again
+// (what pipeline_key leaves out is passed as 0: dynamic blend state, a mesh program's vertex input; topo has the patch size)
 bool pipe_same(uint64_t prog, uint64_t variant, int topo, uint32_t samples, int n, uint32_t depth, const uint32_t* formats,
                int nvattr, const uint32_t* vattr, const uint32_t* div, uint32_t blend_en, const uint64_t* blend,
                uint32_t chmask, uint32_t poly, uint32_t clamp, uint32_t a2c, uint64_t cprog, uint64_t cvariant, int ctopo,
@@ -1571,16 +1572,21 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
     uint32_t vattr[16]{}, divs[16]{};
     uint64_t blend[8]{};
     for (int i = 0; i < 8 && i < at.n; i++) formats[i] = (uint32_t)at.color_format[i];
-    for (int i = 0; i < 16; i++) vattr[i] = s.vattr[i], divs[i] = s.vstream[i].divisor;
-    for (int i = 0; i < 8; i++) std::memcpy(&blend[i], &s.blend[i], 8);
-    const int topo_c = topology_class(topo);
-    const uint32_t blend_en = (uint32_t)s.color.blend_en, chmask = s.chmask.mask, poly = (uint32_t)s.poly.mode;
-    const uint32_t clamp = depth_clamp_effective(s) ? 1u : 0u, a2c = s.ms.a2c ? 1u : 0u;
+    const bool vertex_input = !p.mesh && !p.fallback;
+    if (vertex_input)
+        for (int i = 0; i < 16; i++) vattr[i] = s.vattr[i], divs[i] = s.vstream[i].divisor;
+    const int nvattr = vertex_input ? s.nvattr : 0;
+    if (!dev.eds3_blend)
+        for (int i = 0; i < 8; i++) std::memcpy(&blend[i], &s.blend[i], 8);
+    const int topo_c = topology_class(topo) | (topo == VK_PRIMITIVE_TOPOLOGY_PATCH_LIST ? (int)s.patch_size << 8 : 0);
+    const uint32_t blend_en = dev.eds3_blend ? 0u : (uint32_t)s.color.blend_en, chmask = dev.eds3_blend ? 0u : s.chmask.mask;
+    const uint32_t poly = dev.eds3_polygon ? 0u : (uint32_t)s.poly.mode;
+    const uint32_t clamp = !dev.eds3_clamp && depth_clamp_effective(s) ? 1u : 0u, a2c = !dev.eds3_a2c && s.ms.a2c ? 1u : 0u;
     const int rob = robust_key_part();
     for (const PipeFast& f : pipe_fast)
         if (f.on && f.pe && f.rob == rob &&
             pipe_same((uint64_t)(uintptr_t)&p, p.variant, topo_c, (uint32_t)at.samples, at.n, (uint32_t)at.depth_format,
-                      formats, s.nvattr, vattr, divs, blend_en, blend, chmask, poly, clamp, a2c, f.prog, f.variant, f.topo,
+                      formats, nvattr, vattr, divs, blend_en, blend, chmask, poly, clamp, a2c, f.prog, f.variant, f.topo,
                       f.samples, f.n, f.depth, f.formats, f.nvattr, f.vattr, f.div, f.blend_en, f.blend, f.chmask, f.poly,
                       f.clamp, f.a2c)) {
             FINE_N(FC_PIPE_FAST, 1);
@@ -1591,7 +1597,7 @@ PipeEntry* graphics_pipeline(const Program& p, const NvnState& s, const Targets&
         if (!(pipe_fast[0].on && pipe_fast[0].pe == e)) pipe_fast[1] = pipe_fast[0];
         PipeFast& f = pipe_fast[0];
         f.on = true, f.pe = e, f.rob = rob, f.prog = (uint64_t)(uintptr_t)&p, f.variant = p.variant, f.topo = topo_c;
-        f.samples = (uint32_t)at.samples, f.n = at.n, f.depth = (uint32_t)at.depth_format, f.nvattr = s.nvattr;
+        f.samples = (uint32_t)at.samples, f.n = at.n, f.depth = (uint32_t)at.depth_format, f.nvattr = nvattr;
         f.blend_en = blend_en, f.chmask = chmask, f.poly = poly, f.clamp = clamp, f.a2c = a2c;
         std::memcpy(f.formats, formats, sizeof formats);
         std::memcpy(f.vattr, vattr, sizeof vattr);
@@ -2543,14 +2549,61 @@ static bool desc_split_program_ok(const Program& p) {
     return true;
 }
 
-VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_t index) {
+/// What every build of a program's descriptors asks of its (unchanging) Info, worked out once a thread
+struct StageMeta {
+    std::array<uint32_t, Shader::Info::MAX_CBUFS> cbuf_used{};   // (bytes read of each constant bank)
+    std::vector<uint8_t> pair_bare;   // (by storage descriptor: another single one within 16 bytes of it in its bank)
+};
+struct ProgramMeta {
+    const Stage* stages = nullptr;
+    uint64_t key = 0, variant = 0;
+    std::vector<StageMeta> st;
+};
+/// (p is translated: its stages stay as they are. The table is the thread's own, so nothing is locked)
+const ProgramMeta& program_meta(const Program& p) {
+    static thread_local std::unordered_map<const Program*, ProgramMeta> metas;   // (its elements stay where they are)
+    static thread_local const Program* last = nullptr;
+    static thread_local ProgramMeta* last_meta = nullptr;
+    if (last != &p) last = &p, last_meta = &metas[&p];
+    ProgramMeta& m = *last_meta;
+    if (m.stages == p.stages.data() && m.key == p.key && m.variant == p.variant && m.st.size() == p.stages.size()) return m;
+    m.stages = p.stages.data(), m.key = p.key, m.variant = p.variant;
+    m.st.assign(p.stages.size(), {});
+    for (size_t i = 0; i < p.stages.size(); i++) {
+        const Shader::Info& info = p.stages[i].info;
+        const auto& sd = info.storage_buffers_descriptors;
+        StageMeta& sm = m.st[i];
+        for (size_t c = 0; c < sm.cbuf_used.size(); c++) sm.cbuf_used[c] = info.constant_buffer_used_sizes[c];
+        // Global fallbacks read descriptor words added after the IR's constant-bank usage was collected.
+        if (info.uses_global_memory)
+            for (const auto& d : sd)
+                if (d.cbuf_index < sm.cbuf_used.size())
+                    sm.cbuf_used[d.cbuf_index] = std::max(sm.cbuf_used[d.cbuf_index], d.cbuf_offset + d.count * 16u);
+        sm.pair_bare.assign(sd.size(), 0);
+        for (size_t a = 0; a < sd.size(); a++)
+            for (size_t b = 0; b < sd.size() && !sm.pair_bare[a]; b++) {
+                if (a == b || sd[a].count != 1 || sd[b].count != 1 || sd[a].cbuf_index != sd[b].cbuf_index) continue;
+                const long long gap = (long long)sd[b].cbuf_offset - (long long)sd[a].cbuf_offset;
+                sm.pair_bare[a] = gap && gap > -16 && gap < 16;
+            }
+    }
+    return m;
+}
+
+/// The generation a stage's c0 (bank 0) or c2 (bank 1) stands by, for the n bytes of it a program reads
+// (afterglow) a stage's c2 is made from its textures, samplers and images, its c0 from its storage buffers: it stands while
+// those do, whatever else was bound (a uniform buffer for each draw). Compute's are made from more, and past 0x880 a task or
+// mesh stage's c0 holds what its pointer table read from memory: while nothing at all was bound anew, as RX_VK_BANK_GEN_OFF=1
+uint64_t bank_gen(const NvnState& s, int bank, int stage, uint32_t n) {
+    static const bool stage_gen_off = getenv("RX_VK_BANK_GEN_OFF") != nullptr;
+    if (stage_gen_off || stage == 5 || (stage > 5 && bank == 0 && n > 0x880)) return s.bind_gen;
+    return bank == 1 ? s.tex_gen[stage] : s.ssbo_gen[stage];
+}
+
+VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, const StageMeta& meta, uint32_t index) {
     VkDescriptorBufferInfo bi{VK_NULL_HANDLE, 0, VK_WHOLE_SIZE};
     const uint64_t align = std::max<uint64_t>(dev.props.limits.minUniformBufferOffsetAlignment, 16);
-    uint32_t used = index < Shader::Info::MAX_CBUFS ? st.info.constant_buffer_used_sizes[index] : 0;
-    // Global fallbacks read descriptor words added after the IR's constant-bank usage was collected.
-    if (st.info.uses_global_memory)
-        for (const auto& d : st.info.storage_buffers_descriptors)
-            if (d.cbuf_index == index) used = std::max(used, d.cbuf_offset + d.count * 16u);
+    const uint32_t used = index < Shader::Info::MAX_CBUFS ? meta.cbuf_used[index] : 0;
     if (index == 0 || index == 2) {   // the driver's banks: only what the program reads of them
         FINE_SCOPE(FT_BANK);
         FINE_N(FC_BANK_CALLS, 1);
@@ -2568,11 +2621,7 @@ VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_
         }
         const bool grid_same = st.nvn_stage != 5 || !std::memcmp(c.grid, s.grid, sizeof c.grid);
         static const bool no_bank_cache = getenv("RX_VK_NO_DESC_REUSE") != nullptr;   // (A/B: filled every time)
-        // (afterglow) a graphics stage's c2 is made from its textures, samplers and images, its c0 from its storage buffers: it stands while
-        // those do, whatever else was bound (a uniform buffer for each draw). RX_VK_BANK_GEN_OFF=1: while nothing at all was bound anew)
-        static const bool stage_gen_off = getenv("RX_VK_BANK_GEN_OFF") != nullptr;
-        const int bank_stage = std::clamp(st.nvn_stage, 0, kNvnStages - 1);
-        const uint64_t gen = stage_gen_off || bank_stage > 4 ? s.bind_gen : index == 2 ? s.tex_gen[bank_stage] : s.ssbo_gen[bank_stage];
+        const uint64_t gen = bank_gen(s, index == 2, std::clamp(st.nvn_stage, 0, kNvnStages - 1), n);
         if (!no_bank_cache && c.at != UINT64_MAX && c.bind_gen == gen && grid_same && c.size >= n) {
             FINE_N(FC_BANK_GEN, 1);
             return {c.buf, c.at, n};
@@ -2597,6 +2646,7 @@ VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_
         if (c.at != UINT64_MAX && c.size >= n && c.bytes.size() >= n && !std::memcmp(c.bytes.data(), tmp.data(), n) &&
             c.prog != nullptr) {
             FINE_N(FC_BANK_SAME, 1);
+            if (n < c.size) c.size = n, c.stamp = tmp_fold;   // (only these were compared: the rest may be the old bindings')
             return {c.buf, c.at, n};
         }
         const uint64_t at = stream_alloc(n, align);
@@ -2604,7 +2654,8 @@ VkDescriptorBufferInfo uniform_range(const NvnState& s, const Stage& st, uint32_
         FINE_N(FC_BANK_NEW, 1);
         FINE_N(FC_BANK_NEW_BYTES, n);
         std::memcpy(cur->mapped + at, tmp.data(), n);
-        c.prog = (const Program*)1, c.at = at, c.buf = cur->stream, c.size = n, c.bytes = tmp, c.stamp = tmp_fold;
+        c.prog = (const Program*)1, c.at = at, c.buf = cur->stream, c.size = n, c.stamp = tmp_fold;
+        c.bytes.assign(tmp.begin(), tmp.end());
         return {cur->stream, at, n};
     }
     if (index == 1) {
@@ -2858,15 +2909,9 @@ void build_descriptors(const NvnState& s, const Program& p) {
     dw.bufs.reserve(nbuf), dw.imgs.reserve(nimg), dw.views.reserve(nview);   // (stable pointers below)
     FINE_N(FC_DESCS, (int64_t)(nbuf + nimg + nview));
     uint32_t binding = 0;
-    // (RX_VK_UNITS_FLAT: each write is filled where it stays, not copied there right after it was written)
-    const bool in_place = tl_unit && unit_flat();
-    VkWriteDescriptorSet made{};
-    auto keep = [&](const VkWriteDescriptorSet& w) {
-        if (!in_place) dw.writes.push_back(w);
-    };
+    // (each write is filled where it stays; the reference is good until the next one)
     auto write = [&](VkDescriptorType type, uint32_t count) -> VkWriteDescriptorSet& {
-        if (!in_place) made = {};
-        VkWriteDescriptorSet& w = in_place ? dw.writes.emplace_back() : made;
+        VkWriteDescriptorSet& w = dw.writes.emplace_back();
         w.sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         w.dstBinding = binding++;
         w.descriptorCount = count;
@@ -2874,6 +2919,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
         return w;
     };
     const uint64_t salign = std::max<uint64_t>(dev.props.limits.minStorageBufferOffsetAlignment, 4);
+    const ProgramMeta& meta = program_meta(p);
     for (size_t si = 0; si < p.stages.size(); si++) {
         const Stage& st = p.stages[si];
         const Shader::Info& info = st.info;
@@ -2886,11 +2932,10 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 dw.ubos.push_back({(uint32_t)si, d.index, d.count, (uint32_t)first});
             for (uint32_t k = 0; k < d.count; k++) {
                 const auto t0 = slow_desc_timing() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
-                dw.bufs.push_back(uniform_range(s, st, d.index + k));
+                dw.bufs.push_back(uniform_range(s, st, meta.st[si], d.index + k));
                 if (slow_desc_timing()) slow_descriptor(t0, "uniform buffer", d.index + k, dw.bufs.back().range);
             }
             w.pBufferInfo = &dw.bufs[first];
-            keep(w);
         }
         for (const auto& d : info.storage_buffers_descriptors) {
             FINE_SCOPE(FT_STORAGE);
@@ -2910,6 +2955,13 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 stage_cbuf_words3(s, st, d.cbuf_index, off, aw);
                 const uint64_t addr = aw[0] | (uint64_t)aw[1] << 32;
                 uint64_t size = aw[2];
+                // (asked up to four times below, of one address or its aligned base in the same 64 KB page: looked up once)
+                uint64_t end_found = 0;
+                bool end_asked = false;
+                const auto pool_end = [&] {
+                    if (!end_asked) end_asked = true, end_found = gpu_pool_end(addr);
+                    return end_found;
+                };
                 // (EvilOOT) a table entry that is a bare pointer (its size word 0, as OoT's culling setup keeps them): bound up to
                 // 1 MB of its pool, as the mesh pointer table's regions are; the shader takes the binding's length as its end.
                 // Not marked written: the 1 MB is a guess past the real buffer, and its copy back to guest memory overwrote
@@ -2933,7 +2985,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     return 2ull << 20;
                 }();
                 if (d.count > 1 && !size && addr && !(addr & 3) && unit_mapped(addr))
-                    if (const uint64_t end = gpu_pool_end(addr); end > addr)
+                    if (const uint64_t end = pool_end(); end > addr)
                         size = std::min<uint64_t>(end - addr, d.is_written ? bare_write : bare_read) & ~3ull, bare = true;
                 // (EvilOOT) the pointer table's regions (c0+0x880, vk_bank.cpp pointer_table) are guesses too: GPU-only, as above
                 if (d.cbuf_index == 0 && d.cbuf_offset == 0x880 && d.count == 3) bare = true;
@@ -2945,19 +2997,14 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 // (afterglow) NVN2 programs also pack bare pointers 8 bytes apart (c7+0, c7+8) unmarked by the pass: any single
                 // one whose size word is not a size inside its pool is taken the same way
                 if (d.count == 1 && d.cbuf_index != 0 && addr && !(addr & 3) && unit_mapped(addr)) {
-                    const uint64_t end = gpu_pool_end(addr);
+                    const uint64_t end = pool_end();
                     // (afterglow) cap at 256 MB (matching table plausibility) so float/garbage words after bare pointers fall back.
                     bool sized = size && size <= (256ull << 20) && !stage_cbuf_word(s, st, d.cbuf_index, off + 12) &&
                                  end > addr && size <= end - addr;
                     // two pointers packed 8 bytes apart leave no room for a size word, so a single storage descriptor
                     // within 16 bytes of this one in the same cbuf never takes the sized path (RX_VK_SSBO_PAIR_BARE=0 turns it off)
                     static const bool pair_bare = [] { const char* v = getenv("RX_VK_SSBO_PAIR_BARE"); return !v || strcmp(v, "0"); }();
-                    if (sized && pair_bare)
-                        for (const auto& e : info.storage_buffers_descriptors) {
-                            if (&e == &d || e.count != 1 || e.cbuf_index != d.cbuf_index) continue;
-                            const long long gap = (long long)e.cbuf_offset - (long long)d.cbuf_offset;
-                            if (gap && gap > -16 && gap < 16) { sized = false; break; }
-                        }
+                    if (sized && pair_bare && meta.st[si].pair_bare[(size_t)(&d - info.storage_buffers_descriptors.data())]) sized = false;
                     if (!sized && end > addr)
                         size = std::min<uint64_t>(end - addr, d.is_written ? bare_write : (8ull << 20)) & ~3ull, bare = true;
                 }
@@ -2967,7 +3014,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 {   // (afterglow, on by default, RX_VK_SSBO_STRETCH=0 turns it off: a read-only buffer bound to its pool's end, up to 64 MB)
                     static const bool stretch = [] { const char* v = getenv("RX_VK_SSBO_STRETCH"); return !v || strcmp(v, "0"); }();
                     if (stretch && !d.is_written && addr && d.count == 1)
-                        if (const uint64_t end = gpu_pool_end(base); end > base + n)
+                        if (const uint64_t end = pool_end(); end > base + n)
                             n = std::max<uint64_t>(n, std::min<uint64_t>(end - base, 64ull << 20) & ~uint64_t{3});
                 }
                 // (EvilOOT) RX_VK_SSBO_WIDE=<MB>, experiment: single storage buffers bound from their base to the end of their
@@ -2978,7 +3025,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 {
                     const uint64_t wide = (uint64_t)std::max(0, live_knob(LIVE_SSBO_WIDE)) << 20;
                     if (wide && d.count == 1 && addr)
-                        if (const uint64_t end = gpu_pool_end(base); end > base + n) wide_n = std::min(end - base, wide) & ~3ull;
+                        if (const uint64_t end = pool_end(); end > base + n) wide_n = std::min(end - base, wide) & ~3ull;
                 }
                 const auto t0 = slow_desc_timing() ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
                 // (afterglow) a storage buffer table's entries (count > 1, Info::global_tables): the ones past the table's
@@ -3005,7 +3052,7 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 static const bool no_shrink = getenv("RX_VK_NO_TABLE_SHRINK") != nullptr;   // (A/B: unbound as before)
                 if (!b.buffer && d.count > 1 && addr && plausible && !no_shrink) {
                     uint64_t m = n;
-                    if (const uint64_t end = gpu_pool_end(base); end > base) m = std::min<uint64_t>(m, end - base);
+                    if (const uint64_t end = pool_end(); end > base) m = std::min<uint64_t>(m, end - base);
                     for (; !b.buffer && m >= (1ull << 20); m = (m / 2) & ~3ull) {
                         b = gpu_buffer_bind_kind(base, m, d.is_written && !bare, (int)mirror2::BindKind::StorageRead);
                         if (b.buffer) {   // (EvilOOT: the descriptor's range what was bound, so the search ends there)
@@ -3154,7 +3201,6 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 }
             }
             w.pBufferInfo = &dw.bufs[first];
-            keep(w);
         }
         auto texel_views = [&](const auto& list, VkDescriptorType type, bool storage) {
             for (const auto& d : list) {
@@ -3181,7 +3227,6 @@ void build_descriptors(const NvnState& s, const Program& p) {
                     dw.views.push_back(bv);
                 }
                 w.pTexelBufferView = &dw.views[first];
-                keep(w);
             }
         };
         texel_views(info.texture_buffer_descriptors, VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, false);
@@ -3253,8 +3298,6 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 if (edge_fill) ui_edge_sampler_note(p.key, handle);
             }
             w.pImageInfo = &dw.imgs[first];
-            keep(w);
-
         }
         for (const auto& d : info.image_descriptors) {
             VkWriteDescriptorSet& w = write(VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, d.count);
@@ -3290,7 +3333,6 @@ void build_descriptors(const NvnState& s, const Program& p) {
                 dw.imgs.push_back({VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL});
             }
             w.pImageInfo = &dw.imgs[first];
-            keep(w);
         }
     }
 }
@@ -3544,7 +3586,7 @@ void push_constants(VkCommandBuffer cmd, const Program& p, const Targets* at) {
         const float ra[4] = {(float)at->width, (float)at->height, 0.0f, 0.0f};
         std::memcpy(data + Shader::Backend::SPIRV::RENDERAREA_LAYOUT_OFFSET, ra, sizeof ra);
     }
-    static const bool push_fast = getenv("RX_VK_DRAW_FAST") != nullptr;
+    static const bool push_fast = getenv("RX_VK_DRAW_FAST") && atoi(getenv("RX_VK_DRAW_FAST")) != 0;
     if (push_fast && g_push_cache.same(cmd, p.layout, p.push_stages, data, kPushSize)) return;
     vkCmdPushConstants(cmd, p.layout, p.push_stages, 0, kPushSize, data);
     if (push_fast) g_push_cache.save(cmd, p.layout, p.push_stages, data, kPushSize);
@@ -3731,6 +3773,7 @@ struct Pass {
     VkFormat format0 = VK_FORMAT_UNDEFINED;
     vkfast::SampledSeen sampled_seen;   // (RX_VK_SAMPLED_FAST: the same uniqueness check without a linear scan)
     std::vector<const Texture*> sampled;   // (rendered textures its draws sampled: a target among them is a hazard)
+    bool sampled_noted = false;            // (gfx_sampled is in it already: a draw that reuses its descriptors adds nothing)
     uint16_t sampled_targets = 0;          // (colour i bit i, depth bit 8: targets earlier draws sampled)
     uint16_t written = 0;                  // (its targets written so far: colour i bit i, depth bit 8)
     bool held_barrier = false;             // (RX_VK_GAME_BARRIER_IN_PASS: a barrier of the game's is owed at its end)
@@ -3790,9 +3833,8 @@ static thread_local uint64_t desc_memo_hits, desc_memo_misses;
 static inline void desc_mix(uint64_t& h, uint64_t v) { h ^= v; h *= 0x100000001b3ull; }
 
 static uint64_t desc_current_bank_stamp(const NvnState& s, int bank_idx, int bank_stage) {
-    static const bool stage_gen_off = getenv("RX_VK_BANK_GEN_OFF") != nullptr;
     const BankCache& c = bank_cache[bank_idx][bank_stage];
-    const uint64_t gen = stage_gen_off || bank_stage > 4 ? s.bind_gen : bank_idx == 1 ? s.tex_gen[bank_stage] : s.ssbo_gen[bank_stage];
+    const uint64_t gen = bank_gen(s, bank_idx, bank_stage, c.size);
     const bool grid_same = bank_stage != 5 || !std::memcmp(c.grid, s.grid, sizeof c.grid);
     return (c.at != UINT64_MAX && c.bind_gen == gen && grid_same) ? c.stamp : 0;
 }
@@ -3992,11 +4034,12 @@ static bool desc_split_hit(const NvnState& s, const Program& p, uint64_t sig) {
     }
     desc_slot_restore(sl);
     // (only the uniform ranges: resolved from this draw's state, as the build that made the rest did)
+    const ProgramMeta& meta = program_meta(p);
     for (const DescSplitUbo& u : sl.ubos) {
         if (u.stage >= p.stages.size()) continue;
         const Stage& st = p.stages[u.stage];
         for (uint32_t k = 0; k < u.count && (size_t)u.at + k < dw.bufs.size(); k++)
-            dw.bufs[(size_t)u.at + k] = uniform_range(s, st, u.index + k);
+            dw.bufs[(size_t)u.at + k] = uniform_range(s, st, meta.st[u.stage], u.index + k);
     }
     // (no pooled set: its uniform descriptors are the building draw's; bind_descriptors() makes this draw's)
     desc_reuse_set = VK_NULL_HANDLE, desc_reuse_at = -1;
@@ -4132,12 +4175,12 @@ void begin_pass(VkCommandBuffer cmd, const Targets& at) {
     order_barrier(cmd, "barrier (pass start)");
     xfer_gate_flush(cmd);   // (RX_VK_XFER_BARRIER_GATE=1: only when the order barrier above was left out)
     work_since_barrier = true;
-    VkRenderingAttachmentInfo ca[8]{};
+    VkRenderingAttachmentInfo ca[8];   // (the first at.n are filled below, the rest never read)
     bool marks = !texture_marked(at.depth);
     for (int i = 0; i < at.n && !marks; i++) marks = !texture_marked(at.color[i]);
     ParLock lk(marks && !(tl_unit && unit_locks_off()));   // (a unit only notes the marks)
     for (int i = 0; i < at.n; i++) {
-        ca[i].sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+        ca[i] = {VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO};
         ca[i].imageView = at.color_view[i];
         ca[i].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
         ca[i].loadOp = VK_ATTACHMENT_LOAD_OP_LOAD;
@@ -4185,7 +4228,7 @@ void begin_pass(VkCommandBuffer cmd, const Targets& at) {
     pass.draws = 0, pass.format0 = at.n ? at.color_format[0] : at.depth_format;
     pass.wm_or = 0, pass.wm_n = 0;
     pass.clears = 0, pass.first_prog = 0;
-    pass.sampled.clear(), pass.sampled_targets = 0, pass.written = 0, pass.sampled_seen.reset();
+    pass.sampled.clear(), pass.sampled_targets = 0, pass.written = 0, pass.sampled_seen.reset(), pass.sampled_noted = false;
     pass.held_barrier = false, pass.storage = false;
     vkCmdBeginRendering(cmd, &ri);
     pass.open = true;
@@ -4822,7 +4865,7 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
     cur = &r;
     auto sampled = std::move(pass.sampled);
     pass = Pass{};
-    if (unit_lean()) sampled.clear(), pass.sampled = std::move(sampled);   // (its room kept: grown anew from nothing in every recording)
+    sampled.clear(), pass.sampled = std::move(sampled);   // (its room kept: grown anew from nothing in every recording)
     work_since_barrier = false;
     grid_patch_want = false;   // (RX_VK_UNITS: a unit given up in a dispatch left it set)
     last_dyn_valid = false, last_desc_valid = false, last_vb_valid = false, last_pipeline = VK_NULL_HANDLE;
@@ -4839,7 +4882,11 @@ void draw_begin_recording(int slot, VkCommandBuffer cmd, uint64_t value) {
     if (desc_memo_stats_on() || desc_reuse_on() || desc_split_on()) desc_memo_epoch++;
     desc_reuse_set = VK_NULL_HANDLE, desc_reuse_at = -1;   // (RX_VK_DESC_MEMO_REUSE: the last recording's set is gone)
     for (auto& row : bank_cache)
-        for (BankCache& c : row) c = BankCache{}, c.at = UINT64_MAX;
+        for (BankCache& c : row) {   // (as new, but for the room of its bytes)
+            c.prog = nullptr, c.size = 0, c.at = UINT64_MAX, c.buf = VK_NULL_HANDLE, c.stamp = 0, c.bind_gen = ~0ull;
+            std::memset(c.grid, 0, sizeof c.grid);
+            c.bytes.clear();
+        }
     if (!zero_buffer) {
         void* mapped = nullptr;
         create_buffer(65536, VK_BUFFER_USAGE_VERTEX_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
@@ -6254,7 +6301,7 @@ bool movie_box_rewrite(VkCommandBuffer cmd, const NvnState& s, const DrawArgs& d
     vbufs[stream] = cur->stream, voffs[stream] = (VkDeviceSize)av, vsizes[stream] = (VkDeviceSize)raw.size(),
     vstrides[stream] = stride;
     vkCmdBindVertexBuffers2(cmd, 0, 16, vbufs, voffs, vsizes, vstrides);
-    last_vb_valid = false;   // (streams of ours are bound: the next draw binds its own)
+    last_vb_valid = false, vertex_set.on = false;   // (streams of ours are bound: the next draw binds its own)
     static int logged_bind;
     if (logged_bind++ < 2)
         logf("vk: movie box: streams bound from the guest: %d (stream %u ours: offset %llu, %u B), x %.1f..%.1f pts%.1f..%.1f "
@@ -6837,15 +6884,19 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     // Not ready (translating, or its pipeline building): left out of the frame when its targets hold an earlier
     // frame's picture already, which shows for a frame without it; waited for otherwise (a pass drawn once, a target
     // made this frame), as totk-pc-recomp's TOTK_PIPE_SKIP rule. RX_VK_PIPE_SKIP=0: always waited for.
-    bool may_skip = !pipe_always_wait() && targets_persistent(at);
+    // (asked only of a draw that is not ready: every other one goes on without walking its targets)
+    bool skip_asked = false, may_skip_known = false;
     // (RX_VK_PIPE_SKIP_RECENT=<n>, 2 by default, 0 off: left out only when a target was also rendered in the n presents
     // before; older ones (the glyph page reset at a language switch) wait for the draw's pipeline)
     const uint64_t skip_recent = pipe_skip_recent();
     uint64_t kept_age = 0;
-    if (may_skip && skip_recent) {
-        const uint64_t age = targets_age(at);
-        if (age > skip_recent) may_skip = false, kept_age = age;
-    }
+    const auto may_skip = [&] {
+        if (skip_asked) return may_skip_known;
+        skip_asked = true, may_skip_known = !pipe_always_wait() && targets_persistent(at);
+        if (may_skip_known && skip_recent)
+            if (const uint64_t age = targets_age(at); age > skip_recent) may_skip_known = false, kept_age = age;
+        return may_skip_known;
+    };
     // A draw whose program is still translating waits, and for its new pipeline too (the first title press left out a glow
     // into a persistent target, and the copy after it showed a black bar). RX_VK_WAIT_TRANSLATE=0: left out, as before
     static const bool wait_translate = !getenv("RX_VK_WAIT_TRANSLATE") || atoi(getenv("RX_VK_WAIT_TRANSLATE")) != 0;
@@ -6876,7 +6927,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     };
     if (!cp->ready.load(std::memory_order_acquire)) {
         if (tl_unit) unit_abandon("a program or pipeline not made yet");   // (its submit decides: left out, or waited for)
-        if (may_skip && !wait_translate) return void(st_pending_skips++);
+        if (may_skip() && !wait_translate) return void(st_pending_skips++);
         program_promote(cp);   // (RX_VK_TRANSLATE_URGENT: its translation, if still queued, to the front)
         wait_for(cp->ready, PROF_WAITPROG);
         waited_program = true;
@@ -6964,7 +7015,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     }
     if (!pe->ready.load(std::memory_order_acquire)) {
         if (tl_unit) unit_abandon("a program or pipeline not made yet");
-        if (may_skip && !waited_program) return void(st_pending_skips++);
+        if (may_skip() && !waited_program) return void(st_pending_skips++);
         wait_for(pe->ready, PROF_WAITPIPE);
     }
     VkPipeline pl = pe->pipeline;
@@ -7069,7 +7120,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
     if (dump_on()) log_dump_draw(s, p, d);
     PROF(PROF_CMDS);
     texture_watch_prog(p.key);
-    if (!same_desc) gfx_sampled = draw_sampled;
+    if (!same_desc) gfx_sampled.swap(draw_sampled), last_desc_valid = false;   // (valid again once these are bound)
     static const bool barrier_every = getenv("RX_VK_BARRIER_EVERY_DRAW") != nullptr;   // (an experiment: a pass each)
     if (barrier_every) end_pass(cmd);
     uint16_t writes;
@@ -7157,8 +7208,8 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         const float vh = s.viewport[0][3] < 0 ? -s.viewport[0][3] : s.viewport[0][3];
         pass.vp_w = std::max(pass.vp_w, vw), pass.vp_h = std::max(pass.vp_h, vh);
     }
-    static const bool sampled_fast = getenv("RX_VK_SAMPLED_FAST") != nullptr;
-    for (const Texture* t : gfx_sampled) {
+    static const bool sampled_fast = getenv("RX_VK_SAMPLED_FAST") && atoi(getenv("RX_VK_SAMPLED_FAST")) != 0;
+    if (!same_desc || !pass.sampled_noted) for (const Texture* t : gfx_sampled) {
         if (sampled_fast) {
             const int seen = pass.sampled_seen.add(t);
             if (seen == 0) continue;
@@ -7171,6 +7222,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         if (slot < 0 && at.depth == t) slot = 8;
         if (slot >= 0) pass.sampled_targets |= (uint16_t)(1u << slot);
     }
+    pass.sampled_noted = true;
     pass.written |= writes;
     if (inline_later) pl = pe->later.pick(pl, pass.inline_epoch);   // (the pass is open: one answer until it ends)
     if (pl != last_pipeline) {
@@ -7401,10 +7453,17 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
             vbufs[b] = r.buffer, voffs[b] = r.offset, vsizes[b] = s.vbuf[b].size ? s.vbuf[b].size : VK_WHOLE_SIZE;
             vstrides[b] = s.vstream[b].stride;
         }
-        if (!last_vb_valid || std::memcmp(vbufs, last_vb.b, sizeof vbufs) || std::memcmp(voffs, last_vb.o, sizeof voffs) ||
-            std::memcmp(vsizes, last_vb.z, sizeof vsizes) || std::memcmp(vstrides, last_vb.s, sizeof vstrides)) {
+        const auto stands = [&](uint32_t b) {
+            return vbufs[b] == last_vb.b[b] && voffs[b] == last_vb.o[b] && vsizes[b] == last_vb.z[b] && vstrides[b] == last_vb.s[b];
+        };
+        uint32_t lo = 0, hi = 16;   // (the bindings from the first that changed to the last)
+        if (last_vb_valid) {
+            while (lo < 16 && stands(lo)) lo++;
+            while (hi > lo && stands(hi - 1)) hi--;
+        }
+        if (lo < hi) {
             FINE_N(FC_VBIND, 1);
-            vkCmdBindVertexBuffers2(cmd, 0, 16, vbufs, voffs, vsizes, vstrides);
+            vkCmdBindVertexBuffers2(cmd, lo, hi - lo, vbufs + lo, voffs + lo, vsizes + lo, vstrides + lo);
             std::memcpy(last_vb.b, vbufs, sizeof vbufs), std::memcpy(last_vb.o, voffs, sizeof voffs);
             std::memcpy(last_vb.z, vsizes, sizeof vsizes), std::memcpy(last_vb.s, vstrides, sizeof vstrides);
             last_vb_valid = true;
