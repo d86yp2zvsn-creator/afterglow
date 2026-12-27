@@ -552,6 +552,12 @@ class Linking(unittest.TestCase):
         self.assertLess(answer.index("handle_program != ~0U"), answer.index("if (strict) return type;"))
         self.assertIn('"RX_VK_COMPUTE_LOCAL_MEM"', SHADER)
         self.assertIn('"RX_VK_COMPUTED_HANDLE_CANONICAL"', SHADER)
+        # compute shaders that spill to local memory need +0x68 enabled by default, and SPIR-V
+        # emission must not abort if a shader still has local_memory_size == 0 (e.g. =0 override)
+        self.assertIn('getenv("RX_VK_COMPUTE_LOCAL_MEM"); return !e || atoi(e) != 0;', SHADER)
+        ctx_gs = read("gpu", "vk", "eden", "shader_recompiler", "backend", "spirv", "emit_spirv_context_get_set.cpp")
+        self.assertIn("if (!Sirit::ValidId(ctx.local_memory))", cut(ctx_gs, "Id EmitLoadLocal(", "\n}\n"))
+        self.assertIn("if (!Sirit::ValidId(ctx.local_memory))", cut(ctx_gs, "void EmitWriteLocal(", "\n}\n"))
 
     def test_linking_is_on_only_when_prepared(self):
         self.assertIn('gpl_usable() && (e ? atoi(e) != 0 : prepared_libraries() != 0)', cut(DRAW, "bool gpl_wanted() {", "\n}\n"))

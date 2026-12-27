@@ -351,7 +351,7 @@ Code parse_code(const uint8_t* ctl, const std::vector<uint8_t>& area) {
     if (!graphics) {
         std::memcpy(c.local, ctl + 0x58, 12);
         std::memcpy(&c.shared_memory, ctl + 0x64, 4);
-        static const bool comp_lmem = [] { const char* e = getenv("RX_VK_COMPUTE_LOCAL_MEM"); return e && atoi(e) != 0; }();
+        static const bool comp_lmem = [] { const char* e = getenv("RX_VK_COMPUTE_LOCAL_MEM"); return !e || atoi(e) != 0; }();
         if (comp_lmem) {
             std::memcpy(&c.local_memory, ctl + 0x68, 4);
             if (c.local_memory > 0x10000) c.local_memory = 0;
