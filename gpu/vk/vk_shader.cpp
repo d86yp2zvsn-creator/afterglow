@@ -1477,8 +1477,8 @@ struct ProgramTranslationKnobs {
         if (lookup_dedup) page_first = true;
         Shader::Optimization::g_nvn2_page_first_this = page_first;
         Shader::Optimization::g_nvn2_lookup_dedup_this = lookup_dedup;
-        // (both off by default; the grouping stands on the one-page cache, so it goes where the dedup goes)
-        Shader::Optimization::g_nvn2_global_group_this = lookup_dedup && knob_matches("RX_VK_GLOBAL_GROUP", false);
+        // (the grouping stands on the one-page cache, so it goes where the dedup goes; full inlining is off by default)
+        Shader::Optimization::g_nvn2_global_group_this = lookup_dedup && knob_matches("RX_VK_GLOBAL_GROUP", true);
         Shader::Optimization::g_nvn2_global_inline_this = knob_matches("RX_VK_GLOBAL_INLINE", false);
         static const uint32_t inline_max = getenv("RX_VK_GLOBAL_INLINE_MAX") ? (uint32_t)atoi(getenv("RX_VK_GLOBAL_INLINE_MAX")) : 48u;
         Shader::Optimization::g_nvn2_global_inline_max = inline_max;

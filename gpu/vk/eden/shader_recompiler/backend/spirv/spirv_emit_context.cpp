@@ -1485,28 +1485,34 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info, IR::Program& pro
     // each paid the helper's call and cache test. One call a group: where the whole span lies in one 4 KB page and that page
     // is the cached one (the word helper is called once on the span's first word to make it so), every member is read as the
     // helpers' own cached branch reads it; anywhere else the old helpers are called, member by member.
+    // A group stays small: its values are all live from its first load on, so it takes registers for them.
     if (dedup && Optimization::g_nvn2_global_group_this) {
         struct Member {
             const IR::Inst* inst;
-            s64 offset;
+            s64 offset;   // (from the group's first member)
             u32 size;
         };
         struct Open {
             IR::Value root_a, root_b;
             std::vector<Member> members;
+            s64 base;          // (the first member's constant)
+            s64 first, last;   // (the span, from the first member's address)
+            u32 bytes;         // (the members' own)
         };
+        static constexpr s64 most_span{0x400};
+        static constexpr u32 most_bytes{256};
         // (the address as root + constant; the root is the two words of a packed pointer where it is one, each use packs anew)
         const auto decompose{[](const IR::Value& address, IR::Value& root_a, IR::Value& root_b) -> s64 {
-            s64 offset{0};
+            u64 offset{0};   // (wraps, as the address does)
             IR::Value v{address.Resolve()};
             while (!v.IsImmediate() && v.Inst()->GetOpcode() == IR::Opcode::IAdd64) {
                 const IR::Value a{v.Inst()->Arg(0).Resolve()};
                 const IR::Value b{v.Inst()->Arg(1).Resolve()};
                 if (b.IsImmediate()) {
-                    offset += static_cast<s64>(b.U64());
+                    offset += b.U64();
                     v = a;
                 } else if (a.IsImmediate()) {
-                    offset += static_cast<s64>(a.U64());
+                    offset += a.U64();
                     v = b;
                 } else {
                     break;
@@ -1521,7 +1527,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info, IR::Program& pro
                     root_b = pair.Inst()->Arg(1).Resolve();
                 }
             }
-            return offset;
+            return static_cast<s64>(offset);
         }};
         const auto type_of{[&](u32 size) { return size == 4 ? U32[1] : size == 8 ? U32[2] : U32[4]; }};
         const auto func_of{[&](u32 size) {
@@ -1535,18 +1541,11 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info, IR::Program& pro
                     continue;
                 }
                 std::vector<std::pair<s64, u32>> shape;
-                s64 first{0};
-                s64 last{0};
                 for (const Member& m : ms) {
-                    const s64 d{m.offset - ms[0].offset};
-                    shape.emplace_back(d, m.size);
-                    first = std::min(first, d);
-                    last = std::max(last, d + static_cast<s64>(m.size));
+                    shape.emplace_back(m.offset, m.size);
                 }
-                const u64 span{static_cast<u64>(last - first)};
-                if (span > 0x400) {
-                    continue;
-                }
+                const s64 first{group.first};
+                const u64 span{static_cast<u64>(group.last - group.first)};
                 auto it{shapes.find(shape)};
                 if (it == shapes.end()) {
                     std::vector<Id> types;
@@ -1614,7 +1613,7 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info, IR::Program& pro
                 const std::string_view name{IR::NameOf(op)};
                 // (a load is only moved up to its group's first: never past anything that writes memory or synchronizes)
                 if (name.starts_with("Write") || name.find("Atomic") != std::string_view::npos ||
-                    name.starts_with("ImageWrite") || name.ends_with("Barrier")) {
+                    name.find("ImageWrite") != std::string_view::npos || name.ends_with("Barrier")) {
                     close(open);
                     continue;
                 }
@@ -1625,12 +1624,24 @@ void EmitContext::DefineGlobalMemoryFunctions(const Info& info, IR::Program& pro
                 }
                 IR::Value root_a, root_b;
                 const s64 offset{decompose(inst.Arg(0), root_a, root_b)};
-                const auto it{std::find_if(open.begin(), open.end(),
-                                           [&](const Open& o) { return o.root_a == root_a && o.root_b == root_b; })};
-                if (it != open.end()) {
-                    it->members.push_back(Member{&inst, offset, size});
-                } else {
-                    open.push_back(Open{root_a, root_b, {Member{&inst, offset, size}}});
+                bool joined{false};
+                for (Open& o : open) {
+                    const s64 d{static_cast<s64>(static_cast<u64>(offset) - static_cast<u64>(o.base))};
+                    if (!(o.root_a == root_a) || !(o.root_b == root_b) || d < -most_span || d > most_span) {
+                        continue;
+                    }
+                    const s64 first{std::min(o.first, d)};
+                    const s64 last{std::max(o.last, d + static_cast<s64>(size))};
+                    if (last - first > most_span || o.bytes + size > most_bytes) {
+                        continue;
+                    }
+                    o.members.push_back(Member{&inst, d, size});
+                    o.first = first, o.last = last, o.bytes += size;
+                    joined = true;
+                    break;
+                }
+                if (!joined) {
+                    open.push_back(Open{root_a, root_b, {Member{&inst, 0, size}}, offset, 0, static_cast<s64>(size), size});
                 }
             }
             close(open);

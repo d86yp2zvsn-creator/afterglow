@@ -990,7 +990,8 @@ thread_local bool g_all_global_this{false};
 thread_local bool g_nvn2_page_first_this{false};
 /// (RX_VK_GLOBAL_LOOKUP_DEDUP: on unless =0, dedup page table lookups in same 4 KB page)
 thread_local bool g_nvn2_lookup_dedup_this{false};
-/// (RX_VK_GLOBAL_GROUP=<key prefix>[,...]|1: global loads of one block that share a base pointer made by one call; off)
+/// (RX_VK_GLOBAL_GROUP, on unless =0, <key prefix>[,...]: those programs alone: global loads of one block that share a base
+/// pointer made by one call)
 thread_local bool g_nvn2_global_group_this{false};
 /// (RX_VK_GLOBAL_INLINE=<key prefix>[,...]|1: the global load helpers without DontInline in a stage with at most
 /// RX_VK_GLOBAL_INLINE_MAX global loads (48; 0: no limit). Off. The call was 2.3 of 2.9 ms of the lighting pass 5421f85f)
