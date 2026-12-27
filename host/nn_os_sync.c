@@ -1638,7 +1638,7 @@ static int sema_timed_on(void) {
     int on = __atomic_load_n(&sema_timed, __ATOMIC_RELAXED);
     if (__builtin_expect(on < 0, 0)) {
         const char *v = getenv("HOS_SEMA_TIMED");
-        int want = v ? strcmp(v, "1") == 0 : 1, was = -1;
+        int want = !v || !*v || atoi(v) != 0, was = -1;
         if (__atomic_compare_exchange_n(&sema_timed, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             hos_log(want ? "sync: TimedAcquireSemaphore and GetCurrentSemaphoreCount answer on the host (HOS_SEMA_TIMED=1)"
                          : "sync: TimedAcquireSemaphore runs the SDK's body, which a ReleaseSemaphore does not wake "
