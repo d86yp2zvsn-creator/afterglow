@@ -2325,7 +2325,7 @@ VkImageView texture_view_find(uint32_t handle, VkImageViewType want, ViewUse use
     const uint64_t dgen = texture_destroy_generation();
     const uint64_t key = (uint64_t)(handle & 0xFFFFF) | (uint64_t)want << 20 | (uint64_t)use << 28 | (uint64_t)storage_as << 32;
     static const bool log_hits = getenv("RX_VK_LOG_HITS") != nullptr;
-    static const bool view_flat = getenv("RX_VK_VIEW_FLAT") && atoi(getenv("RX_VK_VIEW_FLAT")) != 0;
+    static const bool view_flat = !getenv("RX_VK_VIEW_FLAT") || atoi(getenv("RX_VK_VIEW_FLAT")) != 0;
     struct FlatHit { uint64_t key; VkImageView view; Texture* tex; uint32_t level; uint32_t version; uint64_t destroy_gen; bool sampling; uint32_t tex_epoch; };
     static thread_local FlatHit flat_hits[4096];
     FlatHit* fh = nullptr;
@@ -3634,7 +3634,7 @@ void push_constants(VkCommandBuffer cmd, const Program& p, const Targets* at) {
         const float ra[4] = {(float)at->width, (float)at->height, 0.0f, 0.0f};
         std::memcpy(data + Shader::Backend::SPIRV::RENDERAREA_LAYOUT_OFFSET, ra, sizeof ra);
     }
-    static const bool push_fast = getenv("RX_VK_DRAW_FAST") && atoi(getenv("RX_VK_DRAW_FAST")) != 0;
+    static const bool push_fast = !getenv("RX_VK_DRAW_FAST") || atoi(getenv("RX_VK_DRAW_FAST")) != 0;
     if (push_fast && g_push_cache.same(cmd, p.layout, p.push_stages, data, kPushSize)) return;
     vkCmdPushConstants(cmd, p.layout, p.push_stages, 0, kPushSize, data);
     if (push_fast) g_push_cache.save(cmd, p.layout, p.push_stages, data, kPushSize);
@@ -3819,7 +3819,7 @@ struct Pass {
     char shape[120] = "";
     float vp_w = 0, vp_h = 0;
     VkFormat format0 = VK_FORMAT_UNDEFINED;
-    vkfast::SampledSeen sampled_seen;   // (RX_VK_SAMPLED_FAST: the same uniqueness check without a linear scan)
+    vkfast::SampledSeen sampled_seen;   // (the same uniqueness check without a linear scan; RX_VK_SAMPLED_FAST=0: with it)
     std::vector<const Texture*> sampled;   // (rendered textures its draws sampled: a target among them is a hazard)
     bool sampled_noted = false;            // (gfx_sampled is in it already: a draw that reuses its descriptors adds nothing)
     uint16_t sampled_targets = 0;          // (colour i bit i, depth bit 8: targets earlier draws sampled)
@@ -7286,7 +7286,7 @@ void draw(VkCommandBuffer cmd, NvnState& s, const DrawArgs& d) {
         const float vh = s.viewport[0][3] < 0 ? -s.viewport[0][3] : s.viewport[0][3];
         pass.vp_w = std::max(pass.vp_w, vw), pass.vp_h = std::max(pass.vp_h, vh);
     }
-    static const bool sampled_fast = getenv("RX_VK_SAMPLED_FAST") && atoi(getenv("RX_VK_SAMPLED_FAST")) != 0;
+    static const bool sampled_fast = !getenv("RX_VK_SAMPLED_FAST") || atoi(getenv("RX_VK_SAMPLED_FAST")) != 0;
     if (!same_desc || !pass.sampled_noted) for (const Texture* t : gfx_sampled) {
         if (sampled_fast) {
             const int seen = pass.sampled_seen.add(t);

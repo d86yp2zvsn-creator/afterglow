@@ -211,9 +211,9 @@ void recording_wait(Recording& r) {
     r.submitted = false;
 }
 
-// (RX_VK_REPLAYED_ATOMIC=1) the timeline's highest value anyone read: the GPU alone raises it, so this is never ahead of it
+// (RX_VK_REPLAYED_ATOMIC, on by default, 0: off) the timeline's highest value anyone read: the GPU alone raises it, so this is never ahead of it
 bool replayed_atomic() {
-    static const bool on = getenv("RX_VK_REPLAYED_ATOMIC") && atoi(getenv("RX_VK_REPLAYED_ATOMIC")) != 0;
+    static const bool on = !getenv("RX_VK_REPLAYED_ATOMIC") || atoi(getenv("RX_VK_REPLAYED_ATOMIC")) != 0;
     return on;
 }
 std::atomic<uint64_t> completed_seen{0};
@@ -622,7 +622,7 @@ T payload(const uint8_t* a, uint32_t bytes) {
 int64_t st_barriers, st_ub_updates, st_ub_overlays, st_submits;
 std::map<int32_t, int64_t> st_barrier_flags;   // (the game's nvnCommandBufferBarrier bits: how many of each combination, the frame log)
 std::mutex st_barrier_flags_mu;   // (a parallel replay's threads count their barriers too)
-// (RX_VK_BARRIER_FASTPATH=1) This thread's flag combinations, a last-hit scan: the logs show 4-5 of them, so the map's lock is
+// (RX_VK_BARRIER_FASTPATH) This thread's flag combinations, a last-hit scan: the logs show 4-5 of them, so the map's lock is
 // paid only when there are more than 8. Merged into the map under the lock when the frame line reads it.
 struct FlagCount {
     int32_t bits = 0;
@@ -974,10 +974,10 @@ void ub_copy_keep(uint64_t addr, uint64_t n, const uint8_t* base, size_t first, 
     c.on = true, c.base = base, c.addr = addr, c.n = n, c.at = at, c.first = first, c.lim = lim;
     c.rec = rec_value_now, c.view = view, c.epoch = epoch;
 }
-// RX_VK_UB_NO_UPDATES_FAST=1 (off by default): with no uniform update before this place in the stream (the list empty,
+// RX_VK_UB_NO_UPDATES_FAST (on by default, 0: off): with no uniform update before this place in the stream (the list empty,
 // or a background thread), ub_overlay and ub_read leave out the gap tests: no update can cover the range.
 bool ub_no_updates_fast() {
-    static const bool v = getenv("RX_VK_UB_NO_UPDATES_FAST") && atoi(getenv("RX_VK_UB_NO_UPDATES_FAST")) != 0;
+    static const bool v = !getenv("RX_VK_UB_NO_UPDATES_FAST") || atoi(getenv("RX_VK_UB_NO_UPDATES_FAST")) != 0;
     return v;
 }
 // RX_VK_UB_STATS=1 (off by default; counts only): a line every 120 presents with a frame's ub_read calls, its word
@@ -4258,10 +4258,10 @@ uint64_t get_replayed_kept() {
     const uint64_t v = get_replayed(), floor = hand_floor.load();
     return floor ? std::min(v, floor - 1) : v;
 }
-/// (afterglow) RX_VK_POLL_COUNTER=1 (default off): a wait with no timeout reads the timeline's counter. vkWaitSemaphores with timeout 0
+/// (afterglow) RX_VK_POLL_COUNTER (2 by default, 0: off): a wait with no timeout reads the timeline's counter. vkWaitSemaphores with timeout 0
 /// enters the kernel on NVIDIA; the game polls every retired chunk so, holding the mutex its recording threads allocate under
 int poll_counter_on() {
-    static const int on = getenv("RX_VK_POLL_COUNTER") ? atoi(getenv("RX_VK_POLL_COUNTER")) : 0;
+    static const int on = getenv("RX_VK_POLL_COUNTER") ? atoi(getenv("RX_VK_POLL_COUNTER")) : 2;
     return on;
 }
 /// (RX_VK_POLL_COUNTER) whether sem's counter has reached f; a failed read is "not yet", and a lost device is reported, as by the wait
