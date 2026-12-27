@@ -8,7 +8,7 @@ pub const KEY: &str = "AG_FAST";
 
 /// The helper-thread counts, only for a processor with this many threads.
 const MANY_THREADS: usize = 12;
-const THREADS: [(&str, &str); 2] = [("HOS_GX_WORKERS", "6"), ("RX_VK_UNITS_HANDS", "6")];
+const THREADS: [(&str, &str); 1] = [("HOS_GX_WORKERS", "6")];
 
 const SETTINGS: &[(&str, &str)] = &[
     ("HOS_AI_PATH_SHARED", "1"),
@@ -34,15 +34,11 @@ const SETTINGS: &[(&str, &str)] = &[
     ("HOS_SOUND_TAIL", "1"),
     ("RX_VK_ASYNC", "1"),
     ("RX_VK_BARRIER_FASTPATH", "1"),
-    ("RX_VK_CHUNK", "2048"),
     ("RX_VK_COLLECT_LOCK", "1"),
     ("RX_VK_COMPUTE_WAIT", "1"),
     ("RX_VK_DEPTH_LESS", "1"),
     ("RX_VK_DEVIO_STAGING_MB", "64"),
     ("RX_VK_DRAW_FAST", "1"),
-    ("RX_VK_EVENT_ORDER_AT_WAIT", "1"),
-    ("RX_VK_EVENT_SIGNAL_NO_BARRIER", "0"),
-    ("RX_VK_GAME_BARRIER_NARROW", "1"),
     ("RX_VK_INLINE_LATER", "2"),
     ("RX_VK_INLINE_LATER_MAX", "128"),
     ("RX_VK_INVALIDATE_NO_CATCHUP", "1"),
@@ -64,22 +60,6 @@ const SETTINGS: &[(&str, &str)] = &[
     ("RX_VK_SSBO_WIDE", "512"),
     ("RX_VK_STAGING_PRESIZE_MB", "256"),
     ("RX_VK_TEX_POOL", "1"),
-    ("RX_VK_UNITS", "1"),
-    ("RX_VK_UNITS_BARRIER_DEDUPE", "1"),
-    ("RX_VK_UNITS_COUNTERS", "1"),
-    ("RX_VK_UNITS_FLAT", "1"),
-    ("RX_VK_UNITS_HAND", "all"),
-    ("RX_VK_UNITS_HAND_PRIO", "0"),
-    ("RX_VK_UNITS_LEAN", "1"),
-    ("RX_VK_UNITS_LOCKS", "1"),
-    ("RX_VK_UNITS_READER_PREF", "200"),
-    ("RX_VK_UNITS_REJOIN", "1"),
-    ("RX_VK_UNITS_RELEASE_QSUBMIT", "1"),
-    ("RX_VK_UNITS_RELEASE_SEG", "1"),
-    ("RX_VK_UNITS_RELEASE_WAIT", "1"),
-    ("RX_VK_UNITS_SPANS", "1"),
-    ("RX_VK_UNITS_VIEWS", "1"),
-    ("RX_VK_UNIT_SPAN_MRU", "1"),
     ("RX_VK_VIEW_FLAT", "1"),
     ("RX_VK_VW_FAST", "1"),
     ("RX_VK_WRITE_TEXELS_QUEUE", "0"),
@@ -192,14 +172,20 @@ mod tests {
     fn fast_mode_does_not_pin_replaced_defaults() {
         // These knobs are on by default now (GLOBAL_GROUP globally, POLL_COUNTER
         // and SUBMITTED_PAGE_CACHE in mode 2): Fast mode must leave them unset.
+        // RX_VK_UNITS and RX_VK_EVENT_SIGNAL_NO_BARRIER=0 are also excluded because
+        // unit entry/exit full barriers regress 4K GPU frame time (+6.8..14 ms).
         let entries = list(16);
         assert!(!entries.iter().any(|(k, _)| *k == "RX_VK_GLOBAL_GROUP"));
         assert!(!entries.iter().any(|(k, _)| *k == "RX_VK_POLL_COUNTER"));
         assert!(!entries.iter().any(|(k, _)| *k == "RX_VK_SUBMITTED_PAGE_CACHE"));
+        assert!(!entries.iter().any(|(k, _)| *k == "RX_VK_UNITS"));
+        assert!(!entries.iter().any(|(k, _)| *k == "RX_VK_EVENT_SIGNAL_NO_BARRIER"));
         let (_dir, l) = layout("defaults", "AG_FAST=1\n");
         let s = settings(&l);
         assert!(!s.iter().any(|(k, _)| *k == "RX_VK_GLOBAL_GROUP"));
         assert!(!s.iter().any(|(k, _)| *k == "RX_VK_POLL_COUNTER"));
         assert!(!s.iter().any(|(k, _)| *k == "RX_VK_SUBMITTED_PAGE_CACHE"));
+        assert!(!s.iter().any(|(k, _)| *k == "RX_VK_UNITS"));
+        assert!(!s.iter().any(|(k, _)| *k == "RX_VK_EVENT_SIGNAL_NO_BARRIER"));
     }
 }

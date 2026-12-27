@@ -2567,7 +2567,7 @@ mod tests {
         let dir = temp_dir("knob-clear-env");
         let user = dir.join("user");
         std::fs::create_dir_all(&user).unwrap();
-        std::fs::write(user.join("launcher_env.txt"), "").unwrap();
+        std::fs::write(user.join("launcher_env.txt"), "AG_FAST=0\n").unwrap();
         let mut args = Args::default();
         args.game = Some(dir.to_string_lossy().into_owned());
         args.user = Some(user.to_string_lossy().into_owned());
