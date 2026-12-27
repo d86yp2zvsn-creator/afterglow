@@ -1,8 +1,8 @@
 """HOS_FAST_MEMOPS (host/hos_speed.c) without the game: finds the two functions scripts/hooks/speed.txt hooks for it (the
 sdk's __memcpy_aarch64 and memset, resolved as lift.py resolves them, with the lift's sa\\image and the game's exefs), checks
 that the game's memcpy and memset imports reach them, copies their lifted C out of the lift's sa\\gen, builds
-tests/win/memops_fast_test.c with them and host/hos_speed.c, and runs it with the knob on (every case: the same bytes, page
-marks and x0 as the lifted body) and off (unset, 0, yes: the hooks answer nothing). Nothing is written outside a temporary
+tests/win/memops_fast_test.c with them and host/hos_speed.c, and runs it with the knob on (unset, 1; every case: the same bytes, page
+marks and x0 as the lifted body) and off (0, yes: the hooks answer nothing). Nothing is written outside a temporary
 folder, which is deleted at the end.
 
   tests\\win\\memops_fast.cmd [--work <folder>]
@@ -104,8 +104,10 @@ def import_targets(gen, names):
 
 def veneer_target(text, image, image_base):
     """the address a PLT veneer's lifted C (adrp / ldr x17 / add / br x17) jumps to: the GOT word in the image"""
-    m = re.search(r"c->x\[16\]=(?:g_module_base \+ )?0x([0-9a-f]+)ULL \+ \(int64_t\)(-?\d+);\s*"
-                  r"c->x\[17\]=recomp_load64\(c,c->x\[16\] \+ (\d+)\);\s*.*?A64_IJUMP\(c, c->x\[17\]\)", text, re.S)
+    x = r"(?:c->x\[%d\]|x%d_)"   # (the register in the context or a lift's local)
+    x16, x17 = x % (16, 16), x % (17, 17)
+    m = re.search(x16 + r"=(?:g_module_base \+ )?0x([0-9a-f]+)ULL \+ \(int64_t\)(-?\d+);\s*" + x17 +
+                  r"=recomp_load64(?:_o)?\(c," + x16 + r"(?: \+ |,)(\d+)\);\s*.*?A64_IJUMP\(c, " + x17 + r"\)", text, re.S)
     if not m:
         return None
     got = int(m.group(1), 16) + int(m.group(2)) + int(m.group(3))
@@ -168,7 +170,7 @@ def main():
             e = {k: v for k, v in os.environ.items() if k.upper() != "HOS_FAST_MEMOPS"}
             if knob is not None:
                 e["HOS_FAST_MEMOPS"] = knob
-            on = knob == "1"
+            on = knob in (None, "1")
             r = subprocess.run([exe, "on" if on else "off"], cwd=out, env=e, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=1800,
                                creationflags=subprocess.CREATE_NO_WINDOW)

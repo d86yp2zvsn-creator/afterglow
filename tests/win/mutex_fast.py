@@ -1,9 +1,9 @@
 """HOS_MUTEX_FAST (host/nn_os_sync.c) without the game: builds tests/win/mutex_fast_test.c with host/nn_os_sync.c and
 host/hos_svc.c (the kernel side the switch uses on contention) against a lift's headers (its sa\\gen) and runs it with
-the switch unset and 0 (off: the HLE's host objects) and 1 (on: Horizon's user-mode protocol in the guest's own
-MutexType / ConditionVariableType), and with HOS_KERNEL_WAITADDR=1 (host/hos_kwait.h: the kernel side's blocked threads
-wait on a word of their own with WaitOnAddress, with and without its spin). Prints the cost lines side by side (unset =
-before HOS_MUTEX_FAST). With the lift's
+the switch 0 (off: the HLE's host objects) and unset or 1 (on: Horizon's user-mode protocol in the guest's own
+MutexType / ConditionVariableType), and with HOS_KERNEL_WAITADDR 0 and unset or 1 (host/hos_kwait.h: the kernel side's
+blocked threads wait on a word of their own with WaitOnAddress, with and without its spin). Prints the cost lines side by
+side (0 = before HOS_MUTEX_FAST). With the lift's
 sa\\gen it also lists the hook sites (the sdk's nn::os mutex / condition variable calls that tail-call the HLEs), and
 with its sa\\image the sdk instructions the fast path copies (read from image.bin with llvm-mc when it is on PATH; only
 whether each matches is printed). Nothing is written outside a temporary folder, which is deleted at the end.
@@ -56,20 +56,21 @@ SDK = [
     (0x8a260cec, "svcArbitrateLock", r"svc\s+#0x1a"),
     (0x8a260cf4, "svcArbitrateUnlock", r"svc\s+#0x1b"),
 ]
-# the switch sets: (label, environment). Off = before HOS_MUTEX_FAST; the kernel wait only matters with it on
+# the switch sets: (label, environment). Both are on unless 0; the kernel wait only matters with HOS_MUTEX_FAST on
 SWITCHES = ("HOS_MUTEX_FAST", "HOS_KERNEL_WAITADDR", "HOS_KERNEL_WAITADDR_SPIN_US", "HOS_KERNEL_LONG_WAITS")
-RUNS = [("HOS_MUTEX_FAST unset", {}),
+RUNS = [("both unset", {}),
         ("HOS_MUTEX_FAST=0", {"HOS_MUTEX_FAST": "0"}),
-        ("HOS_KERNEL_WAITADDR=1 alone", {"HOS_KERNEL_WAITADDR": "1"}),
-        ("HOS_MUTEX_FAST=1", {"HOS_MUTEX_FAST": "1"}),
+        ("HOS_KERNEL_WAITADDR=1 alone", {"HOS_MUTEX_FAST": "0", "HOS_KERNEL_WAITADDR": "1"}),
+        ("HOS_MUTEX_FAST=1 HOS_KERNEL_WAITADDR=0", {"HOS_MUTEX_FAST": "1", "HOS_KERNEL_WAITADDR": "0"}),
         ("HOS_MUTEX_FAST=1 HOS_KERNEL_WAITADDR=1 SPIN_US=0",
          {"HOS_MUTEX_FAST": "1", "HOS_KERNEL_WAITADDR": "1", "HOS_KERNEL_WAITADDR_SPIN_US": "0"}),
         ("HOS_MUTEX_FAST=1 HOS_KERNEL_WAITADDR=1", {"HOS_MUTEX_FAST": "1", "HOS_KERNEL_WAITADDR": "1"}),
         # (HOS_KERNEL_LONG_WAITS, host/hos_svc.c: the kernel side's long-wait lines; the exe checks them itself)
-        ("HOS_MUTEX_FAST=1 HOS_KERNEL_LONG_WAITS=50", {"HOS_MUTEX_FAST": "1", "HOS_KERNEL_LONG_WAITS": "50"}),
+        ("HOS_MUTEX_FAST=1 HOS_KERNEL_WAITADDR=0 HOS_KERNEL_LONG_WAITS=50",
+         {"HOS_MUTEX_FAST": "1", "HOS_KERNEL_WAITADDR": "0", "HOS_KERNEL_LONG_WAITS": "50"}),
         ("HOS_MUTEX_FAST=1 HOS_KERNEL_WAITADDR=1 HOS_KERNEL_LONG_WAITS=50",
          {"HOS_MUTEX_FAST": "1", "HOS_KERNEL_WAITADDR": "1", "HOS_KERNEL_LONG_WAITS": "50"})]
-SHORT = {RUNS[0][0]: "off (unset)", RUNS[1][0]: "off (=0)", RUNS[2][0]: "off +waitaddr",
+SHORT = {RUNS[0][0]: "unset", RUNS[1][0]: "off (=0)", RUNS[2][0]: "off +waitaddr",
          RUNS[3][0]: "fast", RUNS[4][0]: "fast+waddr nospin", RUNS[5][0]: "fast+waitaddr", RUNS[6][0]: "fast+longwaits",
          RUNS[7][0]: "fast+waddr+longw"}
 fails = 0
@@ -151,8 +152,8 @@ def main():
         for label, sw in RUNS:
             e = {k: v for k, v in os.environ.items() if k.upper() not in SWITCHES}
             e.update(sw)
-            on = sw.get("HOS_MUTEX_FAST") == "1"
-            kw = sw.get("HOS_KERNEL_WAITADDR") == "1"
+            on = sw.get("HOS_MUTEX_FAST", "1") == "1"
+            kw = sw.get("HOS_KERNEL_WAITADDR", "1") == "1"
             r = subprocess.run([exe, "on" if on else "off"], cwd=out, env=e, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=600,
                                creationflags=subprocess.CREATE_NO_WINDOW)

@@ -24,8 +24,9 @@ import win_build  # noqa: E402
 CALLS = ["InitializeMultiWait", "FinalizeMultiWait", "WaitAny", "TryWaitAny", "TimedWaitAny", "LinkMultiWaitHolder",
          "UnlinkMultiWaitHolder", "UnlinkAllMultiWaitHolder", "MoveAllMultiWaitHolder", "InitializeMultiWaitHolder",
          "FinalizeMultiWaitHolder", "SignalEvent", "ReleaseSemaphore", "SendMessageQueue"]
-# (targeted, noclear) per run: the knob values set; None = unset
-RUNS = [(None, None), ("0", "0"), ("1", None), (None, "1"), ("1", "1")]
+# (targeted, noclear, HOS_SEM_EVENT_FAST) per run: the knob values set; None = unset
+RUNS = [(None, None, None), ("0", "0", None), ("1", None, None), (None, "1", None), ("1", "1", None),
+        (None, None, "1"), ("1", None, "1"), ("1", "1", "1")]
 fails = 0
 
 
@@ -69,14 +70,19 @@ def main():
             raise SystemExit("build failed:\n" + (r.stderr + r.stdout)[-4000:])
         if r.stderr.strip():
             print(r.stderr.rstrip())
-        for tk, nk in RUNS:
-            e = {k: v for k, v in os.environ.items() if k.upper() not in ("HOS_WAITANY_TARGETED", "HOS_WAITANY_NOCLEAR")}
+        for tk, nk, fast in RUNS:
+            e = {k: v for k, v in os.environ.items()
+                 if k.upper() not in ("HOS_WAITANY_TARGETED", "HOS_WAITANY_NOCLEAR", "HOS_SEM_EVENT_FAST")}
+            e["HOS_MUTEX_FAST"] = "0"   # (its kernel side is not in this test)
             if tk is not None:
                 e["HOS_WAITANY_TARGETED"] = tk
             if nk is not None:
                 e["HOS_WAITANY_NOCLEAR"] = nk
+            if fast is not None:
+                e["HOS_SEM_EVENT_FAST"] = fast
             targeted, noclear = int(tk == "1"), int(nk == "1")
             name = "HOS_WAITANY_TARGETED=%s HOS_WAITANY_NOCLEAR=%s" % (tk or "(unset)", nk or "(unset)")
+            name += " HOS_SEM_EVENT_FAST=%s" % fast if fast else ""
             r = subprocess.run([exe, str(targeted), str(noclear)], cwd=out, env=e, capture_output=True, text=True,
                                encoding="utf-8", errors="replace", timeout=300,
                                creationflags=subprocess.CREATE_NO_WINDOW)

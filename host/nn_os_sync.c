@@ -1,11 +1,12 @@
 /* nn::os synchronization: mutexes, condition variables, events (light, normal, system, timer), semaphores,
    message queues, reader/writer locks, multi-wait.
 
-   Every guest object is a host monitor (SRW lock + condition variable + state) found by the guest address of its
-   nn::os struct; the guest struct itself is left alone. An object the game never initialized (nn::os has static
+   With HOS_MUTEX_FAST (on by default; 0: off) mutexes and condition variables run the sdk's own user-mode code on the
+   guest's structures, the kernel side only on contention: see there. Every other guest object is a host monitor (SRW
+   lock + condition variable + state) found by the guest address of its nn::os struct; the guest struct itself is left
+   alone. An object the game never initialized (nn::os has static
    initializers) is created on first use. Mutexes are always recursive: relocking a non-recursive nn::os mutex
-   would be a game bug on hardware anyway. (HOS_MUTEX_FAST=1, off by default: mutexes and condition variables run the
-   sdk's own user-mode code on the guest's structures instead, the kernel side only on contention: see there.) */
+   would be a game bug on hardware anyway. */
 #include "hos.h"
 #include "cv_fast.h"
 #include <stdlib.h>
@@ -382,8 +383,15 @@ static void mw_lock_take(void) {   /* (HOS_HANDOFF_STATS: the time waited for mw
     AcquireSRWLockExclusive(&mw_lock);
     hos_ws_count(HWS_MWLOCK_WAIT, hos_now_ns() - t0);
 }
+static int mw_targeted_on(void);
+/* (every caller has just let its object's lock go or added to a semaphore, a full barrier on x86: a plain load after it
+   cannot miss a WaitAny that then missed the change. Targeted waits are notified by object: one that fell back to the old
+   path, without memory for its list, is left to its 5 ms re-check) */
 static void poke_multiwait(void) {
-    if (!InterlockedCompareExchange(&mw_waiting, 0, 0)) return;
+#if !defined(__x86_64__) && !defined(_M_X64)
+    __atomic_thread_fence(__ATOMIC_SEQ_CST);
+#endif
+    if (mw_targeted_on() || !__atomic_load_n(&mw_waiting, __ATOMIC_ACQUIRE)) return;
     mw_lock_take();
     ReleaseSRWLockExclusive(&mw_lock);
     WakeAllConditionVariable(&mw_cv);
@@ -504,11 +512,11 @@ static void spin_note(Obj *o, int64_t start, int ok, int64_t loops) {
 /* Returns 1 when the spin saw the flag set (0: it was set already, the spin was skipped or ran out) */
 static int spin_until_set(Obj *o, volatile int *flag) {
     int misses;
-    if (*flag > 0 || !spin_begin(o, &misses)) return 0;
+    if (__atomic_load_n(flag, __ATOMIC_ACQUIRE) > 0 || !spin_begin(o, &misses)) return 0;
     const int64_t start = hos_now_ns(), end = start + obj_spin_ns(o);
     for (int64_t loops = 1;; loops++) {
         for (int i = 0; i < 16; i++) {
-            if (*flag > 0) {
+            if (__atomic_load_n(flag, __ATOMIC_ACQUIRE) > 0) {
                 spin_end(o, misses, 1);
                 spin_note(o, start, 1, loops);
                 return 1;
@@ -852,8 +860,8 @@ static int watched_cv(uint64_t cv) {
     return 0;
 }
 
-/* ---- HOS_MUTEX_FAST=1: Horizon's user-mode mutex and condition variable in the guest's own structures -------------
-   (Default off.) The sdk's nn::os mutex is user mode (this game's sdk: InternalCriticalSectionImplByHorizon Enter
+/* ---- HOS_MUTEX_FAST: Horizon's user-mode mutex and condition variable in the guest's own structures -------------
+   (Default on; 0: off.) The sdk's nn::os mutex is user mode (this game's sdk: InternalCriticalSectionImplByHorizon Enter
    0x8a231ea4, TryEnter 0x8a231f3c, Leave 0x8a231f5c; LockMutex 0x8a227510, UnlockMutex 0x8a2275e0): a lock swaps the
    word at MutexType+0x18 from 0 to the thread's handle with one compare-and-swap; only when another thread holds it
    does it set bit 30 (waiters) in the word and call svcArbitrateLock. An unlock swaps the handle back to 0 and calls
@@ -884,7 +892,7 @@ static int mutex_fast_on(void) {
     int on = __atomic_load_n(&mutex_fast, __ATOMIC_RELAXED);
     if (__builtin_expect(on < 0, 0)) {
         const char *v = getenv("HOS_MUTEX_FAST");
-        int want = v && *v && strcmp(v, "0") != 0, was = -1;
+        int want = !v || strcmp(v, "0") != 0, was = -1;
         if (__atomic_compare_exchange_n(&mutex_fast, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
             hos_log("sync: nn::os mutexes and condition variables by Horizon's user-mode code in the guest's own "
                     "structures, the kernel side only on contention (HOS_MUTEX_FAST=1)");
@@ -1525,7 +1533,8 @@ HLE(_ZN2nn2os14WaitTimerEventEPNS0_14TimerEventTypeE) {
 /* ---- semaphores (normal and light) ------------------------------------------------------------------------ */
 /* HOS_SEM_EVENT_FAST=1 (off): an uncontended Acquire takes the count with one compare-and-swap, and Release adds
    its counts atomically. The object lock and its wake are still used when a thread is asleep on the semaphore, so
-   a release cannot miss a waiter. The count is atomic in both modes. */
+   a release cannot miss a waiter; with HOS_WAITANY_TARGETED=1 also when a WaitAny is linked to it (wl_first). The count
+   is atomic in both modes. */
 static int sem_event_fast = -1;
 static int sem_event_fast_on(void) {
     int on = __atomic_load_n(&sem_event_fast, __ATOMIC_RELAXED);
@@ -1575,11 +1584,13 @@ static void sema_acquire(Obj *s) {
     if (sem_event_fast_on()) __atomic_sub_fetch(&s->swait, 1, __ATOMIC_RELAXED);
 }
 static void sema_release(Obj *s, int n) {
-    /* count first, then swait (both seq_cst): either we see the sleeper or it sees the count */
-    const int fast = sem_event_fast_on() && !mw_targeted_on();
+    /* count first, then swait and wl_first (all seq_cst): either we see the sleeper / the linked holder or it sees the
+       count (sema_acquire, wl_link) */
+    const int fast = sem_event_fast_on();
     if (fast) {
         sem_add(&s->sem, s->sem_max, n);
-        if (__atomic_load_n(&s->swait, __ATOMIC_SEQ_CST) == 0) {
+        if (__atomic_load_n(&s->swait, __ATOMIC_SEQ_CST) == 0 &&
+            (!mw_targeted_on() || !__atomic_load_n(&s->wl_first, __ATOMIC_SEQ_CST))) {
             if (n > 0) poke_multiwait();
             return;
         }
@@ -1614,9 +1625,9 @@ HLE(_ZN2nn2os21ReleaseLightSemaphoreEPNS0_18LightSemaphoreTypeE) {
 /* (afterglow) the count overload, which OoT imports: left to the guest SDK it would bypass the host's state */
 HLE(_ZN2nn2os21ReleaseLightSemaphoreEPNS0_18LightSemaphoreTypeEi) { sema_release(obj(ARG(0), K_SEMA), (int)ARG(1)); }
 
-/* (afterglow) HOS_SEMA_TIMED=1: TimedAcquireSemaphore and GetCurrentSemaphoreCount answer on the host's semaphore.
+/* (afterglow) HOS_SEMA_TIMED (default 1; 0: off): TimedAcquireSemaphore and GetCurrentSemaphoreCount answer on the host's semaphore.
    Neither has an HLE: their lifted SDK bodies wait on / read the guest SemaphoreType, which the HLE'd Initialize never
-   fills and the HLE'd Release never signals. So a release never wakes a timed waiter: it sleeps to its timeout, then
+   fills and the HLE'd Release never signals. Off, a release never wakes a timed waiter: it sleeps to its timeout, then
    sem_timedwait's caller takes the count with TryAcquire (HLE). Wwise's job workers (moodycamel LightweightSemaphore:
    sem_timedwait 33 ms) lose every wake-up that way, and AK::EventManager waits for them inside its perform while it
    holds the sound engine's lock (g_csMain), which the bank loader needs (THREADS.md 18). Callers in the sdk: sem_timedwait,
@@ -1627,7 +1638,7 @@ static int sema_timed_on(void) {
     int on = __atomic_load_n(&sema_timed, __ATOMIC_RELAXED);
     if (__builtin_expect(on < 0, 0)) {
         const char *v = getenv("HOS_SEMA_TIMED");
-        int want = v && strcmp(v, "1") == 0, was = -1;
+        int want = !v || !*v || atoi(v) != 0, was = -1;
         if (__atomic_compare_exchange_n(&sema_timed, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED))
             hos_log(want ? "sync: TimedAcquireSemaphore and GetCurrentSemaphoreCount answer on the host (HOS_SEMA_TIMED=1)"
                          : "sync: TimedAcquireSemaphore runs the SDK's body, which a ReleaseSemaphore does not wake "
@@ -1637,6 +1648,7 @@ static int sema_timed_on(void) {
     return on;
 }
 static int sema_timed_acquire(Obj *s, int64_t timeout_ns) {
+    if ((!sem_event_fast_on() || __atomic_load_n(&s->swait, __ATOMIC_RELAXED) == 0) && sem_take(&s->sem)) return 1;
     const int wait = timeout_ns > 0;
     const int64_t deadline = wait ? hos_now_ns() + timeout_ns : 0;
     const int found = wait ? spin_until_set(s, &s->sem) : 0;
@@ -2006,17 +2018,13 @@ static void rww_finalize(uint64_t a) {
     memset(GP(a), 0, 0x30);
 }
 static Obj *rww_host(uint64_t a) { return obj(a, K_RWLOCK); }
+/* (the count first: not write-locked, the caller is not the writer and its thread and the owner need no look) */
 static int rww_try_read(Ctx *c, uint64_t a) {
-    const uint64_t tt = fm_tt(c);
     uint64_t lc = rww_load(a);
     for (;;) {
         const uint32_t cnt = rww_hi(lc);
-        if (rww_owner(a) == tt) {
-            if (!(cnt & 0x8000u)) return 0;
-            if (rww_cas(a, &lc, lc + RWW_READER, __ATOMIC_ACQ_REL)) return 1;
-        } else if (!(cnt & (0x8000u | 0xFF000000u))) {
-            if (rww_cas(a, &lc, lc + RWW_READER, __ATOMIC_ACQ_REL)) return 1;
-        } else return 0;
+        if ((cnt & (0x8000u | 0xFF000000u)) && (!(cnt & 0x8000u) || rww_owner(a) != fm_tt(c))) return 0;
+        if (rww_cas(a, &lc, lc + RWW_READER, __ATOMIC_ACQ_REL)) return 1;
     }
 }
 static void rww_read(Ctx *c, uint64_t a) {
@@ -2046,11 +2054,15 @@ static void rww_read(Ctx *c, uint64_t a) {
     hos_thread_clear_wait(self);
     rww_check(a);
 }
+/* No thread waits: one CAS. (A waiter counts itself in the word, under the host object's lock, before it sleeps: either
+   the CAS fails on its count, or it comes after the CAS and finds the lock free.) */
 static void rww_release_write(uint64_t a) {
+    rww_set_owner(a, 0);
+    uint64_t lc = rww_load(a);
+    while (!(rww_hi(lc) & 0xFFFF0000u))
+        if (rww_cas(a, &lc, lc & ~RWW_WLOCKED, __ATOMIC_SEQ_CST)) return;
     Obj *l = rww_host(a);
     AcquireSRWLockExclusive(&l->lk);
-    rww_set_owner(a, 0);
-    uint64_t lc;
     for (;;) {
         lc = rww_load(a);
         if (rww_cas(a, &lc, lc & ~RWW_WLOCKED, __ATOMIC_RELEASE)) break;
@@ -2061,10 +2073,9 @@ static void rww_release_write(uint64_t a) {
     ReleaseSRWLockExclusive(&l->lk);
 }
 static void rww_unread(Ctx *c, uint64_t a) {
-    const uint64_t tt = fm_tt(c);
-    uint64_t lc;
-    uint32_t cnt;
-    if (rww_owner(a) == tt) {
+    uint64_t lc = rww_load(a);
+    uint32_t cnt = rww_hi(lc);
+    if ((cnt & 0x8000u) && rww_owner(a) == fm_tt(c)) {   /* (write-locked: the reads are the writer's own) */
         for (;;) {
             lc = rww_load(a), cnt = rww_hi(lc);
             if (!(cnt & 0x7FFFu)) return;
@@ -2074,7 +2085,7 @@ static void rww_unread(Ctx *c, uint64_t a) {
         return;
     }
     for (;;) {
-        lc = rww_load(a), cnt = rww_hi(lc);
+        cnt = rww_hi(lc);   /* (a CAS that fails reads the word again) */
         if (!(cnt & 0x7FFFu)) return;
         if (rww_cas(a, &lc, lc - RWW_READER, __ATOMIC_ACQ_REL)) break;
     }
@@ -2284,7 +2295,7 @@ static int holder_ready_locked(Obj *h, Obj *o) {
         if (o->autoclear && !mw_noclear_on()) o->signaled = 0;   /* (the old rule: WaitAny takes the signal) */
         return 1;
     case H_TIMER: return o->due_ns && hos_now_ns() >= o->due_ns;
-    case H_SEMA: return __atomic_load_n(&o->sem, __ATOMIC_RELAXED) > 0;
+    case H_SEMA: return __atomic_load_n(&o->sem, __ATOMIC_SEQ_CST) > 0;
     case H_QUEUE_NOT_EMPTY: return o->qlen > 0;
     case H_QUEUE_NOT_FULL: return o->qlen < o->qcap;
     default: return 0;
@@ -2296,7 +2307,7 @@ static int wl_link(Obj *mw, Obj *h, Obj *o, int look) {
     if (!h->wl_obj) {   /* (a holder twice in the links, or in another thread's WaitAny: linked once) */
         h->wl_obj = o, h->wl_mw = mw, h->wl_prev = NULL, h->wl_next = o->wl_first;
         if (o->wl_first) o->wl_first->wl_prev = h;
-        o->wl_first = h;
+        __atomic_store_n(&o->wl_first, h, __ATOMIC_SEQ_CST);   /* (before the look below: sema_release) */
     }
     const int ready = look && holder_ready_locked(h, o);
     ReleaseSRWLockExclusive(&o->lk);
@@ -2306,7 +2317,7 @@ static void wl_unlink(Obj *mw, Obj *h, Obj *o) {
     AcquireSRWLockExclusive(&o->lk);
     if (h->wl_obj == o && h->wl_mw == mw) {
         if (h->wl_prev) h->wl_prev->wl_next = h->wl_next;
-        else o->wl_first = h->wl_next;
+        else __atomic_store_n(&o->wl_first, h->wl_next, __ATOMIC_RELEASE);
         if (h->wl_next) h->wl_next->wl_prev = h->wl_prev;
         h->wl_obj = h->wl_mw = h->wl_next = h->wl_prev = NULL;
     }

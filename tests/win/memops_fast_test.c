@@ -17,6 +17,9 @@ int hos_fast_memset(Ctx *A64_NOESC c);
 typedef void (*Fn)(Ctx *A64_NOESC c);
 
 uint8_t a64_dirty[A64_DIRTY_PAGES];
+#ifdef A64_DIRTY_SUM
+uint8_t a64_dirty_sum[A64_DIRTY_PAGES >> 6];
+#endif
 
 void hos_log(const char *fmt, ...) {
     va_list ap;

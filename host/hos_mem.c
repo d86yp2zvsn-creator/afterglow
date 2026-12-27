@@ -190,12 +190,13 @@ int hos_query_region(uint64_t addr, uint64_t *base, uint64_t *size) {
 void hos_mark_written(const void *p, size_t n) {
     const uintptr_t a = (uintptr_t)p - (uintptr_t)A64_MEM;
     if (!n || (uintptr_t)p < (uintptr_t)A64_MEM || a >= HOS_GUEST_SPACE) return;
-    for (uintptr_t q = a >> 12; q <= (a + n - 1) >> 12 && q < A64_DIRTY_PAGES; q++) {
-        __atomic_store_n(&a64_dirty[q], 1, __ATOMIC_RELEASE);
+    const uintptr_t q0 = a >> 12, last = (a + n - 1) >> 12, q1 = last < A64_DIRTY_PAGES ? last : A64_DIRTY_PAGES - 1;
+    if (q0 > q1) return;
+    for (uintptr_t q = q0; q <= q1; q++) __atomic_store_n(&a64_dirty[q], 1, __ATOMIC_RELEASE);
 #ifdef A64_DIRTY_SUM
-        __atomic_store_n(&a64_dirty_sum[q >> 6], 1, __ATOMIC_RELEASE);   /* (rx_backend.c collect_in) */
+    /* (every page before its group's summary mark: rx_backend.c collect_in clears the summary, then reads the pages) */
+    for (uintptr_t g = q0 >> 6; g <= q1 >> 6; g++) __atomic_store_n(&a64_dirty_sum[g], 1, __ATOMIC_RELEASE);
 #endif
-    }
 }
 #endif
 

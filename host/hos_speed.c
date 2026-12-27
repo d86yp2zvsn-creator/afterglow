@@ -1,10 +1,10 @@
-/* Fast paths for hot guest library calls. Each waits for its knob (off by default) and needs a lift with
+/* Fast paths for hot guest library calls. Each is on by default (0: off) and needs a lift with
    scripts/hooks/speed.txt (lift.py --hooks, or AG_LIFT_HOOKS), which puts it in front of the lifted body. */
 #include "hos.h"
 #include <stdlib.h>
 #include <string.h>
 
-/* HOS_FAST_TOWLOWER=1: the sdk's towlower answers ASCII here (Wwise's name lookups lower every character of both names,
+/* HOS_FAST_TOWLOWER (default 1; 0: off): the sdk's towlower answers ASCII here (Wwise's name lookups lower every character of both names,
    10.6 % of the main thread with boot); anything else runs the lifted musl casemap. tests/win/towlower_fast.cmd. */
 static int fast_towlower = -1;
 
@@ -12,7 +12,7 @@ int hos_towlower_ascii(Ctx *A64_NOESC c) {
     int on = __atomic_load_n(&fast_towlower, __ATOMIC_RELAXED);
     if (__builtin_expect(on < 0, 0)) {
         const char *v = getenv("HOS_FAST_TOWLOWER");
-        int want = v && strcmp(v, "1") == 0, was = -1;
+        int want = !v || !*v || atoi(v) != 0, was = -1;
         if (__atomic_compare_exchange_n(&fast_towlower, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
             hos_log("speed: towlower answers ASCII on the host (HOS_FAST_TOWLOWER=1)");
         on = want;
@@ -23,7 +23,7 @@ int hos_towlower_ascii(Ctx *A64_NOESC c) {
     return 1;
 }
 
-/* HOS_FAST_MEMOPS=1: the sdk's __memcpy_aarch64 (memcpy's target through the sdk's PLT) and memset copy / fill on the host,
+/* HOS_FAST_MEMOPS (default 1; 0: off): the sdk's __memcpy_aarch64 (memcpy's target through the sdk's PLT) and memset copy / fill on the host,
    writing the same bytes and marking the same pages; a range outside the guest window runs the lifted body. tests/win/memops_fast.cmd. */
 static int fast_memops = -1;
 
@@ -31,7 +31,7 @@ static int memops_on(void) {
     int on = __atomic_load_n(&fast_memops, __ATOMIC_RELAXED);
     if (__builtin_expect(on < 0, 0)) {
         const char *v = getenv("HOS_FAST_MEMOPS");
-        int want = v && strcmp(v, "1") == 0, was = -1;
+        int want = !v || !*v || atoi(v) != 0, was = -1;
         if (__atomic_compare_exchange_n(&fast_memops, &was, want, 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED) && want)
             hos_log("speed: memcpy / memset run on the host (HOS_FAST_MEMOPS=1)");
         on = want;
